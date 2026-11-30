@@ -3576,6 +3576,39 @@ impl Workspace {
         self.activate(ix, window, cx);
     }
 
+    /// Deletes at once when nothing would be lost; asks first when the thread has a conversation.
+    fn request_delete_thread(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(t) = self.threads.get(ix) else {
+            return;
+        };
+        if self.thread_busy(t) || (t.last_user_at == 0 && !Session::has_history(&t.meta.id)) {
+            return self.delete_thread(ix, window, cx);
+        }
+        let message = if t.meta.title.is_empty() {
+            "このスレッドを削除しますか？".to_string()
+        } else {
+            format!("「{}」を削除しますか？", t.meta.title)
+        };
+        let id = t.meta.id.clone();
+        let response = window.prompt(
+            PromptLevel::Warning,
+            &message,
+            Some("会話の履歴を削除します。作業フォルダやブランチは残ります。"),
+            &[PromptButton::cancel("キャンセル"), PromptButton::new("削除")],
+            cx,
+        );
+        cx.spawn_in(window, async move |ws, cx| {
+            if response.await == Ok(1) {
+                let _ = ws.update_in(cx, |ws, window, cx| {
+                    if let Some(ix) = ws.threads.iter().position(|t| t.meta.id == id) {
+                        ws.delete_thread(ix, window, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     /// Deletes thread `ix` and its session/view. A worktree and branch stay on disk on purpose.
     fn delete_thread(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(t) = self.threads.get(ix) else {
@@ -6096,10 +6129,10 @@ impl Workspace {
                 }
                 self.refresh_diff(cx);
             }
-            Act::Delete => self.delete_thread(self.active, window, cx),
+            Act::Delete => self.request_delete_thread(self.active, window, cx),
             Act::DeleteThread(id) => {
                 if let Some(ix) = self.threads.iter().position(|t| t.meta.id == id) {
-                    self.delete_thread(ix, window, cx);
+                    self.request_delete_thread(ix, window, cx);
                 }
             }
             Act::AutoSettle(value) => self.threads[self.active].auto_settle = value,
@@ -11701,6 +11734,40 @@ mod tests {
             assert_eq!((ws.threads.len(), ws.active), (1, 0));
             assert_ne!(ws.thread().meta.id, last);
         });
+    }
+
+    #[gpui_kit::test]
+    async fn deleting_a_thread_with_history_asks_first(cx: &mut TestAppContext) {
+        use greencode_core::session::Session;
+        let (ws, cx) = open(cx);
+        let id = ws.update(cx, |ws, _| {
+            let meta = Meta::new(ws.thread().meta.cwd.clone(), "m".into(), "native".into());
+            Session::create(&meta).unwrap().append(&greencode_core::Message::user("残す会話")).unwrap();
+            ws.threads.push(super::Thread::new(meta.clone(), false, Default::default()));
+            meta.id
+        });
+        let delete = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|window, cx| {
+                ws.update(cx, |ws, cx| ws.run(super::Act::DeleteThread(id.clone()), window, cx))
+            });
+            cx.run_until_parked();
+        };
+
+        delete(cx);
+        assert_eq!(
+            cx.pending_prompt().map(|(msg, _)| msg).as_deref(),
+            Some("このスレッドを削除しますか？")
+        );
+        cx.simulate_prompt_answer("キャンセル");
+        cx.run_until_parked();
+        assert!(Session::open(&id).is_some());
+        assert_eq!(ws.read_with(cx, |ws, _| ws.threads.len()), 2);
+
+        delete(cx);
+        cx.simulate_prompt_answer("削除");
+        cx.run_until_parked();
+        assert!(Session::open(&id).is_none());
+        assert_eq!(ws.read_with(cx, |ws, _| ws.threads.len()), 1);
     }
 
     #[gpui_kit::test]

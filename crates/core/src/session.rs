@@ -224,6 +224,17 @@ impl Session {
         path.exists().then_some(Session { path })
     }
 
+    /// True once the transcript holds anything after its meta header; unreadable counts as history.
+    pub fn has_history(id: &str) -> bool {
+        let file = match std::fs::File::open(Self::path(id)) {
+            Ok(file) => file,
+            Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
+        };
+        let mut file = BufReader::new(file);
+        let mut header = String::new();
+        file.read_line(&mut header).is_err() || file.fill_buf().map_or(true, |rest| !rest.is_empty())
+    }
+
     /// A CLI can reserve a thread ID before starting its external backend.
     /// Without a backend handle, only that metadata-only record can start fresh.
     pub(crate) fn can_start_external(id: &str) -> Result<bool> {

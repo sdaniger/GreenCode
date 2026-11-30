@@ -218,19 +218,7 @@ impl Workspace {
             Action::CopyId => cx.write_to_clipboard(ClipboardItem::new_string(id.to_string())),
             Action::Fork => self.fork_thread(ix, window, cx),
             Action::Export => self.export_thread(ix),
-            Action::Delete => {
-                if self.thread_busy(&self.threads[ix]) { return; }
-                let message = format!("「{}」を削除しますか？", self.threads[ix].meta.title);
-                let response = window.prompt(PromptLevel::Warning, &message,
-                    Some("会話の履歴を削除します。作業フォルダやブランチは残ります。"),
-                    &[PromptButton::cancel("キャンセル"), PromptButton::new("削除")], cx);
-                let id = id.to_string();
-                cx.spawn_in(window, async move |ws, cx| {
-                    if response.await == Ok(1) {
-                        let _ = ws.update_in(cx, |ws, window, cx| ws.run(Act::DeleteThread(id), window, cx));
-                    }
-                }).detach();
-            }
+            Action::Delete => self.request_delete_thread(ix, window, cx),
             action => {
                 match action {
                     Action::Pin => self.toggle_thread_pin(ix),
