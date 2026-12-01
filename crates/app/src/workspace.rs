@@ -1504,6 +1504,42 @@ fn control_button(id: impl Into<ElementId>, label: impl Into<SharedString>, pal:
         .child(label)
 }
 
+/// A button that shows only an icon; `label` names it for assistive technology.
+fn icon_control(id: impl Into<ElementId>, icon: Ic, label: impl Into<SharedString>, pal: Pal) -> gpui_kit::base::Button {
+    gpui_kit::base::Button::new(id)
+        .accessibility_label(label.into())
+        .flex_shrink_0()
+        .size(px(26.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .text_sm()
+        .text_color(pal.muted)
+        .cursor_pointer()
+        .hover(|s| s.bg(pal.hover).text_color(pal.fg))
+        .child(icon)
+}
+
+/// A full-width sidebar row: icon, label and its keyboard shortcut.
+fn nav_row(id: impl Into<ElementId>, icon: Ic, label: &'static str, keys: &'static str, pal: Pal) -> gpui_kit::base::Button {
+    gpui_kit::base::Button::new(id)
+        .accessibility_label(label)
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .h(px(28.))
+        .rounded_md()
+        .text_sm()
+        .text_color(pal.fg)
+        .cursor_pointer()
+        .hover(|s| s.bg(pal.hover))
+        .child(div().text_color(pal.muted).child(icon))
+        .child(div().flex_1().child(label))
+        .child(div().text_xs().text_color(pal.muted).child(keys))
+}
+
 /// An on/off switch in the palette's colors; the caller supplies `on_change`.
 fn switch(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool, pal: Pal) -> gpui_kit::base::Switch {
     gpui_kit::base::Switch::new(id)
@@ -1994,7 +2030,7 @@ impl Workspace {
             TextareaState::new(window, cx)
                 .auto_grow(1, 8)
                 .submit_on_enter(true)
-                .placeholder("メッセージを入力")
+                .placeholder("何でも聞いてください。@ でファイル、/ でコマンド")
         });
         let subs =
             vec![cx.subscribe_in(
@@ -8322,7 +8358,8 @@ impl Workspace {
                 this.run(Act::Thread(select_id.clone()), window, cx)
             }))
             .child(match offset {
-                Some(_) => div().size_1p5().flex_shrink_0().rounded_full().bg(dot.unwrap_or(pal.muted.opacity(0.5))),
+                // Idle rows keep the dot's space so titles stay aligned, but only live states are drawn.
+                Some(_) => div().size_1p5().flex_shrink_0().rounded_full().bg(dot.unwrap_or(hsla(0., 0., 0., 0.))),
                 None => avatar(&project_name(t.sidebar_project()), pal),
             })
             .children(color.map(|color| div().w(px(3.)).h(px(13.)).flex_shrink_0().rounded_full().bg(color)))
@@ -8573,54 +8610,23 @@ impl Workspace {
                 div()
                     .h(px(44.))
                     .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .pl(px(78.))
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
-                    .child("GreenCode"),
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move()),
             )
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .gap_1()
+                    .flex_col()
                     .px_2()
                     .pb_1()
-                    .child(
-                        div()
-                            .id("search")
-                            .flex_1()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .px_2()
-                            .h(px(26.))
-                            .rounded_md()
-                            .bg(pal.hover)
-                            .text_xs()
-                            .text_color(pal.muted)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(pal.selected))
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.open_palette("?", window, cx)
-                            }))
-                            .child(Ic::Search)
-                            .child("検索"),
-                    )
-                    .child(
-                        control_button("open", "フォルダを開く", pal).on_click(cx.listener(
-                            |this, _: &ClickEvent, window, cx| {
-                                this.run(Act::OpenProject, window, cx)
-                            },
-                        )),
-                    )
-                    .child(control_button("new", "＋ 新規", pal)
-                        .accessibility_label("新しいスレッド")
-                        .on_click(cx.listener(
-                            |this, _: &ClickEvent, window, cx| this.run(Act::NewThread, window, cx),
-                        ))),
+                    .child(nav_row("new", Ic::Plus, "新しいスレッド", "⌘N", pal).on_click(cx.listener(
+                        |this, _: &ClickEvent, window, cx| this.run(Act::NewThread, window, cx),
+                    )))
+                    .child(nav_row("search", Ic::Search, "検索", "", pal).on_click(cx.listener(
+                        |this, _: &ClickEvent, window, cx| this.open_palette("?", window, cx),
+                    )))
+                    .child(nav_row("open", Ic::FolderOpen, "フォルダを開く", "⌘O", pal).on_click(cx.listener(
+                        |this, _: &ClickEvent, window, cx| this.run(Act::OpenProject, window, cx),
+                    ))),
             )
             .child(
                 div()
@@ -8852,13 +8858,11 @@ impl Workspace {
                     .iter()
                     .filter(|i| matches!(i, Item::User(_)))
                     .count();
-                div().flex().justify_end().px_6().child(
-                    chip(("edit-prompt", ix), "ここから編集し直す", pal).on_click(cx.listener(
-                        move |this, _: &ClickEvent, window, cx| {
-                            this.run(Act::Rewind(back), window, cx)
-                        },
-                    )),
-                )
+                chip(("edit-prompt", ix), "ここから編集し直す", pal).on_click(cx.listener(
+                    move |this, _: &ClickEvent, window, cx| {
+                        this.run(Act::Rewind(back), window, cx)
+                    },
+                ))
             });
         // A finished turn ends with the files it changed.
         let ends_turn = matches!(item, Item::Assistant(_))
@@ -8983,13 +8987,23 @@ impl Workspace {
                     }))
             });
         let copy = matches!(item, Item::User(_) | Item::Assistant(_)).then(|| {
-            div().flex().justify_end().px_6().child(
-                chip(("copy-message", ix), "コピー", pal).on_click(cx.listener(
-                    move |this, _: &ClickEvent, window, cx| {
-                        this.run(Act::CopyMessage(ix), window, cx)
-                    },
-                )),
-            )
+            chip(("copy-message", ix), "コピー", pal).on_click(cx.listener(
+                move |this, _: &ClickEvent, window, cx| {
+                    this.run(Act::CopyMessage(ix), window, cx)
+                },
+            ))
+        });
+        // Message actions stay out of the reading flow until the pointer is over the message.
+        let actions = (copy.is_some() || edit.is_some()).then(|| {
+            div()
+                .flex()
+                .justify_end()
+                .gap_1()
+                .px_6()
+                .invisible()
+                .group_hover("message", |s| s.visible())
+                .children(copy)
+                .children(edit)
         });
         // Before the first tool or reply arrives, the turn still shows it is working.
         let thinking = (running
@@ -9009,11 +9023,11 @@ impl Workspace {
             )))
         });
         div()
+            .group("message")
             .children(header)
             .child(thread_view::render_item(ix, item, pal, mono, toggle, open_link))
             .children(thinking)
-            .children(copy)
-            .children(edit)
+            .children(actions)
             .children(card)
             .children(retry)
             .children(footer)
@@ -9552,7 +9566,7 @@ impl Workspace {
             div()
                 .flex()
                 .flex_col()
-                .rounded_2xl()
+                .rounded_xl()
                 .border_1()
                 .border_color(pal.line)
                 .bg(pal.card)
@@ -9575,14 +9589,15 @@ impl Workspace {
                         .gap_1()
                         .px_2()
                         .pb_2()
-                        .child(control_button("attach", "添付", pal).on_click(cx.listener(
+                        .child(icon_control("attach", Ic::Plus, "添付", pal).on_click(cx.listener(
                             |this, _: &ClickEvent, window, cx| {
                                 this.command("/attach", false, window, cx);
                             },
                         )))
                         .child(
-                            control_button(
+                            icon_control(
                                 "voice",
+                                if self.voice_recording.is_some() { Ic::Square } else { Ic::Mic },
                                 if self.voice_recording.is_some() {
                                     "録音を停止"
                                 } else {
@@ -9621,21 +9636,34 @@ impl Workspace {
                             .flex()
                             .items_center()
                             .gap_1p5()
-                            .children(models::harness_icon(&backend, 14., pal.fg))
-                            .child(div().min_w_0().truncate().child(format!("{model} ▾")))
+                            .text_color(pal.muted)
+                            .children(models::harness_icon(&backend, 14., pal.muted))
+                            .child(div().min_w_0().truncate().child(model))
                             .on_click(cx.listener(
                                 |this, _: &ClickEvent, window, cx| this.open_model_picker(window, cx),
                             )))
                         .children(mode_chips)
                         .when(status != Status::Idle, |d| {
-                            d.child(control_button("stop", "停止", pal).on_click(cx.listener(
+                            d.child(icon_control("stop", Ic::Square, "停止", pal).on_click(cx.listener(
                                 |this, _: &ClickEvent, _, _| this.stop(),
                             )))
                         })
                         .child(
-                            control_button("send", send_label, pal)
+                            gpui_kit::base::Button::new("send")
+                                .accessibility_label(send_label)
+                                .flex_shrink_0()
+                                .size(px(26.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .text_sm()
+                                .cursor_pointer()
                                 .disabled(!can_send)
-                                .when(can_send, |b| b.bg(pal.accent).text_color(pal.accent_fg))
+                                .bg(if can_send { pal.accent } else { pal.hover })
+                                .text_color(if can_send { pal.accent_fg } else { pal.muted })
+                                .hover(|s| s.opacity(0.85))
+                                .child(Ic::ArrowUp)
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.send(window, cx);
                                 })),
@@ -9650,7 +9678,10 @@ impl Workspace {
                 .px_2()
                 .text_xs()
                 .text_color(pal.muted)
-                .child(control_button("backend", format!("接続先: {backend_name} ▾"), pal)
+                .child(control_button("backend", "", pal)
+                    .accessibility_label(format!("接続先: {backend_name}"))
+                    .text_color(pal.muted)
+                    .child(backend_name)
                     .max_w(px(200.))
                     .truncate()
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -9664,7 +9695,10 @@ impl Workspace {
                 .when(!branch.is_empty(), |d| {
                     d.child(div().truncate().child(format!("⎇ {branch}")))
                 })
-                .child(control_button("mode", format!("権限: {} ▾", mode_label(mode)), pal)
+                .child(control_button("mode", "", pal)
+                    .accessibility_label(format!("権限: {}", mode_label(mode)))
+                    .text_color(pal.muted)
+                    .child(mode_label(mode))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.open_palette("権限: ", window, cx);
                     }))),
@@ -9926,10 +9960,7 @@ impl Workspace {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap_3()
-                .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("新しいスレッド"))
-                .child(div().text_sm().text_color(pal.muted).child("ファイルは @、コマンドは / で探せます"))
-                .child(div().w_full().max_w(px(640.)).child(composer))
+                .child(div().w_full().max_w(px(720.)).child(composer))
                 .into_any_element();
             (hero, None)
         } else {
@@ -10010,7 +10041,6 @@ impl Workspace {
                     .px_6()
                     .when(!empty, |d| d.border_b_1().border_color(pal.line))
                     .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
-                    .child(avatar(&project, pal))
                     .child(
                         div()
                             .text_sm()
@@ -10035,6 +10065,7 @@ impl Workspace {
                                 .child(path.clone()),
                         )
                     })
+                    // Quiet until there is something to install; the panel stays one click away.
                     .child(
                         gpui_kit::base::Button::new("show-updates")
                             .accessibility_label(update_label)
@@ -10043,10 +10074,10 @@ impl Workspace {
                             .px_2()
                             .py_1()
                             .rounded_md()
-                            .border_1()
-                            .border_color(if self.show_update_panel || update_label != "アップデート" { pal.accent } else { pal.line })
-                            .hover(|s| s.bg(pal.hover))
-                            .focus(|s| s.border_color(pal.fg))
+                            .text_xs()
+                            .text_color(if update_label != "アップデート" { pal.accent } else { pal.muted })
+                            .when(self.show_update_panel, |b| b.bg(pal.selected))
+                            .hover(|s| s.bg(pal.hover).text_color(pal.fg))
                             .child(update_label)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 if this.show_update_panel {
@@ -10057,7 +10088,7 @@ impl Workspace {
                                 }
                             })),
                     )
-                    .child(icon_button("palette", "⌘K", pal).on_click(cx.listener(
+                    .child(icon_button("palette", Ic::Search, pal).on_click(cx.listener(
                         |this, _: &ClickEvent, window, cx| this.toggle_palette(window, cx),
                     )))
                     // One click, as in ChatGPT desktop: shown while the branch has changes to ship.

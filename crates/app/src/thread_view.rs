@@ -331,42 +331,42 @@ pub struct Pal {
 
 impl Pal {
     pub fn for_theme(theme: ThemeId, window_dark: bool) -> Pal {
-        let macos = cfg!(target_os = "macos");
         match theme.resolve(window_dark) {
+            // Neutral greys with one violet accent, after Zeron's default and GitHub Light themes.
             ThemeId::Light => {
-                let fg = hsla(0., 0., 0., 0.88);
+                let fg = hex(0x18181B);
                 Pal {
-                    sidebar: if macos { hex(0xEEF0F3) } else { hsla(0., 0., 0.975, 1.) },
-                    panel: if macos { hex(0xFAFBFC) } else { hsla(0., 0., 1., 1.) },
-                    card: if macos { hex(0xF1F3F6) } else { hsla(0., 0., 0.96, 1.) },
+                    sidebar: hex(0xF4F4F5),
+                    panel: hex(0xFFFFFF),
+                    card: hex(0xF4F4F5),
                     fg,
-                    muted: fg.opacity(if macos { 0.67 } else { 0.60 }),
+                    muted: fg.opacity(0.58),
                     line: fg.opacity(0.08),
-                    hover: fg.opacity(0.06),
-                    selected: fg.opacity(0.10),
-                    accent: hex(0x1D68D8),
+                    hover: fg.opacity(0.05),
+                    selected: fg.opacity(0.08),
+                    accent: hex(0x6E56CF),
                     accent_fg: gpui_kit::white(),
-                    added: hsla(140. / 360., 0.6, 0.32, 1.),
-                    removed: hsla(0., 0.7, 0.45, 1.),
-                    warn: hsla(35. / 360., 0.95, 0.42, 1.),
+                    added: hex(0x1A7F37),
+                    removed: hex(0xCF222E),
+                    warn: hex(0x9A6700),
                 }
             }
             ThemeId::Dark => {
-                let fg = hsla(0., 0., 1., 0.92);
+                let fg = hex(0xEDEDEF);
                 Pal {
-                    sidebar: if macos { hex(0x1C1D21) } else { hsla(0., 0., 0.035, 1.) },
-                    panel: if macos { hex(0x23252A) } else { hsla(0., 0., 0.035, 1.) },
-                    card: if macos { hex(0x303238) } else { hsla(0., 0., 0.09, 1.) },
+                    sidebar: hex(0x141416),
+                    panel: hex(0x0F0F11),
+                    card: hex(0x1E1E21),
                     fg,
-                    muted: fg.opacity(if macos { 0.62 } else { 0.52 }),
-                    line: fg.opacity(0.08),
-                    hover: fg.opacity(0.06),
-                    selected: fg.opacity(0.10),
-                    accent: hsla(211. / 360., 1., 0.56, 1.),
+                    muted: fg.opacity(0.52),
+                    line: fg.opacity(0.07),
+                    hover: fg.opacity(0.05),
+                    selected: fg.opacity(0.09),
+                    accent: hex(0x8B7CF6),
                     accent_fg: gpui_kit::white(),
-                    added: hsla(140. / 360., 0.6, 0.6, 1.),
-                    removed: hsla(0., 0.7, 0.66, 1.),
-                    warn: hsla(35. / 360., 0.95, 0.5, 1.),
+                    added: hex(0x3FB950),
+                    removed: hex(0xF47067),
+                    warn: hex(0xD29922),
                 }
             }
             ThemeId::Emerald => Pal {
