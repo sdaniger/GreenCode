@@ -304,8 +304,13 @@ fn build_source(dir: &Path, sha: &str) -> Result<Vec<u8>> {
     // A GUI launched from Finder has a minimal PATH; rustup installs cargo here.
     let path = format!("{}/.cargo/bin:{}", std::env::var("HOME").unwrap_or_default(),
         std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".into()));
+    // Release CI keeps fat LTO; a local update relinks every commit, and fat LTO with one codegen unit
+    // spends most of that time in the final link, so trade a little speed for an incremental build.
     let status = Command::new("make").arg("-C").arg(dir).arg("app")
         .env("PATH", path).env("GREENCODE_MAIN_COMMIT", sha)
+        .env("CARGO_PROFILE_RELEASE_LTO", "false")
+        .env("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "16")
+        .env("CARGO_PROFILE_RELEASE_INCREMENTAL", "true")
         .stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log).status()
         .context("could not run make; source updates need make, git, and a Rust toolchain")?;
     anyhow::ensure!(status.success(), "source build failed; see {}", log_path.display());
