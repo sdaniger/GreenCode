@@ -7,6 +7,8 @@ use std::path::Path;
 fn git(cwd: &Path, args: &[&str], stdin: Option<&str>) -> Result<String, String> {
     use std::io::Write;
     let mut child = std::process::Command::new("git")
+        // No terminal to answer a credential prompt from the app; fail instead of hanging.
+        .env("GIT_TERMINAL_PROMPT", "0")
         .arg("-C")
         .arg(cwd)
         .args(args)
@@ -36,6 +38,22 @@ async fn commit(cfg: &Config, model: &str, cwd: &Path) -> Result<String, String>
     }
     let message = greencode_core::textgen::commit_message(cfg, model, &diff).await.map_err(|e| format!("{e:#}"))?;
     git(cwd, &["commit", "-F", "-"], Some(&message))
+}
+
+/// [`commit`], then `git push -u origin HEAD`; a failed push still reports the commit it made.
+async fn commit_push(cfg: &Config, model: &str, cwd: &Path) -> Result<String, String> {
+    let out = commit(cfg, model, cwd).await?;
+    match git(cwd, &["push", "-u", "origin", "HEAD"], None) {
+        Ok(_) => Ok(format!("{}\norigin にプッシュしました", out.trim_end())),
+        Err(e) => Err(format!("{}\nコミットしましたが、プッシュに失敗しました: {e}", out.trim_end())),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum GitText {
+    Commit,
+    CommitPush,
+    PullRequest,
 }
 
 /// Opens a pull request for the current branch with a generated title and body; returns `gh`'s output (the URL).
@@ -161,9 +179,9 @@ impl Workspace {
         .detach();
     }
 
-    /// `commit`: generate a message and commit; otherwise open the pull request with generated text.
-    pub(super) fn generate_git(&mut self, pr: bool, cx: &mut Context<Self>) {
-        if !pr && !self.cfg.integration_opts.commit.enabled {
+    /// Commits with a generated message (and pushes for `CommitPush`), or opens the pull request with generated text.
+    pub(super) fn generate_git(&mut self, kind: GitText, cx: &mut Context<Self>) {
+        if kind != GitText::PullRequest && !self.cfg.integration_opts.commit.enabled {
             self.notice("commit.enabled = false のためコミットしません".to_string());
             return;
         }
@@ -171,26 +189,103 @@ impl Workspace {
             self.notice("設定 → 入力と会話で、自動作成に使うモデルを選んでください");
             return;
         };
+        if self.git_busy {
+            return;
+        }
+        self.git_busy = true;
         let (cfg, cwd, id) = (self.cfg.clone(), self.thread().meta.cwd.clone(), self.thread().meta.id.clone());
-        self.notice(if pr { "PR のタイトルと本文を生成しています…" } else { "コミットメッセージを生成しています…" });
+        self.notice(match kind {
+            GitText::PullRequest => "PR のタイトルと本文を生成しています…",
+            GitText::Commit => "コミットメッセージを生成しています…",
+            GitText::CommitPush => "コミットメッセージを生成してコミットし、プッシュします…",
+        });
         let task = self.rt.spawn(async move {
-            if pr { pull_request(&cfg, &model, &cwd).await } else { commit(&cfg, &model, &cwd).await }
+            match kind {
+                GitText::PullRequest => pull_request(&cfg, &model, &cwd).await,
+                GitText::Commit => commit(&cfg, &model, &cwd).await,
+                GitText::CommitPush => commit_push(&cfg, &model, &cwd).await,
+            }
         });
         cx.spawn(async move |this, cx| {
-            let Ok(result) = task.await else {
-                return;
-            };
+            let result = task.await.unwrap_or_else(|e| Err(e.to_string()));
             let _ = this.update(cx, |this, cx| {
+                this.git_busy = false;
                 if let Some(t) = this.threads.iter_mut().find(|t| t.meta.id == id) {
                     t.items.push(match result {
                         Ok(out) => Item::Notice(out.chars().take(6000).collect::<String>().into()),
                         Err(e) => Item::Error(e.chars().take(6000).collect::<String>().into()),
                     });
                     this.list.reset(this.threads.iter().find(|t| t.meta.id == id).map_or(0, |t| t.items.len()));
-                    cx.notify();
                 }
+                this.refresh_git(cx);
+                this.refresh_diff(cx);
+                cx.notify();
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // A glob import would shadow `#[test]` with gpui's test macro.
+    use super::{commit_push, git, Config};
+    use greencode_core::config::ProviderCfg;
+    use std::io::{Read, Write};
+
+    /// Answers every OpenAI-style request on a loopback port with the same streamed commit message.
+    fn serve(reply: &'static str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut data = Vec::new();
+                let mut buf = [0; 4096];
+                loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 { break }
+                    data.extend_from_slice(&buf[..n]);
+                    let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                    let headers = String::from_utf8_lossy(&data[..end]).to_lowercase();
+                    let length: usize = headers.lines().find_map(|l| l.strip_prefix("content-length: ")).unwrap().trim().parse().unwrap();
+                    if data.len() >= end + 4 + length { break }
+                }
+                let chunk = serde_json::json!({"choices": [{"delta": {"content": reply}, "finish_reason": "stop"}]});
+                let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse}", sse.len()).as_bytes());
+            }
+        });
+        base
+    }
+
+    #[test]
+    fn commit_push_commits_then_pushes_and_reports_a_failed_push() {
+        let root = std::env::temp_dir().join(format!("greencode-commit-push-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (repo, remote) = (root.join("repo"), root.join("remote.git"));
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&root, &["init", "--bare", "-q", "remote.git"], None).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"], None).unwrap();
+        git(&repo, &["config", "user.name", "Test"], None).unwrap();
+        git(&repo, &["config", "user.email", "test@example.com"], None).unwrap();
+        let mut cfg = Config::default();
+        cfg.providers.insert("mock".into(), ProviderCfg { kind: "openai".into(), base_url: serve("Add notes"), ..Default::default() });
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        // No remote yet: the commit stays and the error says so.
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        let err = rt.block_on(commit_push(&cfg, "mock/m", &repo)).unwrap_err();
+        assert!(err.contains("コミットしましたが、プッシュに失敗しました"), "{err}");
+        assert_eq!(git(&repo, &["log", "--format=%s"], None).unwrap().trim(), "Add notes");
+
+        git(&repo, &["remote", "add", "origin", remote.to_str().unwrap()], None).unwrap();
+        std::fs::write(repo.join("b.txt"), "two\n").unwrap();
+        let out = rt.block_on(commit_push(&cfg, "mock/m", &repo)).unwrap();
+        assert!(out.ends_with("origin にプッシュしました"), "{out}");
+        assert!(git(&repo, &["status", "--porcelain"], None).unwrap().is_empty());
+        assert_eq!(git(&remote, &["rev-parse", "main"], None).unwrap(), git(&repo, &["rev-parse", "HEAD"], None).unwrap());
+        // Upstream is set, so later plain `git push` and the branch status work.
+        assert_eq!(git(&repo, &["rev-parse", "--abbrev-ref", "@{u}"], None).unwrap().trim(), "origin/main");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

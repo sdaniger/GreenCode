@@ -826,6 +826,8 @@ enum Act {
     CycleTextModel,
     RegenerateTitle,
     GenerateCommit,
+    /// Header button: generated commit message, commit, then push.
+    CommitPush,
     GeneratePr,
     CycleVoiceProvider,
     /// Voice settings button: `language`, `mic` or `test`.
@@ -1045,6 +1047,8 @@ pub struct Workspace {
     /// Open pull requests of the active project (number, title, head branch), from `gh`.
     prs: Vec<(u64, String, String)>,
     git_status: Vec<GitEntry>,
+    /// A generated commit, push or pull request is in flight.
+    git_busy: bool,
     show_git: bool,
     /// Thread ids matching the palette's `?text` search.
     found: Vec<String>,
@@ -2092,6 +2096,7 @@ impl Workspace {
             branches: vec![],
             prs: vec![],
             git_status: vec![],
+            git_busy: false,
             show_git: false,
             backend_models: greencode_core::cached_backend_models(),
             backend_options: if cfg!(test) {
@@ -3349,8 +3354,8 @@ impl Workspace {
                 self.run_shell(format!("git switch -c {}", shell_quote(arg)), false, cx)
             }
             "push" => self.run_shell("git push -u origin HEAD".into(), false, cx),
-            "commit" if self.text_model().is_some() => self.generate_git(false, cx),
-            "pr" if self.text_model().is_some() => self.generate_git(true, cx),
+            "commit" if self.text_model().is_some() => self.generate_git(textgen::GitText::Commit, cx),
+            "pr" if self.text_model().is_some() => self.generate_git(textgen::GitText::PullRequest, cx),
             "pr" => self.run_shell("gh pr create --fill".into(), false, cx),
             "titleprompt" => self.set_title_instructions(arg),
             "goal" => match arg {
@@ -5186,6 +5191,7 @@ impl Workspace {
                 if self.text_model().is_some() { Act::GeneratePr } else { Act::Shell("gh pr create --fill".into()) },
             ),
             ("コミットメッセージを生成してコミット".into(), Act::GenerateCommit),
+            ("Git: コミットしてプッシュ（メッセージ自動生成）".into(), Act::CommitPush),
             ("タイトルを再生成".into(), Act::RegenerateTitle),
             ("次の自動作成用モデルに切り替え".into(), Act::CycleTextModel),
             ("最後のターンを取り消す（ファイルも戻す）".into(), Act::Undo),
@@ -6536,8 +6542,9 @@ impl Workspace {
             Act::TextModel(m) => self.set_text_model(m),
             Act::CycleTextModel => self.cycle_text_model(),
             Act::RegenerateTitle => self.request_title(self.active, true, cx),
-            Act::GenerateCommit => self.generate_git(false, cx),
-            Act::GeneratePr => self.generate_git(true, cx),
+            Act::GenerateCommit => self.generate_git(textgen::GitText::Commit, cx),
+            Act::CommitPush => self.generate_git(textgen::GitText::CommitPush, cx),
+            Act::GeneratePr => self.generate_git(textgen::GitText::PullRequest, cx),
             Act::CycleVoiceProvider => {
                 // Local transcription uses whisper-cli when it and a model are installed.
                 let local = greencode_core::voice::local_available();
@@ -9638,6 +9645,17 @@ impl Workspace {
                     .child(icon_button("palette", "⌘K", pal).on_click(cx.listener(
                         |this, _: &ClickEvent, window, cx| this.toggle_palette(window, cx),
                     )))
+                    // One click, as in ChatGPT desktop: shown while the branch has changes to ship.
+                    .when(!self.git_busy && !self.branch.is_empty() && !self.git_status.is_empty(), |d| {
+                        d.child(
+                            control_button("commit-push", "コミットしてプッシュ", pal)
+                                .border_1()
+                                .border_color(pal.line)
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.run(Act::CommitPush, window, cx)
+                                })),
+                        )
+                    })
                     .child(
                         icon_button("git", "⎇", pal)
                             .when(self.show_git, |c| c.bg(pal.selected).text_color(pal.fg))
@@ -11472,6 +11490,38 @@ mod tests {
         let (ws, cx) = open_fresh(cx);
         ws.update(cx, |ws, _| ws.welcome = None);
         (ws, cx)
+    }
+
+    #[gpui_kit::test]
+    async fn commit_push_button_shows_for_changes_and_runs_on_click(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt;
+
+        let (ws, cx) = open(cx);
+        let shown = |cx: &mut VisualTestContext| cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.try_find("commit-push").map(|b| b.bounds().center())
+        });
+        ws.update(cx, |ws, cx| {
+            ws.branch.clear();
+            ws.git_status.clear();
+            cx.notify();
+        });
+        assert!(shown(cx).is_none(), "outside a repository there is no button");
+        ws.update(cx, |ws, cx| {
+            ws.branch = "main".into();
+            ws.git_status = super::parse_git_status(" M a.txt\0");
+            cx.notify();
+        });
+        assert!(shown(cx).is_some(), "changes on a branch show the button");
+        // The header's mouse-down starts a window move, which the test platform does not implement.
+        cx.update(|window, cx| ws.update(cx, |ws, cx| ws.run(super::Act::CommitPush, window, cx)));
+        // Without a text model the action explains what to set instead of committing.
+        ws.read_with(cx, |ws, _| assert!(matches!(
+            ws.thread().items.last(),
+            Some(Item::Notice(n)) if n.contains("自動作成に使うモデル")
+        )));
+        ws.update(cx, |ws, cx| { ws.git_busy = true; cx.notify(); });
+        assert!(shown(cx).is_none(), "hidden while a commit is in flight");
     }
 
     /// A discovery command (`get_commands`, `get_state`) that an agent answers by ending it.
