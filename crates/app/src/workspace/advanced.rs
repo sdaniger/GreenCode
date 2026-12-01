@@ -1,16 +1,15 @@
-//! 詳細設定: every native `config.toml` setting (`greencode-cli config list/set/reset`) in the GUI,
-//! 動作設定: the native settings catalog grouped by what it controls.
+//! Search and category views of native settings editable in OMP's `/settings` panel.
 use super::*;
 use greencode_core::config::settings::{self, Native, UiSetting};
-use std::collections::HashMap;
-
-/// Rows shown before the filter narrows them; the full list is several hundred keys.
-const SHOWN: usize = 80;
+use std::collections::{HashMap, HashSet};
 
 /// Area names, in `settings::UI_TABS` order.
 const RUNTIME_CATEGORIES: [&str; 10] = [
     "ターミナルの表示", "モデル", "操作", "会話履歴", "記憶", "ファイル", "シェル", "ツール", "タスク", "プロバイダ",
 ];
+
+// shortcut: cap search results until the settings list is virtualized.
+const SEARCH_LIMIT: usize = 80;
 
 /// Native keys the GUI also keeps in `ui.json` (quick toggles elsewhere on the settings screen), with that field.
 /// A `config.toml` edit drops the override so the edit takes effect.
@@ -28,7 +27,7 @@ pub(super) struct Advanced {
     pub(super) value: Entity<InputState>,
     _subs: [Subscription; 2],
     /// Loaded when the tab opens and after each edit, not on every frame.
-    pub(super) rows: Vec<settings::Row>,
+    rows: HashMap<&'static str, settings::Row>,
     pub(super) key: Option<String>,
     /// Latest load/save result: (ok, message).
     pub(super) outcome: Option<(bool, String)>,
@@ -40,31 +39,58 @@ pub(super) struct Advanced {
 
 impl Advanced {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("設定を検索（例: bash、tui.composer、compaction）"));
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("設定を検索（例: 記号セット、symbolPreset）"));
         let value = cx.new(|cx| InputState::new(window, cx).placeholder("値（TOML: true / 12 / \"text\" / [\"a\", \"b\"]）"));
-        let _subs = [
-            cx.subscribe_in(&filter, window, |_, _, ev: &InputEvent, _, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    cx.notify();
-                }
-            }),
-            cx.subscribe_in(&value, window, |this, _, ev: &InputEvent, window, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. }) {
-                    this.run(Act::SettingSave, window, cx);
-                }
-            }),
-        ];
+        let sub = cx.subscribe_in(&value, window, |this, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.run(Act::SettingSave, window, cx);
+            }
+        });
+        let filter_sub = cx.subscribe_in(&filter, window, |this, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.settings_scroll.set_offset(point(px(0.), px(0.)));
+                cx.notify();
+            }
+        });
         Self {
             filter,
             value,
-            _subs,
-            rows: Vec::new(),
+            _subs: [sub, filter_sub],
+            rows: HashMap::new(),
             key: None,
             outcome: None,
             catalog: settings::ui_settings(),
             runtime_category: 0,
             choices: HashMap::new(),
         }
+    }
+
+    fn entries<'a>(
+        &'a self,
+        tab: Option<&'static str>,
+        query: &'a str,
+    ) -> impl Iterator<Item = (usize, &'a UiSetting, Native)> + 'a {
+        let query = query.as_bytes();
+        let contains = move |text: &str| {
+            text.as_bytes()
+                .windows(query.len())
+                .any(|part| part.eq_ignore_ascii_case(query))
+        };
+        let mut seen = HashSet::new();
+        self.catalog.iter().enumerate().filter_map(move |(i, s)| {
+            if tab.is_some_and(|tab| s.tab != tab) {
+                return None;
+            }
+            let native = s.native?;
+            let key = match native {
+                Native::Key(key) | Native::Tool(key) => key,
+            };
+            if !query.is_empty() && ![s.label, s.key, key].into_iter().any(contains) {
+                return None;
+            }
+            // Multiple OMP entries can target the same native setting.
+            (tab.is_some() || seen.insert(key)).then_some((i, s, native))
+        })
     }
 }
 
@@ -116,10 +142,16 @@ pub(super) fn apply_ui(cfg: &mut greencode_core::config::Config, ui: &Value) {
 
 impl Workspace {
     pub(super) fn advanced_load(&mut self) {
-        match settings::rows() {
-            Ok(rows) => self.advanced.rows = rows,
-            Err(e) => self.advanced.outcome = Some((false, format!("設定を読み込めません: {e:#}"))),
-        }
+        self.advanced.rows = match settings::rows(self.advanced.catalog.iter().filter_map(|s| match s.native {
+            Some(Native::Key(key)) => Some(key),
+            _ => None,
+        })) {
+            Ok(rows) => rows,
+            Err(e) => {
+                self.advanced.outcome = Some((false, format!("設定を読み込めません: {e:#}")));
+                HashMap::new()
+            }
+        };
         if self.advanced.choices.is_empty() {
             for s in &self.advanced.catalog {
                 let Some(Native::Key(key)) = s.native else { continue };
@@ -132,7 +164,8 @@ impl Workspace {
     }
 
     pub(super) fn advanced_pick(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.advanced.rows.iter().find(|r| r.key == key).map(|r| edit_text(&r.value)).unwrap_or_default();
+        let Some(row) = self.advanced.rows.get(key.as_str()) else { return };
+        let text = edit_text(&row.value);
         self.advanced.value.update(cx, |s, cx| {
             s.set_value(text, window, cx);
             s.focus(window, cx);
@@ -194,7 +227,14 @@ impl Workspace {
         }
     }
 
-    pub(super) fn runtime_section(&self, mut col: SettingsPage, pal: Pal, window: &mut Window, cx: &mut Context<Self>) -> SettingsPage {
+    pub(super) fn config_settings_section(
+        &self,
+        mut col: SettingsPage,
+        search: bool,
+        pal: Pal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> SettingsPage {
         let adv = &self.advanced;
         let button = |id, label, act: Act, cx: &mut Context<Self>| {
             control_button(id, label, pal)
@@ -203,33 +243,38 @@ impl Workspace {
                 .bg(pal.panel)
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.run(act.clone(), window, cx)))
         };
-        let category = adv.runtime_category;
-        col = col.child(settings_row(
-            "分類".into(),
-            "ターミナルの表示、会話履歴、シェルなどの動作を設定します。",
-            settings_select(
-                "runtime-category",
-                "分類",
-                RUNTIME_CATEGORIES[category],
-                RUNTIME_CATEGORIES.iter().enumerate().map(|(i, &label)| (label, vec![Act::RuntimeCategory(i)])).collect(),
+        let query = search.then(|| adv.filter.read(cx).value());
+        let tab = if search {
+            col = col.child(Input::new(&adv.filter));
+            None
+        } else {
+            let category = adv.runtime_category;
+            col = col.child(settings_row(
+                "分類".into(),
+                "ターミナルの表示、会話履歴、シェルなどの動作を設定します。",
+                settings_select(
+                    "runtime-category",
+                    "分類",
+                    RUNTIME_CATEGORIES[category],
+                    RUNTIME_CATEGORIES.iter().enumerate().map(|(i, &label)| (label, vec![Act::RuntimeCategory(i)])).collect(),
+                    pal,
+                    window,
+                    cx,
+                ),
                 pal,
-                window,
-                cx,
-            ),
-            pal,
-        ));
+            ));
+            Some(settings::UI_TABS[category])
+        };
         col = col.children(adv.outcome.as_ref().map(|(ok, text)| {
             div().text_xs().text_color(if *ok { pal.muted } else { gpui_kit::red() }).child(text.clone())
         }));
-        let tab = settings::UI_TABS[category];
-        let mut group = "";
-        for (i, s) in adv.catalog.iter().enumerate().filter(|(_, s)| s.tab == tab) {
-            let Some(native) = s.native else { continue };
-            if s.group != group {
-                group = s.group;
-                col = col.section(group);
+        let mut group = ("", "");
+        let mut shown = 0;
+        for (i, s, native) in adv.entries(tab, query.as_ref().map_or("", |q| q.trim())) {
+            if search && shown == SEARCH_LIMIT {
+                col = col.child(div().text_sm().text_color(pal.muted).child("検索条件を追加するとさらに絞り込めます。"));
+                break;
             }
-            let row = adv.rows.iter().find(|r| matches!(native, Native::Key(k) if r.key == k));
             let mut controls = div().flex().flex_wrap().gap_2().items_center();
             let mut editing = false;
             let toggle = |on: bool, act: Act, cx: &mut Context<Self>| {
@@ -242,7 +287,8 @@ impl Workspace {
                     controls = controls.child(toggle(on, Act::RuntimeTool(name, !on), cx));
                 }
                 Native::Key(key) => {
-                    let value = row.map_or(&Value::Null, |r| &r.value);
+                    let Some(row) = adv.rows.get(key) else { continue };
+                    let value = &row.value;
                     if let Value::Bool(on) = value {
                         controls = controls.child(toggle(*on, Act::SettingWrite(key.into(), Some((!on).to_string())), cx));
                     } else if let Some(choices) = adv.choices.get(key) {
@@ -261,10 +307,15 @@ impl Workspace {
                             .child(div().max_w(px(180.)).truncate().text_xs().text_color(pal.muted).child(edit_text(value)))
                             .child(button(("runtime-edit", i), "編集…", Act::SettingPick(key.into()), cx));
                     }
-                    if row.is_some_and(|r| r.set) && !editing {
+                    if row.set && !editing {
                         controls = controls.child(button(("runtime-reset", i), "既定に戻す", Act::SettingWrite(key.into(), None), cx));
                     }
                 }
+            }
+            shown += 1;
+            if (s.tab, s.group) != group {
+                group = (s.tab, s.group);
+                col = col.section(s.group);
             }
             col = col.child(
                 div().flex().flex_col().gap_2()
@@ -282,67 +333,8 @@ impl Workspace {
                     }),
             );
         }
-        col
-    }
-
-    pub(super) fn advanced_section(&self, col: SettingsPage, pal: Pal, cx: &mut Context<Self>) -> SettingsPage {
-        let small = |id: &'static str, label: &'static str, act: Act, cx: &mut Context<Self>| {
-            chip(id, label, pal)
-                .border_1()
-                .border_color(pal.line)
-                .bg(pal.panel)
-                .text_color(pal.fg)
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.run(act.clone(), window, cx)))
-        };
-        let query = self.advanced.filter.read(cx).value().trim().to_lowercase();
-        let matching: Vec<_> = self
-            .advanced
-            .rows
-            .iter()
-            .filter(|r| r.writable && (query.is_empty() || r.key.to_lowercase().contains(&query)))
-            .collect();
-        let mut col = col
-            .section("config.toml の全設定")
-            .child(Input::new(&self.advanced.filter));
-        if let Some(key) = &self.advanced.key {
-            col = col.child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .items_center()
-                    .child(div().flex_shrink_0().font_weight(FontWeight::MEDIUM).child(key.clone()))
-                    .child(div().flex_1().child(Input::new(&self.advanced.value)))
-                    .child(small("setting-save", "保存", Act::SettingSave, cx))
-                    .child(small("setting-reset", "既定に戻す", Act::SettingReset, cx)),
-            );
-        }
-        col = col.children(self.advanced.outcome.as_ref().map(|(ok, text)| {
-            div().text_xs().text_color(if *ok { pal.muted } else { gpui_kit::red() }).child(text.clone())
-        }));
-        for (i, row) in matching.iter().take(SHOWN).enumerate() {
-            let key = row.key.clone();
-            let selected = self.advanced.key.as_deref() == Some(row.key.as_str());
-            col = col.child(
-                div()
-                    .id(("setting-row", i))
-                    .flex()
-                    .gap_3()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .when(selected, |d| d.bg(pal.selected))
-                    .hover(|s| s.bg(pal.hover))
-                    .child(div().flex_shrink_0().child(row.key.clone()))
-                    .child(div().flex_1().truncate().text_color(pal.muted).child(edit_text(&row.value)))
-                    .child(div().flex_shrink_0().text_xs().text_color(pal.muted).child(if row.set { "変更済み" } else { "既定" }))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.run(Act::SettingPick(key.clone()), window, cx)
-                    })),
-            );
-        }
-        if matching.len() > SHOWN {
-            col = col.child(div().text_xs().text_color(pal.muted).child(format!("ほか {} 件。検索で絞り込んでください", matching.len() - SHOWN)));
+        if search && shown == 0 {
+            col = col.child(div().text_sm().text_color(pal.muted).child("該当する設定はありません。"));
         }
         col
     }
@@ -350,6 +342,21 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
+    use crate::workspace::tests::open;
+    use gpui_kit::TestAppContext;
+
+    #[gpui_kit::test]
+    async fn advanced_settings_search_matches_editable_settings(cx: &mut TestAppContext) {
+        let (ws, cx) = open(cx);
+        ws.read_with(cx, |ws, _| {
+            let keys = |query| ws.advanced.entries(None, query).map(|(_, s, _)| s.key).collect::<Vec<_>>();
+            for query in ["記号セット", "SYMBOLPRESET", "tui.symbol_preset"] {
+                assert_eq!(keys(query), ["symbolPreset"]);
+            }
+            assert!(keys("retry.max_delay_ms").is_empty());
+        });
+    }
+
     #[test]
     fn edit_text_round_trips_through_toml() {
         let v = serde_json::json!({"a b": [1, {"x": "y"}], "on": true});

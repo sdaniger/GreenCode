@@ -84,6 +84,7 @@ impl Workspace {
         t.models.clear();
         t.config_options.clear();
         t.usage = Default::default();
+        t.todos = Default::default();
         t.items.push(Item::Notice(thread_view::NEW_SESSION.into()));
         self.list.reset(self.threads[self.active].items.len());
         cx.notify();

@@ -23,7 +23,7 @@ use tokio::{
 };
 
 pub fn def() -> ToolDef {
-    tool_def("lsp", "Language server query. Path selects a file; line and column are 1-based. Symbols uses query; rename uses query as the new name.", json!({"action":{"enum":["diagnostics","definition","references","hover","symbols","rename"]},"path":{"type":"string"},"line":{"type":"integer"},"column":{"type":"integer"},"query":{"type":"string"}}), &["action"])
+    tool_def("lsp", "Language server query or refactor. Line and column are 1-based. Symbols uses query; rename uses query as the new name; move takes a path and destination.", json!({"action":{"enum":["diagnostics","definition","references","hover","symbols","rename","move"]},"path":{"type":"string"},"destination":{"type":"string"},"line":{"type":"integer"},"column":{"type":"integer"},"query":{"type":"string"}}), &["action"])
 }
 
 /// `lsp.requestTimeout` in seconds; servers are process-wide, so the timeout is too.
@@ -51,6 +51,8 @@ const BUILTIN: &[(&[&str], &str, &[&str])] = &[
     (&["go"], "gopls", &["serve"]),
     (&["ts", "tsx", "js", "jsx"], "typescript-language-server", &["--stdio"]),
     (&["py"], "pyright-langserver", &["--stdio"]),
+    (&["swift"], "sourcekit-lsp", &[]),
+    (&["c", "cpp", "cc", "cxx", "h", "hpp", "hh", "hxx"], "clangd", &[]),
 ];
 
 /// The server (executable name, args) for a file extension, installed or not: `lsp.servers` first, then built-ins.
@@ -67,7 +69,12 @@ fn server_spec(ext: &str) -> Option<(String, Vec<String>)> {
 
 fn server_for(path: &Path) -> Option<(String, Vec<String>)> {
     let (name, args) = server_spec(path.extension()?.to_str()?)?;
-    crate::config::executable(&name).map(|_| (name, args))
+    executable(&name).map(|_| (name, args))
+}
+
+fn executable(name: &str) -> Option<PathBuf> {
+    let custom = CUSTOM.lock().unwrap();
+    crate::config::executable(custom.get(name).and_then(|cfg| cfg.command.as_deref()).unwrap_or(name))
 }
 
 pub(super) async fn write_frame(w: &mut (impl AsyncWrite + Unpin), value: &Value) -> Result<()> {
@@ -107,6 +114,7 @@ struct Server {
     diagnostics: Mutex<HashMap<String, Value>>,
     changed: Notify,
     documents: tokio::sync::Mutex<HashMap<String, (String, u64)>>,
+    file_operations: Mutex<HashMap<String, Value>>,
     next: AtomicU64,
     exited: AtomicBool,
     /// Set when the server reports the end of its work-done progress (project loaded).
@@ -163,6 +171,8 @@ impl Server {
                     "js" => "javascript",
                     "jsx" => "javascriptreact",
                     "py" => "python",
+                    "h" | "c" => "c",
+                    "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => "cpp",
                     s => s,
                 };
                 self.notify("textDocument/didOpen", json!({"textDocument":{"uri":uri,"languageId":language,"version":1,"text":text}})).await?;
@@ -188,9 +198,12 @@ static SERVERS: LazyLock<tokio::sync::Mutex<Servers>> =
     LazyLock::new(|| tokio::sync::Mutex::new(HashMap::new()));
 
 async fn start(root: &Path, name: &str, args: &[&str]) -> Result<Arc<Server>> {
-    let exe = crate::config::executable(name)
-        .ok_or_else(|| anyhow!("language server {name} not installed"))?;
-    if SHARED.load(Ordering::Relaxed) {
+    let exe = executable(name).ok_or_else(|| anyhow!("language server {name} not installed"))?;
+    let custom = CUSTOM.lock().unwrap().get(name).cloned().unwrap_or_default();
+    // The broker only pools default initialize requests and process environments.
+    if SHARED.load(Ordering::Relaxed) && custom.env.is_empty()
+        && custom.initialization_options.is_none() && custom.settings.is_none()
+    {
         match shared_server(root, &exe, args).await {
             Ok(server) => return Ok(server),
             // The broker is optional: a project without one still gets a private server.
@@ -199,6 +212,7 @@ async fn start(root: &Path, name: &str, args: &[&str]) -> Result<Arc<Server>> {
     }
     let mut child = Command::new(exe)
         .args(args)
+        .envs(&custom.env)
         .current_dir(root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -208,7 +222,7 @@ async fn start(root: &Path, name: &str, args: &[&str]) -> Result<Arc<Server>> {
         .with_context(|| format!("starting language server {name}"))?;
     let stdout = child.stdout.take().unwrap();
     let stdin = child.stdin.take().unwrap();
-    assemble(root, Box::new(stdin), stdout, Some(child), false).await
+    assemble(root, Box::new(stdin), stdout, Some(child), false, custom).await
 }
 
 /// The broker socket for `root`: one per project, under the GreenCode home.
@@ -274,7 +288,7 @@ async fn shared_at(socket: &Path, root: &Path, exe: &Path, args: &[&str]) -> Res
     }
     // A warm server will not send its load progress again, so do not wait for it.
     let warm = reply["reused"] == json!(true);
-    assemble(root, Box::new(write), reader, None, warm).await
+    assemble(root, Box::new(write), reader, None, warm, LspServerCfg::default()).await
 }
 
 /// Wires a server's streams: the reader loop, `initialize`, and the wait for the project to load.
@@ -284,6 +298,7 @@ async fn assemble(
     stdout: impl tokio::io::AsyncRead + Unpin + Send + 'static,
     child: Option<Child>,
     warm: bool,
+    custom: LspServerCfg,
 ) -> Result<Arc<Server>> {
     let server = Arc::new(Server {
         stdin: tokio::sync::Mutex::new(stdin),
@@ -291,12 +306,15 @@ async fn assemble(
         diagnostics: Mutex::new(HashMap::new()),
         changed: Notify::new(),
         documents: tokio::sync::Mutex::new(HashMap::new()),
+        file_operations: Default::default(),
         next: AtomicU64::new(1),
         exited: AtomicBool::new(false),
         ready: AtomicBool::new(warm),
         _child: child,
     });
     let weak = Arc::downgrade(&server);
+    let settings = custom.settings;
+    let reply_settings = settings.clone();
     tokio::spawn(async move {
         let mut reader = BufReader::new(stdout);
         while let Ok(message) = read_frame(&mut reader).await {
@@ -316,10 +334,20 @@ async fn assemble(
                     server.changed.notify_waiters();
                 } else if !message["id"].is_null() {
                     let result = if method == "workspace/configuration" {
-                        json!(message["params"]["items"]
-                            .as_array()
-                            .map(|a| vec![Value::Null; a.len()])
-                            .unwrap_or_default())
+                        Value::Array(message["params"]["items"].as_array().into_iter().flatten().map(|item| {
+                            let Some(settings) = &reply_settings else { return Value::Null };
+                            item["section"].as_str().filter(|section| !section.is_empty())
+                                .map_or(settings, |section| section.split('.').fold(settings, |value, key| &value[key]))
+                                .clone()
+                        }).collect())
+                    } else if method == "client/registerCapability" {
+                        let mut operations = server.file_operations.lock().unwrap();
+                        for reg in message["params"]["registrations"].as_array().into_iter().flatten() {
+                            if let Some(method @ ("workspace/willRenameFiles" | "workspace/didRenameFiles")) = reg["method"].as_str() {
+                                operations.insert(method.into(), reg["registerOptions"].clone());
+                            }
+                        }
+                        Value::Null
                     } else {
                         Value::Null
                     };
@@ -347,16 +375,37 @@ async fn assemble(
     });
     let root_uri = url::Url::from_directory_path(root)
         .map_err(|_| anyhow!("invalid project root {}", root.display()))?;
-    server.request("initialize", json!({"processId":std::process::id(),"rootUri":root_uri.as_str(),"capabilities":{"window":{"workDoneProgress":true}}})).await?;
+    let mut params = json!({
+        "processId":std::process::id(), "rootUri":root_uri.as_str(),
+        "capabilities":{"window":{"workDoneProgress":true},
+            "workspace":{"configuration":true, "fileOperations":{"dynamicRegistration":true,"willRename":true,"didRename":true}}}
+    });
+    if let Some(options) = custom.initialization_options {
+        params["initializationOptions"] = options;
+    }
+    let hello = server.request("initialize", params).await?;
+    {
+        let mut operations = server.file_operations.lock().unwrap();
+        for (method, key) in [("workspace/willRenameFiles", "willRename"), ("workspace/didRenameFiles", "didRename")] {
+            if let Some(options) = hello["capabilities"]["workspace"]["fileOperations"].get(key) {
+                operations.insert(method.into(), options.clone());
+            }
+        }
+    }
     server.notify("initialized", json!({})).await?;
-    // File queries are cancelled (`content modified`) until the server finishes loading the project; it
-    // announces that with the end of its work-done progress. Servers that send no progress just start.
+    if let Some(settings) = settings {
+        server.notify("workspace/didChangeConfiguration", json!({"settings":settings})).await?;
+    }
+    // rust-analyzer can cancel early queries while loading Cargo. Most servers never report this progress.
+    if hello["serverInfo"]["name"].as_str() != Some("rust-analyzer") {
+        return Ok(server);
+    }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while !server.ready.load(Ordering::Acquire) {
         let notified = server.changed.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if server.exited.load(Ordering::Acquire)
+        if server.ready.load(Ordering::Acquire) || server.exited.load(Ordering::Acquire)
             || tokio::time::timeout_at(deadline, notified).await.is_err()
         {
             break;
@@ -515,7 +564,16 @@ async fn acquire(root: &Path, selection: &Path) -> Result<Arc<Server>> {
 }
 
 pub async fn run(cwd: &Path, input: &Value) -> Result<String> {
+    run_with_checkpoint(cwd, input, &super::config(), &mut |_| Ok(())).await
+}
+
+type Checkpoint<'a> = dyn FnMut(&[(&Path, Option<&str>)]) -> Result<()> + Send + 'a;
+
+pub(crate) async fn run_with_checkpoint(cwd: &Path, input: &Value, cfg: &Config, checkpoint: &mut Checkpoint<'_>) -> Result<String> {
     let action = str_arg(input, "action")?;
+    if action == "move" {
+        return move_file(cwd, input, cfg, checkpoint).await;
+    }
     if ![
         "diagnostics",
         "definition",
@@ -650,7 +708,19 @@ pub async fn run(cwd: &Path, input: &Value) -> Result<String> {
                 }
             }
             if action == "rename" {
-                return rename(&server, &root, &result).await;
+                let source = url::Url::parse(params["textDocument"]["uri"].as_str().unwrap())?
+                    .to_file_path().map_err(|_| anyhow!("invalid source URI"))?;
+                let edits = workspace_edit(&root, &result, cfg, &source, None)?;
+                anyhow::ensure!(!edits.is_empty(), "the language server found nothing to rename at that position");
+                checkpoint(&old_files(&edits))?;
+                apply_changes(&edits)?;
+                let mut out = format!("renamed in {} files", edits.len());
+                for edit in edits {
+                    let _ = server.open(&edit.path, &file_uri(&edit.path)?).await;
+                    use std::fmt::Write as _;
+                    let _ = write!(out, "\n{}: {}", edit.path.strip_prefix(&root)?.display(), edit.count);
+                }
+                return Ok(out);
             }
             if action == "hover" {
                 return Ok(cap(hover(&result["contents"])));
@@ -761,50 +831,147 @@ fn apply_edits(text: &str, edits: &Value) -> Option<String> {
     Some(out)
 }
 
-/// Applies a rename's `WorkspaceEdit`. Every new text is computed before anything is written, so a malformed
-/// edit, a file outside the project, or a file create/rename/delete leaves every file untouched.
-async fn rename(server: &Server, root: &Path, edit: &Value) -> Result<String> {
-    // Servers send `documentChanges` or `changes`; with both, `documentChanges` is authoritative.
-    let mut per_uri: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-    if let Some(changes) = edit["documentChanges"].as_array() {
-        for change in changes {
-            if change.get("kind").is_some() {
-                bail!("the rename would create, rename or delete files; refusing");
+struct FileEdit {
+    path: PathBuf,
+    before: String,
+    after: String,
+    count: usize,
+}
+
+fn file_uri(path: &Path) -> Result<String> {
+    url::Url::from_file_path(path).map(String::from)
+        .map_err(|_| anyhow!("invalid file path {}", path.display()))
+}
+
+fn editable(root: &Path, path: &Path) -> Result<()> {
+    anyhow::ensure!(path.starts_with(root) && !path.components().any(|part| part.as_os_str().eq_ignore_ascii_case(".git")),
+        "LSP may only edit project files outside .git: {}", path.display());
+    Ok(())
+}
+
+fn workspace_edit(root: &Path, edit: &Value, cfg: &Config, source: &Path, destination: Option<&Path>) -> Result<Vec<FileEdit>> {
+    anyhow::ensure!(edit.is_null() || edit.is_object(), "invalid WorkspaceEdit");
+    let mut per_path = BTreeMap::<PathBuf, Vec<Value>>::new();
+    let mut add = |uri: &str, edits: &Value| -> Result<()> {
+        let path = url::Url::parse(uri)?.to_file_path().map_err(|_| anyhow!("invalid WorkspaceEdit file URI {uri}"))?;
+        let path = if Some(path.as_path()) == destination { source.to_path_buf() } else { path.canonicalize()? };
+        editable(root, &path)?;
+        if path != source {
+            if let Some(folder) = crate::permission::restricted_dir(
+                &cfg.bash_opts.restricted_folders, "edit", &json!({"path":path}), root,
+            ) {
+                bail!("refusing LSP edit in restricted folder {}: {}", folder.display(), path.display());
             }
-            let uri = change["textDocument"]["uri"].as_str().context("rename edit without a document uri")?;
-            per_uri.entry(uri.into()).or_default().extend(change["edits"].as_array().into_iter().flatten().cloned());
         }
-    } else if let Some(changes) = edit["changes"].as_object() {
-        for (uri, edits) in changes {
-            per_uri.entry(uri.clone()).or_default().extend(edits.as_array().into_iter().flatten().cloned());
+        let edits = edits.as_array().context("invalid document edits")?;
+        if !edits.is_empty() {
+            per_path.entry(path).or_default().extend(edits.iter().cloned());
+        }
+        Ok(())
+    };
+    if let Some(changes) = edit.get("documentChanges") {
+        for change in changes.as_array().context("invalid WorkspaceEdit documentChanges")? {
+            anyhow::ensure!(change.get("kind").is_none(), "the language server requested unsupported file operations");
+            add(change["textDocument"]["uri"].as_str().context("edit without a document URI")?, &change["edits"])?;
+        }
+    } else if let Some(changes) = edit.get("changes") {
+        for (uri, edits) in changes.as_object().context("invalid WorkspaceEdit changes")? {
+            add(uri, edits)?;
         }
     }
-    per_uri.retain(|_, edits| !edits.is_empty());
-    if per_uri.is_empty() {
-        bail!("the language server found nothing to rename at that position");
+    per_path.into_iter().map(|(path, edits)| {
+        let before = std::fs::read_to_string(&path).with_context(|| path.display().to_string())?;
+        let count = edits.len();
+        let after = apply_edits(&before, &Value::Array(edits))
+            .with_context(|| format!("malformed or overlapping edits for {}", path.display()))?;
+        Ok(FileEdit { path, before, after, count })
+    }).collect()
+}
+
+fn old_files(changes: &[FileEdit]) -> Vec<(&Path, Option<&str>)> {
+    changes.iter().map(|e| (e.path.as_path(), Some(e.before.as_str()))).collect()
+}
+
+fn rollback_changes(changes: &[FileEdit]) -> Result<()> {
+    for change in changes.iter().rev() {
+        std::fs::write(&change.path, &change.before).with_context(|| format!("restoring {}", change.path.display()))?;
     }
-    let mut planned = Vec::new();
-    for (uri, edits) in per_uri {
-        let path = url::Url::parse(&uri)
-            .ok()
-            .and_then(|u| u.to_file_path().ok())
-            .with_context(|| format!("rename edit for a non-file uri {uri}"))?;
-        let path = std::fs::canonicalize(&path).with_context(|| path.display().to_string())?;
-        if !path.starts_with(root) {
-            bail!("the rename would edit {} outside the project; refusing", path.display());
+    Ok(())
+}
+
+fn apply_changes(changes: &[FileEdit]) -> Result<()> {
+    for (i, change) in changes.iter().enumerate() {
+        if let Err(error) = std::fs::write(&change.path, &change.after) {
+            rollback_changes(&changes[..=i]).with_context(|| format!("edit failed: {error}"))?;
+            return Err(error).with_context(|| change.path.display().to_string());
         }
-        let text = std::fs::read_to_string(&path).with_context(|| path.display().to_string())?;
-        let new = apply_edits(&text, &Value::Array(edits.clone()))
-            .with_context(|| format!("the language server sent malformed or overlapping edits for {}", path.display()))?;
-        planned.push((path, uri, new, edits.len()));
     }
-    let mut out = format!("renamed in {} files", planned.len());
-    for (path, uri, new, count) in &planned {
-        std::fs::write(path, new).with_context(|| path.display().to_string())?;
-        server.open(path, uri).await?;
-        out.push_str(&format!("\n{}: {count}", path.strip_prefix(root).unwrap_or(path).display()));
+    Ok(())
+}
+
+async fn move_file(cwd: &Path, input: &Value, cfg: &Config, checkpoint: &mut Checkpoint<'_>) -> Result<String> {
+    let root = cwd.canonicalize()?;
+    let source = resolve(cwd, str_arg(input, "path")?);
+    anyhow::ensure!(source.symlink_metadata()?.is_file(), "move requires a regular file");
+    let source = source.canonicalize()?;
+    let destination = resolve(cwd, str_arg(input, "destination")?);
+    let destination = destination.parent().context("missing destination parent")?.canonicalize()?
+        .join(destination.file_name().context("missing destination filename")?);
+    editable(&root, &source)?;
+    editable(&root, &destination)?;
+    match destination.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+        Ok(_) => bail!("destination already exists: {}", destination.display()),
     }
-    Ok(out)
+    let old_uri = file_uri(&source)?;
+    let new_uri = file_uri(&destination)?;
+    let params = json!({"files":[{"oldUri":old_uri,"newUri":new_uri}]});
+    let server = if server_for(&source).is_some() { Some(acquire(&root, &source).await?) } else { None };
+    let mut edit = Value::Null;
+    if let Some(server) = &server {
+        server.open(&source, &old_uri).await?;
+        if server.file_operations.lock().unwrap().contains_key("workspace/willRenameFiles") {
+            edit = server.request("workspace/willRenameFiles", params.clone()).await?;
+        }
+    }
+    let changes = workspace_edit(&root, &edit, cfg, &source, Some(&destination))?;
+    let before;
+    let mut files = old_files(&changes);
+    if !changes.iter().any(|change| change.path == source) {
+        before = std::fs::read_to_string(&source)?;
+        files.push((&source, Some(&before)));
+    }
+    files.push((&destination, None));
+    checkpoint(&files)?;
+    apply_changes(&changes)?;
+    // Unlike rename, hard_link refuses a destination created after the check.
+    if let Err(error) = std::fs::hard_link(&source, &destination) {
+        rollback_changes(&changes).with_context(|| format!("move failed: {error}"))?;
+        return Err(error).with_context(|| destination.display().to_string());
+    }
+    if let Err(error) = std::fs::remove_file(&source) {
+        let cleanup = std::fs::remove_file(&destination);
+        rollback_changes(&changes).with_context(|| format!("move failed: {error}"))?;
+        cleanup.with_context(|| format!("move failed: {error}; removing {}", destination.display()))?;
+        return Err(error).with_context(|| source.display().to_string());
+    }
+    if let Some(server) = server {
+        server.documents.lock().await.remove(&old_uri);
+        server.diagnostics.lock().unwrap().remove(&old_uri);
+        let _ = server.notify("textDocument/didClose", json!({"textDocument":{"uri":old_uri}})).await;
+        if server.file_operations.lock().unwrap().contains_key("workspace/didRenameFiles") {
+            let _ = server.notify("workspace/didRenameFiles", params).await;
+        }
+        for change in &changes {
+            if change.path != source {
+                let _ = server.open(&change.path, &file_uri(&change.path)?).await;
+            }
+        }
+        let _ = server.open(&destination, &new_uri).await;
+    }
+    let detail = if changes.is_empty() { "references were not updated".into() } else { format!("updated {} files", changes.len()) };
+    Ok(format!("moved {} → {}; {detail}", source.strip_prefix(&root)?.display(), destination.strip_prefix(&root)?.display()))
 }
 
 /// Formats and/or collects diagnostics after `write`/`edit`; `None` leaves the tool output unchanged.
@@ -1041,15 +1208,14 @@ async fn brokered(stream: tokio::net::UnixStream, pool: Arc<tokio::sync::Mutex<V
 mod tests {
     use super::*;
     /// A fake language server: answers `initialize` and echoes `ping` as `pong`, and appends its pid to
-    /// `$FAKE_LSP_PIDS` on start so the broker's reuse (one process) is visible.
+    /// its optional log path on start so the broker's reuse (one process) is visible.
     fn fake_server(dir: &Path) -> PathBuf {
         let script = dir.join("fake_lsp.py");
         std::fs::write(
             &script,
             r#"import json, os, sys
-log = os.environ.get("FAKE_LSP_PIDS")
-if log:
-    open(log, "a").write(str(os.getpid()) + "\n")
+if len(sys.argv) > 1:
+    open(sys.argv[1], "a").write(str(os.getpid()) + "\n")
 def read():
     n = 0
     while True:
@@ -1067,10 +1233,17 @@ def write(obj):
     sys.stdout.buffer.write(b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
     sys.stdout.buffer.flush()
 while True:
+    move = os.environ.get("FAKE_LSP_TEST") == "move"
     msg = read()
     if msg.get("method") == "initialize":
-        write({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {}}})
-        write({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": "t", "value": {"kind": "end"}}})
+        if move:
+            assert msg["params"]["initializationOptions"] == {"fixture": True}
+        ops = {"workspace": {"fileOperations": {"willRename": {"filters": []}}}} if move else {}
+        write({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": ops}})
+    elif move and msg.get("method") == "workspace/willRenameFiles":
+        uri = msg["params"]["files"][0]["oldUri"].rsplit("/", 1)[0] + "/consumer.zigfake"
+        edit = {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}}, "newText": "new"}
+        write({"jsonrpc": "2.0", "id": msg["id"], "result": {"changes": {uri: [edit]}}})
     elif msg.get("method") == "ping":
         write({"jsonrpc": "2.0", "id": msg["id"], "result": {"pong": True}})
     elif "id" in msg:
@@ -1087,7 +1260,6 @@ while True:
         let dir = tempfile::tempdir().unwrap();
         let script = fake_server(dir.path());
         let pids = dir.path().join("pids");
-        std::env::set_var("FAKE_LSP_PIDS", &pids);
         let socket = dir.path().join("broker.sock");
         let serve = tokio::spawn({
             let socket = socket.clone();
@@ -1096,7 +1268,7 @@ while True:
         let python = crate::config::executable("python3").unwrap();
         // Two connections: each initializes, pings, and answers from the same warm process.
         for round in 0..2 {
-            let server = shared_at(&socket, dir.path(), &python, &[script.to_str().unwrap().into()])
+            let server = shared_at(&socket, dir.path(), &python, &[script.to_str().unwrap().into(), pids.to_str().unwrap().into()])
                 .await
                 .unwrap();
             let pong = server
@@ -1170,18 +1342,36 @@ while True:
         assert_eq!(apply_edits("abcdef", &json!([edit(0, 2, "X"), edit(2, 4, "Y")])).unwrap(), "XYef");
     }
 
-    #[test]
-    fn rename_is_judged_as_an_edit_and_servers_come_from_config() {
+    #[tokio::test]
+    async fn move_uses_configured_server_to_update_references() {
         let input = json!({"action":"rename","path":"src/lib.rs","query":"x"});
         assert_eq!(crate::tools::ext::effective("lsp", &input), ("edit".to_string(), json!({"path":"src/lib.rs"})));
         assert!(!crate::permission::read_only("lsp", &input));
         assert!(crate::permission::read_only("lsp", &json!({"action":"hover"})));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let source = root.join("old.zigfake");
+        let usage = root.join("consumer.zigfake");
+        std::fs::write(&source, "module").unwrap();
+        std::fs::write(&usage, "old.zigfake").unwrap();
         let mut cfg = Config::default();
-        cfg.integration_opts.lsp.servers.insert("zls".into(), LspServerCfg { args: vec!["--stdio".into()], extensions: vec![".zigfake".into()] });
+        cfg.integration_opts.lsp.servers.insert("fixture".into(), LspServerCfg {
+            command: Some(crate::config::executable("python3").unwrap().to_str().unwrap().into()),
+            args: vec![fake_server(root).to_str().unwrap().into()],
+            extensions: vec![".zigfake".into()],
+            env: BTreeMap::from([("FAKE_LSP_TEST".into(), "move".into())]),
+            initialization_options: Some(json!({"fixture":true})),
+            ..Default::default()
+        });
         configure(&cfg);
-        assert_eq!(server_spec("zigfake"), Some(("zls".into(), vec!["--stdio".into()])));
-        assert_eq!(server_spec("go").unwrap().0, "gopls");
+        let result = tokio::time::timeout(Duration::from_secs(5), run_with_checkpoint(
+            root, &json!({"action":"move","path":"old.zigfake","destination":"new.zigfake"}), &cfg, &mut |_| Ok(()),
+        )).await;
         configure(&Config::default());
+        assert!(result.unwrap().unwrap().contains("updated 1 files"));
+        assert!(!source.exists());
+        assert_eq!(std::fs::read_to_string(root.join("new.zigfake")).unwrap(), "module");
+        assert_eq!(std::fs::read_to_string(usage).unwrap(), "new.zigfake");
     }
 
     #[test]

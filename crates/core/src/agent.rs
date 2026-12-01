@@ -3,6 +3,7 @@
 use crate::{
     config::{
         agent_loop::{InterruptMode, SleepPrevention, SteeringMode, UnexpectedStopDetection},
+        bash::Eager,
         compaction::Method,
         Config,
     },
@@ -228,7 +229,9 @@ pub struct Agent {
     session: Option<Session>,
     snap_source: Option<String>,
     perms: Arc<Perms>,
+    computer: tools::computer::Client,
     lua: Arc<Lua>,
+    plugins: Arc<crate::plugins::Plugins>,
     mcp: Arc<Mcp>,
     subagent: bool,
     review: Option<Review>,
@@ -253,7 +256,7 @@ pub struct Agent {
     subs: Arc<Mutex<HashMap<String, SubCtl>>>,
     /// `task.agentIdleTtlMs` 0: finished named agents kept in memory, so messaging one again continues its history.
     resident: Arc<Mutex<HashMap<String, Vec<Message>>>>,
-    pending: Mutex<Vec<String>>,
+    pending: Mutex<Vec<Message>>,
     last_tool_call: Option<String>,
     tool_call_repeats: u32,
     depth: u8,
@@ -291,30 +294,6 @@ pub struct Agent {
     todo_nudge_gap: u32,
 }
 
-/// The latest todo list the model sent, in call order; native keeps it only in the transcript.
-fn todo_items(messages: &[Message]) -> Vec<(String, bool)> {
-    messages
-        .iter()
-        .rev()
-        .find_map(|message| {
-            message.content.iter().rev().find_map(|block| match block {
-                Block::ToolUse { name, input, .. } if name == "todo" => Some(
-                    input["todos"]
-                        .as_array()
-                        .map(|todos| {
-                            todos
-                                .iter()
-                                .map(|todo| (todo["text"].as_str().unwrap_or("").to_string(), todo["done"] == true))
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                ),
-                _ => None,
-            })
-        })
-        .unwrap_or_default()
-}
-
 /// A background summary started by `compaction.asyncEnabled`.
 struct Speculative {
     handle: tokio::task::JoinHandle<Result<String>>,
@@ -343,10 +322,6 @@ fn b_text_is_call_only(block: &Block) -> bool {
 
 fn todo_tool_enabled(cfg: &Config) -> bool {
     !cfg.no_tools && (cfg.tools.is_empty() || cfg.tools.iter().any(|tool| tool == "todo"))
-}
-
-fn incomplete_todos(messages: &[Message]) -> Vec<String> {
-    todo_items(messages).into_iter().filter(|(_, done)| !done).map(|(text, _)| text).collect()
 }
 
 const TODO_REMINDER: &str = "<system-reminder>\nYou stopped with ";
@@ -388,7 +363,7 @@ Not unexpected stops:\n- \"I've completed the task.\"\n- \"The fix is done and t
 Reply with one word: yes or no.";
 
 /// `one-at-a-time` leaves the rest queued for the next request.
-fn steering_batch(queued: &mut Vec<String>, mode: SteeringMode) -> Vec<String> {
+fn steering_batch<T>(queued: &mut Vec<T>, mode: SteeringMode) -> Vec<T> {
     let take = match mode {
         SteeringMode::All => queued.len(),
         SteeringMode::OneAtATime => usize::from(!queued.is_empty()),
@@ -646,6 +621,7 @@ impl Agent {
         let slots = Arc::new(Semaphore::new(cfg.task.slots()));
         let system = context::system_prompt(&cfg, &meta.model);
         let lua = Arc::new(Lua::new(&meta.cwd, &cfg.integration_opts));
+        let plugins = Arc::new(crate::plugins::Plugins::new(&meta.cwd, &cfg.integration_opts, cfg.extensions_enabled));
         // `mcp.shared`: one process per server across this process's agents and eval kernels.
         let mcp = if cfg.integration_opts.mcp.shared {
             tools::mcp::shared(&meta.cwd, cfg.mcp_project_config, &cfg.integration_opts.mcp)
@@ -685,10 +661,12 @@ impl Agent {
             session: Session::open(&meta.id),
             snap_source: Session::snap_source(&meta.id),
             lua,
+            plugins,
             mcp,
             cwd: meta.cwd.clone(),
             meta: meta.clone(),
             perms,
+            computer: Default::default(),
             subagent: false,
             review: None,
             agent: None,
@@ -740,6 +718,16 @@ impl Agent {
         // Lua tools first, so the `tools` limit in config.toml applies to them too.
         if self.allowed.is_none() {
             t.extend(self.lua.tools());
+            if self.plugins_enabled() {
+                for tool in self.plugins.tools() {
+                    if !t.iter().any(|existing| existing.name == tool.name)
+                        && !tools::BUILTIN.contains(&tool.name.as_str())
+                        && !tools::eval_is_tool(&tool.name)
+                    {
+                        t.push(tool);
+                    }
+                }
+            }
         }
         if !self.cfg.tools.is_empty() {
             t.retain(|tool| {
@@ -774,6 +762,13 @@ impl Agent {
             });
         }
         for tool in &mut t {
+            if tool.name == "todo" && self.agent.is_none() && self.perms.mode() != permission::Mode::Plan {
+                tool.description.push_str(match self.cfg.bash_opts.todo.eager {
+                    Eager::Default => "",
+                    Eager::Preferred => " For work with several distinct steps, call `todo` before starting, even if the user did not ask for a checklist. Skip it for direct answers and one-step tasks.",
+                    Eager::Always => " Call `todo` before starting any work that needs tools, even for a single step. Skip it for direct answers.",
+                });
+            }
             tool.schema.sort_all_objects();
         }
         t.sort_by(|a, b| a.name.cmp(&b.name));
@@ -835,11 +830,17 @@ impl Agent {
         match v["type"].as_str() {
             Some("steer") => {
                 if let Some(text) = v["message"].as_str().filter(|s| !s.is_empty()) {
-                    // While a steered response streams, the message rides the provider connection.
-                    if self.cfg.provider_opts.openai_live_steering && self.provider.live_steering(&self.model) {
+                    let images = context::attachments(text, &self.cwd);
+                    let mut pending = self.pending.lock().unwrap();
+                    // Live response steering only accepts text; send images at the next request boundary.
+                    if images.is_empty() && pending.is_empty()
+                        && self.cfg.provider_opts.openai_live_steering && self.provider.live_steering(&self.model)
+                    {
                         self.live.push(text.to_string());
                     } else {
-                        self.pending.lock().unwrap().push(text.to_string());
+                        let mut message = Message::user(text);
+                        message.content.extend(images);
+                        pending.push(message);
                     }
                 }
             }
@@ -912,8 +913,8 @@ impl Agent {
             *self.pending.lock().unwrap() = queued;
         }
         let pushed = !batch.is_empty();
-        for text in batch {
-            self.push(Message::user(text));
+        for message in batch {
+            self.push(message);
         }
         pushed
     }
@@ -954,6 +955,7 @@ impl Agent {
             ("builtin", vec!["compact".to_string()]),
             ("command", skills::commands(&self.cwd, &self.cfg)),
             ("extension", self.lua.commands()),
+            ("extension", if self.plugins_enabled() { self.plugins.commands() } else { Vec::new() }),
         ]
         .into_iter()
         .flat_map(|(source, names)| names.into_iter().map(move |name| (source, name)))
@@ -966,16 +968,26 @@ impl Agent {
         });
     }
 
+    fn plugins_enabled(&self) -> bool {
+        self.cfg.extensions_enabled && !tools::sandbox_enabled(&self.cfg)
+            && !matches!(self.review, Some(Review::Remote))
+    }
+
     async fn refresh_extensions(&self, tx: &EventTx) {
         if self.cfg.extensions_enabled {
             if let Err(e) = self.lua.refresh().await {
                 let _ = tx.send(Event::Notify(format!("Extension error: {e}")));
             }
         }
+        if self.plugins_enabled() {
+            if let Err(e) = self.plugins.refresh().await {
+                let _ = tx.send(Event::Notify(format!("Extension error: {e}")));
+            }
+        }
     }
 
     fn notes(&self, tx: &EventTx) {
-        for n in self.lua.take_notes() {
+        for n in self.lua.take_notes().into_iter().chain(self.plugins.take_notes()) {
             match crate::lua::hook_event(&n) {
                 // `statusLine.showHookStatus`: a hook ran; the TUI shows it under the status line.
                 Some(ev) => { let _ = tx.send(Event::Remote { command: "hook".into(), data: json!({ "event": ev }) }); }
@@ -1149,22 +1161,31 @@ impl Agent {
         let system_text = format!("{}{mount_docs}", self.system);
         let recovery_prompt = (self.can_preview_old_reads()
             && context::preview_old_reads(&mut all[start..]))
-            .then(|| format!("{}{READ_PREVIEW_GUIDE}", self.system));
+            .then(|| format!("{system_text}{READ_PREVIEW_GUIDE}"));
+        let base_system = recovery_prompt.as_deref().unwrap_or(&system_text);
         // An owned tool-call dialect (`tools_format`) replaces provider-native tools: the catalog and
         // syntax go into the prompt, and the reply's textual calls are parsed back below.
         let dialect = (!tools.is_empty()).then(|| self.dialect()).flatten();
         // `inlineToolDescriptors`: descriptor text ships once, in the prompt, not in the schemas.
         let inline_body = descriptors.map(|list| {
             format!(
-                "{}\n# Tool descriptors\nThe provider tool schemas carry no descriptions; read them here.{list}",
-                recovery_prompt.as_deref().unwrap_or(&system_text)
+                "{base_system}\n# Tool descriptors\nThe provider tool schemas carry no descriptions; read them here.{list}",
             )
         });
-        let dialect_body = dialect.map(|name| crate::dialect::instructions(name, &tools));
+        let dialect_body = dialect.map(|name| {
+            let section = crate::dialect::instructions(name, &tools);
+            if section.is_empty() {
+                base_system.to_string()
+            } else if base_system.is_empty() {
+                section
+            } else {
+                format!("{base_system}\n\n{section}")
+            }
+        });
         let mut system = dialect_body
             .as_deref()
             .or(inline_body.as_deref())
-            .unwrap_or_else(|| recovery_prompt.as_deref().unwrap_or(&system_text))
+            .unwrap_or(base_system)
             .to_string();
         // `snapcompact.systemPrompt`: selected system text ships as frames attached to the first user
         // message instead of as text.
@@ -1209,7 +1230,13 @@ impl Agent {
         summarize: bool,
         tx: &EventTx,
     ) -> Result<provider::Reply> {
-        let Wire { system, tools, messages: all, dialect, obf } = self.wire(messages, tx).await?;
+        let Wire { mut system, tools, messages: all, dialect, obf } = self.wire(messages, tx).await?;
+        if !summarize && !self.subagent {
+            if let Some(schema) = &self.cfg.output_schema {
+                use std::fmt::Write as _;
+                let _ = write!(system, "\n\n# Final answer\nAfter any tool work, give the final answer as one JSON value, without Markdown or surrounding prose. It must satisfy this JSON Schema:\n{schema}");
+            }
+        }
         self.dump_request(&system, &tools, &all);
         let spent = *self.spent.lock().unwrap();
         if let Some(reason) = self.cfg.provider_opts.cost.refusal(spent) {
@@ -1253,9 +1280,10 @@ impl Agent {
                 // Only the last few chunks can start a marker that spans them.
                 let cut = window.len().saturating_sub(64);
                 if cut > 0 {
-                    if let Some((at, _)) = window.char_indices().nth(cut) {
-                        window.drain(..at);
-                    }
+                    let at = (cut..=window.len())
+                        .find(|&i| window.is_char_boundary(i))
+                        .unwrap_or(window.len());
+                    window.drain(..at);
                 }
             }
         };
@@ -1328,7 +1356,7 @@ impl Agent {
                         }
                     };
                     for warning in ttsr.warnings(&names) {
-                        self.pending.lock().unwrap().push(warning);
+                        self.pending.lock().unwrap().push(Message::user(warning));
                     }
                     for name in &names {
                         let _ = tx.send(Event::Notify(format!("ルール適用: {name}")));
@@ -1395,7 +1423,7 @@ impl Agent {
         }
         // A message the transport could not carry waits for the next tool boundary instead.
         for text in self.live.take() {
-            self.pending.lock().unwrap().push(text);
+            self.pending.lock().unwrap().push(Message::user(text));
         }
         let used = used.unwrap_or_else(|| self.meta.model.clone());
         if !summarize && used == self.meta.model {
@@ -1474,7 +1502,14 @@ impl Agent {
     }
 
     /// `auto` marks a maintenance-triggered compaction, which may save its document to disk.
+    fn clear_speculative(&mut self) {
+        if let Some(spec) = self.speculative.take() {
+            spec.handle.abort();
+        }
+    }
+
     async fn compact(&mut self, tx: &EventTx, method: Method, auto: bool) -> Result<()> {
+        self.clear_speculative();
         context::archive_computer_images(&mut self.messages)?;
         let mut history: Vec<_> = self
             .messages
@@ -1550,11 +1585,36 @@ impl Agent {
         };
         // `compaction.remoteStreamingV2Enabled`: the provider compacts server-side and hands back an
         // opaque retained item instead of a written summary.
-        if self.cfg.compaction_opts.maintenance.remote_streaming_v2 && messages.is_empty()
+        if self.cfg.compaction_opts.maintenance.remote_streaming_v2
+            && !messages.is_empty()
             && crate::provider::compact::supported(&self.cfg, &self.meta.model)
         {
-            let checkpoint = crate::provider::compact::compact(&self.cfg, &self.meta.model, &self.system, &tail).await?;
-            self.push(checkpoint);
+            let checkpoint = crate::provider::compact::compact(&self.cfg, &self.meta.model, &self.system, &messages).await?;
+            if let Some(s) = &self.session {
+                let summary_text = checkpoint
+                    .content
+                    .iter()
+                    .find_map(|b| match b {
+                        Block::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                s.append(&json!({ "compact": summary_text }))?;
+                let opaque: Vec<Block> = checkpoint
+                    .content
+                    .iter()
+                    .filter(|b| matches!(b, Block::Other(_)))
+                    .cloned()
+                    .collect();
+                if !opaque.is_empty() {
+                    s.append(&Message { role: Role::User, content: opaque })?;
+                }
+                for m in &tail {
+                    s.append(m)?;
+                }
+            }
+            self.messages = vec![checkpoint];
+            self.messages.extend(tail);
             self.snap_source = None;
             self.rebase_context();
             self.context = 0;
@@ -1814,25 +1874,6 @@ Continue the work from this summary and the messages that follow it.\n\n<compact
                 text.push_str(crate::subagents::EAGER_REMINDER);
             }
         }
-        if self.cfg.bash_opts.todo.eager != crate::config::bash::Eager::Default
-            && self.agent.is_none()
-            && self.messages.is_empty()
-            && todo_tool_enabled(&self.cfg)
-            && self.perms.mode() != permission::Mode::Plan
-        {
-            if let Some(Block::Text { text }) = message.content.first_mut() {
-                let prompt = text.trim_end();
-                if !prompt.ends_with(['?', '!']) {
-                    // shortcut: no forced tool_choice; `always` only strengthens the wording.
-                    text.push_str("\n\n");
-                    text.push_str(if self.cfg.bash_opts.todo.eager == crate::config::bash::Eager::Always {
-                        "<system-reminder>Start this turn with the `todo` tool: break the work into tasks before you act.</system-reminder>"
-                    } else {
-                        "<system-reminder>Consider the `todo` tool first: for multi-step work, list the tasks before you act.</system-reminder>"
-                    });
-                }
-            }
-        }
         // Passive advisor and prewalk start on the new prompt; judgement failures stay silent.
         crate::assist::open(
             &mut self.assist,
@@ -2089,7 +2130,7 @@ Continue the work from this summary and the messages that follow it.\n\n<compact
                     && self.perms.mode() != permission::Mode::Plan
                     && reminders < self.cfg.bash_opts.todo.reminders_max
                 {
-                    let pending = incomplete_todos(&self.messages);
+                    let pending = crate::todos::remaining(&self.messages);
                     if !pending.is_empty() {
                         self.push(Message::user(format!(
                             "{TODO_REMINDER}{} incomplete todo item(s):\n{}\n\nPlease continue working on these tasks or mark them complete if finished.\n(Reminder {}/{})\n</system-reminder>",
@@ -2144,6 +2185,14 @@ Continue the work from this summary and the messages that follow it.\n\n<compact
                         let _ = tx.send(Event::Notify(format!("自動学習を保存できません: {e:#}")));
                     }
                 }
+                if !self.subagent && self.cfg.output_schema.is_some() {
+                    anyhow::ensure!(reply.stop != "max_tokens", "structured final answer was cut off");
+                    let text: String = reply.blocks.iter().filter_map(|block| match block {
+                        Block::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    }).collect();
+                    let _ = tx.send(Event::Remote { command: "output_schema_final".into(), data: Value::String(text) });
+                }
                 self.remember(tx);
                 return Ok(());
             }
@@ -2175,6 +2224,9 @@ Continue the work from this summary and the messages that follow it.\n\n<compact
                         .map(|(id, .., input)| ((*id).clone(), (*input).clone()))
                         .collect();
                     let warmed = tools::speculate::prefetch(&calls, &self.cwd, &self.cfg).await;
+                    let todo_round = &tokio::sync::Mutex::new(None);
+                    let finished = std::sync::Mutex::new(HashSet::<String>::new());
+                    let finished_ref = &finished;
                     let batch = join_all(uses.iter().map(|(id, name, input)| {
                         let skipped = loops.contains(id.as_str());
                         let warmed = warmed.get(id.as_str()).cloned();
@@ -2191,9 +2243,12 @@ Continue the work from this summary and the messages that follow it.\n\n<compact
                                 // Shown like a failed call, so the user sees what was stopped and why.
                                 let _ = tx.send(Event::ToolStart { id: (*id).clone(), name: (*name).clone(), input: (*input).clone() });
                                 let _ = tx.send(Event::ToolEnd { id: (*id).clone(), output: content.clone(), is_error: true });
+                                finished_ref.lock().unwrap().insert((*id).clone());
                                 return Block::ToolResult { tool_use_id: (*id).clone(), content, is_error: true };
                             }
-                            agent.exec(id, name, (*input).clone(), preview, tx, warmed).await
+                            let result = agent.exec(id, name, (*input).clone(), preview, tx, warmed, todo_round).await;
+                            finished_ref.lock().unwrap().insert((*id).clone());
+                            result
                         }
                     }));
                     if self.cfg.loop_opts.interrupt_mode == InterruptMode::Immediate {
@@ -2202,10 +2257,21 @@ Continue the work from this summary and the messages that follow it.\n\n<compact
                             results = &mut batch => results,
                             _ = self.pump_steer() => {
                                 // shortcut: dropping the batch aborts in-flight tools; a side effect already started can still land.
-                                uses.iter().map(|(id, ..)| Block::ToolResult {
-                                    tool_use_id: (*id).clone(),
-                                    content: "not run: interrupted by a steering message".into(),
-                                    is_error: true,
+                                let done = finished.lock().unwrap();
+                                let msg = "not run: interrupted by a steering message";
+                                uses.iter().map(|(id, ..)| {
+                                    if !done.contains(id.as_str()) {
+                                        let _ = tx.send(Event::ToolEnd {
+                                            id: (*id).clone(),
+                                            output: msg.into(),
+                                            is_error: true,
+                                        });
+                                    }
+                                    Block::ToolResult {
+                                        tool_use_id: (*id).clone(),
+                                        content: msg.into(),
+                                        is_error: true,
+                                    }
                                 }).collect()
                             }
                         }
@@ -2219,8 +2285,11 @@ Continue the work from this summary and the messages that follow it.\n\n<compact
                 let _ = tx.send(Event::Image(block.clone()));
                 Block::Other(block)
             }));
-            // Mid-run todo nudges count successful shelf-changing calls since the last `todo` call.
-            let touched_todo = uses.iter().any(|(_, name, _)| name.as_str() == "todo");
+            // Mid-run todo nudges count successful mutations since the last successful `todo` call.
+            let touched_todo = results.iter().any(|result| {
+                matches!(result, Block::ToolResult { tool_use_id, is_error: false, .. }
+                    if uses.iter().any(|(id, name, _)| *id == tool_use_id && name.as_str() == "todo"))
+            });
             if touched_todo {
                 self.todo_mutations = 0;
                 self.todo_nudges = 0;
@@ -2246,7 +2315,7 @@ Continue the work from this summary and the messages that follow it.\n\n<compact
                     && todo_tool_enabled(&self.cfg)
                     && self.perms.mode() != permission::Mode::Plan
                 {
-                    let pending = incomplete_todos(&self.messages);
+                    let pending = crate::todos::remaining(&self.messages);
                     if !pending.is_empty() {
                         self.todo_mutations = 0;
                         self.todo_nudges += 1;
@@ -2293,6 +2362,7 @@ Continue the work from this summary and the messages that follow it.\n\n<compact
     }
 
     fn apply_reset(&mut self, reset: Reset) -> Result<()> {
+        self.clear_speculative();
         *self.checkpoint.get_mut().unwrap() = None;
         match reset {
             Reset::Rewind(at, report) => {
@@ -2329,6 +2399,7 @@ Continue the work from this summary and the messages that follow it.\n\n<compact
         preview: usize,
         tx: &EventTx,
         warmed: Option<tools::speculate::Warm>,
+        todo_round: &tokio::sync::Mutex<Option<Vec<crate::todos::Phase>>>,
     ) -> Block {
         // `tool_commands`: a mounted command line is the tool it mounts, before hooks and approval.
         let rewritten = (name == "bash")
@@ -2340,6 +2411,9 @@ Continue the work from this summary and the messages that follow it.\n\n<compact
             None => (name, input),
         };
         let mut input = input;
+        // Incremental checklist calls in the same provider batch observe earlier successful calls.
+        let mut todo_state = if name == "todo" { Some(todo_round.lock().await) } else { None };
+        let todos = todo_state.as_mut().map(|state| state.get_or_insert_with(|| crate::todos::latest(&self.messages)));
         let _ = tx.send(Event::ToolStart {
             id: id.into(),
             name: name.into(),
@@ -2347,7 +2421,7 @@ Continue the work from this summary and the messages that follow it.\n\n<compact
         });
         let started = crate::telemetry::millis();
         // Background jobs started by this call report back to this session's loop.
-        let result = tools::JOB_OWNER.scope(self.meta.id.clone(), self.exec_inner(name, &mut input, tx, warmed)).await;
+        let result = tools::JOB_OWNER.scope(self.meta.id.clone(), self.exec_inner(name, &mut input, tx, warmed, todos)).await;
         self.notes(tx);
         let (output, is_error) = match result {
             Ok(s) => (s, false),
@@ -2384,6 +2458,7 @@ Continue the work from this summary and the messages that follow it.\n\n<compact
         input: &mut Value,
         tx: &EventTx,
         warmed: Option<tools::speculate::Warm>,
+        mut todos: Option<&mut Vec<crate::todos::Phase>>,
     ) -> Result<String> {
         if matches!(self.review, Some(Review::Remote)) { bail!("tools are disabled for remote reviews"); }
         if self.cfg.no_tools { bail!("tools are disabled by no_tools"); }
@@ -2420,6 +2495,7 @@ Continue the work from this summary and the messages that follow it.\n\n<compact
             bail!("blocked by an extension: {reason}");
         }
         if hook["input"].is_object() {
+            anyhow::ensure!(name != "todo" || hook["input"] == *input, "todo arguments cannot be rewritten by an extension");
             *input = hook["input"].clone();
         }
         // `extensionHandlers.modeControl`: the hook may switch plan/vibe/full mode.
@@ -2429,23 +2505,48 @@ Continue the work from this summary and the messages that follow it.\n\n<compact
                 let _ = tx.send(Event::Notify(format!("Extension switched mode to {mode:?}")));
             }
         }
+        if self.plugins_enabled() && self.plugins.has_hook("tool_call") {
+            let hook = self.plugins.hook("tool_call", json!({"tool": name, "input": input})).await;
+            if let Some(reason) = hook["deny"].as_str() {
+                bail!("blocked by an extension: {reason}");
+            }
+            if let Some(rewritten) = hook.get("input").filter(|v| v.is_object()) {
+                anyhow::ensure!(name != "todo" || rewritten == &*input, "todo arguments cannot be rewritten by an extension");
+                input.clone_from(rewritten);
+            }
+        }
         // `ext` calls are judged as the built-in tool they behave like: approval, plan mode and undo.
         let (pname, pinput) = tools::ext::effective(name, input);
         let pname = pname.as_str();
+        let lsp_edit = name == "lsp" && matches!(input["action"].as_str(), Some("rename" | "move"));
         if !(name == "submit" && self.submit_schema.is_some())
             && self.perms.mode() == permission::Mode::Plan
             && !permission::read_only(pname, &pinput)
         {
             bail!("plan mode is on: nothing may be changed. Investigate with read-only tools, present your plan, and wait for the user to leave plan mode.");
         }
+        // Resolve aliases without launching the app; approvers see the exact bundle and path.
+        let computer_target = if name == "computer" {
+            tools::computer::target(&pinput).await?
+        } else {
+            None
+        };
         if !(name == "submit" && self.submit_schema.is_some()) {
-            match self.perms.verdict(pname, &pinput, &self.cwd) {
+            let verdict = if name == "computer" {
+                self.perms.computer_verdict(&self.cfg, &pinput, &self.cwd, computer_target.as_ref())
+            } else {
+                self.perms.verdict_with_target(&self.cfg, pname, &pinput, &self.cwd, None)
+            };
+            match verdict {
                 permission::Verdict::Deny(reason) => bail!("{reason}"),
                 permission::Verdict::Ask(approval) => {
-                    let summary = match &approval.reason {
-                        Some(reason) => format!("{reason}\n{}", permission::summary(pname, &pinput)),
+                    let mut summary = match &computer_target {
+                        Some(target) => target.approval_summary(&pinput),
                         None => permission::summary(pname, &pinput),
                     };
+                    if let Some(reason) = &approval.reason {
+                        summary = format!("{reason}\n{summary}");
+                    }
                     match ask(tx, pname, summary).await {
                         Decision::Allow => {}
                         Decision::Always if approval.remember => self.perms.always(approval.key),
@@ -2458,7 +2559,7 @@ Continue the work from this summary and the messages that follow it.\n\n<compact
         }
         // Remember what the file held so `undo` can put it back.
         if let (true, Some(session), Some(path)) = (
-            matches!(pname, "write" | "edit"),
+            !lsp_edit && matches!(pname, "write" | "edit"),
             &self.session,
             pinput["path"].as_str().filter(|path| !path.contains("://")),
         ) {
@@ -2517,6 +2618,15 @@ Continue the work from this summary and the messages that follow it.\n\n<compact
                     "{saved}\n(automatic memory is off; set `memory.backend` to local, mnemopi, hindsight or sharpshooter to recall this in later sessions)"
                 ))
             }
+            "todo" => crate::todos::apply(todos.as_deref_mut().expect("todo state is scoped to this batch"), input),
+            "lsp" if lsp_edit => tools::lsp::run_with_checkpoint(&self.cwd, input, &self.cfg, &mut |files| {
+                if let Some(session) = &self.session {
+                    for (path, before) in files {
+                        session.append(&json!({"checkpoint": {"path": path, "before": before}}))?;
+                    }
+                }
+                Ok(())
+            }).await,
             name if tools::BUILTIN.contains(&name) => {
                 // Shell descendants can outlive the task, even when `background` was not set.
                 if name == "bash" {
@@ -2541,7 +2651,8 @@ Continue the work from this summary and the messages that follow it.\n\n<compact
                 }
             }
             "computer" => {
-                let (text, image) = tools::computer::run(&self.cfg, input).await?;
+                anyhow::ensure!(self.perms.mode() != permission::Mode::Plan, "plan mode is on: computer actions cannot run");
+                let (text, image) = self.computer.run(&self.cfg, &pinput, computer_target.as_ref()).await?;
                 if let Some(data) = image {
                     let image = context::screenshot(&data)?;
                     let path = image["path"].as_str().unwrap();
@@ -2571,11 +2682,18 @@ Continue the work from this summary and the messages that follow it.\n\n<compact
             "ext" => self.ext(input, tx).await,
             "mcp" => self.mcp.run(input, &self.cwd).await,
             name if tools::eval_is_tool(name) => tools::eval_call_tool(name, input, &self.cfg).await,
-            _ => self
-                .lua
-                .tool(name, input.clone())
-                .await
-                .map_err(anyhow::Error::msg),
+            _ if self.lua.has_tool(name) => self.lua.tool(name, input.clone()).await.map_err(anyhow::Error::msg),
+            _ if self.plugins_enabled() && self.plugins.has_tool(name) => self.plugins.tool(name, input.clone()).await.map_err(anyhow::Error::msg),
+            _ => bail!("unknown tool `{name}`"),
+        };
+        if self.plugins_enabled() && self.plugins.has_hook("tool_result") {
+            let payload = match &result {
+                Ok(s) => json!({"tool": name, "input": input, "output": s, "is_error": false}),
+                Err(e) => json!({"tool": name, "input": input, "output": format!("{e:#}"), "is_error": true}),
+            };
+            if let Some(out) = self.plugins.hook("tool_result", payload).await["output"].as_str() {
+                result = result.map(|_| out.to_string());
+            }
         };
         if self.lua.has_hook("tool_result") {
             let payload = match &result {
@@ -2600,10 +2718,9 @@ Continue the work from this summary and the messages that follow it.\n\n<compact
                 });
             }
         }
-        // `todo.backend` mirrors the list to its extension; a configured but missing backend is an error.
-        if name == "todo" && result.is_ok() {
-            if let Err(error) = crate::todos::mirror(&self.lua, &self.cfg, &self.cwd, input).await {
-                result = Err(error);
+        if let Some(phases) = todos.filter(|_| result.is_ok()) {
+            if let Some(warning) = crate::todos::mirror(&self.lua, &self.cfg, &self.cwd, input, phases).await {
+                result = result.map(|text| format!("{text}\n{warning}"));
             }
         }
         result
@@ -2688,7 +2805,7 @@ Continue the work from this summary and the messages that follow it.\n\n<compact
         for name in &matches.names {
             let _ = tx.send(Event::Notify(format!("ルール適用: {name}")));
         }
-        self.pending.lock().unwrap().extend(matches.warnings);
+        self.pending.lock().unwrap().extend(matches.warnings.into_iter().map(Message::user));
         matches.blocked
     }
 
@@ -2705,7 +2822,7 @@ Continue the work from this summary and the messages that follow it.\n\n<compact
                 for name in &names {
                     let _ = tx.send(Event::Notify(format!("ルール適用（判定）: {name}")));
                 }
-                self.pending.lock().unwrap().extend(self.ttsr.warnings(&names));
+                self.pending.lock().unwrap().extend(self.ttsr.warnings(&names).into_iter().map(Message::user));
             }
             Err(e) => {
                 let _ = tx.send(Event::Notify(format!("Rules judge failed: {e:#}")));
@@ -2875,15 +2992,14 @@ Continue the work from this summary and the messages that follow it.\n\n<compact
         Ok(format!("Saved. Use env var ${name} in your next bash call, or read the file {}. Do not print it.", path.display()))
     }
 
-    /// One tool-less request to `advisor_model` with the tail of this conversation. Its usage is reported like any other model call.
+    /// One tool-less request to the configured advisor with the tail of this conversation.
     async fn advise(&self, args: &Value, tx: &EventTx) -> Result<String> {
         let question = args["question"]
             .as_str()
             .filter(|q| !q.trim().is_empty())
             .ok_or_else(|| anyhow::anyhow!("missing string argument `question`"))?;
-        let spec = self.cfg.advisor_model.as_deref()
-            .or_else(|| self.cfg.model_roles.get("advisor").map(String::as_str))
-            .ok_or_else(|| anyhow::anyhow!("advisor is not configured: set advisor_model = \"provider/model\" in config.toml"))?;
+        let spec = crate::assist::advisor_spec(&self.cfg)
+            .ok_or_else(|| anyhow::anyhow!("advisor is not configured: set advisor_model or model_roles.advisor in config.toml"))?;
         // `tier.advisor`: a concrete choice applies to the advisor model's family; inherit keeps the main tiers.
         let mut cfg = (*self.cfg).clone();
         if let Some((pname, bare)) = spec.split_once('/') {
@@ -3338,7 +3454,9 @@ Continue the work from this summary and the messages that follow it.\n\n<compact
                     session: None,
                     snap_source: None,
                     perms: self.perms.clone(),
+                    computer: Default::default(),
                     lua: self.lua.clone(),
+                    plugins: self.plugins.clone(),
                     mcp: self.mcp.clone(),
                     subagent: true,
                     review: None,
@@ -3636,6 +3754,7 @@ Continue the work from this summary and the messages that follow it.\n\n<compact
                 sub.task_worktree = Some(tree.clone());
                 sub.cwd = tree.path.clone();
                 sub.lua = Arc::new(Lua::new(&tree.path, &sub.cfg.integration_opts));
+                sub.plugins = Arc::new(crate::plugins::Plugins::new(&tree.path, &sub.cfg.integration_opts, sub.cfg.extensions_enabled));
                 sub.mcp = Arc::new(Mcp::load_with_project(&tree.path, sub.cfg.mcp_project_config, &sub.cfg.integration_opts.mcp));
                 Some(tree)
             } else {
@@ -3776,6 +3895,7 @@ impl Backend for Agent {
     /// Dropping the turn future stops foreground sub-agents; background jobs must be aborted explicitly.
     fn cancel<'a>(&'a mut self, tx: &'a EventTx) -> BoxFut<'a, Result<()>> {
         self.review = None;
+        self.clear_speculative();
         let mut jobs = std::mem::take(self.jobs.get_mut().unwrap());
         // Dropped futures never report back, so their rows would stay "running" in the GUI.
         for name in std::mem::take(&mut *self.subs.lock().unwrap()).into_keys() {
@@ -3846,6 +3966,14 @@ impl Backend for Agent {
                     self.lua.trust();
                 }
             }
+            if self.plugins_enabled() {
+                let roots = self.plugins.untrusted();
+                if !roots.is_empty() && ask(tx, "load project plugins", roots.iter()
+                    .map(|path| path.display().to_string()).collect::<Vec<_>>().join("\n")).await != Decision::Deny
+                {
+                    self.plugins.trust(&roots)?;
+                }
+            }
             self.refresh_extensions(tx).await;
             self.advertise(tx);
             let saved = Session::runtime(&self.meta.id)?;
@@ -3875,6 +4003,9 @@ impl Backend for Agent {
                 self.lua
                     .hook("session_start", json!({ "cwd": self.cwd }))
                     .await;
+                if self.plugins_enabled() && self.plugins.has_hook("session_start") {
+                    self.plugins.hook("session_start", json!({ "cwd": self.cwd })).await;
+                }
                 self.notes(tx);
                 self.remember_instructions(tx).await;
             }
@@ -3899,6 +4030,13 @@ impl Backend for Agent {
                         Some(p) => prompt = p,
                         None => return Ok(()),
                     }
+                } else if self.plugins_enabled() && self.plugins.commands().iter().any(|c| c == name) {
+                    let result = self.plugins.command(name, args.trim()).await;
+                    self.notes(tx);
+                    match result.map_err(anyhow::Error::msg)? {
+                        Some(p) => prompt = p,
+                        None => return Ok(()),
+                    }
                 }
             }
             let hook = self
@@ -3910,6 +4048,16 @@ impl Backend for Agent {
             }
             if let Some(p) = hook["prompt"].as_str() {
                 prompt = p.to_string();
+            }
+            if self.plugins_enabled() && self.plugins.has_hook("prompt_submit") {
+                let hook = self.plugins.hook("prompt_submit", json!({ "prompt": prompt })).await;
+                if let Some(reason) = hook["deny"].as_str() {
+                    self.notes(tx);
+                    bail!("blocked by an extension: {reason}");
+                }
+                if let Some(p) = hook["prompt"].as_str() {
+                    prompt = p.to_string();
+                }
             }
             let result = self.run_turn(prompt, tx).await;
             self.review = None;

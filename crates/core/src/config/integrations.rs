@@ -65,11 +65,11 @@ pub struct ComputerCfg {
     pub max_height: u32,
     /// `active` captures the active window's display, `all` every display, else a native display id.
     pub display: String,
-    /// When window input takes over the real pointer and keyboard instead of running in the background.
+    /// Whether approved input may activate the target app or use a foreground pointer fallback.
     pub takeover: Takeover,
 }
 
-/// How window input may take over the real pointer and keyboard; `fallback` only when background input is unavailable.
+/// `always` may activate the target; `fallback`/`foreground` can only fall back if it is already active.
 #[derive(Deserialize, Serialize, Clone, Copy, Debug, Default, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Takeover {
@@ -146,9 +146,18 @@ pub struct LspCfg {
 #[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct LspServerCfg {
+    /// Executable to run; defaults to the server's name (the table key).
+    pub command: Option<String>,
     pub args: Vec<String>,
     /// File extensions without the dot, e.g. `["zig", "zon"]`.
     pub extensions: Vec<String>,
+    /// Environment variables for the server process.
+    pub env: std::collections::BTreeMap<String, String>,
+    /// `initializationOptions` sent on `initialize`.
+    pub initialization_options: Option<Value>,
+    /// Answers to the server's `workspace/configuration` requests (by section) and pushed with
+    /// `workspace/didChangeConfiguration` after startup.
+    pub settings: Option<Value>,
 }
 
 impl Default for LspCfg {

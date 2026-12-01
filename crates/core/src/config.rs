@@ -68,7 +68,7 @@ pub struct Config {
     pub no_tools: bool,
     /// `ext` tools turned off in settings; they leave the catalog and are refused.
     pub ext_off: Vec<String>,
-    /// Include AGENTS.md and CLAUDE.md in native context.
+    /// Include hierarchical project instructions in native context.
     pub context_files: bool,
     /// Extra instruction basenames in the native thread's working directory.
     pub context_files_extra: Vec<String>,
@@ -79,10 +79,13 @@ pub struct Config {
     /// Optional replacement and additional text for the default system prompt.
     pub system_prompt: Option<String>,
     pub append_system_prompt: Option<String>,
+    /// Headless CLI output contract; neither persisted nor loaded from TOML.
+    #[serde(skip)]
+    pub output_schema: Option<std::sync::Arc<serde_json::Value>>,
     pub providers: BTreeMap<String, ProviderCfg>,
     /// Secret providers (1Password) that `op://` references are read through.
     pub secret_providers: Vec<crate::secrets::SecretProvider>,
-    /// Restrict `bash` writes to the project, temp directories and the GreenCode home (macOS).
+    /// Restrict shell filesystem access and disable shell networking at the OS boundary.
     pub sandbox: bool,
     /// `provider/model` consulted by the `advisor` ext tool; unset disables it.
     pub advisor_model: Option<String>,
@@ -1114,6 +1117,7 @@ impl Default for Config {
             mcp_project_config: true,
             system_prompt: None,
             append_system_prompt: None,
+            output_schema: None,
             providers: BTreeMap::new(),
             secret_providers: vec![],
             backend_overrides: BTreeMap::new(),

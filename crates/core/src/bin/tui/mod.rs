@@ -16,7 +16,7 @@ use crossterm::{
 };
 use greencode_core::{
     config::{settings, Config, DoubleEscape, FollowUp, LoopMode, OnOff, TitleGenerator, TitleSpinner, TuiCfg, WorktreeScope},
-    permission::{Mode, Perms}, session::{Meta, Session}, update, Block, Command,
+    permission::{Mode, Perms}, session::{Meta, Session}, skills, todos, update, Block, Command,
     Decision, Event, Message, Role, Usage,
 };
 use input::{Edit, Editor};
@@ -40,6 +40,9 @@ const COMMANDS: &[(&str, &str)] = &[
     ("new", "Start a thread"),
     ("resume", "Resume a saved thread"),
     ("fork", "Branch off the current thread (summarize it first with branchSummary)"),
+    ("tree", "Choose a conversation branch in this thread: /tree [NAME]"),
+    ("branch-new", "Create and switch conversation branch: /branch-new NAME [MESSAGE_INDEX]"),
+    ("branch-points", "Show message indexes to branch before"),
     ("add-dir", "Add an extra workspace root: /add-dir PATH"),
     ("remove-dir", "Remove an extra workspace root: /remove-dir PATH"),
     ("dirs", "List the workspace roots in force"),
@@ -48,7 +51,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("export", "Save this transcript as local HTML: /export [PATH]"),
     ("compact", "Compact context (summary / snap)"),
     ("ratchet", "Hill-climb an eval flow with the ratchet tool: /ratchet GOAL"),
-    ("skill", "Load a skill into the composer"),
+    ("skill", "Load a skill into the draft or send it with a request: /skill NAME [PROMPT]"),
     ("skillful", "Toggle listing skills in the system prompt for this session"),
     ("role", "Assign a model role: /role NAME provider/model (or /role NAME - to clear)"),
     ("prewalk", "Plan on this model, then hand off at the first edit: /prewalk [restart|MODEL|off]"),
@@ -59,6 +62,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("to", "Steer an active sub-agent: /to NAME TEXT"),
     ("stop", "Cancel an active sub-agent: /stop NAME"),
     ("queue", "List or run held follow-ups: /queue [run|clear]"),
+    ("todo", "Show the current session's full task checklist"),
     ("loop", "Repeat a prompt: /loop [--while CMD|--until CMD] PROMPT (or /loop stop)"),
     ("exit", "Quit GreenCode"),
     ("history", "Search prompt history"),
@@ -199,7 +203,7 @@ impl Wizard {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Picker { Model, Session, Mode, Effort, Skill, History, Settings, Paste, Review(String), ReviewBase(String), ReviewCommit(String) }
+enum Picker { Model, Session, Tree, Mode, Effort, Skill, History, Settings, Paste, Review(String), ReviewBase(String), ReviewCommit(String) }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Submit { Default, Steer, Queue }
@@ -289,6 +293,8 @@ struct App<'a> {
     loop_check: Option<tokio::task::JoinHandle<Result<bool>>>,
     paste: Option<String>,
     tool_names: BTreeMap<String, String>,
+    pending_todos: BTreeMap<String, Value>,
+    todos: todos::List,
     update_rx: Option<mpsc::UnboundedReceiver<String>>,
     title_job: Option<tokio::task::JoinHandle<Result<String>>>,
     generated_title: bool,
@@ -344,17 +350,18 @@ struct App<'a> {
 pub(super) fn run(rt: &Handle, cfg: Config, meta: Meta, persist_settings: bool) -> Result<()> {
     // Claims this pane for the browser tool: tabs opened by a nested session stay out of it.
     std::env::set_var("GREENCODE_TERMINAL_OWNER_PID", std::process::id().to_string());
-    let theme = theme::Theme::load_preferred(&cfg.tui)?;
-    let keymap = Keymap::load(&cfg.tui.keybindings)?;
-    let tui = cfg.tui.clone();
-    let (show_cursor, mouse) = (tui.show_hardware_cursor, tui.display.mouse);
-    let program_status = tui.terminal.program_status;
-    // `startup.quiet` silences startup status messages; `startup.changelogMode = hidden` does too.
-    let quiet = cfg.interaction_opts.startup.quiet
-        || cfg.interaction_opts.startup.changelog_mode == greencode_core::config::interaction::ChangelogMode::Hidden;
-    let update_rx = if (tui.update.check || tui.update.auto) && !quiet {
+    let cfg = Arc::new(cfg);
+    let perms = Arc::new(Perms::new(cfg.mode));
+    let channel = greencode_core::spawn(rt, cfg.clone(), meta.clone(), perms.clone());
+    let mut app = App::new(rt, cfg, meta, persist_settings, perms, channel)?;
+    let (show_cursor, mouse) = (app.tui.show_hardware_cursor, app.tui.display.mouse);
+    let program_status = app.tui.terminal.program_status;
+    let startup = app.cfg.interaction_opts.startup.clone();
+    let quiet = startup.quiet
+        || startup.changelog_mode == greencode_core::config::interaction::ChangelogMode::Hidden;
+    app.update_rx = if (app.tui.update.check || app.tui.update.auto) && !quiet {
         let (tx, rx) = mpsc::unbounded_channel();
-        let (repo, channel, install) = (cfg.update_repo.clone(), tui.update.channel, tui.update.auto);
+        let (repo, channel, install) = (app.cfg.update_repo.clone(), app.tui.update.channel, app.tui.update.auto);
         rt.spawn(async move {
             let Ok(repo) = update::repository(repo.as_deref(), None) else { return };
             let executable = install.then(std::env::current_exe).transpose().ok().flatten();
@@ -371,40 +378,9 @@ pub(super) fn run(rt: &Handle, cfg: Config, meta: Meta, persist_settings: bool) 
         });
         Some(rx)
     } else { None };
-    let git = tui.git.enabled.then(|| git_status(&meta.cwd)).flatten();
-    let vim_mode = tui.vim_mode;
-    let voice = greencode_core::speech::Vocalizer::new(&cfg);
-    let (spelling, startup, home) = (
-        cfg.interaction_opts.spelling.clone(),
-        cfg.interaction_opts.startup.clone(),
-        greencode_core::home(),
-    );
     let marketplace = startup.marketplace_auto_update;
-    let cfg = Arc::new(cfg);
-    let perms = Arc::new(Perms::new(cfg.mode));
-    let (tx, rx) = greencode_core::spawn(rt, cfg.clone(), meta.clone(), perms.clone());
-    let mut app = App {
-        rt, cfg, tui, persist_settings, theme, keymap, meta, perms, tx, rx,
-        log: Log::default(), input: Editor::default(), vim: vim::Vim::new(vim_mode),
-        idle_since: Instant::now(), recap_shown: true, menu: None, selected: 0, scroll: 0,
-        history: Vec::new(), recalled: None, draft: String::new(), busy: None, cancelling: false,
-        cleared_drafts: VecDeque::new(),
-        fetching_review: None,
-        held: false, failed: false, queue: VecDeque::new(), pending: VecDeque::new(),
-        usage: Usage::default(), turn_usage: None, last_context: 0, commands: Vec::new(), agents: BTreeMap::new(),
-        pre_plan: Mode::Ask, exit: false, external_edit: false,
-        git, last_tok_rate: None, streamed: 0, last_escape: None, bare_confirm: None,
-        loop_state: None, loop_check: None, paste: None, tool_names: BTreeMap::new(), update_rx,
-        title_job: None, generated_title: false, last_plan: None, inbox_at: Instant::now(),
-        voice, prompts: 0, predicting: None, recap_job: None, predictions: Vec::new(), prediction_index: 0,
-        collab: None, collab_prompts: None, sharing: None, hook_status: None, pin_top: None, agent_focus: None, advisor_notes: Vec::new(), fireworks: None, tool_command: None, figures: None,
-        spell: greencode_core::spelling::Spell::new(spelling), typos: Vec::new(), completion: None, spell_key: None,
-        splash: startup::splash_due(&startup).then(Instant::now), wizard: None,
-        marketplace_rx: None, spell_job: None,
-        inline_image: None, inline_rows: 0, inline_emitted: false,
-    };
     // `startup.setupWizard`: onboarding is due until the stored setup version reaches this build's.
-    app.wizard = startup::wizard_due(&startup, &home).then(|| Wizard::new(&app.cfg));
+    app.wizard = startup::wizard_due(&startup, &greencode_core::home()).then(|| Wizard::new(&app.cfg));
     if marketplace != greencode_core::config::interaction::MarketplaceUpdate::Off && !quiet {
         let (tx, rx) = mpsc::unbounded_channel();
         app.marketplace_rx = Some(rx);
@@ -434,6 +410,7 @@ pub(super) fn run(rt: &Handle, cfg: Config, meta: Meta, persist_settings: bool) 
     let mut dirty = true;
     let mut tick = Instant::now();
     let mut last_draw: Option<Instant> = None;
+    let mut todo_expiry: Option<Instant> = None;
     while !app.exit {
         if app.cfg.task.cross_instance && app.inbox_at.elapsed() >= Duration::from_secs(1) {
             app.inbox_at = Instant::now();
@@ -558,6 +535,7 @@ pub(super) fn run(rt: &Handle, cfg: Config, meta: Meta, persist_settings: bool) 
         app.pending.retain(|p| !p.closed());
         dirty |= before != app.pending.len();
         if app.expire_pending() { dirty = true; }
+        dirty |= todo_expiry.is_some_and(|at| at <= Instant::now());
         if app.busy.is_some() && tick.elapsed() >= Duration::from_millis(100) {
             dirty = true;
             tick = Instant::now();
@@ -567,6 +545,7 @@ pub(super) fn run(rt: &Handle, cfg: Config, meta: Meta, persist_settings: bool) 
         if dirty && frame.is_none_or(|frame| last_draw.is_none_or(|at| at.elapsed() >= frame)) {
             screen.set_progress(app.tui.show_terminal_progress && app.busy.is_some() && app.pending.is_empty())?;
             let mut inline = None;
+            todo_expiry = app.todos.next_expiry(app.cfg.bash_opts.todo.clear_delay, Instant::now());
             screen.terminal.draw(|frame| inline = view::draw(frame, &mut app))?;
             app.emit_inline(inline)?;
             screen.set_title(&app.terminal_title())?;
@@ -707,7 +686,45 @@ fn edit_draft(editor: &str, cwd: &std::path::Path, draft: &str) -> Result<String
     Ok(text)
 }
 
-impl App<'_> {
+impl<'a> App<'a> {
+    fn new(
+        rt: &'a Handle,
+        cfg: Arc<Config>,
+        meta: Meta,
+        persist_settings: bool,
+        perms: Arc<Perms>,
+        (tx, rx): (mpsc::UnboundedSender<Command>, mpsc::UnboundedReceiver<Event>),
+    ) -> Result<Self> {
+        let tui = cfg.tui.clone();
+        let theme = theme::Theme::load_preferred(&tui)?;
+        let keymap = Keymap::load(&tui.keybindings)?;
+        let git = tui.git.enabled.then(|| git_status(&meta.cwd)).flatten();
+        let vim_mode = tui.vim_mode;
+        let voice = greencode_core::speech::Vocalizer::new(&cfg);
+        let spelling = cfg.interaction_opts.spelling.clone();
+        let splash = startup::splash_due(&cfg.interaction_opts.startup).then(Instant::now);
+        Ok(Self {
+            rt, cfg, tui, persist_settings, theme, keymap, meta, perms, tx, rx,
+            log: Log::default(), input: Editor::default(), vim: vim::Vim::new(vim_mode),
+            idle_since: Instant::now(), recap_shown: true, menu: None, selected: 0, scroll: 0,
+            history: Vec::new(), recalled: None, draft: String::new(), busy: None, cancelling: false,
+            cleared_drafts: VecDeque::new(),
+            fetching_review: None,
+            held: false, failed: false, queue: VecDeque::new(), pending: VecDeque::new(),
+            usage: Usage::default(), turn_usage: None, last_context: 0, commands: Vec::new(), agents: BTreeMap::new(),
+            pre_plan: Mode::Ask, exit: false, external_edit: false,
+            git, last_tok_rate: None, streamed: 0, last_escape: None, bare_confirm: None,
+            loop_state: None, loop_check: None, paste: None, tool_names: BTreeMap::new(), update_rx: None,
+            pending_todos: BTreeMap::new(), todos: todos::List::default(),
+            title_job: None, generated_title: false, last_plan: None, inbox_at: Instant::now(),
+            voice, prompts: 0, predicting: None, recap_job: None, predictions: Vec::new(), prediction_index: 0,
+            collab: None, collab_prompts: None, sharing: None, hook_status: None, pin_top: None, agent_focus: None, advisor_notes: Vec::new(), fireworks: None, tool_command: None, figures: None,
+            spell: greencode_core::spelling::Spell::new(spelling), typos: Vec::new(), completion: None, spell_key: None,
+            splash, wizard: None, marketplace_rx: None, spell_job: None,
+            inline_image: None, inline_rows: 0, inline_emitted: false,
+        })
+    }
+
     fn send(&self, command: Command) -> Result<()> {
         self.tx.send(command).map_err(|_| anyhow::anyhow!("agent runtime stopped"))
     }
@@ -716,6 +733,10 @@ impl App<'_> {
         self.commands = greencode_core::skills::commands(&self.meta.cwd, &self.cfg);
         let Some(_) = Session::open(&self.meta.id) else { return Ok(()) };
         let (_, messages) = Session::load(&self.meta.id)?;
+        if let Some(phases) = todos::replayed(&messages) {
+            self.last_plan = Some(todos::plan(&phases));
+            self.todos.set(phases, Instant::now());
+        }
         self.last_context = Session::runtime(&self.meta.id)?["context"].as_u64().unwrap_or_default();
         for Message { role, content } in messages {
             for block in content {
@@ -752,6 +773,9 @@ impl App<'_> {
         self.draft.clear();
         self.log.clear();
         self.agents.clear();
+        self.pending_todos.clear();
+        self.todos = todos::List::default();
+        self.last_plan = None;
         self.usage = Usage::default();
         self.last_context = 0;
         self.scroll = 0;
@@ -796,6 +820,28 @@ impl App<'_> {
         self.send(Command::Steer(text.clone()))?;
         self.log.add(Kind::Steer, text);
         self.scroll = 0;
+        Ok(())
+    }
+
+    fn drain_follow_ups(&mut self) -> Result<()> {
+        use greencode_core::config::interaction::FollowUpDrain;
+        let Some(first) = self.queue.front() else { return Ok(()) };
+        let count = match self.cfg.interaction_opts.follow_up_mode {
+            FollowUpDrain::All => self.queue.len(),
+            FollowUpDrain::OneAtATime => 1,
+        };
+        let mut prompt = if count > 1 && first.starts_with('/') {
+            format!("Queued requests:\n\n{first}")
+        } else {
+            first.clone()
+        };
+        for text in self.queue.iter().take(count).skip(1) {
+            prompt.push_str("\n\n");
+            prompt.push_str(text);
+        }
+        self.prompt(prompt)?;
+        self.queue.drain(..count);
+        self.held = false;
         Ok(())
     }
 
@@ -926,17 +972,26 @@ impl App<'_> {
                 if name == "bash" {
                     self.tool_command = Some(input["command"].as_str().unwrap_or_default().to_string());
                 }
+                let rendered = format!("{name} {input}");
                 if name == "todo" {
-                    let plan = input["todos"].to_string();
-                    if replan_refreshes(self.cfg.tui.title.refresh_on_replan, self.last_plan.as_deref(), &plan) {
-                        self.spawn_title();
-                    }
-                    self.last_plan = Some(plan);
+                    self.pending_todos.insert(id.clone(), input);
                 }
-                self.tool_names.insert(id, name.clone());
-                self.log.add(Kind::Tool, format!("{name} {input}"));
+                self.tool_names.insert(id, name);
+                self.log.add(Kind::Tool, rendered);
             }
-            Event::ToolEnd { id, output, is_error } => self.tool_result(Some(&id), output, is_error),
+            Event::ToolEnd { id, output, is_error } => {
+                if let Some(input) = self.pending_todos.remove(&id).filter(|_| !is_error) {
+                    // A rejected call leaves the panel at its last good state.
+                    if self.todos.apply(&input, Instant::now()).is_ok() {
+                        let plan = todos::plan(self.todos.phases());
+                        if replan_refreshes(self.cfg.tui.title.refresh_on_replan, self.last_plan.as_deref(), &plan) {
+                            self.spawn_title();
+                        }
+                        self.last_plan = Some(plan);
+                    }
+                }
+                self.tool_result(Some(&id), output, is_error);
+            }
             Event::Permission { tool, summary, reply } if !self.cancelling => {
                 self.pending.push_back(Pending::Permission { label: format!("Allow {tool}?\n{summary}"), reply, offset: 0, shown: false, since: Instant::now() });
                 notify(self.tui.ask.notify, &format!("Approval needed: {tool}"));
@@ -1030,6 +1085,7 @@ impl App<'_> {
                     self.spell.learn(&text);
                 }
                 self.pending.clear();
+                self.pending_todos.clear();
                 let started = self.busy.take();
                 let usage = self.turn_usage.take();
                 let success = !self.failed && !self.cancelling;
@@ -1072,20 +1128,12 @@ impl App<'_> {
                 self.held |= (self.failed || self.cancelling) && !self.queue.is_empty();
                 self.cancelling = false;
                 if !self.held && !self.queue.is_empty() {
-                    // `follow_up_mode = all` sends the whole queue as one turn's steers ahead of its prompt.
-                    let batch: Vec<String> = match self.cfg.interaction_opts.follow_up_mode {
-                        greencode_core::config::interaction::FollowUpDrain::All => self.queue.drain(..).collect(),
-                        greencode_core::config::interaction::FollowUpDrain::OneAtATime => self.queue.pop_front().into_iter().collect(),
-                    };
-                    let mut batch = batch.into_iter();
-                    if let Some(first) = batch.next() {
-                        for rest in batch {
-                            if let Err(error) = self.steer(rest) { self.log.add(Kind::Error, format!("{error:#}")); }
-                        }
-                        if let Err(error) = self.prompt(first) { self.log.add(Kind::Error, format!("{error:#}")); }
+                    if let Err(error) = self.drain_follow_ups() {
+                        self.held = true;
+                        self.log.add(Kind::Error, format!("{error:#}"));
                     }
                 }
-                if !self.held && self.queue.is_empty() {
+                if self.busy.is_none() && !self.held && self.queue.is_empty() {
                     if let Err(error) = self.loop_after_turn() {
                         self.loop_state = None;
                         self.log.add(Kind::Error, format!("Loop stopped: {error:#}"));
@@ -1104,8 +1152,21 @@ impl App<'_> {
     fn submit(&mut self, action: Submit) -> Result<()> {
         anyhow::ensure!(self.fetching_review.is_none(), "Wait for the review diff or press Esc to cancel");
         if self.menu.is_some() { return self.choose(); }
-        let mut text = self.input.take();
-        if self.tui.emoji_autocomplete { text = input::emoji(&text); }
+        let cursor = self.input.cursor();
+        let original = self.input.take();
+        let result = self.submit_text(&original, action);
+        if result.is_err() {
+            self.input.set(original, cursor);
+        }
+        result
+    }
+
+    fn submit_text(&mut self, original: &str, action: Submit) -> Result<()> {
+        let expanded;
+        let text = if self.tui.emoji_autocomplete {
+            expanded = input::emoji(original);
+            expanded.as_str()
+        } else { original };
         if text.trim().is_empty() { return Ok(()); }
         self.recalled = None;
         self.scroll = 0;
@@ -1119,42 +1180,67 @@ impl App<'_> {
             && matches!(trimmed.to_ascii_lowercase().as_str(), "exit" | "quit" | "q") {
             return self.quit();
         }
-        // Only local commands are recognized here; extension and skill commands go to the native engine.
-        if let Some(slash) = text.strip_prefix('/').filter(|_| !text.contains('\n')) {
-            let (cmd, arg) = slash.trim_end().split_once(char::is_whitespace).unwrap_or((slash.trim_end(), ""));
-            if let Some(name) = cmd.strip_prefix("skill:") {
-                if self.cfg.tui.skills.enable_skill_commands && arg.trim().is_empty() {
+        if let Some(slash) = text.strip_prefix('/') {
+            let (cmd, arg) = skills::invocation(slash);
+            let backend_owned = self.commands.iter().any(|name| name == cmd);
+            if !backend_owned && cmd == "skill" {
+                let (name, instruction) = skills::invocation(arg);
+                if instruction.is_empty() {
                     return self.local("skill", name);
                 }
+                let prompt = self.skill_prompt(name, instruction)?;
+                return self.deliver_prompt(prompt, action);
             }
-            // An external backend's own command of the same name (agy's /goal, /plan, /schedule…) wins, as in the GUI.
-            let backend_owned = self.meta.backend != "native" && self.commands.iter().any(|name| name == cmd);
-            if !backend_owned && !matches!(cmd, "compact" | "ratchet") && COMMANDS.iter().any(|(name, _)| *name == cmd) {
-                return self.local(cmd, arg.trim());
+            if (!backend_owned || self.meta.backend == "native") && !text.contains('\n') {
+                if let Some(name) = cmd.strip_prefix("skill:") {
+                    if self.cfg.tui.skills.enable_skill_commands && arg.is_empty() {
+                        return self.local("skill", name);
+                    }
+                }
+                if !matches!(cmd, "compact" | "ratchet") && COMMANDS.iter().any(|(name, _)| *name == cmd) {
+                    return self.local(cmd, arg);
+                }
             }
         }
         if self.tui.input.bare_slash_commands && !trimmed.contains(char::is_whitespace) {
             if let Some(cmd) = bare_command(trimmed) {
                 if !self.history.is_empty() && self.bare_confirm.as_deref() != Some(trimmed) {
                     self.bare_confirm = Some(trimmed.to_owned());
+                    self.input.replace(original.to_string());
                     self.log.add(Kind::Notice, format!("Press Enter again to run /{cmd}"));
                     return Ok(());
                 }
                 self.bare_confirm = None;
                 if matches!(cmd, "compact" | "ratchet") {
-                    self.history.push(text.clone());
-                    return self.prompt(format!("/{trimmed}"));
+                    self.prompt(format!("/{trimmed}"))?;
+                    self.history.push(text.to_string());
+                    return Ok(());
                 }
                 return self.local(cmd, "");
             }
         }
         self.bare_confirm = None;
+        self.deliver_prompt(text.to_string(), action)
+    }
+
+    fn skill_prompt(&self, name: &str, instruction: &str) -> Result<String> {
+        anyhow::ensure!(self.cfg.skills_enabled, "Skills are disabled");
+        skills::prompt(&self.meta.cwd, &self.cfg, name, instruction)
+            .with_context(|| format!("Unknown skill `{name}`"))
+    }
+
+    fn deliver_prompt(&mut self, text: String, action: Submit) -> Result<()> {
         self.spell.learn(&text);
-        self.history.push(text.clone());
-        if self.busy.is_none() && !self.held { self.prompt(text) }
-        else if self.busy.is_some() && !self.cancelling && (action == Submit::Steer
-            || (action == Submit::Default && matches!(self.tui.follow_up, FollowUp::Steer))) { self.steer(text) }
-        else { self.queue.push_back(text); Ok(()) }
+        if self.busy.is_none() && !self.held {
+            self.prompt(text.clone())?;
+        } else if self.busy.is_some() && !self.cancelling && (action == Submit::Steer
+            || (action == Submit::Default && matches!(self.tui.follow_up, FollowUp::Steer))) {
+            self.steer(text.clone())?;
+        } else {
+            self.queue.push_back(text.clone());
+        }
+        self.history.push(text);
+        Ok(())
     }
 
     fn recalled_text(&self, mut at: usize) -> &str {
@@ -1244,6 +1330,7 @@ impl App<'_> {
                     return Ok(());
                 }
                 Picker::Model => "model", Picker::Session => "resume", Picker::Mode => "mode", Picker::Effort => "thinking", Picker::Skill => "skill",
+                Picker::Tree => "tree",
                 Picker::History => {
                     self.input.replace(choice);
                     self.recalled = None;
@@ -1940,6 +2027,10 @@ impl App<'_> {
                 .filter(|m| m.backend == "native" && same_scope(m, &self.meta, self.tui.session.worktree_scope) && Session::open(&m.id).is_some())
                 .filter(|m| tree_filter_keeps(self.tui.tree_filter_mode, m))
                 .map(|m| Choice { value: m.id, detail: if m.title.is_empty() { m.model } else { m.title } }).collect(),
+            Picker::Tree => Session::branches(&self.meta.id).map(|(branches, _)| branches.into_iter()
+                .map(|b| Choice { value: b.name, detail: if b.active { "current".into() } else {
+                    b.parent.map_or_else(|| "root".into(), |parent| format!("from {parent} at {}", b.at))
+                } }).collect()).unwrap_or_default(),
             Picker::Effort => std::iter::once("default").chain(greencode_core::provider::effort_levels(&self.cfg, &self.meta.model))
                 .map(|s| choice(s.into())).collect(),
             Picker::Mode => ["ask", "auto-edit", "full", "plan"].into_iter().map(|s| choice(s.into())).collect(),
@@ -2146,6 +2237,48 @@ impl App<'_> {
                 self.log.add(Kind::Notice, format!("Forked to {}{note}", meta.id));
                 self.switch(meta)?;
             }
+            "tree" if arg.is_empty() => {
+                Session::branches(&self.meta.id)?;
+                self.open_picker(Picker::Tree);
+            }
+            "branch-points" if arg.is_empty() => {
+                let points = Session::branch_points(&self.meta.id)?;
+                let mut text = String::from("Branch points (before the prompt):");
+                for point in points {
+                    use std::fmt::Write as _;
+                    let _ = write!(text, "\n{}: {}", point.at, point.prompt.lines().next().unwrap_or(""));
+                }
+                self.log.add(Kind::Notice, text);
+            }
+            "tree" | "branch-new" => {
+                anyhow::ensure!(self.busy.is_none() && self.queue.is_empty() && !greencode_core::delegate::is_running(&self.meta.id)
+                    && !greencode_core::handoff::is_open(&self.meta.id), "Wait for the turn or handoff and clear queued prompts before changing branches");
+                let mut words = arg.split_whitespace();
+                let name = words.next().context("usage: /branch-new NAME [MESSAGE_INDEX]")?;
+                if command == "branch-new" {
+                    let at = words.next().map(str::parse::<usize>).transpose()?;
+                    anyhow::ensure!(words.next().is_none(), "usage: /branch-new NAME [MESSAGE_INDEX]");
+                    Session::create_branch(&self.meta.id, name, at)?;
+                } else {
+                    anyhow::ensure!(words.next().is_none(), "usage: /tree [NAME]");
+                    Session::switch_branch(&self.meta.id, name)?;
+                }
+                self.send(Command::Config(self.cfg.clone()))?;
+                self.history.clear();
+                self.cleared_drafts.clear();
+                self.recalled = None;
+                self.draft.clear();
+                self.log.clear();
+                self.pending_todos.clear();
+                self.todos = todos::List::default();
+                self.last_plan = None;
+                self.usage = Usage::default();
+                self.last_context = 0;
+                self.scroll = 0;
+                self.load_display()?;
+                self.log.add(Kind::Notice, format!("Conversation branch: {name}"));
+            }
+            "branch-points" => bail!("usage: /branch-points"),
             "add-dir" => {
                 anyhow::ensure!(!arg.trim().is_empty(), "usage: /add-dir PATH");
                 let path = greencode_core::permission::resolve(&self.meta.cwd, arg.trim());
@@ -2260,7 +2393,7 @@ impl App<'_> {
             }
             "skill" if !self.cfg.skills_enabled => bail!("Skills are disabled"),
             "skill" if arg.is_empty() => self.open_picker(Picker::Skill),
-            "skill" => self.input.replace(greencode_core::skills::body(&self.meta.cwd, &self.cfg, arg).context("Unknown skill")?),
+            "skill" => self.input.replace(self.skill_prompt(arg, "")?),
             "jobs" => {
                 // Each running job: its caption, its derived widget, and the log path to read.
                 let text = greencode_core::tools::jobwidget::sheet();
@@ -2279,9 +2412,7 @@ impl App<'_> {
                 self.send(Command::Remote(json!({"type": if command == "to" { "sub_steer" } else { "sub_cancel" }, "name":name, "message":message})))?;
             }
             "queue" => match arg {
-                "run" if self.busy.is_none() => {
-                    if let Some(text) = self.queue.pop_front() { self.held = false; self.prompt(text)?; }
-                }
+                "run" if self.busy.is_none() => self.drain_follow_ups()?,
                 "run" => bail!("Wait for the active turn"),
                 "clear" => { self.queue.clear(); self.held = false; }
                 "" => self.log.add(Kind::Notice, if self.queue.is_empty() { "No queued prompts".into() } else {
@@ -2289,6 +2420,11 @@ impl App<'_> {
                 }),
                 _ => bail!("Use /queue [run|clear]"),
             },
+            "todo" => {
+                anyhow::ensure!(arg.is_empty(), "Use /todo without arguments");
+                let text = todos::checklist(self.todos.phases());
+                self.log.add(Kind::Notice, if text.is_empty() { "No tasks in this session".into() } else { format!("TODO\n{text}") });
+            }
             "prewalk" => self.prewalk_command(arg)?,
             "loop" => self.set_loop(arg)?,
             "collab" => self.collab_command(arg)?,
@@ -2334,7 +2470,7 @@ fn title_due(generator: TitleGenerator, prompts: u32, every: u32) -> bool {
 fn escape_picker(action: DoubleEscape) -> Option<Picker> {
     match action {
         DoubleEscape::Rewind => Some(Picker::History),
-        DoubleEscape::Tree => Some(Picker::Session),
+        DoubleEscape::Tree => Some(Picker::Tree),
         DoubleEscape::None => None,
     }
 }
@@ -2466,6 +2602,158 @@ pub(super) fn parse_mode(mode: &str) -> Result<Mode> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn composer_regression_tui_skill_keeps_unsubmitted_input_and_sends_one_prompt() {
+        let cwd = tempfile::tempdir().unwrap();
+        let fixture = cwd.path().join(".greencode/skills/composer-test");
+        std::fs::create_dir_all(&fixture).unwrap();
+        std::fs::write(fixture.join("SKILL.md"), "---\nname: composer-test\n---\nReview the diff.").unwrap();
+        let rt = Handle::current();
+        let (mut app, mut rx) = composer_app(cwd.path(), &rt, Config::default());
+        app.input.replace("/skill composer-test".into());
+        app.submit(Submit::Default).unwrap();
+        assert!(app.input.text().contains("Review the diff.") && rx.try_recv().is_err());
+
+        let unknown = "/skill composer-test-missing\n下書き";
+        app.input.set(unknown.into(), "/skill ".len());
+        assert!(app.submit(Submit::Default).unwrap_err().to_string().contains("Unknown skill"));
+        assert_eq!((app.input.text(), app.input.cursor()), (unknown, "/skill ".len()));
+        assert!(rx.try_recv().is_err());
+
+        for draft in ["/skill composer-test /compact を説明して", "/skill composer-test\n/compact を説明して"] {
+            app.busy = None;
+            app.input.replace(draft.into());
+            app.submit(Submit::Default).unwrap();
+            let Command::Prompt(sent) = rx.try_recv().unwrap() else { panic!("expected one prompt") };
+            assert!(sent.contains("/compact を説明して") && sent.contains("Review the diff.") && !sent.starts_with('/'));
+            assert!(rx.try_recv().is_err() && app.input.text().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn composer_regression_tui_drains_all_follow_ups_once_in_fifo_order() {
+        use greencode_core::config::interaction::FollowUpDrain;
+        let cwd = tempfile::tempdir().unwrap();
+        let handle = Handle::current();
+        let mut cfg = Config::default();
+        cfg.interaction_opts.follow_up_mode = FollowUpDrain::All;
+        let (mut app, mut rx) = composer_app(cwd.path(), &handle, cfg);
+        for held in [false, true] {
+            app.prompt("initial".into()).unwrap();
+            assert!(matches!(rx.try_recv(), Ok(Command::Prompt(text)) if text == "initial"));
+            for text in ["first", "second", "third"] {
+                app.input.replace(text.into());
+                app.submit(Submit::Queue).unwrap();
+            }
+            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 34)).unwrap();
+            terminal.draw(|frame| { view::draw(frame, &mut app); }).unwrap();
+            assert!(terminal.backend().buffer().content().chunks(120).any(|cells| {
+                let row: String = cells.iter().map(|cell| cell.symbol()).collect();
+                row.contains("Working") && row.contains("3 queued")
+            }), "the activity row must show the running turn and its queued prompts");
+            app.held = held;
+            app.event(Event::Done { waiting_for_delegates: false });
+            if held {
+                assert!(rx.try_recv().is_err());
+                app.input.replace("/queue run".into());
+                app.submit(Submit::Default).unwrap();
+            }
+            assert!(matches!(rx.try_recv(), Ok(Command::Prompt(text)) if text == "first\n\nsecond\n\nthird"));
+            app.event(Event::Done { waiting_for_delegates: false });
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn todo_panel_shows_phases_and_ignores_rejected_operations() {
+        let cwd = tempfile::tempdir().unwrap();
+        let handle = Handle::current();
+        let mut cfg = Config::default();
+        cfg.tui.hide_tools = true;
+        let (mut app, mut commands) = composer_app(cwd.path(), &handle, cfg);
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        let run = |app: &mut App<'_>, terminal: &mut Terminal<ratatui::backend::TestBackend>, id: &str, input, is_error: bool| {
+            app.event(Event::ToolStart { id: id.into(), name: "todo".into(), input });
+            app.event(Event::ToolEnd { id: id.into(), output: String::new(), is_error });
+            terminal.draw(|frame| { view::draw(frame, app); }).unwrap();
+            terminal.backend().buffer().content().chunks(100)
+                .map(|cells| cells.iter().map(|cell| cell.symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+        };
+        let rows = run(&mut app, &mut terminal, "init", json!({"op":"init","list":[
+            {"phase":"Plan","items":["Read code"]},
+            {"phase":"Build","items":["Write fix"]}
+        ]}), false);
+        assert!(rows.iter().any(|row| row.contains("[/] Plan · Read code")), "{rows:#?}");
+        assert!(rows.iter().any(|row| row.contains("[ ] Build · Write fix")), "{rows:#?}");
+
+        let rows = run(&mut app, &mut terminal, "start", json!({"op":"start","task":"Write fix"}), false);
+        assert!(rows.iter().any(|row| row.contains("[/] Build · Write fix")), "{rows:#?}");
+        assert!(rows.iter().any(|row| row.contains("[ ] Plan · Read code")), "{rows:#?}");
+
+        // A failed call is reported in the transcript only; the checklist keeps its last good state.
+        let rows = run(&mut app, &mut terminal, "bad", json!({"op":"done","task":"not on the list"}), true);
+        assert!(rows.iter().any(|row| row.contains("[/] Build · Write fix")), "{rows:#?}");
+        assert!(!rows.iter().any(|row| row.contains("[-]")), "{rows:#?}");
+
+        app.input.replace("/todo".into());
+        app.submit(Submit::Default).unwrap();
+        terminal.draw(|frame| { view::draw(frame, &mut app); }).unwrap();
+        let rows: Vec<String> = terminal.backend().buffer().content().chunks(100)
+            .map(|cells| cells.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect();
+        // The read view lists every phase as a heading, including closed work the panel may hide.
+        assert!(rows.iter().any(|row| row.trim() == "Plan"), "{rows:#?}");
+        assert!(rows.iter().any(|row| row.trim() == "Build"), "{rows:#?}");
+        assert!(rows.iter().any(|row| row.contains("[ ] Read code")), "{rows:#?}");
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn todo_panel_shows_open_tasks_and_command_shows_completed_tasks() {
+        let cwd = tempfile::tempdir().unwrap();
+        let handle = Handle::current();
+        let mut cfg = Config::default();
+        cfg.bash_opts.todo.clear_delay = 0;
+        cfg.tui.hide_tools = true;
+        let (mut app, mut commands) = composer_app(cwd.path(), &handle, cfg);
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        app.event(Event::ToolStart {
+            id: "list".into(),
+            name: "todo".into(),
+            input: json!({"todos":[{"text":"Check the draft","done":true},{"text":"Publish the draft"}]}),
+        });
+        app.event(Event::ToolEnd { id: "list".into(), output: String::new(), is_error: false });
+
+        let rows = |terminal: &mut Terminal<ratatui::backend::TestBackend>, app: &mut App<'_>| {
+            terminal.draw(|frame| { view::draw(frame, app); }).unwrap();
+            terminal.backend().buffer().content().chunks(100)
+                .map(|cells| cells.iter().map(|cell| cell.symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+        };
+        let panel = rows(&mut terminal, &mut app);
+        let title = panel.iter().position(|row| row.trim() == "TODO").unwrap();
+        assert_eq!(panel[title + 1].trim(), "[ ] Publish the draft");
+        assert!(!panel.iter().any(|row| row.contains("Check the draft")));
+
+        app.input.replace("/todo".into());
+        app.submit(Submit::Default).unwrap();
+        assert!(rows(&mut terminal, &mut app).iter().any(|row| row.contains("[x] Check the draft")));
+        assert!(commands.try_recv().is_err());
+    }
+
+    fn composer_app<'a>(cwd: &Path, rt: &'a Handle, mut cfg: Config) -> (App<'a>, mpsc::UnboundedReceiver<Command>) {
+        cfg.tui.composer.predictions = false;
+        cfg.tui.git.enabled = false;
+        cfg.tui.title.generator = TitleGenerator::FirstMessage;
+        cfg.tui.notify.completion = OnOff::Off;
+        let mut meta = Meta::new(cwd.to_owned(), "test/model".into(), "native".into());
+        meta.title = "Composer test".into();
+        let (tx, received) = mpsc::unbounded_channel();
+        let (_, rx) = mpsc::unbounded_channel();
+        (App::new(rt, Arc::new(cfg), meta, false, Arc::new(Perms::new(Mode::Ask)), (tx, rx)).unwrap(), received)
+    }
+
     #[test]
     fn wizard_rows_mark_the_selection_and_explain_an_empty_catalog() {
         let wizard = Wizard { choices: vec!["a/one".into(), "b/two".into()], selected: 1 };
@@ -2533,7 +2821,7 @@ mod tests {
     #[test]
     fn double_escape_opens_rewind_or_tree_and_none_does_nothing() {
         assert_eq!(escape_picker(DoubleEscape::Rewind), Some(Picker::History));
-        assert_eq!(escape_picker(DoubleEscape::Tree), Some(Picker::Session));
+        assert_eq!(escape_picker(DoubleEscape::Tree), Some(Picker::Tree));
         assert_eq!(escape_picker(DoubleEscape::None), None);
     }
 

@@ -348,6 +348,28 @@ fn reset_hides_history_from_the_agent_but_not_from_the_view() {
 }
 
 #[test]
+fn conversation_branches_keep_sibling_history_and_reset_boundaries() {
+    let meta = Meta::new(dir("conversation-branches"), "test".into(), "native".into());
+    let session = Session::create(&meta).unwrap();
+    session.append(&Message::user("shared")).unwrap();
+    Session::reset(&meta.id).unwrap();
+    session.append(&Message::user("main only")).unwrap();
+    Session::create_branch(&meta.id, "experiment", Some(1)).unwrap();
+    assert!(Session::load(&meta.id).unwrap().1.is_empty());
+    session.append(&Message::user("experiment only")).unwrap();
+    Session::create_branch(&meta.id, "nested", None).unwrap();
+    assert!(Session::markdown(&meta.id).unwrap().contains("experiment only"));
+    assert!(!Session::markdown(&meta.id).unwrap().contains("main only"));
+    assert!(Session::undo(&meta.id).is_err());
+    Session::switch_branch(&meta.id, "main").unwrap();
+    let history = serde_json::to_string(&Session::handoff(&meta.id, 8192).unwrap().0).unwrap();
+    assert!(history.contains("main only"));
+    assert!(!history.contains("shared") && !history.contains("experiment only"));
+    Session::switch_branch(&meta.id, "experiment").unwrap();
+    assert_eq!(Session::load(&meta.id).unwrap().1.len(), 1);
+}
+
+#[test]
 fn handoff_keeps_recent_complete_text_without_tool_state() {
     let meta = Meta::new(dir("handoff"), "test".into(), "native".into());
     let session = Session::create(&meta).unwrap();
@@ -455,20 +477,87 @@ async fn inline_edit_payloads_written_as_text_run_as_edit_calls() {
 }
 
 #[tokio::test]
-async fn native_steer_during_a_tool_round_reaches_the_next_request() {
+async fn automatic_todo_guidance_applies_to_follow_ups_without_rewriting_requests() {
+    use greencode_core::config::agent_loop::UnexpectedStopDetection;
+
+    let mock = Mock::new(vec![vec![text("4")], vec![text("Done.")], vec![text("Plan only.")]]);
+    let meta = Meta::new(dir("automatic-todo"), "mock/m".into(), "native".into());
+    let mut cfg = Config::default();
+    cfg.learning.auto = false;
+    cfg.loop_opts.features.unexpected_stop_detection = UnexpectedStopDetection::None;
+    let perms = Arc::new(Perms::new(Mode::Full));
+    let mut agent = Agent::with_provider(Arc::new(cfg), &meta, perms.clone(), mock.clone(), "m".into());
+
+    let question = "What's two plus two?";
+    let follow_up = "Could you investigate the failing test, fix it, and run the regression check?";
+    run(&mut agent, question, Decision::Deny).await.0.unwrap();
+    run(&mut agent, follow_up, Decision::Deny).await.0.unwrap();
+    perms.set_mode(Mode::Plan);
+    run(&mut agent, "Plan the migration and its checks", Decision::Deny).await.0.unwrap();
+
+    let seen = mock.seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    for ((prefix, messages), prompt) in seen.iter().zip([question, follow_up]).take(2) {
+        assert!(prefix.contains("call `todo` before starting, even if the user did not ask for a checklist"));
+        assert!(prefix.contains("Skip it for direct answers and one-step tasks"));
+        let messages: Vec<Message> = serde_json::from_str(messages).unwrap();
+        assert!(matches!(&messages.last().unwrap().content[..], [Block::Text { text }] if text == prompt));
+    }
+    assert!(!seen[2].0.contains("call `todo` before starting"));
+}
+
+#[tokio::test]
+async fn phased_todo_ops_see_prior_results_in_the_same_batch() {
+    let mock = Mock::new(vec![
+        vec![
+            call("init", "todo", json!({"op":"init","phase":"Build","items":["first","second"]})),
+            call("complete-first", "todo", json!({"op":"done","task":"first"})),
+            call("view", "todo", json!({"op":"view"})),
+            call("bad", "todo", json!({"op":"done","task":"not on the list"})),
+        ],
+        vec![call("complete-second", "todo", json!({"op":"done","task":"second"}))],
+        vec![text("Both checks finished.")],
+    ]);
+    let (mut agent, meta) = agent("phased-todo-batch", Mode::Full, &mock);
+    let (result, events) = run(&mut agent, "Track both checks", Decision::Deny).await;
+    result.unwrap();
+    let results = results(&events);
+    assert_eq!(results.iter().filter(|(_, error)| *error).count(), 1, "{results:?}");
+    assert!(results.iter().any(|(text, error)| !error && text.contains("\nBuild\n  [x] first\n  [/] second")), "{results:?}");
+    let (_, messages) = Session::load(&meta.id).unwrap();
+    assert!(greencode_core::todos::remaining(&messages).is_empty());
+    let phases = greencode_core::todos::latest(&messages);
+    assert_eq!(phases[0].name, "Build");
+    assert!(phases[0].tasks.iter().all(|task| task.status == greencode_core::todos::Status::Completed));
+}
+
+#[tokio::test]
+async fn composer_regression_native_skill_and_steered_image_reach_the_provider() {
     let mock = Mock::new(vec![
         vec![call("t1", "unknown_tool", json!({}))],
         vec![text("done")],
     ]);
-    let (mut a, _) = agent("steer-tool-round", Mode::Full, &mock);
+    let (mut a, meta) = agent("steer-tool-round", Mode::Full, &mock);
+    let skill = meta.cwd.join(".greencode/skills/composer-native-test");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(skill.join("SKILL.md"), "---\nname: composer-native-test\n---\nReview the diff.").unwrap();
+    let initial = greencode_core::skills::prompt(
+        &meta.cwd, &Config::default(), "composer-native-test", "/compact について説明して",
+    ).unwrap();
+    std::fs::write(meta.cwd.join("dot.png"), [0x89, b'P', b'N', b'G']).unwrap();
     *mock.steer.lock().unwrap() = Some((
         1,
         Backend::live(&a).unwrap(),
-        json!({"type":"steer","message":"actually do X"}),
+        json!({"type":"steer","message":"actually do X @dot.png"}),
     ));
-    run(&mut a, "start", Decision::Deny).await.0.unwrap();
+    run(&mut a, &initial, Decision::Deny).await.0.unwrap();
     let seen = mock.seen.lock().unwrap();
     assert_eq!(seen.len(), 2);
+    let first: Vec<Message> = serde_json::from_str(&seen[0].1).unwrap();
+    assert!(matches!(
+        &first.last().unwrap().content[0],
+        Block::Text { text } if text.contains("/compact について説明して") && text.contains("Review the diff.")
+    ));
     let messages: Vec<Message> = serde_json::from_str(&seen[1].1).unwrap();
     assert!(matches!(
         &messages[messages.len() - 2].content[0],
@@ -476,7 +565,8 @@ async fn native_steer_during_a_tool_round_reaches_the_next_request() {
     ));
     assert_eq!(messages.last().unwrap().role, Role::User);
     assert!(
-        matches!(&messages.last().unwrap().content[0], Block::Text { text } if text == "actually do X")
+        matches!(&messages.last().unwrap().content[..], [Block::Text { text }, Block::Other(image)]
+            if text == "actually do X @dot.png" && image["source"]["data"] == "iVBORw==")
     );
     assert!(
         matches!(&a.messages.last().unwrap().content[0], Block::Text { text } if text == "done")
@@ -930,7 +1020,11 @@ async fn lsp_rename_rewrites_every_file() {
     if greencode_core::config::executable("rust-analyzer").is_none() {
         return;
     }
-    let root = dir("lsp-rename");
+    let mock = Mock::new(vec![vec![call("rename", "lsp", json!({
+        "action":"rename", "path":"src/lib.rs", "line":2, "column":8, "query":"assist"
+    }))], vec![text("done")]]);
+    let (mut agent, meta) = agent("lsp-rename", Mode::Full, &mock);
+    let root = meta.cwd.clone();
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(
         root.join("Cargo.toml"),
@@ -939,16 +1033,32 @@ async fn lsp_rename_rewrites_every_file() {
     .unwrap();
     std::fs::write(root.join("src/lib.rs"), "mod other;\npub fn helper() -> u8 { 1 }\n").unwrap();
     std::fs::write(root.join("src/other.rs"), "pub fn caller() -> u8 { crate::helper() }\n").unwrap();
-    let output = tools::run(
-        "lsp",
-        &json!({"action":"rename","path":"src/lib.rs","line":2,"column":8,"query":"assist"}),
-        &root,
-    )
-    .await
-    .unwrap();
-    assert!(output.starts_with("renamed in 2 files"), "{output}");
+    let (result, events) = run(&mut agent, "Rename helper", Decision::Deny).await;
+    result.unwrap();
+    assert!(results(&events).iter().any(|(text, error)| !error && text.starts_with("renamed in 2 files")), "{:?}", results(&events));
     assert_eq!(std::fs::read_to_string(root.join("src/lib.rs")).unwrap(), "mod other;\npub fn assist() -> u8 { 1 }\n");
     assert_eq!(std::fs::read_to_string(root.join("src/other.rs")).unwrap(), "pub fn caller() -> u8 { crate::assist() }\n");
+    assert_eq!(Session::undo(&meta.id).unwrap().as_deref(), Some("Rename helper"));
+    assert_eq!(std::fs::read_to_string(root.join("src/lib.rs")).unwrap(), "mod other;\npub fn helper() -> u8 { 1 }\n");
+    assert_eq!(std::fs::read_to_string(root.join("src/other.rs")).unwrap(), "pub fn caller() -> u8 { crate::helper() }\n");
+}
+
+#[tokio::test]
+async fn lsp_move_undo_removes_the_destination_and_restores_the_source() {
+    let mock = Mock::new(vec![vec![call("move", "lsp", json!({
+        "action":"move", "path":"original.gcfixture", "destination":"moved.gcfixture"
+    }))], vec![text("done")]]);
+    let (mut agent, meta) = agent("lsp-move-undo", Mode::Full, &mock);
+    let source = meta.cwd.join("original.gcfixture");
+    let destination = meta.cwd.join("moved.gcfixture");
+    std::fs::write(&source, "original contents").unwrap();
+    let (result, events) = run(&mut agent, "Move the file", Decision::Deny).await;
+    result.unwrap();
+    assert!(!source.exists(), "{:?}", results(&events));
+    assert_eq!(std::fs::read_to_string(&destination).unwrap(), "original contents");
+    assert_eq!(Session::undo(&meta.id).unwrap().as_deref(), Some("Move the file"));
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), "original contents");
+    assert!(!destination.exists());
 }
 
 #[tokio::test]
@@ -3973,29 +4083,16 @@ fn opencode_session_export_imports_as_text_only_native_thread() {
 }
 
 #[test]
-fn computer_use_asks_per_app_and_screenshots_reach_openai_after_tool_results() {
+fn computer_screenshots_reach_openai_after_tool_results() {
     let project = dir("computer");
     let perms = Perms::new(Mode::AutoEdit);
     assert!(perms
         .check("computer", &json!({"action":"list_apps"}), &project)
         .is_none());
-    assert_eq!(
-        perms
-            .check(
-                "computer",
-                &json!({"action":"click","app":"Notes","index":1}),
-                &project
-            )
-            .as_deref(),
-        Some("computer:notes")
-    );
-    assert!(Perms::new(Mode::Full)
-        .check(
-            "computer",
-            &json!({"action":"click","app":"Notes"}),
-            &project
-        )
-        .is_none());
+    assert!(matches!(
+        Perms::new(Mode::Full).verdict("computer", &json!({"action":"click","app":"Notes"}), &project),
+        greencode_core::permission::Verdict::Deny(_),
+    ));
     assert_eq!(
         tools::defs(false, &[]).iter().any(|t| t.name == "computer"),
         cfg!(target_os = "macos")
@@ -4019,30 +4116,6 @@ fn computer_use_asks_per_app_and_screenshots_reach_openai_after_tool_results() {
         converted[4],
         json!({"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,QUJD"}}]})
     );
-}
-
-#[cfg(target_os = "macos")]
-#[tokio::test]
-async fn computer_helper_builds_and_answers_without_touching_any_app() {
-    dir("computer-helper");
-    if std::process::Command::new("swiftc")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
-        return;
-    }
-    let cfg = greencode_core::config::Config::default();
-    let (apps, image) = tools::computer::run(&cfg, &json!({"action":"list_apps"}))
-        .await
-        .unwrap();
-    assert!(image.is_none(), "{apps}");
-    // Errors come back as tool errors and the helper stays usable.
-    let e = tools::computer::run(&cfg, &json!({})).await.unwrap_err();
-    assert!(e.to_string().contains("`action` is required"), "{e}");
-    assert!(tools::computer::run(&cfg, &json!({"action":"list_apps"}))
-        .await
-        .is_ok());
 }
 
 #[tokio::test]
@@ -4363,27 +4436,32 @@ fn web_pages_and_search_results_become_text() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn sandboxed_bash_cannot_write_outside_the_project() {
-    use std::sync::atomic::Ordering;
-    let d = dir("sandbox");
-    let outside = greencode_core::user_home()
-        .join(format!(".greencode-sandbox-probe-{}", std::process::id()));
-    tools::SANDBOX.store(true, Ordering::Relaxed);
-    let inside = tools::run(
-        "bash",
-        &json!({"command": "echo ok > inside.txt && cat inside.txt"}),
-        &d,
-    )
-    .await;
-    let escaped = tools::run(
-        "bash",
-        &json!({"command": format!("echo no > '{}'", outside.display())}),
-        &d,
-    )
-    .await;
-    tools::SANDBOX.store(false, Ordering::Relaxed);
-    assert_eq!(inside.unwrap(), "ok\n");
-    assert!(escaped.is_err() && !outside.exists(), "{escaped:?}");
+async fn sandboxed_bash_limits_files_and_loopback_network() {
+    let workspace = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("private.rs");
+    std::fs::write(&secret, "fn private_contents() {\n    let secret = 42;\n}\n".repeat(100)).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut cfg = Config::default();
+    cfg.policy = Some(greencode_core::policy::Policy::parse(
+        r#"{"schemaVersion":1,"organization":"Test","settings":{"sandbox":{"value":true,"locked":true}}}"#,
+    ).unwrap());
+    cfg.bash_opts.shell_minimizer.enabled = true;
+    let bash = |command: String| {
+        let cfg = &cfg;
+        let cwd = workspace.path();
+        async move { tools::run_with("bash", &json!({"command":command}), cwd, cfg).await }
+    };
+    assert_eq!(bash("echo ok > inside.txt && cat inside.txt".into()).await.unwrap(), "ok\n");
+    let command = format!("cat {}", secret.display());
+    let error = bash(command).await.unwrap_err();
+    assert!(!format!("{error:#}").contains("private_contents"), "{error:#}");
+    let forbidden = outside.path().join("forbidden");
+    assert!(bash(format!("echo no > '{}'", forbidden.display())).await.is_err());
+    assert!(!forbidden.exists());
+    let network = bash(format!("/usr/bin/nc -z -v -G 1 {} {}", addr.ip(), addr.port())).await.unwrap_err();
+    assert!(format!("{network:#}").contains("Operation not permitted"), "{network:#}");
 }
 
 #[tokio::test]
@@ -5049,6 +5127,7 @@ async fn advisor_needs_configuration_and_reports_usage() {
         },
     );
     cfg.advisor_model = Some("adv/m".into());
+    cfg.model_roles.insert("advisor".into(), "adv/role-fallback".into());
     let mock = ask();
     let meta = Meta::new(dir("advisor-on"), "mock/m".into(), "native".into());
     let mut a = Agent::with_provider(

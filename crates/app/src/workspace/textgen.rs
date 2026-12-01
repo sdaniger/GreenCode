@@ -145,6 +145,7 @@ impl Workspace {
             return;
         }
         let (id, cwd, worktree) = (t.meta.id.clone(), t.meta.cwd.clone(), t.meta.repo.is_some());
+        let previous_title = t.meta.title.clone();
         let tid = id.clone();
         let prefix = greencode_core::git::branch_prefix(self.ui["worktree_prefix"].as_str().unwrap_or("greencode/"));
         let (cfg, instructions) = (self.cfg.clone(), self.ui["title_instructions"].as_str().unwrap_or("").to_string());
@@ -162,7 +163,7 @@ impl Workspace {
                     return;
                 };
                 match title {
-                    Ok(title) if !title.is_empty() => {
+                    Ok(title) if !title.is_empty() && t.meta.title == previous_title => {
                         t.meta.title = title;
                         let _ = t.save();
                     }
@@ -172,7 +173,7 @@ impl Workspace {
                 if let Some(branch) = branch {
                     t.items.push(Item::Notice(format!("ブランチ名: {branch}").into()));
                 }
-                this.list.reset(this.threads.iter().find(|t| t.meta.id == id).map_or(0, |t| t.items.len()));
+                this.list.reset(this.thread().items.len());
                 cx.notify();
             });
         })

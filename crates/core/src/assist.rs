@@ -222,9 +222,9 @@ pub fn resolve_target(cfg: &Config, spec: &str) -> Option<String> {
     cfg.model_roles.get(spec).cloned()
 }
 
-/// The model the advisor runs on: the `advisor` role, then `advisor_model`.
-pub fn advisor_spec(cfg: &Config) -> Option<String> {
-    cfg.model_roles.get("advisor").cloned().or_else(|| cfg.advisor_model.clone())
+/// The explicit advisor model takes precedence over the `advisor` role, for both review paths.
+pub fn advisor_spec(cfg: &Config) -> Option<&str> {
+    cfg.advisor_model.as_deref().or_else(|| cfg.role_model("advisor", None))
 }
 
 /// The `judge` role, when one is configured.
@@ -321,7 +321,7 @@ pub fn review_now(rt: &mut Assist, cfg: &Arc<Config>, messages: &[Message], tx: 
     rt.evict_before = messages.len();
     let body = digest(messages, rt.evict_before, advisor.evict_stale_results);
     rt.last_digest = Some(body.clone());
-    start(rt, cfg.clone(), spec, body, tx);
+    start(rt, cfg.clone(), spec.to_owned(), body, tx);
     true
 }
 
@@ -466,7 +466,7 @@ pub async fn settle_final(rt: &mut Assist, cfg: &Arc<Config>, messages: &[Messag
             rt.evict_before = messages.len();
             let body = digest(messages, rt.evict_before, advisor.evict_stale_results);
             rt.last_digest = Some(body.clone());
-            start(rt, cfg.clone(), spec, body, tx);
+            start(rt, cfg.clone(), spec.to_owned(), body, tx);
         }
     }
     let notes = collect(rt, SyncBacklog::Strict).await;

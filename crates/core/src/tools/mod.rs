@@ -15,6 +15,7 @@ pub mod mcp;
 pub mod media;
 pub mod procs;
 pub mod ratchet;
+mod shell_sandbox;
 pub mod security;
 pub mod speculate;
 mod minimizer;
@@ -39,8 +40,14 @@ use std::{
     time::Duration,
 };
 
-/// When set, `bash` may only write inside the project, temp directories and the GreenCode home (macOS).
+/// Desktop and CLI shell isolation toggle. Locked managed policy takes precedence.
 pub static SANDBOX: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn sandbox_enabled(cfg: &Config) -> bool {
+    cfg.policy.as_ref().and_then(|p| p.settings.sandbox.as_ref())
+        .filter(|setting| setting.locked)
+        .map_or_else(|| SANDBOX.load(Ordering::Relaxed), |setting| setting.value)
+}
 
 /// The turn currently running a tool: what an `eval` cell's `agent()`/`workpool()` inherit.
 // shortcut: one slot for the whole process, so concurrent agents overwrite it; subagent turns share the same UI
@@ -247,8 +254,15 @@ pub fn defs_for(cfg: &Config, leaf: bool, mcp_servers: &[String]) -> Vec<ToolDef
         def("glob", "List files matching a glob such as `src/**/*.rs`.", json!({"pattern": s, "path": s}), &["pattern"]),
         def("web_fetch", "Fetch a URL and return its text (HTML is reduced to readable text).", json!({"url": s}), &["url"]),
         def("web_search", "Search the web; returns titles, URLs and snippets.", json!({"query": s}), &["query"]),
-        def("todo", "Show your task list for multi-step work. Send the whole list each time; mark finished items `done`.",
-            json!({"todos": {"type": "array", "items": {"type": "object", "properties": {"text": s, "done": {"type": "boolean"}}, "required": ["text"]}}}), &["todos"]),
+        def("todo", "Track a multi-step task list. Send one `op`: `init` with `list: [{phase, items}]` (or flat `items` and optional `phase`), `start`/`done`/`drop`/`rm` with `task` or `phase` (neither targets every task), `append` with `items` and optional `phase`, or `view`. Tasks are addressed by their exact content and one stays in progress. The result lists the whole state; the user's UI shows it automatically. A list in `todos` without an op still replaces everything.",
+            json!({
+                "op": {"enum": ["init", "start", "done", "drop", "rm", "append", "view"], "description": "The single mutation to apply."},
+                "list": {"type": "array", "items": {"type": "object", "properties": {"phase": s, "items": {"type": "array", "items": s}}, "required": ["phase", "items"]}},
+                "items": {"type": "array", "items": s},
+                "phase": s,
+                "task": s,
+                "todos": {"type": "array", "items": {"type": "object", "properties": {"text": s, "done": {"type": "boolean"}}, "required": ["text"]}}
+            }), &[]),
         lsp::def(),
         ext::def(cfg, &[]).expect("ext has tools"),
     ];
@@ -1162,31 +1176,18 @@ pub async fn run_with(
         }
         "web_fetch" => fetch::read(cfg, str_arg(input, "url")?).await,
         "web_search" => web_search(str_arg(input, "query")?, &cfg).await,
-        "todo" => {
-            let todos = input["todos"]
-                .as_array()
-                .ok_or_else(|| anyhow!("`todos` must be an array"))?;
-            Ok(todos
-                .iter()
-                .map(|t| {
-                    format!(
-                        "{} {}",
-                        if t["done"] == true { "☑" } else { "☐" },
-                        t["text"].as_str().unwrap_or("")
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n"))
-        }
+        // Stateless entry point: only the transcript-owning agent can resolve `task`/`phase` targets.
+        "todo" => crate::todos::apply(&mut Vec::new(), input),
         "think" => Ok("------".into()),
         "memory" => memory(input, cwd),
         other => bail!("unknown tool `{other}`"),
     }
 }
 
-/// `sh -c`, wrapped in a write-restricting sandbox when `SANDBOX` is on.
+/// Shell command wrapped in OS isolation when enabled.
 pub(super) fn shell(command: &str, cwd: &Path) -> Result<tokio::process::Command> {
-    shell_with(command, cwd, &config())
+    let cfg = config();
+    shell_with(command, cwd, &cfg, sandbox_enabled(&cfg))
 }
 
 fn shell_program(cfg: &Config) -> Result<std::ffi::OsString> {
@@ -1207,46 +1208,16 @@ fn shell_program(cfg: &Config) -> Result<std::ffi::OsString> {
     Ok("sh".into())
 }
 
-fn shell_with(command: &str, cwd: &Path, cfg: &Config) -> Result<tokio::process::Command> {
+fn shell_with(command: &str, cwd: &Path, cfg: &Config, sandbox: bool) -> Result<tokio::process::Command> {
     let program = shell_program(cfg)?;
-    if !SANDBOX.load(Ordering::Relaxed) {
+    if !sandbox {
         let mut c = tokio::process::Command::new(program);
         c.arg("-c").arg(command);
         #[cfg(windows)]
         c.env("PATH", crate::config::agent_path()?);
         return Ok(c);
     }
-    if !cfg!(target_os = "macos") {
-        bail!("the bash sandbox is only available on macOS; turn `sandbox` off");
-    }
-    let allowed = [
-        cwd.canonicalize()?,
-        crate::home(),
-        "/private/tmp".into(),
-        "/private/var/folders".into(),
-        "/dev".into(),
-    ];
-    let paths = allowed
-        .iter()
-        .map(|p| {
-            let p = p.to_string_lossy();
-            if p.contains('"') {
-                bail!("sandbox: unsupported path {p}");
-            }
-            Ok(format!("(subpath \"{p}\")"))
-        })
-        .collect::<Result<Vec<_>>>()?
-        .join(" ");
-    // shortcut: writes only; reads and network stay open. A worktree's parent `.git` is outside the project, so commits there need the sandbox off.
-    let mut c = tokio::process::Command::new("/usr/bin/sandbox-exec");
-    c.arg("-p")
-        .arg(format!(
-            "(version 1)(allow default)(deny file-write*)(allow file-write* {paths})"
-        ))
-        .arg(program)
-        .arg("-c")
-        .arg(command);
-    Ok(c)
+    shell_sandbox::command(&program, command, cwd)
 }
 
 static JOB_SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -1304,20 +1275,24 @@ fn spawn_logged(
     command: &str,
     cwd: &Path,
     cfg: &Config,
+    sandbox: bool,
     env: &[(String, Option<String>)],
 ) -> Result<(tokio::process::Child, PathBuf)> {
+    let mut cmd = shell_with(command, cwd, cfg, sandbox)?;
     let log = log_path();
     let file = std::fs::File::create(&log)?;
-    let mut cmd = shell_with(command, cwd, cfg)?;
-    cmd.envs(crate::secrets::env());
-    for (name, value) in env {
-        match value {
-            Some(value) => cmd.env(name, value),
-            None => cmd.env_remove(name),
-        };
+    if !sandbox {
+        cmd.current_dir(cwd).envs(crate::secrets::env());
+        for (name, value) in env {
+            match value {
+                Some(value) => cmd.env(name, value),
+                None => cmd.env_remove(name),
+            };
+        }
     }
+    #[cfg(unix)]
+    cmd.process_group(0);
     let child = cmd
-        .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(file.try_clone()?)
         .stderr(file)
@@ -1353,7 +1328,7 @@ fn intercept<'a>(command: &str, cfg: &'a crate::config::bash::InterceptorCfg, to
 }
 
 /// Refuses git commands that discard or move shared work in a repository's main checkout.
-fn git_guard(command: &str, cwd: &Path, cfg: &crate::config::bash::BashCfg) -> Result<()> {
+fn git_guard(command: &str, cwd: &Path, cfg: &crate::config::bash::BashCfg, sandbox: bool) -> Result<()> {
     if !cfg.git_guard {
         return Ok(());
     }
@@ -1388,6 +1363,7 @@ fn git_guard(command: &str, cwd: &Path, cfg: &crate::config::bash::BashCfg) -> R
             continue;
         }
         if repo.worktree {
+            anyhow::ensure!(!sandbox, "bash.git_guard cannot checkpoint a linked worktree outside shell isolation");
             // The linked worktree is this agent's own checkout; keep what the command discards recoverable.
             save_discarded(cwd);
             return Ok(());
@@ -1449,13 +1425,14 @@ async fn bash(command: &str, timeout: u64, background: bool, cwd: &Path, cfg: &C
             bail!("Blocked: {}\nCommand: {command}", rule.message);
         }
     }
-    git_guard(command, cwd, &cfg.bash_opts.bash)?;
+    let sandbox = sandbox_enabled(cfg);
+    git_guard(command, cwd, &cfg.bash_opts.bash, sandbox)?;
     let timeout = match cfg.bash_opts.max_timeout {
         0 => timeout,
         max => timeout.min(max),
     }
     .max(1);
-    let env = direnv_env(cwd, cfg).await;
+    let env = if sandbox { Vec::new() } else { direnv_env(cwd, cfg).await };
     let background_job = |command: String, mut child: tokio::process::Child, log: PathBuf| {
         let pid = child.id().unwrap_or(0);
         // `async.widgets`: the widget and its caption are written once, while the job runs.
@@ -1471,7 +1448,7 @@ async fn bash(command: &str, timeout: u64, background: bool, cwd: &Path, cfg: &C
     };
     if background {
         reserve_job(cfg)?;
-        let (child, log) = match spawn_logged(command, cwd, cfg, &env) {
+        let (child, log) = match spawn_logged(command, cwd, cfg, sandbox, &env) {
             Ok(spawned) => spawned,
             Err(error) => {
                 JOBS_RUNNING.fetch_sub(1, Ordering::SeqCst);
@@ -1484,7 +1461,7 @@ async fn bash(command: &str, timeout: u64, background: bool, cwd: &Path, cfg: &C
     let auto = cfg.bash_opts.bash.auto_background;
     let threshold = (auto.enabled && running_jobs() < job_capacity(cfg))
         .then(|| Duration::from_millis(auto.threshold_ms));
-    let (mut child, log) = spawn_logged(command, cwd, cfg, &env)?;
+    let (mut child, log) = spawn_logged(command, cwd, cfg, sandbox, &env)?;
     let deadline = Duration::from_secs(timeout);
     let wait_for = threshold.map_or(deadline, |threshold| threshold.min(deadline));
     match tokio::time::timeout(wait_for, child.wait()).await {
@@ -1493,9 +1470,9 @@ async fn bash(command: &str, timeout: u64, background: bool, cwd: &Path, cfg: &C
             let bytes = std::fs::read(&log)?;
             let _ = std::fs::remove_file(&log);
             let text = String::from_utf8_lossy(&bytes).into_owned();
-            // The minimizer owns both levers: `cat` sourcing an outline first, then the verbose-command compression.
             let text = if cfg.bash_opts.shell_minimizer.enabled {
-                minimizer::cat_outline(command, cwd, cfg).unwrap_or_else(|| minimizer::minimize(command, &text))
+                let outline = (!sandbox && status.success()).then(|| minimizer::cat_outline(command, cwd, cfg)).flatten();
+                outline.unwrap_or_else(|| minimizer::minimize(command, &text))
             } else {
                 text
             };
@@ -1515,6 +1492,10 @@ async fn bash(command: &str, timeout: u64, background: bool, cwd: &Path, cfg: &C
         }
         Err(_) if threshold.is_some_and(|threshold| threshold < deadline) => {
             if let Err(error) = reserve_job(cfg) {
+                #[cfg(unix)]
+                if let Some(pid) = child.id() {
+                    unsafe { libc::kill(-(pid as i32), libc::SIGKILL); }
+                }
                 let _ = child.start_kill();
                 let _ = child.wait().await;
                 let _ = std::fs::remove_file(&log);
@@ -1528,10 +1509,22 @@ async fn bash(command: &str, timeout: u64, background: bool, cwd: &Path, cfg: &C
             ))
         }
         Err(_) => {
+            #[cfg(unix)]
+            if let Some(pid) = child.id() {
+                unsafe { libc::kill(-(pid as i32), libc::SIGKILL); }
+            }
             let _ = child.start_kill();
             let _ = child.wait().await;
+            let partial = std::fs::read(&log)
+                .ok()
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .unwrap_or_default();
             let _ = std::fs::remove_file(&log);
-            bail!("timed out after {timeout}s");
+            let partial = crate::context::cap_columns(partial.trim_end(), cfg.bash_opts.output_max_columns);
+            if partial.is_empty() {
+                bail!("timed out after {timeout}s");
+            }
+            bail!("{partial}\n[timed out after {timeout}s]");
         }
     }
 }
@@ -1965,22 +1958,36 @@ mod tests {
         assert_eq!(out.lines().next(), Some("ab…"), "{out:?}");
     }
 
+    #[tokio::test]
+    async fn bash_timeout_keeps_partial_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.bash_opts.bash.auto_background.enabled = false;
+        let err = bash("printf 'partial-before-hang\\n'; sleep 10", 1, false, dir.path(), &cfg)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("partial-before-hang"), "{err}");
+        assert!(err.contains("timed out after 1s"), "{err}");
+    }
+
     #[test]
     fn git_guard_refuses_the_shared_checkout_but_not_a_conflict_or_worktree() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join(".git")).unwrap();
         let mut cfg = crate::config::bash::BashCfg::default();
         cfg.git_guard = true;
-        assert!(git_guard("git stash", dir.path(), &cfg).is_err());
-        assert!(git_guard("git checkout -- .", dir.path(), &cfg).is_err());
-        assert!(git_guard("git status", dir.path(), &cfg).is_ok());
+        assert!(git_guard("git stash", dir.path(), &cfg, false).is_err());
+        assert!(git_guard("git checkout -- .", dir.path(), &cfg, false).is_err());
+        assert!(git_guard("git status", dir.path(), &cfg, true).is_ok());
         // Resolving a merge conflict may check files out in the main checkout.
         std::fs::write(dir.path().join(".git/MERGE_HEAD"), "deadbeef\n").unwrap();
-        assert!(git_guard("git checkout -- .", dir.path(), &cfg).is_ok());
+        assert!(git_guard("git checkout -- .", dir.path(), &cfg, false).is_ok());
         // A linked worktree is the agent's own, so destructive commands are allowed there.
         let worktree = tempfile::tempdir().unwrap();
         std::fs::write(worktree.path().join(".git"), format!("gitdir: {}", dir.path().join(".git/worktrees/w").display())).unwrap();
         std::fs::create_dir_all(dir.path().join(".git/worktrees/w")).unwrap();
-        assert!(git_guard("git stash", worktree.path(), &cfg).is_ok());
+        assert!(git_guard("git stash", worktree.path(), &cfg, false).is_ok());
+        assert!(git_guard("git stash", worktree.path(), &cfg, true).is_err());
     }
 }

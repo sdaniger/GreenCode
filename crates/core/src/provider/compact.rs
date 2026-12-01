@@ -5,7 +5,7 @@
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
-use crate::config::{Config, ProviderCfg};
+use crate::config::Config;
 use crate::{Block, Message, Role};
 
 /// Characters of a readable summary kept beside the opaque item, so the thread stays understandable.
@@ -36,9 +36,13 @@ pub async fn compact(cfg: &Config, spec: &str, system: &str, messages: &[Message
     let mut body = body;
     // The trigger is the last input item: the server compacts everything before it.
     body["input"].as_array_mut().expect("input is an array").push(json!({"type": "compaction_trigger"}));
-    let key = api_key(pname, provider)?;
+    let key = crate::provider::key(pname, provider)?;
     let url = format!("{}/responses", provider.base_url.trim_end_matches('/'));
-    let response = reqwest::Client::new()
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .build()
+        .context("build HTTP client for remote compaction")?;
+    let response = client
         .post(&url)
         .header("authorization", format!("Bearer {key}"))
         .json(&body)
@@ -79,21 +83,6 @@ pub async fn compact(cfg: &Config, spec: &str, system: &str, messages: &[Message
     Ok(Message { role: Role::User, content })
 }
 
-fn api_key(pname: &str, provider: &ProviderCfg) -> Result<String> {
-    if let Some(key) = provider.api_key.as_deref().filter(|k| !k.is_empty()) {
-        return Ok(key.to_string());
-    }
-    let env = provider.api_key_env.as_str();
-    if !env.is_empty() {
-        if let Ok(key) = std::env::var(env) {
-            if !key.is_empty() {
-                return Ok(key);
-            }
-        }
-    }
-    bail!("{pname} has no API key for remote compaction; set `api_key` or ${env}")
-}
-
 /// Responses input items for a transcript: messages stay messages, calls their function items.
 fn input_items(system: &str, messages: &[Message]) -> Vec<Value> {
     let mut input = vec![json!({"type": "message", "role": "system", "content": system})];
@@ -123,6 +112,7 @@ fn input_items(system: &str, messages: &[Message]) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ProviderCfg;
 
     #[test]
     fn only_first_party_openai_offers_streaming_compaction() {

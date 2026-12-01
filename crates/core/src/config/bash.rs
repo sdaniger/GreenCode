@@ -89,10 +89,11 @@ pub struct TodoCfg {
     pub reminders: bool,
     pub reminders_max: u64,
     pub mid_run_nudges: MidRunNudges,
+    /// How strongly the main agent is instructed to create a checklist before work.
     pub eager: Eager,
     /// Extension that receives the native todo list after each `todo` call (`gc.on("todo", ...)`); unset keeps it session-only.
     pub backend: Option<String>,
-    /// Seconds a completed or abandoned item stays in the todo widget; -1 keeps it for the session.
+    /// Seconds a completed item stays in the todo widget; -1 keeps it for the session.
     pub clear_delay: i64,
 }
 
@@ -102,10 +103,9 @@ impl Default for TodoCfg {
             reminders: true,
             reminders_max: 3,
             mid_run_nudges: MidRunNudges::Capped,
-            eager: Eager::Default,
+            eager: Eager::Preferred,
             backend: None,
-            // Native never drew completed items; OMP's 300 imports when set.
-            clear_delay: 0,
+            clear_delay: -1,
         }
     }
 }

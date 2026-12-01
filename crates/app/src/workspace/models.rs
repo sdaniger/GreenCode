@@ -451,11 +451,13 @@ impl Workspace {
 
     fn picker_option(&self, predicate: fn(&Value) -> bool) -> Option<&Value> {
         let t = self.thread();
-        t.config_options.iter().find(|o| predicate(o)).or_else(|| {
-            self.backend_options
-                .get(&t.meta.backend)
-                .and_then(|options| options.iter().find(|o| predicate(o)))
-        })
+        // A live session's options are authoritative: they vary per model (Orchestrator has no effort).
+        if !t.config_options.is_empty() {
+            return t.config_options.iter().find(|o| predicate(o));
+        }
+        self.backend_options
+            .get(&t.meta.backend)
+            .and_then(|options| options.iter().find(|o| predicate(o)))
     }
 
     fn option_current<'a>(&'a self, option: &'a Value) -> &'a Value {

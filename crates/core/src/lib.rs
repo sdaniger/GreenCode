@@ -1,6 +1,7 @@
 //! GreenCode core: agent loop, providers, tools, sessions. No GUI dependencies.
 
 pub mod acp;
+pub mod acp_server;
 pub mod agent;
 pub mod agents;
 pub mod antigravity;
@@ -28,6 +29,7 @@ pub mod live;
 pub mod localserver;
 pub mod login;
 pub mod lua;
+mod plugins;
 pub mod magic_keywords;
 pub mod mcp_server;
 pub mod memory;
@@ -419,7 +421,8 @@ pub fn cache_backend_options(backend: &str, options: &[Value]) -> std::io::Resul
         Err(e) => return Err(e),
     };
     for existing in cache.values_mut() { *existing = cacheable_picker_options(existing); }
-    cache.insert(backend.to_string(), cacheable_picker_options(options));
+    let options = keep_reasoning_option(cache.get(backend).map(Vec::as_slice).unwrap_or_default(), cacheable_picker_options(options));
+    cache.insert(backend.to_string(), options);
     let tmp = parent.join(format!("backend-options.{}.tmp", std::process::id()));
     std::fs::write(&tmp, serde_json::to_vec(&cache)?)?;
     std::fs::rename(tmp, path)
@@ -438,6 +441,16 @@ pub fn cacheable_picker_options(options: &[Value]) -> Vec<Value> {
         if let Some(object) = option.as_object_mut() { object.remove("currentValue"); }
         option
     }).collect()
+}
+
+/// Some models (Antigravity's Orchestrator) have no reasoning option; keep the last known one so the picker still offers it for the others.
+pub fn keep_reasoning_option(old: &[Value], mut new: Vec<Value>) -> Vec<Value> {
+    let reasoning = |o: &&Value| matches!(o["category"].as_str(), Some("reasoning" | "effort" | "thought" | "thinking" | "thought_level" | "thinking_level" | "reasoning_effort"))
+        || matches!(o["id"].as_str(), Some("reasoning_effort" | "effort" | "thinking" | "thinking_level" | "reasoning"));
+    if !new.is_empty() && !new.iter().any(|o| reasoning(&o)) {
+        new.extend(old.iter().filter(reasoning).cloned());
+    }
+    new
 }
 
 /// Models each external backend reported the last time it was asked.
@@ -841,5 +854,19 @@ mod backend_model_tests {
             {"value":"plain"}, {"name":"group","options":[{"value":"nested"}, {"options":[{"value":"deep"}]}]}
         ]}]});
         assert_eq!(remote_models("acp_state", &state).unwrap(), ["plain", "nested", "deep"]);
+    }
+}
+
+#[cfg(test)]
+mod reasoning_option_tests {
+    use serde_json::json;
+
+    #[test]
+    fn model_without_effort_keeps_the_last_known_one() {
+        let effort = json!({"id":"thought_level","category":"thought_level","options":[{"value":"low"}]});
+        let model = json!({"id":"model","category":"model","options":[{"value":"orchestrator"}]});
+        assert_eq!(super::keep_reasoning_option(&[effort.clone()], vec![model.clone()]), vec![model.clone(), effort.clone()]);
+        let other = json!({"id":"effort","options":[{"value":"high"}]});
+        assert_eq!(super::keep_reasoning_option(&[effort], vec![model.clone(), other.clone()]), vec![model, other]);
     }
 }

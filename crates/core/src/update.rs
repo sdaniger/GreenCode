@@ -46,6 +46,27 @@ pub struct UpdateResult {
     pub installed: bool,
     /// Why a published build was not offered, when the running build cannot be placed on its history.
     pub note: Option<String>,
+    archive: Option<(String, String)>,
+}
+
+impl UpdateResult {
+    /// Installs the exact release returned by a check, even on a rolling channel.
+    pub async fn install(self, executable: &Path) -> Result<Self> {
+        self.install_with(&release_client()?, executable).await
+    }
+
+    async fn install_with(mut self, client: &Client, executable: &Path) -> Result<Self> {
+        let Some((url, digest)) = self.archive.take() else { return Ok(self) };
+        let archive = download(client, &url, MAX_ASSET_BYTES).await
+            .context("could not download the update archive")?;
+        let actual = format!("{:x}", Sha256::digest(&archive));
+        anyhow::ensure!(actual == digest, "update checksum mismatch; retry after the release finishes publishing");
+        let executable = executable.to_owned();
+        tokio::task::spawn_blocking(move || replace_binary(&executable, &archive)).await?
+            .context("could not replace the installed GreenCode app")?;
+        self.installed = true;
+        Ok(self)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,11 +139,7 @@ fn valid_repo_byte(byte: u8) -> bool {
 
 pub async fn run(repo: &str, channel: Channel, executable: Option<&Path>) -> Result<UpdateResult> {
     let repo = normalize_repository(repo)?;
-    let client = Client::builder()
-        .user_agent(concat!("greencode/", env!("CARGO_PKG_VERSION")))
-        .https_only(true)
-        .timeout(Duration::from_secs(120))
-        .build()?;
+    let client = release_client()?;
     let main = main_commit();
     let commit = build_commit();
     let current = main.map_or_else(|| CURRENT_VERSION.into(), |sha| format!("main@{}", &sha[..12]));
@@ -139,6 +156,14 @@ pub async fn run(repo: &str, channel: Channel, executable: Option<&Path>) -> Res
             Err(error) => return Err(error),
         }
     }
+}
+
+fn release_client() -> Result<Client> {
+    Ok(Client::builder()
+        .user_agent(concat!("greencode/", env!("CARGO_PKG_VERSION")))
+        .https_only(true)
+        .timeout(Duration::from_secs(120))
+        .build()?)
 }
 
 fn transient(error: &anyhow::Error) -> bool {
@@ -177,7 +202,7 @@ async fn update_from(
                 .cmp_precedence(&semver::Version::parse(CURRENT_VERSION)?).is_gt();
             if !newer {
                 let latest = version.to_owned();
-                return Ok(UpdateResult { current, latest, url: url.into(), available: false, installed: false, note: None });
+                return Ok(UpdateResult { current, latest, url: url.into(), available: false, installed: false, note: None, archive: None });
             }
             Some((tag.to_owned(), version.to_owned(), url.to_string()))
         }
@@ -212,17 +237,12 @@ async fn update_from(
         feed.sha256.get(&name).and_then(|value| parse_digest(value))
             .with_context(|| format!("update manifest has no checksum for {name}"))
     }).transpose()?;
-    let installed = if let (Some(executable), Some(digest)) = (executable, digest) {
-        let archive = download(client, &format!("{archive_url}/{name}"), MAX_ASSET_BYTES).await
-            .context("could not download the update archive")?;
-        let actual = format!("{:x}", Sha256::digest(&archive));
-        anyhow::ensure!(actual == digest, "update checksum mismatch; retry after the release finishes publishing");
-        replace_binary(executable, &archive).context("could not replace the installed GreenCode binaries")?;
-        true
-    } else {
-        false
-    };
-    Ok(UpdateResult { current, latest, url, available, installed, note })
+    let archive = digest.map(|digest| (format!("{archive_url}/{name}"), digest));
+    let result = UpdateResult { current, latest, url, available, installed: false, note, archive };
+    match executable {
+        Some(path) => result.install_with(client, path).await,
+        None => Ok(result),
+    }
 }
 
 async fn download(client: &Client, url: &str, limit: usize) -> Result<Vec<u8>> {
@@ -256,9 +276,67 @@ fn asset_name() -> Result<String> {
     }
 }
 
-/// Replaces the running binary and, when installed next to it, its GUI/CLI sibling, so both stay on one build.
+#[cfg(target_os = "macos")]
+fn installed_bundle(executable: &Path) -> Option<&Path> {
+    let bin = executable.parent()?;
+    let contents = bin.parent()?;
+    let bundle = contents.parent()?;
+    (matches!(executable.file_name()?.to_str()?, "greencode" | "greencode-cli")
+        && bin.file_name()? == "MacOS"
+        && contents.file_name()? == "Contents"
+        && bundle.extension()? == "app").then_some(bundle)
+}
+
+#[cfg(target_os = "macos")]
+fn replace_bundle(bundle: &Path, archive: &[u8]) -> Result<()> {
+    use std::{ffi::CString, os::unix::{ffi::OsStrExt, fs::PermissionsExt}};
+
+    let plist_key = |bundle: &Path, key: &str, expected: &str| -> Result<()> {
+        let plist = bundle.join("Contents/Info.plist");
+        anyhow::ensure!(plist.canonicalize()? == plist, "invalid application plist path");
+        let value = Command::new("/usr/bin/plutil")
+            .args(["-extract", key, "raw", "-o", "-"]).arg(plist).output()?;
+        anyhow::ensure!(
+            value.status.success() && String::from_utf8_lossy(&value.stdout).trim() == expected,
+            "invalid {key} in application bundle"
+        );
+        Ok(())
+    };
+    plist_key(bundle, "CFBundleIdentifier", "dev.greencode.app")?;
+    let staging = tempfile::tempdir_in(bundle.parent().context("application bundle has no parent directory")?)?;
+    let archive_path = staging.path().join("archive.tar.gz");
+    fs::write(&archive_path, archive)?;
+    let status = Command::new("/usr/bin/tar").arg("-xzf").arg(archive_path)
+        .arg("-C").arg(staging.path()).args(["--", "GreenCode.app"]).status()?;
+    anyhow::ensure!(status.success(), "could not extract GreenCode.app from the update archive");
+
+    let replacement = staging.path().join("GreenCode.app");
+    plist_key(&replacement, "CFBundleIdentifier", "dev.greencode.app")?;
+    plist_key(&replacement, "CFBundleExecutable", "greencode")?;
+    for name in ["greencode", "greencode-cli"] {
+        let path = replacement.join("Contents/MacOS").join(name);
+        let meta = path.metadata().with_context(|| format!("missing {name} in application bundle"))?;
+        anyhow::ensure!(path.canonicalize()? == path && meta.is_file()
+            && meta.len() > 0 && meta.permissions().mode() & 0o111 != 0,
+            "invalid {name} in application bundle");
+    }
+
+    // Swap on the same volume: a failed swap leaves the installed bundle untouched.
+    let source = CString::new(replacement.as_os_str().as_bytes())?;
+    let target = CString::new(bundle.as_os_str().as_bytes())?;
+    if unsafe { libc::renamex_np(source.as_ptr(), target.as_ptr(), libc::RENAME_SWAP) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("could not swap application bundles");
+    }
+    Ok(())
+}
+
+/// Updates the entire macOS app bundle, or the standalone binary and any adjacent GUI/CLI sibling.
 fn replace_binary(executable: &Path, archive: &[u8]) -> Result<()> {
     let executable = executable.canonicalize().with_context(|| format!("cannot locate {}", executable.display()))?;
+    #[cfg(target_os = "macos")]
+    if let Some(bundle) = installed_bundle(&executable) {
+        return replace_bundle(bundle, archive);
+    }
     let parent = executable.parent().context("installed executable has no parent directory")?;
     let name = executable.file_name().context("installed executable has no file name")?;
     let sibling = if name == "greencode" { "greencode-cli" } else { "greencode" };
@@ -380,7 +458,7 @@ mod tests {
                 // A half-published archive fails the checksum.
                 (feed_path, "200 OK", feed.as_slice()),
                 (archive_path.as_str(), "200 OK", b"incomplete upload"),
-                // A complete archive installs both binaries.
+                // The explicit check and offer installation use the same manifest.
                 (feed_path, "200 OK", feed.as_slice()),
                 (archive_path.as_str(), "200 OK", archive.as_slice()),
             ] {
@@ -438,10 +516,49 @@ mod tests {
         assert_eq!(output(), b"original");
         assert_eq!(run(&gui), b"gui-original");
 
-        assert!(update_from(&client, &base, "acme/green", Channel::Main, "main@aaaa".into(), Some(older), Some(&executable)).await.unwrap().installed);
+        let offer = check(Some(older)).await.unwrap();
+        assert!(offer.install_with(&client, &executable).await.unwrap().installed);
         assert_eq!(output(), b"updated");
         assert_eq!(run(&gui), b"gui-updated", "the GUI next to the CLI moves to the same build");
         server.await.unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bundle_update_replaces_resources_and_keeps_incomplete_update_out() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let installed = temp.path().join("Installed GreenCode.app");
+        let staged = temp.path().join("GreenCode.app");
+        let plist = include_str!("../../../packaging/macos/Info.plist").replace("@VERSION@", "1.0.0");
+        for (bundle, contents) in [(&installed, "old"), (&staged, "new")] {
+            let macos = bundle.join("Contents/MacOS");
+            let resources = bundle.join("Contents/Resources");
+            fs::create_dir_all(&macos).unwrap();
+            fs::create_dir_all(&resources).unwrap();
+            fs::write(bundle.join("Contents/Info.plist"), &plist).unwrap();
+            fs::write(resources.join("AppIcon.icns"), contents).unwrap();
+            fs::write(macos.join("greencode"), contents).unwrap();
+            fs::set_permissions(macos.join("greencode"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let archive = temp.path().join("update.tar.gz");
+        let pack = || {
+            assert!(Command::new("/usr/bin/tar").arg("-czf").arg(&archive).arg("-C").arg(temp.path())
+                .arg("GreenCode.app").status().unwrap().success());
+            fs::read(&archive).unwrap()
+        };
+        let executable = installed.join("Contents/MacOS/greencode");
+        assert!(replace_binary(&executable, &pack()).unwrap_err().to_string().contains("missing greencode-cli"));
+        assert_eq!(fs::read(&executable).unwrap(), b"old");
+
+        let cli = staged.join("Contents/MacOS/greencode-cli");
+        fs::write(&cli, "new cli").unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+        replace_binary(&executable, &pack()).unwrap();
+        assert_eq!(fs::read(&executable).unwrap(), b"new");
+        assert_eq!(fs::read(installed.join("Contents/MacOS/greencode-cli")).unwrap(), b"new cli");
+        assert_eq!(fs::read(installed.join("Contents/Resources/AppIcon.icns")).unwrap(), b"new");
     }
 
     #[test]

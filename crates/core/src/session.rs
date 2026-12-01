@@ -1,5 +1,5 @@
 use crate::{permission::Mode, Message};
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -132,6 +132,104 @@ pub(crate) fn validate_id(id: &str) -> Result<()> {
         anyhow::bail!("invalid session id `{id}`");
     }
     Ok(())
+}
+
+/// A conversation branch: a sibling history inside one thread's JSONL.
+///
+/// `parent`/`at` are resolved at creation: `at` counts the parent's messages
+/// (after compaction and resets) that the branch starts from. Later messages append
+/// to the active branch only; older sibling lines are never rewritten.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Branch {
+    pub name: String,
+    pub parent: Option<String>,
+    pub at: usize,
+    /// Resolved message count, including the inherited parent prefix.
+    pub messages: usize,
+    pub active: bool,
+}
+
+/// One message index a new branch can start at, counted in the active branch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchPoint {
+    pub at: usize,
+    pub prompt: String,
+}
+
+#[derive(Default)]
+struct BranchState {
+    parent: Option<String>,
+    at: usize,
+    messages: Vec<Message>,
+    /// Absolute indexes in `messages` of each reset marker.
+    resets: Vec<usize>,
+    snap_source: Option<(usize, String)>,
+}
+
+impl BranchState {
+    fn base(&self) -> usize {
+        self.resets.last().copied().unwrap_or(0)
+    }
+
+    fn apply(&mut self, v: Value) {
+        if v.get("reset").is_some() {
+            self.resets.push(self.messages.len());
+            self.snap_source = None;
+        } else if let Some(s) = v.get("compact").and_then(Value::as_str) {
+            let frames: Vec<String> = v
+                .get("frames")
+                .and_then(|f| serde_json::from_value(f.clone()).ok())
+                .unwrap_or_default();
+            self.messages.truncate(self.base());
+            self.messages.push(crate::snap::message(s, &frames));
+            self.snap_source = v["source"].as_str().map(|source| (self.base(), source.to_owned()));
+        } else if let Some(at) = v.get("truncate").and_then(Value::as_u64) {
+            let mut tail = self.messages.split_off(self.base());
+            if v["keep_user_messages"] == true {
+                rewind_exploration(&mut tail, at as usize);
+            } else {
+                tail.truncate(at as usize);
+            }
+            self.messages.append(&mut tail);
+            if self.snap_source.as_ref().is_some_and(|(at, _)| *at >= self.messages.len()) {
+                self.snap_source = None;
+            }
+        } else if let Ok(m) = serde_json::from_value(v) {
+            self.messages.push(m);
+        }
+    }
+
+    /// A branch stores the parent's resolved messages, not its markers: snapshots are already
+    /// rewritten for this history, and compaction/reset lines would otherwise be replayed twice.
+    fn fork(&self, parent: &str, at: usize) -> BranchState {
+        let at = at.min(self.messages.len());
+        let resets = self.resets.iter().copied().take_while(|r| *r <= at).collect();
+        BranchState {
+            parent: Some(parent.to_owned()),
+            at,
+            messages: self.messages[..at].to_vec(),
+            resets,
+            snap_source: self.snap_source.as_ref().filter(|(index, _)| *index < at).cloned(),
+        }
+    }
+}
+
+fn branch_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name == "main"
+        || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        bail!("invalid branch name `{name}`: use letters, digits, `-`, `_` or `.`, and not `main`");
+    }
+    Ok(())
+}
+
+fn is_aux_user(message: &Message) -> bool {
+    message.content.iter().any(|block| match block {
+        crate::Block::ToolResult { .. } => true,
+        crate::Block::Text { text } => crate::context::is_update(text),
+        _ => false,
+    })
 }
 
 /// Append-only JSONL: a `{"meta":..}` line, then messages and `{"compact":..}` markers.
@@ -276,19 +374,8 @@ impl Session {
 
     /// Source of the last compact marker, if it is a snap archive.
     pub fn snap_source(id: &str) -> Option<String> {
-        validate_id(id).ok()?;
-        let f = std::fs::File::open(Self::path(id)).ok()?;
-        let mut source = None;
-        for line in BufReader::new(f).lines() {
-            let Ok(line) = line else { continue };
-            let Ok(v) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            if v.get("compact").and_then(Value::as_str).is_some() {
-                source = v.get("source").and_then(Value::as_str).map(str::to_owned);
-            }
-        }
-        source
+        let (_, mut states, active) = Self::parse(id).ok()?;
+        states.swap_remove(active).1.snap_source.map(|(_, source)| source)
     }
 
     /// Messages since the last compaction marker (the marker becomes the first message) and the last `reset`.
@@ -307,70 +394,176 @@ impl Session {
     }
 
     /// Like `load`, but keeps the messages from before each `reset`; the third value is the message index each one starts at.
+    ///
+    /// Replays the active conversation branch. Legacy files without branch markers have one
+    /// implicit `main` branch, so their transcript is unchanged.
     pub fn load_all(id: &str) -> Result<(Meta, Vec<Message>, Vec<usize>)> {
         validate_id(id)?;
-        let f = std::fs::File::open(Self::path(id))?;
-        let mut meta = None;
-        let mut messages = Vec::new();
-        let mut resets = Vec::new();
-        for line in BufReader::new(f).lines() {
-            let Ok(v) = serde_json::from_str::<Value>(&line?) else {
-                continue;
-            };
-            let base = resets.last().copied().unwrap_or(0);
-            if let Some(m) = v.get("meta") {
-                meta = serde_json::from_value(m.clone()).ok();
-            } else if v.get("reset").is_some() {
-                resets.push(messages.len());
-            } else if let Some(s) = v.get("compact").and_then(Value::as_str) {
-                let frames: Vec<String> = v
-                    .get("frames")
-                    .and_then(|f| serde_json::from_value(f.clone()).ok())
-                    .unwrap_or_default();
-                messages.truncate(base);
-                messages.push(crate::snap::message(s, &frames));
-            } else if let Some(at) = v.get("truncate").and_then(Value::as_u64) {
-                let mut tail = messages.split_off(base);
-                if v["keep_user_messages"] == true {
-                    rewind_exploration(&mut tail, at as usize);
-                } else {
-                    tail.truncate(at as usize);
-                }
-                messages.append(&mut tail);
-            } else if let Ok(m) = serde_json::from_value(v) {
-                messages.push(m);
-            }
-        }
+        let (meta, state) = Self::replay(id)?;
+        Ok((meta, state.messages, state.resets))
+    }
+
+    fn replay(id: &str) -> Result<(Meta, BranchState)> {
+        let (meta, states, active) = Self::parse(id)?;
         let meta = Self::view(id)?
             .map(|v| v.meta)
             .or(meta)
             .ok_or_else(|| anyhow!("session {id} has no meta line"))?;
-        Ok((meta, messages, resets))
+        Ok((meta, states.into_iter().nth(active).map(|(_, s)| s).unwrap_or_default()))
+    }
+
+    /// Reads every branch state and which one is active; IO happens once.
+    fn parse(id: &str) -> Result<(Option<Meta>, Vec<(String, BranchState)>, usize)> {
+        validate_id(id)?;
+        let path = Self::path(id);
+        let f = std::fs::File::open(&path)?;
+        let mut meta = None;
+        let mut states: Vec<(String, BranchState)> = vec![("main".into(), BranchState::default())];
+        let mut active = 0usize;
+        for line in BufReader::new(f).lines() {
+            let Ok(v) = serde_json::from_str::<Value>(&line?) else {
+                continue;
+            };
+            if let Some(m) = v.get("meta") {
+                meta = serde_json::from_value(m.clone()).ok();
+            } else if let Some(name) = v.pointer("/branch/name").and_then(Value::as_str) {
+                if branch_name(name).is_err() {
+                    continue;
+                }
+                if let Some(ix) = states.iter().position(|(n, _)| n == name) {
+                    active = ix;
+                    continue;
+                }
+                let at = v
+                    .pointer("/branch/at")
+                    .and_then(Value::as_u64)
+                    .map_or(states[active].1.messages.len(), |a| a as usize);
+                let state = states[active].1.fork(&states[active].0, at);
+                states.push((name.to_owned(), state));
+                active = states.len() - 1;
+            } else if let Some(name) = v.pointer("/branch_switch/name").and_then(Value::as_str) {
+                if let Some(ix) = states.iter().position(|(n, _)| n == name) {
+                    active = ix;
+                }
+            } else {
+                states[active].1.apply(v);
+            }
+        }
+        Ok((meta, states, active))
+    }
+
+    /// Every branch in the file and the active one. Legacy files list a single active `main`.
+    pub fn branches(id: &str) -> Result<(Vec<Branch>, String)> {
+        let (_, states, active) = Self::parse(id)?;
+        let active = states
+            .get(active)
+            .map_or_else(|| "main".to_owned(), |(name, _)| name.clone());
+        let branches = states
+            .into_iter()
+            .map(|(name, state)| Branch {
+                active: name == active,
+                name,
+                parent: state.parent,
+                at: state.at,
+                messages: state.messages.len(),
+            })
+            .collect();
+        Ok((branches, active))
+    }
+
+    /// User prompts of the active branch a new branch can start at.
+    pub fn branch_points(id: &str) -> Result<Vec<BranchPoint>> {
+        let (_, states, active) = Self::parse(id)?;
+        let (_, state) = &states[active];
+        let points = state
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.role == crate::Role::User && !is_aux_user(m))
+            .map(|(at, m)| BranchPoint {
+                at,
+                prompt: m
+                    .content
+                    .iter()
+                    .find_map(|b| match b {
+                        crate::Block::Text { text } => Some(text.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default(),
+            })
+            .collect();
+        Ok(points)
+    }
+
+    /// Creates and switches to `name` at the active branch's message `at`.
+    ///
+    /// Only the JSONL grows: no earlier message, worktree file, or checkpoint is rewritten.
+    pub fn create_branch(id: &str, name: &str, at: Option<usize>) -> Result<()> {
+        branch_name(name)?;
+        let session = Self::open(id).ok_or_else(|| anyhow!("session {id} does not exist"))?;
+        let (meta, states, active) = Self::parse(id)?;
+        Self::require_native_branch(id, meta)?;
+        if states.iter().any(|(n, _)| n == name) {
+            bail!("branch `{name}` already exists");
+        }
+        let state = &states[active].1;
+        let at = at.unwrap_or(state.messages.len());
+        if at > state.messages.len() {
+            bail!(
+                "branch point {at} is past the active branch ({} messages)",
+                state.messages.len()
+            );
+        }
+        if at != state.messages.len() && !state.messages.get(at).is_some_and(|m| m.role == crate::Role::User && !is_aux_user(m)) {
+            bail!("branch point {at} is not a user prompt in the active branch");
+        }
+        Self::clear_runtime(id)?;
+        session.append(&json!({"branch": {"name": name, "at": at, "from": states[active].0}}))
+    }
+
+    /// Switches the active branch. The transcript then loads from `name` on the next start.
+    pub fn switch_branch(id: &str, name: &str) -> Result<()> {
+        let session = Self::open(id).ok_or_else(|| anyhow!("session {id} does not exist"))?;
+        let (meta, states, active) = Self::parse(id)?;
+        Self::require_native_branch(id, meta)?;
+        anyhow::ensure!(states.iter().any(|(n, _)| n == name), "unknown branch `{name}`; use /tree to list branches");
+        if states[active].0 == name {
+            return Ok(());
+        }
+        Self::clear_runtime(id)?;
+        session.append(&json!({"branch_switch": {"name": name}}))
+    }
+
+    fn require_native_branch(id: &str, meta: Option<Meta>) -> Result<()> {
+        let meta = Self::view(id)?.map(|v| v.meta).or(meta);
+        anyhow::ensure!(meta.is_some_and(|m| m.backend == "native"), "conversation branches require a native session");
+        Ok(())
     }
 
     /// Text-only history for a future cross-backend handoff. Tool state and reasoning are not portable.
     pub fn handoff(id: &str, budget: usize) -> Result<(Vec<Message>, bool)> {
         validate_id(id)?;
-        let f = std::fs::File::open(Self::path(id))?;
-        let mut messages = Vec::new();
-        for line in BufReader::new(f).lines() {
-            let line = line?;
-            if line.starts_with("{\"reset\"") {
-                messages.clear();
-                continue;
-            }
-            if let Ok(message) = serde_json::from_str::<Message>(&line) {
-                let update = message.content.iter().any(
-                    |b| matches!(b, crate::Block::Text { text } if crate::context::is_update(text)),
-                );
-                if !update {
+        let (_, mut states, active) = Self::parse(id)?;
+        let messages = if states.len() > 1 {
+            let state = &mut states[active].1;
+            state.messages.split_off(state.base())
+        } else {
+            // Legacy handoffs retain the original request even across compaction.
+            let mut messages = Vec::new();
+            for line in BufReader::new(std::fs::File::open(Self::path(id))?).lines() {
+                let line = line?;
+                if line.starts_with("{\"reset\"") {
+                    messages.clear();
+                } else if let Ok(message) = serde_json::from_str::<Message>(&line) {
                     messages.push(message);
                 }
             }
-        }
+            messages
+        };
         let mut omitted = false;
         let messages: Vec<Message> = messages
             .into_iter()
+            .filter(|m| !m.content.iter().any(|b| matches!(b, crate::Block::Text { text } if crate::context::is_update(text))))
             .filter_map(|m| {
                 omitted |= m
                     .content
@@ -426,6 +619,8 @@ impl Session {
         let (mut offset, mut turns, mut restores) = (0, vec![], vec![]);
         for line in text.split_inclusive('\n') {
             let v: Value = serde_json::from_str(line).unwrap_or_default();
+            // The old undo rewrites the shared file and restores shared worktree files.
+            anyhow::ensure!(v.get("branch").is_none(), "file undo is unavailable on branched sessions");
             let blocks = v["content"].as_array().map(Vec::as_slice).unwrap_or(&[]);
             // A turn starts at a user message that is a prompt rather than tool results or a context update.
             if v["role"] == "user"
@@ -447,7 +642,7 @@ impl Session {
             }
             offset += line.len();
         }
-        let Some(keep) = turns.len().checked_sub(back + 1) else {
+        let Some(keep) = back.checked_add(1).and_then(|n| turns.len().checked_sub(n)) else {
             return Ok(None);
         };
         let (at, prompt) = turns.swap_remove(keep);
@@ -477,6 +672,7 @@ impl Session {
         let (mut turn, mut points) = (0usize, vec![]);
         for line in std::fs::read_to_string(Self::path(id))?.lines() {
             let v: Value = serde_json::from_str(line).unwrap_or_default();
+            anyhow::ensure!(v.get("branch").is_none(), "per-turn file diff is unavailable on branched sessions");
             if v["role"] == "user"
                 && !v["content"]
                     .as_array()
@@ -557,17 +753,21 @@ impl Session {
 
     /// The whole transcript as Markdown.
     pub fn markdown(id: &str) -> Result<String> {
-        let (meta, _) = Self::load(id)?;
+        let (meta, states, active) = Self::parse(id)?;
+        let meta = Self::view(id)?.map(|v| v.meta).or(meta).context("session has no meta line")?;
         let mut out = format!(
             "# {}\n\n`{}` · {}\n",
             meta.title,
             meta.model,
             meta.cwd.display()
         );
-        for line in std::fs::read_to_string(Self::path(id))?.lines() {
-            let Ok(v) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
+        let values = if states.len() > 1 {
+            states.into_iter().nth(active).unwrap().1.messages.into_iter()
+                .map(serde_json::to_value).collect::<Result<Vec<_>, _>>()?
+        } else {
+            std::fs::read_to_string(Self::path(id))?.lines().filter_map(|line| serde_json::from_str(line).ok()).collect()
+        };
+        for v in values {
             if let Some(summary) = v["compact"].as_str() {
                 out.push_str(&format!("\n---\n*Compacted:* {summary}\n"));
             }

@@ -348,6 +348,28 @@ impl Workspace {
         self.ui["background_opacity"].as_u64().unwrap_or(35).min(100) as f32 / 100.
     }
 
+    pub(super) fn window_glass_preferred(&self) -> bool {
+        self.ui["window_glass"].as_bool().unwrap_or(true)
+    }
+
+    pub(super) fn apply_window_glass(&mut self, window: &Window) {
+        #[cfg(target_os = "macos")]
+        let glass = self.window_glass_preferred()
+            && !(self.background_opacity() > 0. && self.background_image().is_some())
+            && !objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceTransparency();
+        #[cfg(not(target_os = "macos"))]
+        let glass = false;
+
+        if glass != self.window_glass {
+            self.window_glass = glass;
+            window.set_background_appearance(if glass {
+                WindowBackgroundAppearance::Blurred
+            } else {
+                WindowBackgroundAppearance::Opaque
+            });
+        }
+    }
+
     pub(super) fn pal(&self, cx: &App) -> Pal {
         let system_dark = Self::app_is_dark(cx);
         let choice = self.theme_choice(system_dark);
@@ -359,7 +381,8 @@ impl Workspace {
         }
     }
 
-    pub(super) fn apply_theme(&self, window: &mut Window, cx: &mut App) {
+    pub(super) fn apply_theme(&mut self, window: &mut Window, cx: &mut App) {
+        self.apply_window_glass(window);
         let system_dark = Self::window_is_dark(window);
         let choice = self.theme_choice(system_dark);
         let dark = choice.dark(&self.custom_themes, system_dark);

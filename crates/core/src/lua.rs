@@ -103,7 +103,7 @@ fn lua_files(dir: &Path, disabled: &[String]) -> Vec<PathBuf> {
 
 /// Explicit extension entries must be absolute or `~/`: a cwd-relative entry would let any
 /// checkout run Lua without the project-trust prompt.
-fn expand(entry: &str) -> Option<PathBuf> {
+pub(crate) fn expand(entry: &str) -> Option<PathBuf> {
     match entry.strip_prefix("~/") {
         Some(rest) => Some(crate::user_home().join(rest)),
         None if entry == "~" => Some(crate::user_home()),
@@ -131,7 +131,13 @@ impl Lua {
             .iter()
             .filter_map(|entry| entry.strip_prefix("extension-module:").map(String::from))
             .collect();
-        Lua { cwd: cwd.to_path_buf(), extra, disabled, inner: Default::default(), notes: Default::default() }
+        Lua {
+            cwd: cwd.to_path_buf(),
+            extra,
+            disabled,
+            inner: Default::default(),
+            notes: Default::default(),
+        }
     }
 
     fn project_dir(&self) -> PathBuf {
@@ -140,7 +146,10 @@ impl Lua {
 
     fn is_trusted(&self) -> bool {
         let dir = self.project_dir();
-        std::fs::read_to_string(trusted_file()).unwrap_or_default().lines().any(|l| Path::new(l) == dir)
+        std::fs::read_to_string(trusted_file())
+            .unwrap_or_default()
+            .lines()
+            .any(|l| Path::new(l) == dir)
     }
 
     /// The project's extension directory, if it has code the user has not approved yet.
@@ -153,7 +162,11 @@ impl Lua {
     pub fn trust(&self) {
         use std::io::Write;
         let _ = std::fs::create_dir_all(crate::home());
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(trusted_file()) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(trusted_file())
+        {
             let _ = writeln!(f, "{}", self.project_dir().display());
         }
     }
@@ -165,7 +178,10 @@ impl Lua {
             files.extend(lua_files(&self.project_dir(), &self.disabled));
         }
         files.extend(self.extra.iter().cloned());
-        let stamp: Vec<_> = files.iter().map(|p| (p.clone(), p.metadata().and_then(|m| m.modified()).ok())).collect();
+        let stamp: Vec<_> = files
+            .iter()
+            .map(|p| (p.clone(), p.metadata().and_then(|m| m.modified()).ok()))
+            .collect();
         let rx = {
             let mut inner = self.inner.lock().unwrap();
             if inner.stamp == stamp {
@@ -179,7 +195,10 @@ impl Lua {
             let tx = inner.tx.get_or_insert_with(|| {
                 let (tx, rx) = mpsc::channel();
                 let notes = self.notes.clone();
-                std::thread::Builder::new().name("lua".into()).spawn(move || worker(rx, notes)).expect("spawn lua thread");
+                std::thread::Builder::new()
+                    .name("lua".into())
+                    .spawn(move || worker(rx, notes))
+                    .expect("spawn lua thread");
                 tx
             });
             let (reply, rx) = oneshot::channel();
@@ -191,10 +210,19 @@ impl Lua {
         inner.info = Info::default();
         let v = v?;
         let strings = |k: &str| -> Vec<String> {
-            v[k].as_array().into_iter().flatten().filter_map(|s| s.as_str().map(String::from)).collect()
+            v[k].as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|s| s.as_str().map(String::from))
+                .collect()
         };
         inner.info = Info {
-            tools: v["tools"].as_array().into_iter().flatten().filter_map(|t| serde_json::from_value(t.clone()).ok()).collect(),
+            tools: v["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|t| serde_json::from_value(t.clone()).ok())
+                .collect(),
             commands: strings("commands"),
             hooks: strings("hooks"),
         };
@@ -205,12 +233,22 @@ impl Lua {
         self.inner.lock().unwrap().info.tools.clone()
     }
 
+    pub(crate) fn has_tool(&self, name: &str) -> bool {
+        self.inner.lock().unwrap().info.tools.iter().any(|tool| tool.name == name)
+    }
+
     pub fn commands(&self) -> Vec<String> {
         self.inner.lock().unwrap().info.commands.clone()
     }
 
     pub fn has_hook(&self, ev: &str) -> bool {
-        self.inner.lock().unwrap().info.hooks.iter().any(|h| h == ev)
+        self.inner
+            .lock()
+            .unwrap()
+            .info
+            .hooks
+            .iter()
+            .any(|h| h == ev)
     }
 
     /// Messages from `gc.notify` since the last call.
@@ -230,12 +268,21 @@ impl Lua {
     }
 
     pub async fn tool(&self, name: &str, input: Value) -> Result<String, String> {
-        Ok(self.call("_tool", json!(name), input).await?.as_str().unwrap_or("").to_string())
+        Ok(self
+            .call("_tool", json!(name), input)
+            .await?
+            .as_str()
+            .unwrap_or("")
+            .to_string())
     }
 
     /// `Ok(Some(text))` is sent to the model as the prompt.
     pub async fn command(&self, name: &str, args: &str) -> Result<Option<String>, String> {
-        Ok(self.call("_command", json!(name), json!(args)).await?.as_str().map(String::from))
+        Ok(self
+            .call("_command", json!(name), json!(args))
+            .await?
+            .as_str()
+            .map(String::from))
     }
 
     /// Runs the handlers for `ev`. `Null` when nothing was registered or returned.
@@ -249,7 +296,10 @@ impl Lua {
                 v
             }
             Err(e) => {
-                self.notes.lock().unwrap().push(format!("{ev} hook failed: {e}"));
+                self.notes
+                    .lock()
+                    .unwrap()
+                    .push(format!("{ev} hook failed: {e}"));
                 Value::Null
             }
         }
@@ -309,17 +359,30 @@ fn load(files: &[PathBuf], notes: &Arc<Mutex<Vec<String>>>) -> mlua::Result<mlua
     lua.load(PRELUDE).set_name("prelude").exec()?;
     let gc: mlua::Table = lua.globals().get("gc")?;
     let notes = notes.clone();
-    gc.set("notify", lua.create_function(move |_, text: String| {
-        notes.lock().unwrap().push(text);
-        Ok(())
-    })?)?;
-    gc.set("exec", lua.create_function(|_, cmd: String| {
-        let out = std::process::Command::new("sh").arg("-c").arg(&cmd).output().map_err(mlua::Error::external)?;
-        let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
-        s.push_str(&String::from_utf8_lossy(&out.stderr));
-        Ok((s, out.status.code().unwrap_or(-1)))
-    })?)?;
-    gc.set("read", lua.create_function(|_, path: String| Ok(std::fs::read_to_string(path).ok()))?)?;
+    gc.set(
+        "notify",
+        lua.create_function(move |_, text: String| {
+            notes.lock().unwrap().push(text);
+            Ok(())
+        })?,
+    )?;
+    gc.set(
+        "exec",
+        lua.create_function(|_, cmd: String| {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&cmd)
+                .output()
+                .map_err(mlua::Error::external)?;
+            let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
+            s.push_str(&String::from_utf8_lossy(&out.stderr));
+            Ok((s, out.status.code().unwrap_or(-1)))
+        })?,
+    )?;
+    gc.set(
+        "read",
+        lua.create_function(|_, path: String| Ok(std::fs::read_to_string(path).ok()))?,
+    )?;
     drop(gc);
     for f in files {
         let src = std::fs::read_to_string(f).map_err(mlua::Error::external)?;

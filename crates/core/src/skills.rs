@@ -1,5 +1,5 @@
 use crate::config::{
-    integrations::{CommandsCfg, SkillsCfg},
+    integrations::SkillsCfg,
     Config,
 };
 use std::{
@@ -16,8 +16,9 @@ pub struct Skill {
 }
 
 /// Claude and native command roots; Claude is read too so existing commands just work.
-fn roots(cwd: &Path, opts: &CommandsCfg) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
+fn roots(cwd: &Path, cfg: &Config) -> Vec<PathBuf> {
+    let opts = &cfg.integration_opts.commands;
+    let mut roots = crate::plugins::roots(cwd, cfg).commands;
     if opts.enable_claude_user {
         roots.push(crate::user_home().join(".claude"));
     }
@@ -199,7 +200,8 @@ pub fn list(cwd: &Path, cfg: &Config) -> Vec<Skill> {
     let opts = &cfg.integration_opts.skills;
     let manual = opts.manual_skills.iter().map(String::as_str);
     let mut found = BTreeMap::new();
-    for root in skill_dirs(cwd, opts) {
+    let plugins = crate::plugins::roots(cwd, cfg);
+    for root in plugins.skills.into_iter().map(|p| p.join("skills")).chain(skill_dirs(cwd, opts)) {
         for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
             let path = e.path().join("SKILL.md");
             let Ok(s) = std::fs::read_to_string(&path) else {
@@ -254,19 +256,37 @@ pub fn body(cwd: &Path, cfg: &Config, name: &str) -> Option<String> {
     )
 }
 
+/// Splits a command or skill name from an optional instruction on this line or the next.
+pub fn invocation(args: &str) -> (&str, &str) {
+    let args = args.trim_end();
+    args.split_once(char::is_whitespace)
+        .map_or((args, ""), |(name, prompt)| (name, prompt.trim_start()))
+}
+
+/// A fixed heading keeps slash-prefixed skill bodies and instructions out of command dispatch.
+pub fn prompt(cwd: &Path, cfg: &Config, name: &str, instruction: &str) -> Option<String> {
+    let body = body(cwd, cfg, name).filter(|body| !body.is_empty())?;
+    let mut prompt = format!("Follow the `{name}` skill:\n\n{body}");
+    if !instruction.is_empty() {
+        prompt.push_str("\n\nRequest:\n");
+        prompt.push_str(instruction);
+    }
+    Some(prompt)
+}
+
 /// Body of `commands/<name>.md`.
 pub fn command(cwd: &Path, cfg: &Config, name: &str) -> Option<String> {
     if name.is_empty() || name.contains(['/', '\\', '.']) {
         return None;
     }
-    roots(cwd, &cfg.integration_opts.commands).iter().rev().find_map(|r| {
+    roots(cwd, cfg).iter().rev().find_map(|r| {
         let s = std::fs::read_to_string(r.join("commands").join(format!("{name}.md"))).ok()?;
         Some(frontmatter(&s).1.to_string())
     })
 }
 
 pub fn commands(cwd: &Path, cfg: &Config) -> Vec<String> {
-    let mut names: Vec<String> = roots(cwd, &cfg.integration_opts.commands)
+    let mut names: Vec<String> = roots(cwd, cfg)
         .iter()
         .flat_map(|r| {
             std::fs::read_dir(r.join("commands"))

@@ -1,5 +1,6 @@
 //! MCP client behind a single `mcp` tool: server tool schemas never enter the
 //! prompt; the model searches for them when it needs one.
+pub mod oauth;
 
 use crate::{
     config::integrations::McpCfg,
@@ -21,6 +22,9 @@ enum Transport {
         http: reqwest::Client,
         url: String,
         headers: Vec<(String, String)>,
+        /// Server name and whether saved OAuth credentials may be attached (`false` with header auth).
+        server: String,
+        oauth: bool,
         session: Mutex<Option<String>>,
     },
 }
@@ -101,12 +105,18 @@ impl Transport {
             http,
             url,
             headers,
+            server,
+            oauth,
             session,
         } = self
         else {
             unreachable!()
         };
-        let sid = session.lock().unwrap().clone();
+        let mut token = if *oauth {
+            oauth::access(server, url).await?
+        } else {
+            None
+        };
         // MCP transport keeps its own short policy; `retry.*` configures model requests, not JSON-RPC.
         let retry = crate::config::provider::Retry {
             max_retries: 2,
@@ -114,49 +124,104 @@ impl Transport {
             max_delay_ms: 30_000,
             ..Default::default()
         };
-        let resp = send(&retry, || {
-            let mut r = http
-                .post(url)
-                .header("Accept", "application/json, text/event-stream")
-                .json(&body);
-            for (k, v) in headers {
-                r = r.header(k, v);
-            }
-            if let Some(s) = &sid {
-                r = r.header("Mcp-Session-Id", s);
-            }
-            r
-        })
-        .await?;
-        if let Some(s) = resp
-            .headers()
-            .get("mcp-session-id")
-            .and_then(|v| v.to_str().ok())
-        {
-            *session.lock().unwrap() = Some(s.to_string());
-        }
-        let is_sse = resp
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|c| c.contains("event-stream"));
-        if !is_sse {
-            let text = resp.text().await?;
-            return Ok(serde_json::from_str(&text).ok());
-        }
-        let mut found = None;
-        sse(resp, Default::default(), |data| {
-            if let Ok(v) = serde_json::from_str::<Value>(data) {
-                if v["id"] == body["id"] && v.get("method").is_none() {
-                    found = Some(v);
-                    return Ok(true);
+        let mut renewed = false;
+        loop {
+            let bearer = token.clone();
+            let sid = session.lock().unwrap().clone();
+            let resp = send(&retry, || {
+                let mut r = http
+                    .post(url)
+                    .header("Accept", "application/json, text/event-stream")
+                    .json(&body);
+                for (k, v) in headers {
+                    r = r.header(k, v);
                 }
+                if let Some(token) = &bearer {
+                    r = r.bearer_auth(token);
+                }
+                if let Some(s) = &sid {
+                    r = r.header("Mcp-Session-Id", s);
+                }
+                r
+            })
+            .await;
+            match resp {
+                Ok(resp) => return answer(resp, &body, session).await,
+                Err(e) if oauth::unauthorized(&e) => {
+                    // The server refused this token: renew once, unless it was just renewed.
+                    if *oauth && !renewed {
+                        renewed = true;
+                        token = oauth::renew(server, url, token.as_deref()).await?;
+                        if token.is_some() {
+                            continue;
+                        }
+                    }
+                    return Err(oauth::auth_error(server, &e));
+                }
+                Err(e) => return Err(e),
             }
-            Ok(false)
-        })
-        .await?;
-        Ok(found)
+        }
     }
+}
+
+/// All `tools/list` pages. A repeated cursor, an endless pager, or a huge catalog stops early:
+/// the `mcp` tool must not hang or grow without bound because a server misbehaves.
+async fn list_tools(transport: &Transport) -> Result<Vec<Value>> {
+    const PAGES: usize = 100;
+    const TOOLS: usize = 10_000;
+    let mut tools = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..PAGES {
+        let params = match &cursor {
+            Some(cursor) => json!({ "cursor": cursor }),
+            None => json!({}),
+        };
+        let page = transport.request("tools/list", params).await?;
+        tools.extend(page["tools"].as_array().into_iter().flatten().cloned());
+        if tools.len() >= TOOLS {
+            tools.truncate(TOOLS);
+            break;
+        }
+        match page["nextCursor"].as_str().filter(|cursor| !cursor.is_empty()) {
+            Some(next) if seen.insert(next.to_string()) => cursor = Some(next.to_string()),
+            Some(_) => break,
+            None => break,
+        }
+    }
+    Ok(tools)
+}
+
+/// Records a new session id and reads the JSON-RPC answer out of a JSON or SSE reply.
+async fn answer(resp: reqwest::Response, body: &Value, session: &Mutex<Option<String>>) -> Result<Option<Value>> {
+    if let Some(s) = resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+    {
+        *session.lock().unwrap() = Some(s.to_string());
+    }
+    let is_sse = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|c| c.contains("event-stream"));
+    if !is_sse {
+        let text = resp.text().await?;
+        return Ok(serde_json::from_str(&text).ok());
+    }
+    let mut found = None;
+    sse(resp, Default::default(), |data| {
+        if let Ok(v) = serde_json::from_str::<Value>(data) {
+            if v["id"] == body["id"] && v.get("method").is_none() {
+                found = Some(v);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
+    .await?;
+    Ok(found)
 }
 
 /// `mcp.shared`: one `Mcp` per working directory in this process, so the agent and eval share a
@@ -179,7 +244,8 @@ impl Mcp {
         Self::load_with_project(cwd, true, &McpCfg::default())
     }
 
-    pub(crate) fn load_with_project(cwd: &Path, project: bool, opts: &McpCfg) -> Mcp {
+    /// Loads `mcp.json` and the project's `.mcp.json` (`project == false` skips the latter).
+    pub fn load_with_project(cwd: &Path, project: bool, opts: &McpCfg) -> Mcp {
         let mut servers = BTreeMap::new();
         for path in std::iter::once(crate::home().join("mcp.json")).chain(project.then(|| cwd.join(".mcp.json"))) {
             let Ok(s) = std::fs::read_to_string(path) else {
@@ -222,6 +288,11 @@ impl Mcp {
         self.servers.keys().cloned().collect()
     }
 
+    /// The raw `mcpServers.<name>` entry, for `greencode-cli mcp auth`.
+    pub fn server(&self, name: &str) -> Option<&Value> {
+        self.servers.get(name)
+    }
+
     /// Servers start on first use. An idle connection is dropped on the next MCP use.
     async fn conn(&self, name: &str, cwd: &Path) -> Result<Arc<Conn>> {
         let mut conns = self.conns.lock().await;
@@ -258,11 +329,25 @@ impl Mcp {
             crate::jsonrpc::drain_updates(incoming, self.notices.clone());
             Transport::Stdio(rpc)
         } else if let Some(url) = cfg["url"].as_str() {
-            // shortcut: no OAuth; servers needing it must be given a token via `headers`.
+            let headers = pairs(&cfg["headers"]);
+            // A configured `Authorization` header wins; otherwise saved OAuth credentials are used.
+            // Tokens are only ever attached to an allowed URL, so plain-http public servers keep
+            // working unauthenticated and `mcp auth` is the explicit rejection.
+            let oauth = cfg["oauth"].as_bool() != Some(false)
+                && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                && oauth::allowed(url);
+            let http = if oauth || !headers.is_empty() {
+                // Never forward an OAuth bearer, API key, or other header secret to another origin.
+                reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()?
+            } else {
+                reqwest::Client::new()
+            };
             Transport::Http {
-                http: reqwest::Client::new(),
+                http,
                 url: url.into(),
-                headers: pairs(&cfg["headers"]),
+                headers,
+                server: name.to_string(),
+                oauth,
                 session: Mutex::new(None),
             }
         } else {
@@ -279,11 +364,7 @@ impl Mcp {
             )
             .await?;
         transport.notify("notifications/initialized").await?;
-        // shortcut: first page only; follow `nextCursor` if a server has more tools than one page.
-        let tools = transport.request("tools/list", json!({})).await?["tools"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
+        let tools = list_tools(&transport).await?;
         // `mcp.builtinTransforms`: a server a native tool replaces contributes no tools.
         let tools = match crate::discovery::transform(name, self.transforms) {
             Some(_) => Vec::new(),

@@ -58,8 +58,6 @@ model.loopGuard.enabled	思考	ループ検出	推論や本文の同じ繰り返
 model.loopGuard.checkAssistantContent	思考	本文もループ検出	応答本文も繰り返しを調べる
 model.loopGuard.toolCallReminder	思考	ループ時のツール催促	計画だけを繰り返す Gemini にツール呼び出しを促す
 model.toolCallLoopGuard.enabled	思考	ツール呼び出しのループ検出	同じツール呼び出しの繰り返しを検出して軌道修正する
-model.toolCallLoopGuard.threshold	思考	ツールループのしきい値	何回続いたら軌道修正するか
-model.toolCallLoopGuard.exemptTools	思考	ループ検出の除外ツール	繰り返しても検出しないツール名
 providers.autoThinkingMaxEffort	思考	自動思考の上限	auto が選べる最大の深さ
 temperature	サンプリング	温度	出力のばらつき、0 で毎回同じ結果
 topP	サンプリング	Top P	候補を上位の累積確率で絞る
@@ -81,7 +79,6 @@ encourageEdits	プロンプト	編集ツールを使わせる	ファイル編集
 skillful	プロンプト	スキルを一覧に載せる	利用できるスキルをシステムプロンプトに並べる
 personality	プロンプト	性格	システムプロンプトに反映する話し方の雰囲気
 retry.maxRetries	再試行と代替	再試行回数	API エラー時にやり直す回数
-retry.maxDelayMs	再試行と代替	再試行の待ち上限	再試行の間隔の上限、超えると待たずに失敗する
 retry.waitForUsageReset	再試行と代替	利用上限の回復を待つ	提供元が示す回復時刻まで待って再開する
 retry.modelFallback	再試行と代替	モデルの代替	エラー時に別のモデルへ切り替える
 retry.fallbackOn	再試行と代替	代替の条件	どの失敗で代替モデルへ切り替えるか
@@ -110,10 +107,8 @@ images.urls.enabled	視覚	画像を URL で渡す	画像をアップロード�
 images.urls.backends	視覚	画像 URL の置き場所	画像を公開する先の並び
 images.urls.command	視覚	画像アップロードのコマンド	アップロードに使うコマンドの引数テンプレート
 images.urls.publicBaseUrl	視覚	画像 URL の公開元	外から届く画像 URL の基点
-images.urls.ttlHours	視覚	画像 URL の有効期間 (時間)	画像 URL を使える時間
 images.urls.bindHost	視覚	画像 URL の待受ホスト	配信サーバが待ち受けるホスト
 images.urls.sshTarget	視覚	画像 URL の SSH 先	SSH 転送の接続先
-images.urls.sshRemotePort	視覚	画像 URL の SSH ポート	SSH 転送の受け側ポート
 steeringMode	入力	作業中のメッセージ	作業中に届いたメッセージをどう処理するか
 followUpMode	入力	追いメッセージの扱い	ターン終了後に続きのメッセージを送る方法
 interruptMode	入力	中断のタイミング	割り込みでツールを止める時期
@@ -155,7 +150,6 @@ share.serverUrl	共有	共有サーバ	/share のアップロードと閲覧の�
 share.store	共有	共有の保存先	/share の暗号化データをどこに置くか
 share.redactSecrets	共有	秘密の伏せ字	共有前に認証情報を伏せる
 stream.serverUrl	配信	配信サーバ	ライブ配信で使うサーバ
-stream.redactPatterns	配信	追加の伏せ字パターン	配信前に伏せる正規表現を足す
 magicKeywords.enabled	魔法の言葉	魔法の言葉	決まった言葉に隠し機能を割り当てる
 autoResume	起動と更新	自動で再開	同じフォルダの直近のセッションを続ける
 startup.quiet	起動と更新	静かな起動	起動時の挨拶と状態表示を省く
@@ -171,7 +165,6 @@ power.sleepPrevention	電源	スリープの抑止	実行中はスリープを�
 features.unexpectedStopDetection	エージェント	途中終了の検出	本文なしや出力上限で止まったら続けさせる。smart は「次に〇〇します」で止まった返答も判定して続けさせる
 git.enabled	Git	Git 連携	ブランチや状態、PR の情報を出す
 skills.registryUrl	スキル	スキルの配布元	スキルの検索や公開に使う配布元
-workspace.additionalDirectories	一般	追加の作業フォルダ	毎回のセッションに加える別の作業フォルダ
 contextFiles.extra	一般	追加の指示ファイル	AGENTS.md と一緒に読む指示ファイル名
 contextPromotion.enabled	一般	コンテキストの自動昇格	溢れたら圧縮せず広い文脈のモデルへ移る
 extendedContext	一般	拡張コンテキスト	使えるなら広い文脈枠を使う
@@ -197,7 +190,6 @@ ttsr.interruptMode	ルール (TTSR)	中断の範囲	どこまでを生成中に�
 ttsr.repeatMode	ルール (TTSR)	繰り返しの条件	同じルールをいつ再び発動できるか
 ttsr.repeatGap	ルール (TTSR)	繰り返しの間隔	何メッセージ空けたら再発動するか
 ttsr.builtinRules	ルール (TTSR)	組み込みルール	最初から入っているルールを読み込む
-ttsr.disabledRules	ルール (TTSR)	無効にするルール	無視するルールの名前
 snapcompact.systemPrompt	実験	Snapcompact システムプロンプト	システムプロンプトを画像にして送る
 snapcompact.toolResults	実験	Snapcompact ツール結果	大きいツール結果を画像にして送る
 tools.format	実験	ツール呼び出しの形式	ツールをモデルにどう渡すか
@@ -218,15 +210,12 @@ mnemopi.proactiveLinking	Mnemopi	自動で関連付け	覚えた記憶を関連�
 mnemopi.noEmbeddings	Mnemopi	埋め込みを使わない	語の一致だけで記憶を探す
 mnemopi.embeddingModel	Mnemopi	埋め込みモデル	埋め込みの種類を上書きするモデル ID
 mnemopi.embeddingApiUrl	Mnemopi	埋め込み API の URL	埋め込みに使う互換 API の接続先
-mnemopi.embeddingApiKey	Mnemopi	埋め込み API の鍵	埋め込み API の認証キー
 mnemopi.embeddingQueryPrefix	Mnemopi	埋め込みの前置き	検索語の前に付ける文字列
 mnemopi.embeddingInputType	Mnemopi	埋め込みの入力種別	検索か保存かを API に伝える
 mnemopi.llmMode	Mnemopi	LLM の使い方	記憶に LLM を使うかどうか
 mnemopi.llmBaseUrl	Mnemopi	LLM のベース URL	記憶用 LLM の互換 API の接続先
-mnemopi.llmApiKey	Mnemopi	LLM の API 鍵	記憶用 LLM の認証キー
 mnemopi.llmModel	Mnemopi	LLM のモデル	記憶用 LLM のモデル名
 hindsight.apiUrl	Hindsight	API の URL	Hindsight サーバの接続先
-hindsight.apiToken	Hindsight	API トークン	認証が要るサーバのトークン
 hindsight.bankId	Hindsight	バンク ID	記憶のまとまりの識別子
 hindsight.scoping	Hindsight	記憶の範囲	全体か作業フォルダ単位かを選ぶ
 hindsight.globalScope	Hindsight	全体に残す	作業フォルダを問わず読める記憶として残す
@@ -252,11 +241,6 @@ read.renderMarkdown	読み取り	Markdown の整形	読み取り結果の Markdo
 read.toolResultPreview	読み取り	結果を本文に表示	読み取り結果を履歴にそのまま出す
 read.summarize.enabled	読み取り要約	要約を返す	範囲を指定しない読み取りで構造だけ返す
 read.summarize.prose	読み取り要約	文章も要約	Markdown やテキストも構造で要約する
-read.summarize.minBodyLines	読み取り要約	本文の要約行数	本文がこの行数を超えたら畳む
-read.summarize.minCommentLines	読み取り要約	コメントの要約行数	長いコメントをこの行数から畳む
-read.summarize.minTotalLines	読み取り要約	要約する最小行数	これ未満のファイルはそのまま返す
-read.summarize.unfoldUntil	読み取り要約	展開後の行数	要約をこの行数まで広げる
-read.summarize.unfoldLimit	読み取り要約	展開の上限	要約を広げるときの上限行数
 lsp.enabled	LSP	LSP	言語サーバの診断と整形を有効にする
 lsp.lazy	LSP	遅延起動	必要になったときだけ言語サーバを起動する
 lsp.shared	LSP	言語サーバの共有	プロジェクト内で言語サーバを共有する
@@ -269,11 +253,8 @@ bash.enabled	Bash	Bash	シェルコマンドを実行するツールを有効に
 bash.allowCompoundCommands	Bash	連続コマンドを許可	&& でつないだ各コマンドを個別に判定する
 bash.autoBackground.enabled	Bash	長時間実行を裏へ	時間のかかるコマンドを裏で走らせ結果を後で受け取る
 bash.gitGuard	Bash	Git の保護	共有の作業を消す git 操作を断る
-bash.patterns	Bash	承認パターン	bash コマンドの承認ルールを並べる
-bash.allowedEnvVars	Bash	許可する環境変数	承認判定で前に付けてよい変数名
 bashInterceptor.enabled	Bash	コマンドの横取り	専用ツールがあるコマンドを止める
 bash.direnv	Bash	direnv の自動読み込み	リポジトリの .envrc を bash に読み込む
-bash.direnvLoadTimeoutMs	Bash	direnv の待ち時間 (ms)	.envrc の読み込みを待つ上限
 shellMinimizer.enabled	Bash	出力の圧縮	冗長なコマンド出力を短くまとめる
 shellMinimizer.sourceOutlineLevel	Bash	ソース表示の圧縮	ソースを読むときの要約の強さ
 eval.py	Eval と実行環境	Python の Eval	eval で Python を動かせる
@@ -311,7 +292,7 @@ disassembler.backend	使えるツール	逆アセンブラ	解析に使うバッ
 todo.reminders	TODO	TODO の催促	終える前に TODO を片付けるよう促す
 todo.remindersMax	TODO	催促の回数	
 todo.midRunNudges	TODO	途中の TODO 催促	長いターンで TODO の更新を促す頻度
-todo.eager	TODO	TODO の自動作成	最初のメッセージ後に TODO を作る強さ
+todo.eager	TODO	TODO の自動作成	preferred は複数段階の作業前、always はツールを使う作業前に作成を促す。default は追加の指示なし
 todo.backend	TODO	TODO の保存先	TODO を写す拡張機能
 tasks.todoClearDelay	TODO	TODO の自動消去	完了した TODO を消すまでの時間
 browser.cdpUrl	検索とブラウザ	CDP の接続先	起動せずに接続するブラウザの CDP 先
@@ -329,9 +310,7 @@ grep.contextBefore	検索とブラウザ	一致の前の行	一致した行の�
 grep.contextAfter	検索とブラウザ	一致の後の行	一致した行の後に出す行数
 find.verifyModel	意味で探す	検証のモデル	抜粋の検証に先に使うモデル
 computer.display	コンピュータ	対象の画面	操作する画面を選ぶ
-computer.maxWidth	コンピュータ	画像の最大幅	撮る画像の幅の上限
-computer.maxHeight	コンピュータ	画像の最大高	撮る画像の高さの上限
-computer.takeover	コンピュータ	入力の乗っ取り	本物の入力を一時的に使う条件
+computer.takeover	コンピュータ	前面化とポインター入力	always は操作承認後に対象を前面化。refuse は前面用の代替入力も使わない。
 disassembler.maxOpen	逆アセンブラ	同時に開く数	プロジェクトで同時に開く DB の上限
 disassembler.idleCloseSec	逆アセンブラ	放置時の終了	この秒数使わない DB を保存して閉じる
 ida.python	IDA Pro	IDA の Python	ida_domain を読み込める Python
@@ -341,8 +320,6 @@ ghidra.python	Ghidra	Ghidra の Python	pyghidra を読み込める Python
 binja.installDir	Binary Ninja	Binary Ninja の場所	本体か .app のあるディレクトリ
 binja.python	Binary Ninja	Binary Ninja の Python	API を読み込める Python 3
 github.cache.enabled	GitHub	表示のキャッシュ	issue や PR の表示を使い回す
-github.cache.softTtlSec	GitHub	キャッシュの期限	この秒数はそのまま返し裏で更新する
-github.cache.hardTtlSec	GitHub	キャッシュの失効	この秒数を過ぎたキャッシュは捨てる
 tools.artifactSpillThreshold	出力の上限	退避する大きさ (KB)	これを超える出力はファイルに逃がす
 tools.artifactTailBytes	出力の上限	末尾の残す量 (KB)	退避時に本文へ残す末尾の量
 tools.artifactHeadBytes	出力の上限	先頭の残す量 (KB)	退避時に本文へ残す先頭の量
@@ -360,18 +337,13 @@ async.printWake	実行	ジョブ結果で再開	出力モードでも裏のジ�
 async.widgets	実行	ジョブの表示	実行中のジョブを図や状態で見せる
 tools.commands	検出と MCP	コマンド化	たまに使うツールを bash コマンドとして載せる
 tools.commandDocs	検出と MCP	ヘルプの載せ方	どのコマンドの --help をプロンプトに書くか
-tools.commandInline	検出と MCP	追加で載せるヘルプ	名前が合うコマンドのヘルプも本文に書く
 tools.commandNotices	検出と MCP	載せ替えの通知	ツールがコマンドとして増減したら知らせる
 mcp.enableProjectConfig	検出と MCP	MCP のプロジェクト設定	プロジェクト直下の .mcp.json を読む
-mcp.startupTimeoutMs	検出と MCP	MCP の起動待ち	最初のツール検出を待つミリ秒
 mcp.shared	検出と MCP	MCP サーバの共有	デーモン経由で 1 つのプロセスを共有する
-mcp.idleStopMinutes	検出と MCP	MCP の放置停止	この分数使わなければサーバを止める
 mcp.evalNamespaces	検出と MCP	MCP を eval に出す	各サーバを eval のグローバルとして使う
 mcp.builtinTransforms	検出と MCP	MCP の組み込み変換	自前のツールが置き換えるサーバを飛ばす
 mcp.renderMarkdownResults	検出と MCP	MCP を Markdown で	文字の結果を Markdown として表示する
 mcp.notifications	検出と MCP	MCP の更新通知	リソースの更新を会話に差し込む
-mcp.notificationDebounceMs	検出と MCP	MCP 通知の間隔	差し込む前にまとめるミリ秒
-extensionHandlers.toolCallTimeoutMs	拡張	ツール処理の待ち (ms)	拡張のツール処理を待つ上限
 extensionHandlers.modeControl	拡張	モードの操作	拡張が計画や目標などのモードを切り替えられる
 extensionRenderers.assistantText	拡張	返信の描画	拡張が応答の見た目を変えられる
 extensionRenderers.transcriptPresenters	拡張	履歴の描画	拡張が履歴の塊を独自に描ける
@@ -384,7 +356,6 @@ plan.autosave	モード	計画の自動保存	承認した計画を終了時に�
 plan.autosaveDir	モード	計画の保存先	自動保存する計画の置き場所
 goal.enabled	モード	目標モード	セッションごとの目標を設定できる
 goal.statusInFooter	モード	目標を下部に表示	ステータス行に目標と残りの予算を出す
-goal.continuationModes	モード	目標の自動継続	目標が続くモードで次のターンへ自動で進む
 title.generator	モード	タイトルの作り手	最初のメッセージから名前を付ける仕組み
 title.refreshOnReplan	モード	再計画で名前を更新	計画の作り直しに合わせて名前を付け直す
 title.refreshAfterPrompts	モード	名前の見直し間隔	この回数の入力ごとに名前が合うか調べる
@@ -404,7 +375,6 @@ task.crossInstance	サブエージェント	別インスタンスとの連絡	�
 task.maxRecursionDepth	サブエージェント	入れ子の深さ	サブエージェントが更にサブエージェントを呼べる深さ
 task.maxRuntimeMs	サブエージェント	実行時間の上限	サブエージェント 1 件の制限時間 (ms)
 task.completionProbe	サブエージェント	進み具合の確認	作業中のサブエージェントに完成度を見積もらせる
-task.agentIdleTtlMs	サブエージェント	待機の保持時間	空いたサブエージェントをメモリに残す時間 (ms)
 task.softRequestBudget	サブエージェント	依頼回数の目安	この回数を超えたら切り上げを促す
 task.softRequestBudgetNotice	サブエージェント	切り上げの促し	目安を超えたときに 1 度だけ声をかける
 task.maxEffort	サブエージェント	思考の上限	サブエージェントに許す最大の思考の深さ
@@ -431,14 +401,7 @@ providers.webSearchTimeoutSeconds	サービス	検索の待ち時間	検索を�
 providers.antigravityEndpoint	サービス	Antigravity の接続先	google-antigravity の接続先の選び方
 providers.fetch	サービス	URL 取得の仕組み	URL を読むときの取得方法の優先順
 providers.webKeyless	サービス	鍵なしの外部サービス	自分の鍵なしで外部の検索や閲覧を使う
-codexResets.minBlockedMinutes	サービス	Codex 自動回復の待ち	Codex の制限が自然に解けるまでこの分数以上あるときだけ使う
-codexResets.keepCredits	サービス	Codex 回復の取り置き	自動で使わずに残す回復回数
-codexResets.salvageHorizonHours	サービス	Codex の期限前回復	期限が近い Codex の回復を使う時間
-claudeResets.minBlockedMinutes	サービス	Claude 自動回復の待ち	Claude の制限が自然に解けるまでこの分数以上あるときだけ使う
-claudeResets.keepCredits	サービス	Claude 回復の取り置き	自動で使わずに残す回復回数
-claudeResets.salvageHorizonHours	サービス	Claude の期限前回復	期限が近い Claude の回復を使う時間
 exa.enabled	サービス	Exa	Exa のウェブ検索を有効にする
-exa.searchDelayMs	サービス	Exa の間隔	Exa への検索の最小間隔 (ms)
 searxng.endpoint	サービス	SearXNG の接続先	自前で立てた SearXNG の URL
 tts.localVoice	サービス	ローカル TTS の声	端末内の音声合成で使う声
 tts.localSpeed	サービス	ローカル TTS の速さ	端末内の音声合成の速さ、1 が標準
@@ -449,7 +412,6 @@ speech.voice	サービス	読み上げの声	応答を読み上げるときの�
 speech.speed	サービス	読み上げの速さ	応答を読み上げる速さ、1 が標準
 live.voice	サービス	音声会話の声	リアルタイム音声で使う声
 live.endpoint	サービス	音声会話の接続先	OpenAI Realtime 互換サーバの URL
-live.apiKey	サービス	音声会話の API 鍵	接続先にだけ送る認証キー
 providers.fireworksTier	Fireworks	Fireworks の階層	Fireworks の既定の処理経路
 providers.tinyModelDevice	Tiny モデル	Tiny モデルの実行先	小さいモデルを動かす仕組み
 providers.tinyModelDtype	Tiny モデル	Tiny モデルの精度	小さいモデルの量子化の精度

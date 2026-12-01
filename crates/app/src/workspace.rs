@@ -51,7 +51,7 @@ use greencode_core::{
     hermes, import,
     permission::{Mode, Perms},
     session::{AutoSettle, LinkedPr, Meta, Session, View},
-    skills, worktree, Command, Decision, Event, Usage,
+    skills, todos, worktree, Command, Decision, Event, Usage,
     update::{self, Channel},
 };
 use login::{method_label, AccountForm, DeviceForm, DeviceKind, KeyForm};
@@ -117,6 +117,7 @@ struct Thread {
     /// `None` until the first prompt: an idle thread has no backend.
     cmd: Option<mpsc::UnboundedSender<Command>>,
     items: Vec<Item>,
+    todos: todos::List,
     /// Only the visible thread and running ones keep their items in memory.
     loaded: bool,
     /// A transcript exists on disk; unlike an unsent draft, this thread is real history.
@@ -178,13 +179,31 @@ struct Thread {
     warm: bool,
     /// Silent control commands in flight whose `Done` must not end a prompt.
     warmups: u8,
-    /// A first `/command` held until discovery finishes: (text, generation, backend it was typed for).
-    deferred: Option<(String, u64, String)>,
+    deferred: Option<DeferredSubmission>,
     /// Commands an RPC backend advertises as GreenCode's own mapping of terminal built-ins (`source: greencode`), not extensions.
     mapped: Vec<String>,
     /// Extension `setStatus` / `setWidget` output of an RPC backend, shown above the composer.
     statuses: BTreeMap<String, String>,
     widgets: BTreeMap<String, Vec<String>>,
+}
+
+struct Submission {
+    text: String,
+    images: Vec<PathBuf>,
+    steer: bool,
+}
+
+struct DeferredSubmission {
+    submission: Submission,
+    /// The timeout generation; `None` means discovery finished and the composer can dispatch.
+    generation: Option<u64>,
+    backend: String,
+}
+
+enum SlashCommand {
+    Unhandled,
+    Handled,
+    Prompt(String),
 }
 
 fn now() -> u64 {
@@ -499,6 +518,21 @@ fn terminal_command(
 }
 
 impl Thread {
+    fn replace_items(&mut self, items: Vec<Item>) {
+        let start = items.iter().rposition(|item| matches!(item, Item::Notice(text) if text.as_ref() == thread_view::NEW_SESSION)).map_or(0, |i| i + 1);
+        let pending = items[start..].iter().filter_map(|item| match item {
+            Item::Tool { name, input, output: Some(_), is_error: false, .. } if name == "todo" => Some(input.clone()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        self.todos = todos::List::default();
+        let now = std::time::Instant::now();
+        for input in pending {
+            // A call the current build cannot replay leaves the panel alone rather than wiping it.
+            let _ = self.todos.apply(&input, now);
+        }
+        self.items = items;
+    }
+
     fn new(meta: Meta, loaded: bool, mode: Mode) -> Thread {
         let has_session = Session::open(&meta.id).is_some();
         let view = Session::view(&meta.id).unwrap_or_default().unwrap_or(View {
@@ -521,6 +555,7 @@ impl Thread {
             meta: view.meta,
             cmd: None,
             items: vec![],
+            todos: todos::List::default(),
             loaded,
             has_session,
             status: Status::Idle,
@@ -698,7 +733,7 @@ enum Act {
     SecretAdd,
     SecretRemove(usize),
     SecretTest,
-    /// 詳細設定: edit the picked `config.toml` key, or reset it to the default.
+    /// Edit the picked `config.toml` key, or reset it to the default.
     SettingPick(String),
     SettingSave,
     SettingReset,
@@ -722,6 +757,7 @@ enum Act {
     Mode(Mode),
     Model(String),
     SubagentModel(Option<String>),
+    RoleModelPalette(&'static str),
     Backend(String),
     Thread(String),
     Rpc(Value),
@@ -776,6 +812,7 @@ enum Act {
     Theme(Choice),
     ThemeMode(themes::ThemeMode),
     CycleThemeMode,
+    ToggleWindowGlass,
     ImportTheme,
     ExportTheme,
     EditTheme,
@@ -785,6 +822,7 @@ enum Act {
     /// A model of any backend; switches the thread's backend, or opens a new thread when it has already started.
     BackendModel(String, String),
     RefreshBackendModels,
+    ShowUpdates,
     Update(bool, Channel),
     Shell(String),
     Terminal,
@@ -931,6 +969,7 @@ enum UpdateStatus {
     Checking,
     Installing,
     Checked(SharedString),
+    Available(update::UpdateResult),
     Installed(SharedString),
     Failed(SharedString),
 }
@@ -940,7 +979,8 @@ impl UpdateStatus {
         match self {
             Self::Unchecked => "更新状況は未確認です。".into(),
             Self::Checking => "更新を確認中…".into(),
-            Self::Installing => "更新を確認・適用中…".into(),
+            Self::Installing => "更新をダウンロード・検証・適用中…".into(),
+            Self::Available(offer) => format!("更新あり：{} → {}", offer.current, offer.latest).into(),
             Self::Checked(message) | Self::Installed(message) | Self::Failed(message) => message.clone(),
         }
     }
@@ -1013,6 +1053,7 @@ pub struct Workspace {
     probed: std::collections::BTreeSet<(String, PathBuf)>,
     /// Persistent UI settings (`ui.json`): theme, follow-up behavior, keybindings, project defaults, stash.
     ui: Value,
+    window_glass: bool,
     /// Files in `~/.greencode/themes`, reloaded on import, save and CLI polling.
     custom_themes: Vec<(String, greencode_core::theme::Theme)>,
     theme_edit: Option<themes::ThemeEdit>,
@@ -1056,8 +1097,8 @@ pub struct Workspace {
     search_gen: u64,
     /// Bumped for every composer edit; only the last save timer writes the draft.
     draft_save_gen: u64,
-    /// A streaming text flush is already scheduled (~30 fps).
-    text_flush_pending: bool,
+    /// The active transcript row to remeasure on the next draw.
+    stream_text_row: Option<usize>,
     /// When the importable sessions were last discovered, per project.
     import_checked: Option<(PathBuf, std::time::Instant)>,
     /// Bumped for every background git read; an older read does not overwrite a newer one.
@@ -1081,8 +1122,6 @@ pub struct Workspace {
     commands: Vec<String>,
     /// Text an extension asked the composer to show (`set_editor_text`); applied on the next render, which has the window.
     editor_text: Option<String>,
-    /// Held `/command`s whose discovery ended: (thread id, text, backend). Dispatched on the next render, which has the window.
-    released: Vec<(String, String, String)>,
     defer_gen: u64,
     agent_spawner: AgentSpawner,
     /// Tracked files of a project, for `@` completion.
@@ -1119,7 +1158,11 @@ fn extension_text(text: &str) -> String {
 /// Sections of the settings screen, in sidebar order; icons must be among gpui-kit's bundled defaults.
 const VOICE_SETTINGS: &str = "音声入力";
 const WORKFLOW_SETTINGS: &str = "自動化";
+const ADVANCED_SETTINGS: &str = "詳細設定";
 const RUNTIME_SETTINGS: &str = "動作設定";
+const THREAD_SUBAGENT_MODEL: &str = "サブエージェント既定モデル";
+const DEFAULT_SUBAGENT_MODEL: &str = "新規スレッドのサブエージェントモデル";
+const ADVISOR_MODEL: &str = "Advisor モデル";
 const SETTINGS_TABS: [(&str, Ic); 13] = [
     ("一般", Ic::Settings2),
     ("外観", Ic::Palette),
@@ -1132,13 +1175,14 @@ const SETTINGS_TABS: [(&str, Ic); 13] = [
     ("ツール", Ic::SquareTerminal),
     ("認証情報", Ic::EyeOff),
     ("ショートカットとファイル", Ic::File),
-    ("詳細設定", Ic::Settings2),
+    (ADVANCED_SETTINGS, Ic::Settings2),
     (RUNTIME_SETTINGS, Ic::LayoutDashboard),
 ];
 
 /// Slash commands handled by the GUI in native threads, for completion.
-const BUILTINS: [&str; 54] = [
+const BUILTINS: &[&str] = &[
     "skill",
+    "todo",
     "webhook",
     "webhook-secret",
     "webhook-rotate",
@@ -1161,6 +1205,9 @@ const BUILTINS: [&str; 54] = [
     "undo",
     "retry",
     "fork",
+    "tree",
+    "branch-new",
+    "branch-points",
     "export",
     "import",
     "attach",
@@ -1206,19 +1253,21 @@ const HELP: &str = "/model [provider/model], /models  モデルを選ぶ（引�
 /mode ask|auto-edit|full|plan  権限モード（/plan で読み取り専用のプランモードを切り替え）
 /undo  最後のターンを取り消し、write・edit で変えたファイルを戻す   /retry  直前のプロンプトを再送
 /fork  スレッドを複製   /export  Markdown に書き出し   /import  Claude Code / Codex セッションを開く
+/tree [名前]  会話の分岐を表示・切り替え   /branch-new 名前 [番号]  分岐を作る   /branch-points  分岐できる発言の番号
 /attach  ファイルを添付（画像は ⌘V で貼り付け可。ウィンドウへのドラッグ＆ドロップも可）
-/effort [low|medium|high]  思考の強さ   /sandbox  bash の書き込み制限
+/effort [low|medium|high]  思考の強さ   /sandbox  シェルのファイルアクセスと通信を制限
 /theme [名前|system|light|dark]  テーマ・外観の切替（⌘⌥A 一覧、⌘⌥⇧A 外観を切替）
 /settings  設定画面（⌘,）   !コマンド  シェルコマンドを直接実行
 /voice 音声入力（設定・言語・辞書・マイク）。⌘⇧D で録音、esc で破棄
 /compact [snap|summary]  会話を圧縮（snap は画像に退避、モデル呼び出しなし）
 /to NAME 指示  サブエージェントに指示
+/todo  このセッションのタスク一覧
 /status  モデル・権限・トークン使用量
 /usage  サブスクリプションの利用上限   /usage-limits  上限をメッセージで表示   /usage-history  コスト・トークンの履歴
 /diff  差分パネル
 /login [プロバイダ名]  プロバイダにログイン（APIキー / Claude サブスクリプション / vibe で Mistral Vibe）
 /logout [プロバイダ名]  保存したキー・サブスクリプションを削除   /provider  プロバイダを追加
-/skill [名前]  スキルを実行（引数なしで一覧）   /learn 教訓  プロジェクトの学習として保存
+/skill [名前 [指示]]  一覧・下書きに読み込み・指示と一緒に送信   /learn 教訓  プロジェクトの学習として保存
 /init  AGENTS.md を作成
 /review  未コミットの変更をレビュー   /commit  変更をコミット
 /branch 名前  ブランチ作成   /push  プッシュ   /pr  プルリクエスト作成（gh）
@@ -1404,7 +1453,7 @@ fn can_steer(cfg: &Config, t: &Thread) -> bool {
 fn command_list(cfg: &Config, t: &Thread) -> Vec<String> {
     let mut commands = vec!["compact".to_string()];
     if t.meta.backend == "native" {
-        commands.extend(BUILTINS.map(String::from));
+        commands.extend(BUILTINS.iter().copied().map(String::from));
         commands.extend(
             skills::commands(&t.meta.cwd, cfg)
                 .into_iter()
@@ -1762,6 +1811,18 @@ fn theme_settings(ws: &Workspace, pal: Pal, window: &Window, cx: &mut Context<Wo
             )))
         })
         .child(grid)
+        .when(cfg!(target_os = "macos"), |d| {
+            let change = cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.run(Act::ToggleWindowGlass, window, cx);
+            });
+            d.child(settings_row(
+                "すりガラス".into(),
+                "会話画面の背面をぼかします。背景画像や macOS の「透明度を下げる」が有効なときは使いません。",
+                switch("window-glass", "すりガラス", ws.window_glass_preferred(), pal)
+                    .on_change(move |_, event, window, cx| change(event, window, cx)),
+                pal,
+            ))
+        })
         .child(heading("カスタムテーマ").pt_2())
         .child(
             div().flex().flex_wrap().items_center().gap_1p5()
@@ -1916,6 +1977,14 @@ impl Workspace {
             }
         })
         .detach();
+        #[cfg(target_os = "macos")]
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.apply_window_glass(window);
+                cx.notify();
+            }
+        })
+        .detach();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -1968,6 +2037,7 @@ impl Workspace {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_else(|| json!({}));
+        let update_channel = ui["update_channel"].as_str().and_then(|ch| ch.parse().ok()).unwrap_or_default();
         let mut cwd = std::env::current_dir().unwrap_or_default();
         if cwd.parent().is_none() {
             cwd = greencode_core::user_home(); // launched from Finder
@@ -2051,19 +2121,20 @@ impl Workspace {
             settings_focus: cx.focus_handle(),
             settings_tab: 0,
             show_update_panel: false,
-            update_channel: Channel::default(),
+            update_channel,
             update_status: UpdateStatus::Unchecked,
             palette_ix: 0,
             fetched_models: vec![],
             found: vec![],
             search_gen: 0,
             draft_save_gen: 0,
-            text_flush_pending: false,
+            stream_text_row: None,
             import_checked: None,
             git_generation: 0,
             groups_cache: Default::default(),
             antigravity_install: None,
             ui,
+            window_glass: false,
             custom_themes: greencode_core::theme::load_all(),
             theme_edit: None,
             voice_recording: None,
@@ -2118,7 +2189,6 @@ impl Workspace {
             device_form: None,
             commands: vec![],
             editor_text: None,
-            released: vec![],
             defer_gen: 0,
             agent_spawner: spawn_agent,
             files: None,
@@ -2257,7 +2327,7 @@ impl Workspace {
                 this.threads[0].meta.model = model.into();
             }
         }
-        if let Some(on) = this.ui["sandbox"].as_bool() {
+        if let Some(on) = this.ui["sandbox"].as_bool().filter(|_| !this.cfg.policy.as_ref().and_then(|p| p.settings.sandbox.as_ref()).is_some_and(|s| s.locked)) {
             greencode_core::tools::SANDBOX.store(on, std::sync::atomic::Ordering::Relaxed);
         }
         let location = this.ui["worktree_dir"].as_str().unwrap_or("").to_string();
@@ -2273,6 +2343,15 @@ impl Workspace {
         this.start_workflow_engine(cx);
         this.snapshot_start(window, cx);
         this.refresh_models(cx);
+        if cfg!(target_os = "macos") && !cfg!(test) && this.cfg_error.is_none() {
+            this.update_app(true, this.update_channel, true, cx);
+            cx.spawn(async move |this, cx| loop {
+                cx.background_executor().timer(std::time::Duration::from_secs(3600)).await;
+                if this.update(cx, |this, cx| this.update_app(true, this.update_channel, true, cx)).is_err() {
+                    break;
+                }
+            }).detach();
+        }
         this
     }
 
@@ -2653,7 +2732,7 @@ impl Workspace {
                                 this.threads[ix].loaded = false;
                                 if ix == this.active {
                                     if let Ok((_, messages)) = Session::load(&meta.id) {
-                                        this.threads[ix].items = thread_view::items_from(&messages);
+                                        this.threads[ix].replace_items(thread_view::items_from(&messages));
                                         this.threads[ix].loaded = true;
                                         this.list.reset(this.threads[ix].items.len());
                                     }
@@ -2829,7 +2908,7 @@ impl Workspace {
                         this.threads[ix].loaded = false;
                         if ix == this.active {
                             if let Ok((_, messages)) = Session::load(&meta.id) {
-                                this.threads[ix].items = thread_view::items_from(&messages);
+                                this.threads[ix].replace_items(thread_view::items_from(&messages));
                                 this.threads[ix].loaded = true;
                                 this.list.reset(this.threads[ix].items.len());
                             }
@@ -2933,7 +3012,10 @@ impl Workspace {
                     && cached.get(&b.name).is_some_and(|models| !models.is_empty())
                     && self.backend_options.contains_key(&b.name)
                     // Caches written before model names were kept have no model option.
-                    && (b.protocol != greencode_core::config::Protocol::Acp || self.cached_model_option(&b.name).is_some()));
+                    && (b.protocol != greencode_core::config::Protocol::Acp || self.cached_model_option(&b.name).is_some())
+                    // Antigravity caches written from an Orchestrator session lack the effort option.
+                    && (b.name != greencode_core::antigravity::BACKEND
+                        || self.backend_options[&b.name].iter().any(models::is_reasoning_option)));
             // Config resolves installed agents to an absolute path; skip the ones that are not installed.
             if (known && !force)
                 || !b.command.first().is_some_and(|c| {
@@ -2990,61 +3072,137 @@ impl Workspace {
         v
     }
 
-    fn update_app(&mut self, check_only: bool, channel: Channel, cx: &mut Context<Self>) {
+    fn open_updates(&mut self, cx: &mut Context<Self>) {
+        self.show_update_panel = true;
+        if matches!(self.update_status, UpdateStatus::Unchecked) {
+            self.update_app(true, self.update_channel, true, cx);
+        }
+        cx.notify();
+    }
+
+    fn update_app(&mut self, check_only: bool, channel: Channel, background: bool, cx: &mut Context<Self>) {
+        if !cfg!(target_os = "macos") {
+            if !background {
+                self.fail("アプリ内からの更新は macOS のみ対応しています。");
+                cx.notify();
+            }
+            return;
+        }
         if self.update_status.locked() {
-            if !self.show_update_panel {
+            if !background && !check_only && matches!(self.update_status, UpdateStatus::Installed(_)) {
+                self.restart_after_update(cx);
+            } else if !background && !self.show_update_panel {
                 self.notice(self.update_status.message());
                 cx.notify();
             }
             return;
         }
+        if background && matches!(self.update_status, UpdateStatus::Available(_)) {
+            return;
+        }
+        if !check_only {
+            self.show_update_panel = true;
+            if self.update_restart_blocker().is_some() {
+                cx.notify();
+                return;
+            }
+        }
+        let next = if check_only { UpdateStatus::Checking } else { UpdateStatus::Installing };
+        let previous = std::mem::replace(&mut self.update_status, next);
+        let offer = match previous {
+            UpdateStatus::Available(offer) if !check_only && channel == self.update_channel => Some(offer),
+            _ => None,
+        };
         self.update_channel = channel;
-        self.update_status = if check_only { UpdateStatus::Checking } else { UpdateStatus::Installing };
         cx.notify();
         let configured = self.cfg.update_repo.clone();
         let task = self.rt.spawn(async move {
+            if let Some(offer) = offer {
+                let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+                return offer.install(&exe).await.map_err(|e| format!("{e:#}"));
+            }
             let repo = update::repository(configured.as_deref(), None).map_err(|e| e.to_string())?;
-            let executable = (!check_only).then(std::env::current_exe).transpose().map_err(|e| e.to_string())?;
-            update::run(&repo, channel, executable.as_deref()).await.map_err(|e| e.to_string())
+            let exe = (!check_only).then(std::env::current_exe).transpose().map_err(|e| e.to_string())?;
+            update::run(&repo, channel, exe.as_deref()).await.map_err(|e| format!("{e:#}"))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await.map_err(|e| e.to_string()).and_then(|result| result);
             this.update(cx, |this, cx| {
-                let url = result.as_ref().ok().filter(|result| !result.installed).map(|result| &result.url);
-                this.update_status = match &result {
+                this.update_status = match result {
                     Ok(result) if result.installed => UpdateStatus::Installed(format!(
-                        "{} から {} に更新しました。再起動すると新しい版を使います。",
-                        result.current, result.latest
+                        "{} に更新しました。再起動すると新しい版を使います。", result.latest
                     ).into()),
-                    Ok(result) if result.available => UpdateStatus::Checked(format!(
-                        "更新あり：{} → {}", result.current, result.latest
-                    ).into()),
-                    Ok(result) => {
-                        let note = result.note.as_deref().map(|note| format!(" {note}")).unwrap_or_default();
-                        UpdateStatus::Checked(format!(
-                            "更新なし：現在のバージョンは {} です。{note}", result.current
-                        ).into())
+                    Ok(result) if result.available => {
+                        this.show_update_panel = true;
+                        UpdateStatus::Available(result)
                     }
+                    Ok(result) => UpdateStatus::Checked(
+                        result.note.unwrap_or_else(|| format!("更新なし。現在のバージョン: {}", result.current)).into()
+                    ),
                     Err(error) => {
                         let action = if check_only { "更新の確認" } else { "更新" };
                         UpdateStatus::Failed(format!("{action}に失敗しました。{error}").into())
                     }
                 };
-                if !this.show_update_panel {
+                if matches!(this.update_status, UpdateStatus::Installed(_)) {
+                    this.restart_after_update(cx);
+                } else if !background && !this.show_update_panel {
                     let message = this.update_status.message();
                     if matches!(this.update_status, UpdateStatus::Failed(_)) {
                         this.fail(message);
-                    } else if let Some(url) = url {
-                        this.notice(format!("{message} · {url}"));
                     } else {
                         this.notice(message);
                     }
                 }
                 cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+            }).ok();
+        }).detach();
+    }
+
+    fn update_restart_blocker(&self) -> Option<&'static str> {
+        if self.threads.iter().any(|t| t.status != Status::Idle) || !self.handoffs.is_empty() {
+            Some("実行中の作業が終わってから再起動してください。")
+        } else if self.terminals.projects.values().any(|(terms, _)| !terms.is_empty()) {
+            Some("ターミナルを閉じてから再起動してください。")
+        } else if self.queue_edit.is_some() || self.threads.iter().any(|t| !t.images.is_empty()) || self.voice_recording.is_some() {
+            Some("キューの編集・添付・録音を完了してから再起動してください。")
+        } else {
+            None
+        }
+    }
+
+    fn restart_after_update(&mut self, cx: &mut Context<Self>) {
+        if self.update_restart_blocker().is_some() {
+            return;
+        }
+        let launch = (|| -> Result<(), String> {
+            self.thread().save()?;
+            #[cfg(target_os = "macos")]
+            {
+                let bundle = cx.app_path().ok().filter(|p| p.extension().is_some_and(|ext| ext == "app"));
+                let (path, kind) = match bundle {
+                    Some(path) => (path, "bundle"),
+                    None => (std::env::current_exe().map_err(|e| e.to_string())?, "binary"),
+                };
+                // LaunchServices needs the old instance to exit before reopening the updated bundle.
+                std::process::Command::new("/bin/sh")
+                    .args(["-c", r#"
+                        while kill -0 "$1" 2>/dev/null; do /bin/sleep 0.1; done
+                        if [ "$3" = bundle ]; then exec /usr/bin/open -n -a "$2"; fi
+                        exec "$2"
+                    "#, "greencode-restart"])
+                    .arg(std::process::id().to_string()).arg(path).arg(kind)
+                    .process_group(0).spawn().map_err(|e| e.to_string())?;
+                cx.quit();
+                Ok(())
+            }
+            #[cfg(not(target_os = "macos"))]
+            Err("macOS のみ対応しています。".into())
+        })();
+        if let Err(error) = launch {
+            self.fail(format!("再起動できませんでした。{error}"));
+            cx.notify();
+        }
     }
 
     fn notice(&mut self, text: impl Into<SharedString>) {
@@ -3181,12 +3339,7 @@ impl Workspace {
         }
     }
 
-    /// Slash commands the GUI handles itself in native threads. False: not one of them.
-    fn builtin(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        self.command(text, false, window, cx)
-    }
-
-    /// `any_backend`: run GUI commands even where the backend has commands of the same name (keybindings).
+    /// GUI shortcuts and buttons act independently of the open draft.
     fn command(
         &mut self,
         text: &str,
@@ -3194,14 +3347,33 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let result = match self.try_command(text, any_backend, window, cx) {
+            Ok(SlashCommand::Unhandled) => return false,
+            Ok(SlashCommand::Handled) => Ok(()),
+            Ok(SlashCommand::Prompt(prompt)) => self.submit_message(prompt, &[], false, cx),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = result {
+            self.fail(e);
+            cx.notify();
+        }
+        true
+    }
+
+    /// `any_backend`: keybindings ignore any backend command with the same name.
+    fn try_command(
+        &mut self,
+        text: &str,
+        any_backend: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<SlashCommand, String> {
         let backend = self.thread().meta.backend.clone();
         let native = backend == "native";
         let Some(rest) = text.strip_prefix('/') else {
-            return false;
+            return Ok(SlashCommand::Unhandled);
         };
-        let (name, arg) = rest
-            .split_once(char::is_whitespace)
-            .map_or((rest, ""), |(n, a)| (n, a.trim()));
+        let (name, arg) = skills::invocation(rest);
         // The backend's own command of the same name wins over the GUI's, except for keybindings.
         if !any_backend
             && (self.thread().commands.iter().any(|command| command == name)
@@ -3211,12 +3383,27 @@ impl Workspace {
                         .iter()
                         .any(|command| command == name)))
         {
-            return false;
+            return Ok(SlashCommand::Unhandled);
         }
+        let no_args = matches!(
+            name,
+            "models" | "new" | "clear" | "undo" | "fork" | "attach" | "sandbox" | "retry"
+                | "plan" | "terminal" | "stash" | "palette" | "scratch" | "push" | "commit"
+                | "pr" | "export" | "settings" | "diff" | "publish" | "sync" | "provider"
+                | "status" | "todo" | "help" | "usage" | "usage-limits" | "usage-history"
+        );
+        let reject_args = || {
+            if no_args && !arg.is_empty() {
+                Err(format!("/{name} は引数を取りません。入力を残しました"))
+            } else {
+                Ok(())
+            }
+        };
         // `/clear` starts a new session in this thread; the backend's own command of that name returned above.
         if !any_backend && !native && name == "clear" {
+            reject_args()?;
             self.clear_session(cx);
-            return true;
+            return Ok(SlashCommand::Handled);
         }
         // `/new` opens a new thread. A real extension command of that name returned above.
         if !any_backend
@@ -3224,17 +3411,19 @@ impl Workspace {
             && rpc_backend(&self.cfg, &backend)
             && name == "new"
         {
+            reject_args()?;
             self.run(Act::NewThread, window, cx);
-            return true;
+            return Ok(SlashCommand::Handled);
         }
         // `/goal` only needs prompts and turn ends, which Pi/OMP RPC provide; their own `/goal` is terminal-only.
         if !any_backend
             && !native
-            && !matches!(name, "model" | "models")
+            && !matches!(name, "model" | "models" | "skill")
             && !(name == "goal" && rpc_backend(&self.cfg, &backend))
         {
-            return false;
+            return Ok(SlashCommand::Unhandled);
         }
+        reject_args()?;
         match name {
             "to" if native => match arg.split_once(char::is_whitespace) {
                 Some((name, text)) if !name.is_empty() && !text.trim().is_empty() => {
@@ -3277,6 +3466,7 @@ impl Workspace {
             "clear" => self.clear_session(cx),
             "undo" => self.run(Act::Undo, window, cx),
             "fork" => self.run(Act::Fork, window, cx),
+            "tree" | "branch-new" | "branch-points" if native => self.conversation_branch(name, arg, window, cx)?,
             "attach" => self.run(Act::Attach, window, cx),
             "sandbox" => self.run(Act::Sandbox, window, cx),
             "retry" => self.run(Act::Retry, window, cx),
@@ -3299,7 +3489,14 @@ impl Workspace {
             "terminal" => self.run(Act::Terminal, window, cx),
             "stash" => self.run(Act::Stash, window, cx),
             "skill" if arg.is_empty() => self.open_palette("スキル: ", window, cx),
-            "skill" => self.run(Act::Skill(arg.into()), window, cx),
+            "skill" => {
+                let (name, prompt) = skills::invocation(arg);
+                let prepared = self.skill_prompt(name, prompt)?;
+                if !prompt.is_empty() {
+                    return Ok(SlashCommand::Prompt(prepared));
+                }
+                self.load_skill(name, &prepared, window, cx);
+            }
             "palette" => self.toggle_palette(window, cx),
             "scratch" => self.run(Act::NewScratch, window, cx),
             "schedule!" => {
@@ -3404,7 +3601,7 @@ impl Workspace {
                 let check = args.next_if_eq(&"check").is_some();
                 let channel = args.next().map(str::parse).transpose();
                 match (channel, args.next()) {
-                    (Ok(channel), None) => self.run(Act::Update(check, channel.unwrap_or_default()), window, cx),
+                    (Ok(channel), None) => self.run(Act::Update(check, channel.unwrap_or(self.update_channel)), window, cx),
                     _ => {
                         self.fail("使い方: /update [check] [stable|main]");
                         cx.notify();
@@ -3418,7 +3615,7 @@ impl Workspace {
                 window,
                 cx,
             ),
-            "settings" => self.run(Act::Settings, window, cx),
+            "settings" => self.run(Act::SettingsTab(RUNTIME_SETTINGS), window, cx),
             "theme" => {
                 if arg.is_empty() {
                     self.open_palette("テーマ: ", window, cx);
@@ -3429,7 +3626,7 @@ impl Workspace {
                                 "テーマ「{slug}」がありません。~/.greencode/themes に JSON を置くか、パレットの「テーマを読み込む…」を使ってください"
                             ));
                             cx.notify();
-                            return true;
+                            return Ok(SlashCommand::Handled);
                         }
                     }
                     self.run(Act::Theme(choice), window, cx);
@@ -3489,6 +3686,10 @@ impl Workspace {
                     );
                 }
             }
+            "todo" => {
+                let text = todos::checklist(self.thread().todos.phases());
+                self.notice(if text.is_empty() { "このセッションにタスクはありません".to_string() } else { format!("TODO\n{text}") });
+            }
             "status" => {
                 let t = self.thread();
                 let cost = if t.cost > 0. {
@@ -3507,10 +3708,59 @@ impl Workspace {
             "usage" => self.run(Act::Usage, window, cx),
             "usage-limits" => self.usage_limits_notice(cx),
             "usage-history" => self.run(Act::UsageHistory, window, cx),
-            _ => return false,
+            _ => return Ok(SlashCommand::Unhandled),
         }
         cx.notify();
-        true
+        Ok(SlashCommand::Handled)
+    }
+
+    fn conversation_branch(&mut self, command: &str, arg: &str, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        let t = self.thread();
+        let id = &t.meta.id;
+        if command == "branch-points" {
+            if !arg.is_empty() { return Err("使い方: /branch-points".into()); }
+            let points = Session::branch_points(id).map_err(|e| format!("{e:#}"))?;
+            let mut text = String::from("分岐できる発言（選んだ発言の直前から開始）");
+            for point in points {
+                use std::fmt::Write as _;
+                let _ = write!(text, "\n{}: {}", point.at, point.prompt.lines().next().unwrap_or(""));
+            }
+            self.notice(text);
+            return Ok(());
+        }
+        if command == "tree" && arg.is_empty() {
+            let (branches, _) = Session::branches(id).map_err(|e| format!("{e:#}"))?;
+            let mut text = String::from("会話の分岐（/tree 名前 で切り替え）");
+            for b in branches {
+                use std::fmt::Write as _;
+                let _ = write!(text, "\n{}{}", b.name, if b.active { "（現在）" } else { "" });
+            }
+            self.notice(text);
+            return Ok(());
+        }
+        if self.thread_busy(t) || !t.queue.is_empty() || self.thread_windows.contains_key(id) {
+            return Err("実行・キュー・別ウィンドウを閉じてから分岐を切り替えてください".into());
+        }
+        let mut words = arg.split_whitespace();
+        let name = words.next().ok_or("使い方: /branch-new 名前 [番号]")?;
+        if command == "branch-new" {
+            let at = words.next().map(str::parse::<usize>).transpose().map_err(|_| "番号は /branch-points で確認してください")?;
+            if words.next().is_some() { return Err("使い方: /branch-new 名前 [番号]".into()); }
+            Session::create_branch(id, name, at).map_err(|e| format!("{e:#}"))?;
+        } else {
+            if words.next().is_some() { return Err("使い方: /tree [名前]".into()); }
+            Session::switch_branch(id, name).map_err(|e| format!("{e:#}"))?;
+        }
+        let t = &mut self.threads[self.active];
+        if let Some(cmd) = &t.cmd {
+            let _ = cmd.send(Command::Config(self.cfg.clone()));
+        }
+        t.loaded = false;
+        t.usage = Default::default();
+        t.todos = Default::default();
+        self.activate(self.active, window, cx);
+        self.notice(format!("会話の分岐: {name}"));
+        Ok(())
     }
 
     fn thread(&self) -> &Thread {
@@ -3531,6 +3781,7 @@ impl Workspace {
             }
         }
         self.active = ix;
+        self.stream_text_row = None;
         // Items are reloaded or replaced here; the grouping cache may no longer match.
         *self.groups_cache.get_mut() = Default::default();
         self.threads[ix].load_items();
@@ -3656,7 +3907,7 @@ impl Workspace {
     ) {
         let cur = &self.thread().meta;
         let mut meta = Meta::new(project.clone(), cur.model.clone(), cur.backend.clone());
-        meta.subagent_model = cur.subagent_model.clone();
+        meta.subagent_model = self.cfg.subagent_model.clone();
         // A project's saved default wins over the selections of the thread being viewed.
         let default = self.ui["projects"][project.to_string_lossy().as_ref()].clone();
         if let (Some(model), Some(backend)) =
@@ -3730,23 +3981,27 @@ impl Workspace {
     }
 
     /// A first `/command` must be matched against the backend's catalog, which is still arriving: hold it until discovery ends.
-    /// Returns whether it was held. A timeout restores the draft rather than guessing command precedence.
-    fn defer_until_discovered(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+    /// A timeout restores the submission rather than guessing command precedence.
+    fn defer_until_discovered(&mut self, submission: Submission, cx: &mut Context<Self>) -> Option<Submission> {
         self.discover_commands(cx);
         self.defer_gen += 1;
         let gen = self.defer_gen;
         let t = &mut self.threads[self.active];
         // Only a command the GUI would handle itself can be shadowed by the catalog; any other reaches the backend either way.
-        let name = text
+        let name = submission.text.trim_start()
             .strip_prefix('/')
             .and_then(|rest| rest.split_whitespace().next())
             .unwrap_or("");
         let gui_owned =
-            t.meta.backend == "native" || matches!(name, "model" | "models" | "new" | "clear");
+            t.meta.backend == "native" || matches!(name, "model" | "models" | "new" | "clear" | "skill");
         if !(gui_owned && t.warm && t.warmups > 0 && t.commands.is_empty()) {
-            return false;
+            return Some(submission);
         }
-        t.deferred = Some((text.to_string(), gen, t.meta.backend.clone()));
+        t.deferred = Some(DeferredSubmission {
+            submission,
+            generation: Some(gen),
+            backend: t.meta.backend.clone(),
+        });
         let id = t.meta.id.clone();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -3756,7 +4011,7 @@ impl Workspace {
                 .ok();
         })
         .detach();
-        true
+        None
     }
 
     /// `gen` identifies a timed-out deferral; `None` releases after discovery.
@@ -3765,22 +4020,36 @@ impl Workspace {
             return;
         };
         let t = &mut self.threads[ix];
-        if t.deferred
-            .as_ref()
-            .is_some_and(|d| gen.is_none_or(|g| g == d.1))
-        {
-            let (text, _, backend) = t.deferred.take().unwrap();
-            if gen.is_some() {
-                t.items.push(Item::Error(
-                    "コマンド一覧の取得がタイムアウトしました。入力を復元しました。".into(),
-                ));
-                if ix == self.active {
-                    self.list.reset(t.items.len());
-                }
-                self.restore_text(ix, text, cx);
-            } else {
-                self.released.push((id.to_string(), text, backend));
-                cx.notify();
+        let Some(pending) = &mut t.deferred else { return };
+        if let Some(gen) = gen {
+            if pending.generation != Some(gen) {
+                return;
+            }
+            self.restore_deferred(ix, cx);
+            self.threads[ix].items.push(Item::Error(
+                "コマンド一覧の取得がタイムアウトしました。入力を復元しました。".into(),
+            ));
+            if ix == self.active {
+                self.list.reset(self.thread().items.len());
+            }
+        } else {
+            pending.generation = None;
+            cx.notify();
+        }
+    }
+
+    fn restore_deferred(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(pending) = self.threads[ix].deferred.take() {
+            self.restore_images(ix, pending.submission.images);
+            self.restore_text(ix, pending.submission.text, cx);
+        }
+    }
+
+    fn restore_images(&mut self, ix: usize, images: Vec<PathBuf>) {
+        let draft = &mut self.threads[ix].images;
+        for image in images {
+            if !draft.contains(&image) {
+                draft.push(image);
             }
         }
     }
@@ -3806,22 +4075,19 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Dispatches a released `/command` against the catalog that arrived, unless its thread or backend changed meanwhile.
-    fn submit_released(
-        &mut self,
-        id: &str,
-        text: String,
-        backend: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(ix) = self.threads.iter().position(|t| t.meta.id == id) else {
-            return;
-        };
-        if ix != self.active || self.threads[ix].meta.backend != backend {
-            return self.restore_text(ix, text, cx);
+    /// The held message still belongs to the thread and backend that submitted it.
+    fn submit_released(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        while let Some(ix) = self.threads.iter().position(|t| {
+            t.deferred.as_ref().is_some_and(|pending| pending.generation.is_none())
+        }) {
+            let t = &mut self.threads[ix];
+            if ix != self.active || t.deferred.as_ref().unwrap().backend != t.meta.backend {
+                self.restore_deferred(ix, cx);
+            } else {
+                let pending = t.deferred.take().unwrap();
+                self.submit(pending.submission, window, cx);
+            }
         }
-        self.submit(text, window, cx);
     }
 
     /// Drops an agent that was only started for discovery, before its blank thread changes backend. The agent may still
@@ -3873,8 +4139,9 @@ impl Workspace {
             self.fail("端末 UI への引き継ぎが未完了です");
             return;
         }
-        let text = self.input.read(cx).value().trim().to_string();
-        if over_limit(&text) {
+        let draft = self.input.read(cx).value().to_string();
+        let text = draft.trim();
+        if over_limit(text) {
             self.notice(format!(
                 "メッセージは 120,000 文字までです（現在 {} 文字）。下書きはそのまま残しています",
                 text.chars().count()
@@ -3887,7 +4154,7 @@ impl Workspace {
             .as_ref()
             .is_some_and(|(request, _)| request["method"] == "ask")
         {
-            self.answer_ask((!text.is_empty()).then_some(text), cx);
+            self.answer_ask((!text.is_empty()).then(|| text.to_string()), cx);
             self.input.update(cx, |s, cx| set_input(s, "", window, cx));
             return;
         }
@@ -3904,7 +4171,7 @@ impl Workspace {
                     _ => {
                         // Enter already put a newline in the composer; keep the draft as typed.
                         self.input
-                            .update(cx, |s, cx| set_input(s, &text, window, cx));
+                            .update(cx, |s, cx| set_input(s, text, window, cx));
                         return self
                             .notice("確認待ちです。y / n で答えるか、esc で取り消してください");
                     }
@@ -3917,26 +4184,96 @@ impl Workspace {
             self.answer_dialog(value, cx);
             return;
         }
-        if text.is_empty() && self.thread().images.is_empty() {
-            return;
-        }
-        // A message held for command discovery is still in flight: keep this one in the composer.
-        if self.thread().deferred.is_some() {
-            return;
-        }
-        self.input.update(cx, |s, cx| set_input(s, "", window, cx));
-        self.threads[self.active].draft.clear();
-        self.threads[self.active].suggestion = None;
-        if text.starts_with('/') && self.defer_until_discovered(&text, cx) {
-            return;
-        }
-        self.submit(text, window, cx);
+        self.send_draft(draft, false, window, cx);
     }
 
-    /// Runs a message the user submitted: GUI commands first, then `!shell`, otherwise a prompt.
-    fn submit(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.builtin(&text, window, cx) {
+    fn send_draft(&mut self, text: String, steer: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // Keep the new draft intact while the previous command is still in flight.
+        if (text.trim().is_empty() && self.thread().images.is_empty()) || self.thread().deferred.is_some() {
             return;
+        }
+        if steer && over_limit(text.trim()) {
+            self.notice("メッセージは 120,000 文字までです。下書きはそのまま残しています");
+            return;
+        }
+        let t = &mut self.threads[self.active];
+        let submission = Submission { text, images: std::mem::take(&mut t.images), steer };
+        t.draft.clear();
+        t.suggestion = None;
+        self.input.update(cx, |s, cx| set_input(s, "", window, cx));
+        let submission = if submission.text.trim_start().starts_with('/') {
+            self.defer_until_discovered(submission, cx)
+        } else {
+            Some(submission)
+        };
+        if let Some(submission) = submission {
+            self.submit(submission, window, cx);
+        }
+    }
+
+    fn skill_prompt(&self, name: &str, instruction: &str) -> Result<String, String> {
+        let text = skills::prompt(&self.thread().meta.cwd, &self.cfg, name, instruction)
+            .ok_or_else(|| format!("スキル「{name}」が見つかりません"))?;
+        if over_limit(&text) {
+            return Err("スキルを含めたメッセージは 120,000 文字までです".into());
+        }
+        Ok(text)
+    }
+
+    fn load_skill(&mut self, name: &str, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let mut draft = self.input.read(cx).value().to_string();
+        if !draft.is_empty() && !draft.ends_with('\n') {
+            draft.push('\n');
+        }
+        draft.push_str(text);
+        draft.push('\n');
+        self.input.update(cx, |s, cx| {
+            set_input(s, draft, window, cx);
+            s.focus(window, cx);
+        });
+        self.notice(format!("スキル「{name}」を下書きに読み込みました"));
+    }
+
+    fn submit(&mut self, submission: Submission, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.thread().meta.id.clone();
+        let result = self.dispatch_submission(&submission, window, cx);
+        if !matches!(result, Ok(true)) {
+            if let Some(ix) = self.threads.iter().position(|t| t.meta.id == id) {
+                self.restore_images(ix, submission.images);
+                if result.is_err() {
+                    self.restore_text(ix, submission.text, cx);
+                }
+            }
+        }
+        if let Err(e) = result {
+            self.fail(e);
+        }
+        cx.notify();
+    }
+
+    /// `true` means the submission used its attachments rather than leaving them in the draft.
+    fn dispatch_submission(
+        &mut self,
+        submission: &Submission,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, String> {
+        let text = submission.text.trim();
+        let (images, steer) = (&submission.images, submission.steer);
+        // The steering shortcut sends text, not local operations like `/clear` or `!shell`.
+        if !steer || text.split_whitespace().next() == Some("/skill") {
+            match self.try_command(text, false, window, cx)? {
+                SlashCommand::Handled => return Ok(false),
+                SlashCommand::Prompt(prompt) => {
+                    self.submit_message(prompt, images, steer, cx)?;
+                    return Ok(true);
+                }
+                SlashCommand::Unhandled => {}
+            }
+        }
+        if steer {
+            self.submit_message(text.to_string(), images, true, cx)?;
+            return Ok(true);
         }
         // `!command` runs in the project without involving the model.
         if let Some(command) = text
@@ -3944,54 +4281,66 @@ impl Workspace {
             .map(str::trim)
             .filter(|c| !c.is_empty())
         {
-            return self.run_shell(command.to_string(), false, cx);
+            self.run_shell(command.to_string(), false, cx);
+            return Ok(false);
         }
-        self.threads[self.active].last_user_at = now();
-        self.recall = None;
         if text.trim() == "/commit"
             && self.thread().meta.backend == "native"
             && !self.cfg.integration_opts.commit.enabled
         {
             self.notice("commit.enabled = false のため /commit は無効です".to_string());
-            return;
+            return Ok(false);
         }
-        let text = match text.as_str() {
+        let text = match text {
             "/init" | "/review" | "/commit"
                 if self.thread().meta.backend == "native"
                     && skills::command(&self.thread().meta.cwd, &self.cfg, &text[1..]).is_none() =>
             {
-                match text.as_str() {
+                match text {
                     "/init" => INIT_PROMPT,
                     "/review" => REVIEW_PROMPT,
                     _ => COMMIT_PROMPT,
                 }
                 .to_string()
             }
-            _ => text,
+            _ => text.to_string(),
         };
+        self.submit_message(text, images, false, cx)?;
+        Ok(true)
+    }
+
+    fn submit_message(
+        &mut self,
+        text: String,
+        images: &[PathBuf],
+        force_steer: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.threads[self.active].last_user_at = now();
+        self.recall = None;
         // `@thread:ID` and `#N` carry a short reference block; a provider command is sent verbatim.
         let text = if text.starts_with('/') {
             text
         } else {
             self.expand_mentions(text)
         };
-        // Attached images ride along as paths, which the agent turns into image blocks. Taken here, after the
-        // GUI command and `!shell` branches, so those leave the images in the composer for the next prompt.
+        // The backend turns these paths into image blocks where it supports them.
         let mut text = text;
-        for path in std::mem::take(&mut self.threads[self.active].images) {
+        for path in images {
             if !text.is_empty() {
                 text.push(' ');
             }
-            text.push_str(&path.display().to_string());
+            text.push_str(&path.to_string_lossy());
         }
         // Follow-up behavior "steer": a message sent during a run goes into that run when the agent supports it.
-        if self.ui["follow_up_steer"] == true
-            && self.thread().status == Status::Running
-            && can_steer(&self.cfg, self.thread())
-        {
-            if let Some(cmd) = &self.thread().cmd {
-                let _ = cmd.send(Command::Steer(text.clone()));
-            }
+        let can_steer = self.thread().status == Status::Running && can_steer(&self.cfg, self.thread());
+        if force_steer && !can_steer {
+            return Err("この接続先では実行中に追加指示を送信できません".into());
+        }
+        if can_steer && (force_steer || self.ui["follow_up_steer"] == true) {
+            self.thread().cmd.as_ref()
+                .filter(|cmd| cmd.send(Command::Steer(text.clone())).is_ok())
+                .ok_or_else(|| "実行中のエージェントに追加指示を送信できません".to_string())?;
             self.threads[self.active]
                 .items
                 .push(Item::User(text.into()));
@@ -4000,18 +4349,19 @@ impl Workspace {
             }
             self.list.reset(self.thread().items.len());
             cx.notify();
-            return;
+            return Ok(());
         }
         if self.thread().status != Status::Idle {
             self.threads[self.active].queue.push_back(text);
             if let Err(e) = self.thread().save() {
-                self.fail(e);
+                self.threads[self.active].queue.pop_back();
+                return Err(e);
             }
-            cx.notify();
-            return;
+            return Ok(());
         }
+        self.try_start_in(self.active, &text, cx)?;
         self.threads[self.active].queue_held = false;
-        self.start_prompt(text, cx);
+        Ok(())
     }
 
     /// `/schedule` and agents' `schedule_task`: starts every due scheduled prompt in a new background thread of its project.
@@ -4145,49 +4495,58 @@ impl Workspace {
 
     /// Sends `text` as the next turn of thread `ix`, starting its agent if needed.
     fn start_in(&mut self, ix: usize, text: String, cx: &mut Context<Self>) {
+        if let Err(e) = self.try_start_in(ix, &text, cx) {
+            self.restore_text(ix, text, cx);
+            self.fail(e);
+            cx.notify();
+        }
+    }
+
+    fn try_start_in(&mut self, ix: usize, text: &str, cx: &mut Context<Self>) -> Result<(), String> {
         // The delegated child's backend is owned by its parent's task; a second one would fork its history.
         if greencode_core::delegate::is_running(&self.threads[ix].meta.id) {
-            self.restore_text(ix, text, cx);
-            self.fail("委任タスクの実行中です。親スレッドの「指示」から送ってください");
-            return;
+            return Err("委任タスクの実行中です。親スレッドの「指示」から送ってください".into());
         }
         if self.handoffs.contains(&self.threads[ix].meta.id)
             || greencode_core::handoff::is_open(&self.threads[ix].meta.id)
         {
-            self.restore_text(ix, text, cx);
-            self.fail("端末 UI への引き継ぎが未完了です");
-            return;
+            return Err("端末 UI への引き継ぎが未完了です".into());
         }
-        self.threads[ix].last_prompt = Some(text.clone());
-        self.threads[ix].reset_at = 0;
         if let Some(error) = &self.cfg_error {
-            self.fail(format!("設定を読み込めません: {error}"));
-            return;
+            return Err(format!("設定を読み込めません: {error}"));
         }
         if let Some(policy) = &self.cfg.policy {
             if policy.check_mode(self.threads[ix].perms.mode()).is_err()
                 || !policy.backend_allowed(&self.threads[ix].meta.backend)
             {
-                self.fail(format!(
-                    "管理ポリシーで制限されています（{}）",
-                    policy.organization
-                ));
-                return;
+                return Err(format!("管理ポリシーで制限されています（{}）", policy.organization));
             }
         }
         self.record_checkpoint(ix);
         self.ensure_agent(ix, cx);
         let t = &mut self.threads[ix];
+        if t.cmd.as_ref().unwrap().is_closed() {
+            t.cmd = None;
+            return Err("エージェントに送信できません".into());
+        }
+        if t.meta.title.is_empty() {
+            t.meta.title = thread_view::without_image_paths(text).chars().take(60).collect();
+        }
+        let start = t.items.len();
+        t.save()?;
+        let command = t.prompt_command(text.to_string());
+        if t.cmd.as_ref().unwrap().send(command).is_err() {
+            t.cmd = None;
+            return Err("エージェントに送信できません".into());
+        }
+        t.last_prompt = Some(text.to_string());
+        t.reset_at = 0;
         t.warm = false;
         t.subs.clear();
         t.bg_wait = None;
-        if t.meta.title.is_empty() {
-            t.meta.title = thread_view::without_image_paths(&text).chars().take(60).collect();
-        }
-        let start = t.items.len();
-        t.items.push(Item::User(text.clone().into()));
+        t.items.push(Item::User(SharedString::from(text.to_string())));
         // Show the images the prompt attaches, as the agent will send them.
-        let images = greencode_core::context::attachments(&text, &t.project());
+        let images = greencode_core::context::attachments(text, &t.project());
         t.items.extend(images.iter().filter_map(|b| match b {
             greencode_core::Block::Other(block) => thread_view::image_item(block),
             _ => None,
@@ -4195,21 +4554,23 @@ impl Workspace {
         t.status = Status::Running;
         t.started = Some(std::time::Instant::now());
         let n = t.items.len();
-        let saved = t.save();
-        if let Err(e) = saved {
-            t.status = Status::Idle;
-            self.fail(e);
-            cx.notify();
-            return;
-        }
-        let command = t.prompt_command(text);
-        let _ = t.cmd.as_ref().unwrap().send(command);
         if ix == self.active {
             // Every row pushed above is new: the user message plus one preview per attached image.
             self.list.splice(start..start, n - start);
             self.list.scroll_to_end();
         }
         cx.notify();
+        Ok(())
+    }
+
+    fn flush_stream_text(&mut self) {
+        if let Some(row) = self
+            .stream_text_row
+            .take()
+            .filter(|&i| i < self.list.item_count())
+        {
+            self.list.remeasure_items(row..row + 1);
+        }
     }
 
     fn on_event(&mut self, id: &str, ev: Event, cx: &mut Context<Self>) {
@@ -4243,6 +4604,10 @@ impl Workspace {
             return;
         };
         let visible = ix == self.active;
+        // Mark the old row dirty before events such as Thinking can move it.
+        if visible && !is_text {
+            self.flush_stream_text();
+        }
         let t = &mut self.threads[ix];
         let n = t.items.len();
         // Index of the item that changed, and whether it is new.
@@ -4288,6 +4653,25 @@ impl Workspace {
             } => {
                 changed = thread_view::finish_tool(&mut t.items, &id, output, is_error)
                     .map(|i| (i, false));
+                if let Some((i, _)) = changed {
+                    if let Item::Tool { name, input, is_error: false, .. } = &t.items[i] {
+                        if name == "todo" {
+                            let now = std::time::Instant::now();
+                            // A rejected call (already reported as an error) leaves the panel at its last good state.
+                            if t.todos.apply(input, now).unwrap_or(false) {
+                                let deadline = todos::clear_after(self.cfg.bash_opts.todo.clear_delay)
+                                    .filter(|delay| !delay.is_zero())
+                                    .and_then(|delay| now.checked_add(delay));
+                                if let Some(deadline) = deadline {
+                                    cx.spawn(async move |this, cx| {
+                                        cx.background_executor().timer(deadline.saturating_duration_since(std::time::Instant::now())).await;
+                                        let _ = this.update(cx, |_, cx| cx.notify());
+                                    }).detach();
+                                }
+                            }
+                        }
+                    }
+                }
             }
             Event::Permission {
                 tool,
@@ -4451,8 +4835,10 @@ impl Workspace {
                             .cloned()
                             .unwrap_or_default();
                         if data["configOptions"].is_array() {
-                            let relevant =
-                                greencode_core::cacheable_picker_options(&t.config_options);
+                            let relevant = greencode_core::keep_reasoning_option(
+                                self.backend_options.get(&t.meta.backend).map(Vec::as_slice).unwrap_or_default(),
+                                greencode_core::cacheable_picker_options(&t.config_options),
+                            );
                             if !cfg!(test) {
                                 let _ = greencode_core::cache_backend_options(
                                     &t.meta.backend,
@@ -4726,34 +5112,20 @@ impl Workspace {
         }
         if visible {
             match changed {
-                // Streaming text updates at most ~30 times a second instead of once per chunk.
-                Some(_) if is_text => {
-                    if !self.text_flush_pending {
-                        self.text_flush_pending = true;
-                        cx.spawn(async move |this, cx| {
-                            cx.background_executor()
-                                .timer(std::time::Duration::from_millis(33))
-                                .await;
-                            this.update(cx, |this, cx| {
-                                this.text_flush_pending = false;
-                                let n = this.thread().items.len();
-                                if n > 0 {
-                                    this.list.splice(n - 1..n, 1);
-                                    cx.notify();
-                                }
-                            })
-                            .ok();
-                        })
-                        .detach();
+                Some((i, new)) if is_text => {
+                    if new {
+                        self.list.splice(i..i, 1);
+                    }
+                    if self.stream_text_row.replace(i).is_none() {
+                        cx.notify();
                     }
                 }
-                Some((i, new)) => {
-                    self.list.splice(if new { i..i } else { i..i + 1 }, 1);
-                }
-                // The stream can end between two flushes; show its last chunk now.
+                Some((i, true)) => self.list.splice(i..i, 1),
+                Some((i, false)) => self.list.remeasure_items(i..i + 1),
+                // Finishing a turn may add a footer to the last row.
                 None if done && !self.threads[ix].items.is_empty() => {
                     let n = self.threads[ix].items.len();
-                    self.list.splice(n - 1..n, 1);
+                    self.list.remeasure_items(n - 1..n);
                 }
                 None => {}
             }
@@ -4779,7 +5151,9 @@ impl Workspace {
                 self.fail(e);
             }
         }
-        cx.notify();
+        if !is_text || self.thread_windows.contains_key(id) {
+            cx.notify();
+        }
     }
 
     /// Removes queued goal continuations, keeping an open queue edit pointed at its item.
@@ -5113,7 +5487,7 @@ impl Workspace {
                 Act::CopyLastReply,
             ),
             ("プロンプトリンクを開く…".into(), Act::OpenPromptLink),
-            ("GreenCode を更新…".into(), Act::Update(false, Channel::default())),
+            ("GreenCode のアップデート…".into(), Act::ShowUpdates),
             ("設定…  ⌘,".into(), Act::Settings),
             ("利用状況（サブスクリプション上限）".into(), Act::Usage),
             ("使用量の履歴".into(), Act::UsageHistory),
@@ -5205,7 +5579,7 @@ impl Workspace {
             ("ファイルを添付…".into(), Act::Attach),
             (
                 format!(
-                    "サンドボックス（bash の書き込み制限）を{}",
+                    "シェルのサンドボックスを{}",
                     if greencode_core::tools::SANDBOX.load(std::sync::atomic::Ordering::Relaxed) {
                         "オフにする"
                     } else {
@@ -5442,38 +5816,11 @@ impl Workspace {
             "外部エージェントのモデル一覧を再取得".into(),
             Act::RefreshBackendModels,
         ));
-        if self.thread().meta.backend == "native" {
-            let current = self.thread().meta.subagent_model.as_ref();
-            v.push((
-                format!(
-                    "サブエージェント既定モデル: 親と同じ{}",
-                    if current.is_none() {
-                        "（選択中）"
-                    } else {
-                        ""
-                    }
-                ),
-                Act::SubagentModel(None),
-            ));
-            let mut models = self.models();
-            for model in self.cfg.subagent_model.iter().chain(current) {
-                if !models.contains(model) {
-                    models.push(model.clone());
-                }
-            }
-            for model in models {
-                v.push((
-                    format!(
-                        "サブエージェント既定モデル: {model}{}",
-                        if current == Some(&model) {
-                            "（選択中）"
-                        } else {
-                            ""
-                        }
-                    ),
-                    Act::SubagentModel(Some(model)),
-                ));
-            }
+        if t.meta.backend == "native" {
+            v.push((format!("{THREAD_SUBAGENT_MODEL}を選択…"), Act::RoleModelPalette(THREAD_SUBAGENT_MODEL)));
+        }
+        for label in [DEFAULT_SUBAGENT_MODEL, ADVISOR_MODEL] {
+            v.push((format!("{label}を選択…"), Act::RoleModelPalette(label)));
         }
         for m in &self.thread().models {
             v.push((format!("モデル: {m}"), Act::Model(m.clone())));
@@ -5654,6 +6001,48 @@ impl Workspace {
             greencode_core::provider::effort_levels(&self.cfg, &self.thread().meta.model);
     }
 
+    fn role_model_acts(&self, label: &str, query: &str) -> Option<Vec<(String, Act)>> {
+        let (label, key, current, fallback) = if label == THREAD_SUBAGENT_MODEL && self.thread().meta.backend == "native" {
+            (THREAD_SUBAGENT_MODEL, None, self.thread().meta.subagent_model.as_deref(), self.subagent_model_fallback())
+        } else if label == DEFAULT_SUBAGENT_MODEL {
+            (DEFAULT_SUBAGENT_MODEL, Some("subagent_model"), self.cfg.subagent_model.as_deref(), self.subagent_model_fallback())
+        } else if label.eq_ignore_ascii_case(ADVISOR_MODEL) {
+            (ADVISOR_MODEL, Some("advisor_model"), self.cfg.advisor_model.as_deref(), self.advisor_model_fallback())
+        } else {
+            return None;
+        };
+        let row = |value: &str, model: Option<&str>| {
+            let selected = if current == model { "（選択中）" } else { "" };
+            let title = format!("{label}: {value}{selected}");
+            title.to_lowercase().contains(query).then(|| {
+                let model = model.map(str::to_owned);
+                let act = match key {
+                    Some(key) => Act::SettingWrite(key.into(), model),
+                    None => Act::SubagentModel(model),
+                };
+                (title, act)
+            })
+        };
+        let mut models = self.models();
+        if let Some(model) = current.filter(|model| !models.iter().any(|m| m == model)) {
+            models.insert(0, model.into());
+        }
+        Some(row(&fallback, None).into_iter()
+            .chain(models.iter().filter_map(|model| row(model, Some(model))))
+            .take(12)
+            .collect())
+    }
+
+    fn subagent_model_fallback(&self) -> String {
+        self.cfg.model_roles.get("task")
+            .map_or_else(|| "親と同じ".into(), |model| format!("task ロール: {model}"))
+    }
+
+    fn advisor_model_fallback(&self) -> String {
+        self.cfg.model_roles.get("advisor")
+            .map_or_else(|| "未設定".into(), |model| format!("advisor ロール: {model}"))
+    }
+
     fn filtered_acts(&self, cx: &App) -> Vec<(String, Act)> {
         let q = self
             .palette
@@ -5683,6 +6072,11 @@ impl Workspace {
                 .filter(|(label, _)| label.to_lowercase().contains(&q))
                 .cloned()
                 .collect();
+        }
+        if let Some((label, _)) = q.split_once(':') {
+            if let Some(rows) = self.role_model_acts(label, q.trim_end()) {
+                return rows;
+            }
         }
         // `?text` searches inside conversations instead of labels.
         if q.starts_with('?') {
@@ -5918,7 +6312,8 @@ impl Workspace {
             Act::RegistryRemove(id) => self.remove_registry(id, cx),
             Act::CopyWebhook(id) => self.copy_webhook(&id, cx),
             Act::DeleteWebhook(id) => self.delete_webhook(&id),
-            Act::Update(check, channel) => self.update_app(check, channel, cx),
+            Act::ShowUpdates => self.open_updates(cx),
+            Act::Update(check, channel) => self.update_app(check, channel, false, cx),
             Act::CopilotLogin => self.start_device_login(DeviceKind::Copilot, window, cx),
             Act::ChatGptLogin => self.start_device_login(DeviceKind::ChatGpt, window, cx),
             Act::MistralLogin => self.start_device_login(DeviceKind::Mistral, window, cx),
@@ -6204,27 +6599,16 @@ impl Workspace {
             }
             Act::EditQueue(i) => self.edit_queue(i, window, cx),
             Act::Steer => {
-                let text = self.input.read(cx).value().trim().to_string();
-                if text.is_empty()
-                    && self.thread().status == Status::Running
-                    && can_steer(&self.cfg, self.thread())
+                let text = self.input.read(cx).value().to_string();
+                if self.thread().status != Status::Running || !can_steer(&self.cfg, self.thread()) {
+                    self.fail("この接続先では実行中に追加指示を送信できません");
+                } else if text.trim().is_empty()
+                    && self.thread().images.is_empty()
                     && !self.thread().queue.is_empty()
                 {
                     self.send_queue_now(0, window, cx);
-                } else if !text.is_empty()
-                    && self.thread().status == Status::Running
-                    && can_steer(&self.cfg, self.thread())
-                {
-                    if let Some(cmd) = &self.thread().cmd {
-                        let _ = cmd.send(Command::Steer(text.clone()));
-                    }
-                    self.threads[self.active]
-                        .items
-                        .push(Item::User(text.into()));
-                    self.list.reset(self.thread().items.len());
-                    self.input.update(cx, |s, cx| set_input(s, "", window, cx));
                 } else {
-                    self.fail("この接続先では実行中に追加指示を送信できません");
+                    self.send_draft(text, true, window, cx);
                 }
             }
             Act::Shell(command) => self.run_shell(command, false, cx),
@@ -6256,7 +6640,7 @@ impl Workspace {
                 }
                 self.settings_tab = tab;
                 self.settings_scroll = ScrollHandle::default();
-                if matches!(name, "詳細設定" | RUNTIME_SETTINGS) {
+                if matches!(name, ADVANCED_SETTINGS | RUNTIME_SETTINGS) {
                     self.advanced_load();
                 }
             }
@@ -6273,6 +6657,11 @@ impl Workspace {
             Act::SettingWrite(key, value) => {
                 self.advanced.key = None;
                 self.advanced_write(&key, value);
+                if matches!(key.as_str(), "subagent_model" | "advisor_model") && self.settings.is_none() {
+                    if let Some((false, message)) = &self.advanced.outcome {
+                        self.fail(message.clone());
+                    }
+                }
             }
             Act::Settings => {
                 if self.settings.take().is_some() {
@@ -6648,41 +7037,15 @@ impl Workspace {
                         self.thread().meta.repo.clone(),
                     );
                     let pending = self.input.read(cx).value().to_string();
-                    let history = Session::handoff(&self.thread().meta.id, 24_000);
                     self.new_thread(self.thread().project(), false, window, cx);
                     (
                         self.threads[self.active].meta.cwd,
                         self.threads[self.active].meta.repo,
                     ) = (cwd, repo);
-                    self.threads[self.active].draft = pending.clone();
-                    match history {
-                        Ok((messages, omitted)) if !messages.is_empty() => {
-                            let mut draft = String::from("以前の会話（参考情報）:\n");
-                            if omitted {
-                                draft.push_str("[会話の一部は省略されています]\n");
-                            }
-                            for message in messages {
-                                draft.push_str(&format!("\n{:?}:\n", message.role));
-                                for block in message.content {
-                                    if let greencode_core::Block::Text { text } = block {
-                                        draft.push_str(&text);
-                                        draft.push('\n');
-                                    }
-                                }
-                            }
-                            draft.push_str("\n続きの依頼: ");
-                            draft.push_str(&pending);
-                            self.threads[self.active].draft = draft;
-                            self.notice("保存済み会話を下書きに用意しました。内容を確認してから送信してください。実行中の発言や画像・ツール情報は含まれない場合があります。");
-                        }
-                        _ => self.notice(
-                            "新しいスレッドを作成しました。保存済み会話を引き継げませんでした。",
-                        ),
-                    }
+                    self.threads[self.active].draft = pending;
+                    self.notice("バックエンドを切り替えたため新しいスレッドを作成しました。以前の会話は引き継がれません。");
                 }
-                if let Some((text, ..)) = self.threads[self.active].deferred.take() {
-                    self.restore_text(self.active, text, cx);
-                }
+                self.restore_deferred(self.active, cx);
                 self.retire_warm_agent(self.active);
                 let t = &mut self.threads[self.active];
                 (t.meta.backend, t.meta.model, t.models) = (backend, model, vec![]);
@@ -6719,22 +7082,10 @@ impl Workspace {
                 }
                 None => self.notice("読み上げる返答がまだありません"),
             },
-            // T3's `$skill`: load the skill's instructions into the draft so the agent can follow them.
             Act::Skill(name) => {
-                match greencode_core::skills::body(&self.thread().meta.cwd, &self.cfg, &name) {
-                    Some(body) if !body.is_empty() => {
-                        let mut draft = self.input.read(cx).value().to_string();
-                        if !draft.is_empty() && !draft.ends_with('\n') {
-                            draft.push('\n');
-                        }
-                        draft.push_str(&format!("スキル `{name}` に従ってください:\n\n{body}\n"));
-                        self.input.update(cx, |s, cx| {
-                            set_input(s, draft, window, cx);
-                            s.focus(window, cx);
-                        });
-                        self.notice(format!("スキル「{name}」を下書きに読み込みました"));
-                    }
-                    _ => self.fail(format!("スキル「{name}」が見つかりません")),
+                match self.skill_prompt(&name, "") {
+                    Ok(text) => self.load_skill(&name, &text, window, cx),
+                    Err(e) => self.fail(e),
                 }
             }
             Act::Retry => match self.thread().last_prompt.clone() {
@@ -6967,12 +7318,17 @@ impl Workspace {
                 .detach();
             }
             Act::Sandbox => {
+                if self.cfg.policy.as_ref().and_then(|p| p.settings.sandbox.as_ref()).is_some_and(|s| s.locked) {
+                    self.fail("シェルの隔離設定は管理ポリシーで固定されています");
+                    cx.notify();
+                    return;
+                }
                 let on = !greencode_core::tools::SANDBOX
                     .fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
                 self.ui["sandbox"] = json!(on);
                 self.save_ui();
                 self.notice(if on {
-                    "サンドボックス: オン（bash はプロジェクト・一時フォルダ以外に書き込めません）"
+                    "サンドボックス: オン（シェルのファイルアクセスと通信を制限します。非対応環境では実行しません）"
                 } else {
                     "サンドボックス: オフ"
                 });
@@ -7038,6 +7394,12 @@ impl Workspace {
             Act::CycleThemeMode => {
                 let mode = self.theme_mode().cycle();
                 self.set_theme_mode(mode, window, cx);
+            }
+            Act::ToggleWindowGlass => {
+                self.ui["window_glass"] = json!(!self.window_glass_preferred());
+                self.save_ui();
+                self.apply_window_glass(window);
+                cx.notify();
             }
             Act::ImportTheme => {
                 let rx = cx.prompt_for_paths(PathPromptOptions {
@@ -7253,13 +7615,15 @@ impl Workspace {
                     t.meta.subagent_model = model;
                 }
             }
+            Act::RoleModelPalette(label) => {
+                self.advanced.outcome = None;
+                self.open_palette(&format!("{label}: "), window, cx);
+            }
             Act::Backend(b) => {
                 let t = &mut self.threads[self.active];
                 // An external agent owns its own history, so the backend is fixed once a thread has started.
                 if !t.live() && t.items.is_empty() {
-                    if let Some((text, ..)) = t.deferred.take() {
-                        self.restore_text(self.active, text, cx);
-                    }
+                    self.restore_deferred(self.active, cx);
                     self.retire_warm_agent(self.active);
                     let t = &mut self.threads[self.active];
                     t.meta.backend = b;
@@ -8133,16 +8497,31 @@ impl Workspace {
         }
         for (header, ixs) in sections {
             body = body.child(header);
-            // Delegated child threads sit indented under their parent when both are listed here.
-            let is_child = |i: &usize| {
-                let parent = self.threads[*i].meta.parent.as_deref();
-                parent.is_some_and(|p| ixs.iter().any(|j| self.threads[*j].meta.id == p))
-            };
-            for &i in ixs.iter().filter(|i| !is_child(i)) {
+            // Index children only within this section, so a child with a hidden parent stays visible.
+            let mut children = HashMap::<_, Vec<_>>::new();
+            if ixs.iter().any(|&i| self.threads[i].meta.parent.is_some()) {
+                children.extend(ixs.iter().map(|&i| (self.threads[i].meta.id.as_str(), Vec::new())));
+                for &i in &ixs {
+                    if let Some(siblings) = self.threads[i]
+                        .meta
+                        .parent
+                        .as_deref()
+                        .and_then(|parent| children.get_mut(parent))
+                    {
+                        siblings.push(i);
+                    }
+                }
+            }
+            for i in ixs {
+                let meta = &self.threads[i].meta;
+                if meta.parent.as_deref().is_some_and(|parent| children.contains_key(parent)) {
+                    continue;
+                }
                 body = body.child(self.thread_row(i, offset, pal, cx));
-                let id = self.threads[i].meta.id.as_str();
-                for &c in ixs.iter().filter(|c| self.threads[**c].meta.parent.as_deref() == Some(id)) {
-                    body = body.child(self.thread_row(c, offset, pal, cx).ml_4());
+                if let Some(siblings) = children.get(meta.id.as_str()) {
+                    for &child in siblings {
+                        body = body.child(self.thread_row(child, offset, pal, cx).ml_4());
+                    }
                 }
             }
         }
@@ -8186,7 +8565,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .bg(pal.sidebar)
+            .bg(pal.sidebar.opacity(if self.window_glass { 0.86 } else { 1. }))
             .border_r_1()
             .border_color(pal.line)
             // Room for the traffic lights; the strip also drags the window.
@@ -8656,13 +9035,10 @@ impl Workspace {
                     .update(cx, |s, cx| set_input(s, text, window, cx))
             });
         }
-        if !self.released.is_empty() {
-            let released = std::mem::take(&mut self.released);
-            cx.defer_in(window, move |this, window, cx| {
-                for (id, text, backend) in released {
-                    this.submit_released(&id, text, &backend, window, cx);
-                }
-            });
+        if self.threads.iter().any(|t| {
+            t.deferred.as_ref().is_some_and(|pending| pending.generation.is_none())
+        }) {
+            cx.defer_in(window, |this, window, cx| this.submit_released(window, cx));
         }
         // A secret request is answered in its own masked field, so focus that instead of the composer.
         if self.thread().dialog.as_ref().is_some_and(|(request, _)| request["method"] == "secret") {
@@ -8744,6 +9120,36 @@ impl Workspace {
         }
         if let Some(row) = self.goal_row(pal, cx) {
             col = col.child(row);
+        }
+        let now = std::time::Instant::now();
+        let delay = self.cfg.bash_opts.todo.clear_delay;
+        let todos = t.todos.phases();
+        let shown: Vec<_> = todos.iter().flat_map(|phase| {
+            phase.tasks.iter().filter(|task| t.todos.shown(task, delay, now)).map(move |task| (phase, task))
+        }).collect();
+        if !shown.is_empty() {
+            let titled = shown.iter().map(|(phase, _)| phase.name.as_str()).collect::<std::collections::BTreeSet<_>>().len() > 1;
+            col = col.child(
+                div().id("thread-todos").flex().flex_col().gap_1().p_3().rounded_lg().bg(pal.card)
+                    .max_h(px(144.)).overflow_y_scroll()
+                    .child(div().text_sm().child("TODO"))
+                    .children(shown.into_iter().map(|(phase, task)| {
+                        let label = SharedString::from(if titled {
+                            format!("{} {} · {}", task.status.glyph(), phase.name, task.content)
+                        } else {
+                            format!("{} {}", task.status.glyph(), task.content)
+                        });
+                        let color = match task.status {
+                            todos::Status::Completed | todos::Status::Abandoned => pal.muted,
+                            todos::Status::InProgress => pal.accent,
+                            todos::Status::Pending => pal.fg,
+                        };
+                        let row = div().text_sm().text_color(color);
+                        #[cfg(test)]
+                        let row = gpui_kit::base::TestTextExt::test_text(row, label.clone());
+                        row.child(label)
+                    })),
+            );
         }
         if let Some((request, _)) = &t.dialog {
             let mut dialog = div()
@@ -9581,13 +9987,18 @@ impl Workspace {
                 ),
             )
         };
+        let update_label = match self.update_status {
+            UpdateStatus::Available(_) => "更新あり",
+            UpdateStatus::Installed(_) => "再起動が必要",
+            _ => "アップデート",
+        };
         div()
             .flex_1()
             .min_w_0()
             .h_full()
             .flex()
             .flex_col()
-            .bg(pal.panel)
+            .bg(pal.panel.opacity(if self.window_glass { 0.94 } else { 1. }))
             .track_focus(&self.conversation_focus)
             .child(
                 div()
@@ -9626,20 +10037,24 @@ impl Workspace {
                     })
                     .child(
                         gpui_kit::base::Button::new("show-updates")
-                            .accessibility_label("アップデート")
+                            .accessibility_label(update_label)
                             .aria_expanded(self.show_update_panel)
                             .flex_shrink_0()
                             .px_2()
                             .py_1()
                             .rounded_md()
                             .border_1()
-                            .border_color(if self.show_update_panel { pal.accent } else { pal.line })
+                            .border_color(if self.show_update_panel || update_label != "アップデート" { pal.accent } else { pal.line })
                             .hover(|s| s.bg(pal.hover))
                             .focus(|s| s.border_color(pal.fg))
-                            .child("アップデート")
+                            .child(update_label)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.show_update_panel = !this.show_update_panel;
-                                cx.notify();
+                                if this.show_update_panel {
+                                    this.show_update_panel = false;
+                                    cx.notify();
+                                } else {
+                                    this.open_updates(cx);
+                                }
                             })),
                     )
                     .child(icon_button("palette", "⌘K", pal).on_click(cx.listener(
@@ -9915,17 +10330,17 @@ impl Workspace {
 
         let locked = self.update_status.locked();
         let channel = self.update_channel;
-        let button = |id: &'static str, label: &'static str, highlight| {
+        let button = |id: &'static str, label: &'static str, highlight, disabled| {
             Button::new(id)
                 .accessibility_label(label)
-                .disabled(locked)
+                .disabled(disabled)
                 .px_3()
                 .py_1()
                 .rounded_md()
                 .border_1()
                 .border_color(if highlight { pal.accent } else { pal.line })
                 .bg(if highlight { pal.selected } else { pal.panel })
-                .text_color(if locked { pal.muted } else { pal.fg })
+                .text_color(if disabled { pal.muted } else { pal.fg })
                 .hover(|s| s.bg(pal.hover))
                 .focus(|s| s.border_color(pal.fg))
                 .child(label)
@@ -9941,27 +10356,43 @@ impl Workspace {
                     (Channel::Main, "update-main", "コミット版 (main)"),
                 ].map(|(choice, id, label)| {
                     let selected = choice == channel;
-                    button(id, label, selected)
+                    button(id, label, selected, locked)
                         .aria_toggled(if selected { accesskit::Toggled::True } else { accesskit::Toggled::False })
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             if !this.update_status.locked() && this.update_channel != choice {
                                 this.update_channel = choice;
                                 this.update_status = UpdateStatus::Unchecked;
+                                this.ui["update_channel"] = json!(choice);
+                                this.save_ui();
+                                this.update_app(true, choice, true, cx);
                                 cx.notify();
                             }
                         }))
                 }),
             ))
-            .child(div().flex().flex_wrap().gap_2().children(
-                [("update-check", "更新を確認", true), ("update-install", "今すぐ更新", false)]
-                    .map(|(id, label, check)| button(id, label, !check)
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.update_app(check, channel, cx);
-                        }))),
-            ))
+            .child(div().flex().flex_wrap().gap_2()
+                .child(button("update-check", "更新を確認", false, locked)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.update_app(true, channel, false, cx))))
+                .when(matches!(self.update_status, UpdateStatus::Available(_)), |row| {
+                    let UpdateStatus::Available(offer) = &self.update_status else { return row };
+                    let url = offer.url.clone();
+                    row.child(button("update-install", "更新して再起動", true, false)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.update_app(false, channel, false, cx))))
+                        .child(button("update-release", "リリース情報", false, false)
+                            .on_click(move |_, _, cx| cx.open_url(&url)))
+                })
+                .when(matches!(self.update_status, UpdateStatus::Installed(_)), |row| {
+                    row.child(button("update-restart", "今すぐ再起動", true, false)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.restart_after_update(cx))))
+                }))
             .child(div().id("update-status").role(accesskit::Role::Status).aria_label(message.clone())
                 .text_sm().text_color(if matches!(self.update_status, UpdateStatus::Failed(_)) { pal.warn } else { pal.muted })
                 .child(message))
+            .when(matches!(self.update_status, UpdateStatus::Available(_) | UpdateStatus::Installing | UpdateStatus::Installed(_)), |d| {
+                d.when_some(self.update_restart_blocker(), |d, reason| {
+                    d.child(div().text_sm().text_color(pal.muted).child(reason))
+                })
+            })
     }
 
     /// The settings screen: every row changes its setting on click and saves at once.
@@ -10364,6 +10795,18 @@ impl Workspace {
                 };
                 let mode_locked = settings.and_then(|s| s.default_mode.as_ref()).is_some_and(|s| s.locked);
                 let sandbox_locked = settings.and_then(|s| s.sandbox.as_ref()).is_some_and(|s| s.locked);
+                let model_button = |label, value: String, cx: &mut Context<Self>| {
+                    control_button(label, format!("{value} ▾"), pal)
+                        .accessibility_label(format!("{label}: {value}"))
+                        .max_w(px(320.))
+                        .truncate()
+                        .border_1()
+                        .border_color(pal.line)
+                        .bg(pal.panel)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.run(Act::RoleModelPalette(label), window, cx)
+                        }))
+                };
                 col = col
                     .section("モデル")
                     .child(row(
@@ -10385,6 +10828,28 @@ impl Workspace {
                             cx,
                         ),
                     ))
+                    .section("サブエージェントと Advisor（ネイティブ）")
+                    .children((t.meta.backend == "native").then(|| settings_row(
+                        "このスレッドのサブエージェントモデル".into(),
+                        "このスレッドだけに保存します。",
+                        model_button(THREAD_SUBAGENT_MODEL, t.meta.subagent_model.clone().unwrap_or_else(|| self.subagent_model_fallback()), cx),
+                        pal,
+                    )))
+                    .child(settings_row(
+                        DEFAULT_SUBAGENT_MODEL.into(),
+                        "新しく作るスレッドに適用します。",
+                        model_button(DEFAULT_SUBAGENT_MODEL, self.cfg.subagent_model.clone().unwrap_or_else(|| self.subagent_model_fallback()), cx),
+                        pal,
+                    ))
+                    .child(settings_row(
+                        ADVISOR_MODEL.into(),
+                        "相談と自動レビューで使用。自動レビューのオン・オフは動作設定で切り替えます。",
+                        model_button(ADVISOR_MODEL, self.cfg.advisor_model.clone().unwrap_or_else(|| self.advisor_model_fallback()), cx),
+                        pal,
+                    ))
+                    .children(self.advanced.outcome.as_ref().filter(|(ok, _)| !ok).map(|(_, message)| {
+                        div().text_sm().text_color(pal.removed).child(message.clone())
+                    }))
                     .section("権限")
                     .child(row(
                         "新しいスレッド".into(),
@@ -10397,8 +10862,8 @@ impl Workspace {
                         choice("現在のスレッドの権限", mode_choices(Act::Mode), modes.iter().position(|m| *m == t.perms.mode()), cx),
                     ))
                     .child(toggle(
-                        "シェルの書き込み先を制限",
-                        policy_hint(sandbox_locked, "プロジェクトと一時フォルダなどに限定（macOS）"),
+                        "シェルを隔離",
+                        policy_hint(sandbox_locked, "通信を遮断し、ファイルアクセスを制限（macOS・Linux）"),
                         greencode_core::tools::SANDBOX.load(std::sync::atomic::Ordering::Relaxed),
                         Act::Sandbox,
                         cx,
@@ -10635,8 +11100,9 @@ impl Workspace {
                 }
             }
             "認証情報" => col = self.secrets_section(col, pal, cx),
-            "詳細設定" => col = self.advanced_section(col, pal, cx),
-            RUNTIME_SETTINGS => col = self.runtime_section(col, pal, window, cx),
+            ADVANCED_SETTINGS | RUNTIME_SETTINGS => {
+                col = self.config_settings_section(col, name == ADVANCED_SETTINGS, pal, window, cx);
+            }
             WORKFLOW_SETTINGS => {
                 let workflows = greencode_core::workflow::paths().workflows;
                 col = col
@@ -10851,6 +11317,7 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.flush_stream_text();
         // The kit paints the window surface with this color; clear it so the blur shows through.
         if cx.theme().tokens.background.a != 0. {
             Theme::global_mut(cx).tokens.background = gpui_kit::transparent_black().into();
@@ -10998,12 +11465,13 @@ impl Render for Workspace {
 #[cfg(test)]
 mod tests {
     // No glob import: with test-support, `gpui_kit::*` brings a `test` macro that shadows `#[test]`.
-    use super::{AgentLink, Item, Status, Workspace};
+    use super::{command_list, AgentLink, Item, Status, Workspace};
     use gpui_kit::{AppContext, Context, Entity, TestAppContext, VisualTestContext};
     use greencode_core::{
-        config::Config, permission::Perms, session::Meta, Command, Decision, Event,
+        config::Config, permission::Perms, session::{Meta, Session}, Command, Decision, Event,
     };
     use serde_json::json;
+    use std::path::PathBuf;
     use tokio::sync::oneshot;
 
     #[gpui_kit::test]
@@ -11040,6 +11508,20 @@ mod tests {
         cx.update(|window, cx| ws.update(cx, |ws, cx| ws.run(super::Act::Handoff, window, cx)));
         assert!(rx.try_recv().is_err());
         assert!(ws.read_with(cx, |ws, _| ws.handoffs.is_empty()));
+    }
+
+    #[gpui_kit::test]
+    async fn update_keeps_running_turns_and_unsent_attachments(cx: &mut TestAppContext) {
+        let (ws, cx) = open(cx);
+        ws.update(cx, |ws, _| {
+            ws.threads[0].status = Status::Waiting;
+            assert!(ws.update_restart_blocker().is_some());
+            ws.threads[0].status = Status::Idle;
+            ws.threads[0].images.push("draft.png".into());
+            assert!(ws.update_restart_blocker().is_some());
+            ws.threads[0].images.clear();
+            assert!(ws.update_restart_blocker().is_none());
+        });
     }
 
     #[gpui_kit::test]
@@ -11524,6 +12006,156 @@ mod tests {
         assert!(shown(cx).is_none(), "hidden while a commit is in flight");
     }
 
+    #[gpui_kit::test]
+    async fn todo_panel_tracks_phased_ops_and_replays_them_on_reload(cx: &mut TestAppContext) {
+        use gpui_kit::base::test_support::{begin_frame, texts};
+        use gpui_kit::test::TestWindowExt;
+        use greencode_core::{Block, Message, Role};
+
+        let (ws, cx) = open(cx);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                let id = ws.thread().meta.id.clone();
+                let session = Session::create(&ws.thread().meta).unwrap();
+                let calls = [
+                    ("init", json!({"op":"init","list":[
+                        {"phase":"Plan","items":["Read code"]},
+                        {"phase":"Build","items":["Write fix"]}
+                    ]}), false),
+                    ("start", json!({"op":"start","task":"Write fix"}), false),
+                    ("bad", json!({"op":"done","task":"not on the list"}), true),
+                ];
+                for (call, input, is_error) in calls {
+                    session.append(&Message { role: Role::Assistant, content: vec![
+                        Block::ToolUse { id: call.into(), name: "todo".into(), input: input.clone() },
+                    ] }).unwrap();
+                    session.append(&Message { role: Role::User, content: vec![
+                        Block::ToolResult { tool_use_id: call.into(), content: String::new(), is_error },
+                    ] }).unwrap();
+                    ws.on_event(&id, Event::ToolStart { id: call.into(), name: "todo".into(), input }, cx);
+                    ws.on_event(&id, Event::ToolEnd { id: call.into(), output: String::new(), is_error }, cx);
+                }
+            });
+            let has_text = |window: &gpui_kit::Window, label: &str| {
+                texts(window).iter().any(|text| text.visible() && text.text() == label)
+            };
+            begin_frame(window);
+            window.render_frame(cx);
+            assert!(has_text(window, "◐ Build · Write fix"));
+            assert!(has_text(window, "☐ Plan · Read code"));
+            // Exactly the two committed tasks: the rejected call added no row.
+            assert_eq!(
+                texts(window).iter().filter(|text| text.visible() && matches!(text.text().chars().next(), Some('☐' | '◐' | '☑' | '☒'))).count(),
+                2
+            );
+            ws.update(cx, |ws, cx| {
+                // Rebuild the panel from the transcript alone: only successful ops replay.
+                let t = &mut ws.threads[ws.active];
+                t.items.clear();
+                t.todos = Default::default();
+                t.loaded = false;
+                t.load_items();
+                cx.notify();
+            });
+            begin_frame(window);
+            window.render_frame(cx);
+            assert!(has_text(window, "◐ Build · Write fix"));
+            assert!(has_text(window, "☐ Plan · Read code"));
+            ws.update(cx, |ws, cx| {
+                ws.clear_session(cx);
+                let t = &mut ws.threads[ws.active];
+                t.loaded = false;
+                t.load_items();
+            });
+            begin_frame(window);
+            window.render_frame(cx);
+            assert!(!has_text(window, "☐ Plan · Read code"));
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn todo_command_reads_open_and_closed_tasks_and_rejects_arguments(cx: &mut TestAppContext) {
+        let (ws, cx) = open(cx);
+        ws.update(cx, |ws, _| {
+            ws.threads[0].todos.apply(&json!({"op":"init","list":[{"phase":"Plan","items":["Read code"]}]}), std::time::Instant::now()).unwrap();
+            ws.threads[0].todos.apply(&json!({"op":"done","task":"Read code"}), std::time::Instant::now()).unwrap();
+        });
+        ws.update_in(cx, |ws, window, cx| assert!(ws.command("/todo", false, window, cx)));
+        assert!(ws.read_with(cx, |ws, _| matches!(
+            ws.thread().items.last(),
+            Some(Item::Notice(text)) if text.as_ref() == "TODO\nPlan\n[x] Read code"
+        )));
+        ws.update_in(cx, |ws, window, cx| assert!(ws.command("/todo now", false, window, cx)));
+        assert!(ws.read_with(cx, |ws, _| matches!(
+            ws.thread().items.last(),
+            Some(Item::Error(text)) if text.as_ref() == "/todo は引数を取りません。入力を残しました"
+        )));
+        ws.update(cx, |ws, _| {
+            ws.threads[0].todos = Default::default();
+        });
+        ws.update_in(cx, |ws, window, cx| assert!(ws.command("/todo", false, window, cx)));
+        assert!(ws.read_with(cx, |ws, _| matches!(
+            ws.thread().items.last(),
+            Some(Item::Notice(text)) if text.as_ref() == "このセッションにタスクはありません"
+        )));
+        assert!(ws.read_with(cx, |ws, _| command_list(&ws.cfg, ws.thread()).iter().any(|command| command == "todo")));
+    }
+
+    #[gpui_kit::test]
+    async fn todo_panel_survives_a_failed_update_and_reloads_until_clear(cx: &mut TestAppContext) {
+        use gpui_kit::base::test_support::{begin_frame, texts};
+        use gpui_kit::test::TestWindowExt;
+        use greencode_core::{Block, Message, Role};
+
+        let (ws, cx) = open(cx);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                let id = ws.thread().meta.id.clone();
+                let session = Session::create(&ws.thread().meta).unwrap();
+                for (call, input, is_error) in [
+                    ("set", json!({"todos":[{"text":"Inspect the log","done":true},{"text":"Write the fix"}]}), false),
+                    ("rejected", json!({"todos":[]}), true),
+                ] {
+                    session.append(&Message { role: Role::Assistant, content: vec![
+                        Block::ToolUse { id: call.into(), name: "todo".into(), input: input.clone() },
+                    ] }).unwrap();
+                    session.append(&Message { role: Role::User, content: vec![
+                        Block::ToolResult { tool_use_id: call.into(), content: String::new(), is_error },
+                    ] }).unwrap();
+                    ws.on_event(&id, Event::ToolStart { id: call.into(), name: "todo".into(), input }, cx);
+                    ws.on_event(&id, Event::ToolEnd { id: call.into(), output: String::new(), is_error }, cx);
+                }
+            });
+            let has_text = |window: &gpui_kit::Window, label: &str| {
+                texts(window).iter().any(|text| text.visible() && text.text() == label)
+            };
+            begin_frame(window);
+            window.render_frame(cx);
+            assert!(has_text(window, "☑ Inspect the log"));
+            assert!(has_text(window, "☐ Write the fix"));
+            ws.update(cx, |ws, cx| {
+                let t = &mut ws.threads[ws.active];
+                t.items.clear();
+                t.todos = Default::default();
+                t.loaded = false;
+                t.load_items();
+                cx.notify();
+            });
+            begin_frame(window);
+            window.render_frame(cx);
+            assert!(has_text(window, "☐ Write the fix"));
+            ws.update(cx, |ws, cx| {
+                ws.clear_session(cx);
+                let t = &mut ws.threads[ws.active];
+                t.loaded = false;
+                t.load_items();
+            });
+            begin_frame(window);
+            window.render_frame(cx);
+            assert!(!has_text(window, "☐ Write the fix"));
+        });
+    }
+
     /// A discovery command (`get_commands`, `get_state`) that an agent answers by ending it.
     fn is_discovery(command: &Command) -> bool {
         matches!(command, Command::Remote(v) if matches!(v["type"].as_str(), Some("get_commands" | "get_state")))
@@ -11842,6 +12474,33 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn streaming_keeps_rows_in_order_and_preserves_scroll_offset(cx: &mut TestAppContext) {
+        let (ws, cx) = open(cx);
+        ws.update(cx, |ws, cx| {
+            let id = ws.thread().meta.id.clone();
+            ws.threads[ws.active].status = Status::Running;
+            ws.on_event(&id, Event::Text("First line\n\n".repeat(30)), cx);
+            assert_eq!(ws.list.item_count(), 1);
+            let offset = gpui_kit::px(24.);
+            ws.list.scroll_to(gpui_kit::ListOffset {
+                item_ix: 0,
+                offset_in_item: offset,
+            });
+            ws.on_event(&id, Event::Text("Second line".into()), cx);
+            ws.on_event(&id, Event::Thinking("Reasoning".into()), cx);
+            ws.on_event(&id, Event::Text(".".into()), cx);
+            ws.on_event(&id, Event::Done { waiting_for_delegates: false }, cx);
+            assert_eq!(ws.list.item_count(), 2);
+            assert!(matches!(
+                &ws.thread().items[..],
+                [Item::Thinking(_), Item::Assistant(text)] if text.ends_with("Second line.")
+            ));
+            let anchor = ws.list.logical_scroll_top();
+            assert_eq!((anchor.item_ix, anchor.offset_in_item), (1, offset));
+        });
+    }
+
+    #[gpui_kit::test]
     async fn threads_palette_and_completion(cx: &mut TestAppContext) {
         let (ws, cx) = open(cx);
         // A never-saved thread survives switching away and back.
@@ -11918,11 +12577,7 @@ mod tests {
             assert_eq!(view.draft, "draft to keep");
         });
         cx.simulate_keystrokes("cmd-n");
-        assert_eq!(
-            ws.read_with(cx, |ws, _| ws.thread().meta.subagent_model.clone())
-                .as_deref(),
-            Some("openai/gpt-6-luna")
-        );
+        assert!(ws.read_with(cx, |ws, _| ws.thread().meta.subagent_model.is_none()));
         cx.simulate_input("another draft");
         cx.simulate_keystrokes("cmd-k");
         cx.simulate_input("サブエージェント既定モデル: 親と同じ");
@@ -11936,6 +12591,57 @@ mod tests {
                 .subagent_model
                 .is_none());
         });
+    }
+
+    #[gpui_kit::test]
+    async fn role_models_in_settings_save_global_defaults_and_preserve_current_thread(cx: &mut TestAppContext) {
+        use super::{ADVISOR_MODEL, DEFAULT_SUBAGENT_MODEL, THREAD_SUBAGENT_MODEL};
+        use gpui_kit::test::TestWindowExt;
+        let (ws, cx) = open(cx);
+        let path = greencode_core::home().join("config.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "models_offline = true\nmodels = ['openai/test-task', 'openai/test-advisor']\n").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        ws.update(cx, |ws, _| {
+            ws.reload_config();
+            ws.threads[ws.active].cmd = Some(tx);
+        });
+        cx.simulate_keystrokes("cmd-,");
+        cx.update(|window, cx| {
+            let tab = super::SETTINGS_TABS.iter().position(|(label, _)| *label == "モデルと権限").unwrap();
+            window.render_frame(cx);
+            window.click(("settings-tab", tab), cx);
+        });
+        for (label, model) in [(DEFAULT_SUBAGENT_MODEL, "openai/test-task"), (ADVISOR_MODEL, "openai/test-advisor")] {
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                window.click(label, cx);
+            });
+            cx.simulate_input(model);
+            cx.simulate_keystrokes("enter");
+        }
+        let cfg = Config::load().unwrap();
+        assert_eq!(cfg.subagent_model.as_deref(), Some("openai/test-task"));
+        assert_eq!(cfg.advisor_model.as_deref(), Some("openai/test-advisor"));
+        assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(|cmd| {
+            matches!(cmd, Command::Config(cfg) if cfg.advisor_model.as_deref() == Some("openai/test-advisor"))
+        }));
+        ws.read_with(cx, |ws, _| assert!(ws.thread().meta.subagent_model.is_none()));
+
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.click(ADVISOR_MODEL, cx);
+        });
+        cx.simulate_keystrokes("enter");
+        assert!(Config::load().unwrap().advisor_model.is_none());
+        cx.simulate_keystrokes("escape");
+        cx.simulate_keystrokes("cmd-n");
+        ws.read_with(cx, |ws, _| assert_eq!(ws.thread().meta.subagent_model.as_deref(), Some("openai/test-task")));
+        cx.simulate_keystrokes("cmd-k");
+        cx.simulate_input(&format!("{THREAD_SUBAGENT_MODEL}: 親と同じ"));
+        cx.simulate_keystrokes("enter");
+        ws.read_with(cx, |ws, _| assert!(ws.thread().meta.subagent_model.is_none()));
+        assert_eq!(Config::load().unwrap().subagent_model.as_deref(), Some("openai/test-task"));
     }
 
     #[gpui_kit::test]
@@ -12201,7 +12907,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn skill_command_loads_the_skill_body(cx: &mut TestAppContext) {
+    async fn composer_regression_skill_loads_or_sends_with_a_prompt(cx: &mut TestAppContext) {
         let (ws, cx) = open(cx);
         let dir = std::env::temp_dir().join(format!(
             "greencode-skill-{}-{}",
@@ -12217,19 +12923,111 @@ mod tests {
             "---\nname: review\ndescription: d\n---\nCheck the diff first.\n",
         )
         .unwrap();
-        ws.update(cx, |ws, _| ws.threads[0].meta.cwd = dir.clone());
-        ws.update_in(cx, |ws, window, cx| {
-            ws.command("/skill review", false, window, cx)
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        ws.update(cx, |ws, _| {
+            ws.threads[0].meta.cwd = dir.clone();
+            ws.threads[0].cmd = Some(tx);
         });
+        let submit = |text: &str, cx: &mut VisualTestContext| {
+            ws.update_in(cx, |ws, window, cx| {
+                ws.input.update(cx, |s, cx| super::set_input(s, text, window, cx));
+                ws.send(window, cx);
+            });
+            cx.run_until_parked();
+        };
+        submit("/skill review", cx);
         ws.read_with(cx, |ws, cx| {
             let draft = ws.input.read(cx).value().to_string();
             assert!(
-                draft.contains("スキル `review`") && draft.contains("Check the diff first."),
+                draft.contains("`review`") && draft.contains("Check the diff first."),
                 "{draft}"
             );
             assert!(!draft.contains("description: d"), "frontmatter is stripped");
         });
+        assert!(rx.try_recv().is_err());
+
+        let missing = "/skill missing-ui-test-skill この指示は残す";
+        submit(missing, cx);
+        ws.read_with(cx, |ws, cx| {
+            assert_eq!(ws.input.read(cx).value().as_ref(), missing);
+            assert_eq!(
+                ws.thread().items.iter().filter(|item| matches!(
+                    item, Item::Error(text) if text.as_ref() == "スキル「missing-ui-test-skill」が見つかりません"
+                )).count(),
+                1
+            );
+        });
+        assert!(rx.try_recv().is_err());
+
+        let prompt = "/compact の意味を説明して";
+        let command = format!("/skill review\n{prompt}");
+        submit(&command, cx);
+        let Command::Prompt(sent) = rx.try_recv().expect("the skill and prompt are sent together") else {
+            panic!("expected a prompt");
+        };
+        assert!(!sent.starts_with('/') && sent.contains(prompt) && sent.contains("Check the diff first."), "{sent}");
+        assert!(!sent.contains("description: d"));
+        assert!(rx.try_recv().is_err());
+        ws.read_with(cx, |ws, cx| assert!(ws.input.read(cx).value().is_empty()));
+
+        ws.update_in(cx, |ws, window, cx| {
+            ws.ui["follow_up_steer"] = json!(true);
+            ws.prs = vec![(12, "Fix it".into(), "fix".into())];
+            for shortcut in [false, true] {
+                ws.threads[0].images.push("test.png".into());
+                ws.input.update(cx, |s, cx| super::set_input(s, "/skill review see #12", window, cx));
+                if shortcut { ws.run(super::Act::Steer, window, cx); }
+                else { ws.send(window, cx); }
+                assert!(ws.thread().images.is_empty());
+            }
+        });
+        let Command::Steer(normal) = rx.try_recv().unwrap() else { panic!("expected steer") };
+        let Command::Steer(shortcut) = rx.try_recv().unwrap() else { panic!("expected shortcut steer") };
+        assert_eq!(normal, shortcut);
+        assert!(shortcut.contains("Check the diff first.") && shortcut.contains("pull request #12: Fix it"));
+        assert!(shortcut.ends_with(" test.png"));
+        assert!(rx.try_recv().is_err());
+
+        drop(rx);
+        ws.update_in(cx, |ws, window, cx| {
+            ws.threads[0].images.push("unsent.png".into());
+            ws.input.update(cx, |s, cx| super::set_input(s, &command, window, cx));
+            ws.run(super::Act::Steer, window, cx);
+        });
+        cx.run_until_parked();
+        ws.read_with(cx, |ws, cx| {
+            assert_eq!(ws.input.read(cx).value().as_ref(), command);
+            assert_eq!(ws.thread().images, [PathBuf::from("unsent.png")]);
+        });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn composer_regression_clear_rejects_trailing_text_without_resetting_context(cx: &mut TestAppContext) {
+        let (ws, cx) = open(cx);
+        let id = ws.read_with(cx, |ws, _| {
+            let meta = &ws.thread().meta;
+            Session::create(meta).unwrap().append(&greencode_core::Message::user("keep me")).unwrap();
+            meta.id.clone()
+        });
+        let text = "/clear\nこの本文は残す";
+        for input in [text, "/clear"] {
+            ws.update_in(cx, |ws, window, cx| {
+                ws.input.update(cx, |s, cx| super::set_input(s, input, window, cx));
+                ws.send(window, cx);
+            });
+            cx.run_until_parked();
+            let retained = Session::load(&id).unwrap().1;
+            ws.read_with(cx, |ws, cx| {
+                if input == text {
+                    assert_eq!(ws.input.read(cx).value().as_ref(), text);
+                    assert!(matches!(&retained[0].content[0], greencode_core::Block::Text { text } if text == "keep me"));
+                } else {
+                    assert!(ws.input.read(cx).value().is_empty());
+                    assert!(retained.is_empty());
+                }
+            });
+        }
     }
 
     #[gpui_kit::test]
@@ -13731,7 +14529,7 @@ mod tests {
             assert_eq!(ws.thread().meta.cwd, std::path::PathBuf::from("/tmp/example-worktree"));
             assert_eq!(ws.thread().meta.repo, Some(std::path::PathBuf::from("/tmp/example-repo")));
             assert_eq!(ws.thread().draft, "unsent request");
-            assert!(matches!(ws.thread().items.last(), Some(Item::Notice(text)) if text.contains("引き継げませんでした")));
+            assert!(matches!(ws.thread().items.last(), Some(Item::Notice(text)) if text.contains("引き継がれません")));
         });
         cx.update(|window, cx| {
             ws.update(cx, |ws, cx| {
@@ -13780,7 +14578,7 @@ mod tests {
             ws.update(cx, |ws, _| {
                 let t = &mut ws.threads[0];
                 t.meta.backend = backend.into();
-                t.commands = vec!["model".into(), "review".into()];
+                t.commands = vec!["model".into(), "review".into(), "skill".into()];
                 t.status = Status::Running;
                 t.queue.clear();
                 ws.ui["follow_up_steer"] = json!(false);
@@ -13790,6 +14588,12 @@ mod tests {
             assert_eq!(
                 ws.read_with(cx, |ws, _| ws.thread().queue.back().cloned()),
                 Some("/model".into())
+            );
+            cx.simulate_input("/skill review Check the diff.");
+            cx.simulate_keystrokes("enter");
+            assert_eq!(
+                ws.read_with(cx, |ws, _| ws.thread().queue.back().cloned()),
+                Some("/skill review Check the diff.".into())
             );
         }
     }
@@ -14038,7 +14842,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn first_slash_command_waits_for_the_backends_catalog(cx: &mut TestAppContext) {
+    async fn composer_regression_first_slash_command_uses_catalog_and_original_attachment(cx: &mut TestAppContext) {
         let (ws, cx) = open(cx);
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         ws.update(cx, |ws, _| {
@@ -14046,6 +14850,7 @@ mod tests {
             (t.meta.backend, t.cmd, t.warm, t.warmups, t.status) =
                 ("pi".into(), Some(tx), true, 1, Status::Running);
             ws.ui["follow_up_steer"] = json!(false);
+            t.images.push("first.png".into());
         });
         cx.simulate_input("/model");
         cx.simulate_keystrokes("enter");
@@ -14058,6 +14863,8 @@ mod tests {
             );
             assert!(ws.input.read(cx).value().is_empty());
         });
+        ws.update(cx, |ws, _| ws.threads[0].images.push("next.png".into()));
+        cx.simulate_input("次の下書き");
         ws.update(cx, |ws, cx| {
             let id = ws.thread().meta.id.clone();
             ws.on_event(
@@ -14069,18 +14876,19 @@ mod tests {
                 cx,
             );
             ws.on_event(&id, Event::Done { waiting_for_delegates: false }, cx);
-            assert!(ws.thread().deferred.is_none());
         });
         cx.run_until_parked();
         // The backend advertises /model, so it reaches the backend instead of the GUI picker.
-        ws.read_with(cx, |ws, _| {
-            assert_eq!(ws.thread().queue.back().cloned(), Some("/model".into()));
-            assert!(ws.palette.is_none() && ws.released.is_empty());
+        ws.read_with(cx, |ws, cx| {
+            assert_eq!(ws.thread().queue.back().map(String::as_str), Some("/model first.png"));
+            assert!(ws.model_picker.is_none() && ws.thread().deferred.is_none());
+            assert_eq!(ws.input.read(cx).value().as_ref(), "次の下書き");
+            assert_eq!(ws.thread().images, [PathBuf::from("next.png")]);
         });
     }
 
     #[gpui_kit::test]
-    async fn held_slash_command_returns_to_the_composer_when_the_backend_changes(
+    async fn composer_regression_held_slash_returns_when_the_backend_changes(
         cx: &mut TestAppContext,
     ) {
         let (ws, cx) = open(cx);
@@ -14088,7 +14896,7 @@ mod tests {
         ws.update(cx, |ws, _| {
             let t = &mut ws.threads[0];
             (t.meta.backend, t.cmd, t.warm, t.warmups) = ("pi".into(), Some(tx), true, 1);
-            t.deferred = Some(("/model".into(), 1, "pi".into()));
+            t.deferred = Some(held_command("/model", "pi"));
         });
         // A timer of another deferral does nothing.
         ws.update(cx, |ws, cx| {
@@ -14105,40 +14913,51 @@ mod tests {
         ws.read_with(cx, |ws, cx| {
             assert!(ws.thread().deferred.is_none() && ws.thread().cmd.is_none());
             assert_eq!(ws.input.read(cx).value().to_string(), "/model");
+            assert_eq!(ws.thread().images, [PathBuf::from("held.png")]);
         });
     }
 
     #[gpui_kit::test]
-    async fn discovery_timeout_restores_command_without_dispatch(cx: &mut TestAppContext) {
+    async fn composer_regression_discovery_timeout_restores_command_without_dispatch(cx: &mut TestAppContext) {
         let (ws, cx) = open(cx);
         ws.update(cx, |ws, cx| {
             let id = ws.thread().meta.id.clone();
-            ws.threads[0].deferred = Some(("/model".into(), 1, "pi".into()));
+            ws.threads[0].deferred = Some(held_command("/model", "pi"));
+            ws.threads[0].images.push("next.png".into());
             ws.release_deferred(&id, Some(1), cx);
-            assert!(ws.released.is_empty());
+            assert!(ws.thread().deferred.is_none());
         });
         cx.run_until_parked();
-        assert_eq!(
-            ws.read_with(cx, |ws, cx| ws.input.read(cx).value().to_string()),
-            "/model"
-        );
+        ws.read_with(cx, |ws, cx| {
+            assert_eq!(ws.input.read(cx).value().as_ref(), "/model");
+            assert_eq!(ws.thread().images, [PathBuf::from("next.png"), PathBuf::from("held.png")]);
+        });
     }
 
     #[gpui_kit::test]
-    async fn released_slash_command_is_not_sent_to_a_different_backend(cx: &mut TestAppContext) {
+    async fn composer_regression_released_slash_is_not_sent_to_a_different_backend(cx: &mut TestAppContext) {
         let (ws, cx) = open(cx);
         ws.update(cx, |ws, cx| {
             let id = ws.thread().meta.id.clone();
             ws.threads[0].status = Status::Running;
             ws.threads[0].meta.backend = "opencode".into();
-            ws.threads[0].deferred = Some(("/review".into(), 1, "pi".into()));
+            ws.threads[0].deferred = Some(held_command("/review", "pi"));
             ws.release_deferred(&id, None, cx);
         });
         cx.run_until_parked();
         ws.read_with(cx, |ws, cx| {
             assert!(ws.thread().queue.is_empty() && ws.thread().deferred.is_none());
             assert_eq!(ws.input.read(cx).value().to_string(), "/review");
+            assert_eq!(ws.thread().images, [PathBuf::from("held.png")]);
         });
+    }
+
+    fn held_command(text: &str, backend: &str) -> super::DeferredSubmission {
+        super::DeferredSubmission {
+            submission: super::Submission { text: text.into(), images: vec!["held.png".into()], steer: false },
+            generation: Some(1),
+            backend: backend.into(),
+        }
     }
 
     #[gpui_kit::test]
@@ -14430,7 +15249,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn switching_backend_prepares_saved_history_as_draft(cx: &mut TestAppContext) {
+    async fn switching_backend_keeps_only_the_pending_input_as_draft(cx: &mut TestAppContext) {
         use greencode_core::session::Session;
         let (ws, cx) = open(cx);
         ws.update(cx, |ws, _| {
@@ -14453,8 +15272,7 @@ mod tests {
         });
         ws.read_with(cx, |ws, cx| {
             let draft = ws.input.read(cx).value().to_string();
-            assert!(draft.contains("original request") && draft.contains("続きの依頼"));
-            assert!(draft.ends_with("pending request"));
+            assert_eq!(draft, "pending request");
             assert_eq!(ws.threads[1].draft, "pending request");
             assert_eq!(
                 Session::view(&ws.thread().meta.id).unwrap().unwrap().draft,
@@ -14589,32 +15407,31 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn advanced_settings_edit_any_config_key_and_reload(cx: &mut TestAppContext) {
+    async fn runtime_settings_load_and_reset_configured_table(cx: &mut TestAppContext) {
         let (ws, cx) = open(cx);
-        cx.simulate_keystrokes("cmd-,");
         let config = greencode_core::home().join("config.toml");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, "max_in_flight = { openai = 2 }\n[retry]\nmax_delay_ms = 1234\n").unwrap();
         cx.update(|window, cx| {
             ws.update(cx, |ws, cx| {
-                ws.run(super::Act::SettingsTab("詳細設定"), window, cx);
-                // Credentials are listed but never editable here.
-                assert!(ws.advanced.rows.iter().any(|r| r.key == "tui.symbol_preset" && r.writable));
-                assert!(!ws.advanced.rows.iter().any(|r| r.writable && r.key.ends_with("api_key")));
-                ws.run(super::Act::SettingPick("tui.symbol_preset".into()), window, cx);
-                assert_eq!(ws.advanced.value.read(cx).value().as_ref(), "unicode");
-                ws.advanced.value.update(cx, |s, cx| s.set_value("ascii", window, cx));
-                ws.run(super::Act::SettingSave, window, cx);
-                assert_eq!(ws.cfg.tui.symbol_preset, greencode_core::config::SymbolPreset::Ascii);
-                assert!(ws.advanced.rows.iter().any(|r| r.key == "tui.symbol_preset" && r.set));
-                // An invalid value is refused and leaves the file alone.
-                ws.advanced.value.update(cx, |s, cx| s.set_value("sideways", window, cx));
+                assert!(ws.command("/settings", false, window, cx));
+                assert_eq!(super::SETTINGS_TABS[ws.settings_tab].0, super::RUNTIME_SETTINGS);
+                ws.run(super::Act::SettingsTab(super::ADVANCED_SETTINGS), window, cx);
+                assert_eq!(super::SETTINGS_TABS[ws.settings_tab].0, super::ADVANCED_SETTINGS);
+                ws.run(super::Act::SettingPick("max_in_flight".into()), window, cx);
+                assert_eq!(ws.advanced.value.read(cx).value().as_ref(), r#"{ "openai" = 2 }"#);
+                ws.advanced.value.update(cx, |s, cx| s.set_value(r#"{ openai = "invalid" }"#, window, cx));
                 ws.run(super::Act::SettingSave, window, cx);
                 assert!(ws.advanced.outcome.as_ref().is_some_and(|(ok, _)| !ok));
+                ws.advanced.value.update(cx, |s, cx| s.set_value("{ openai = 3 }", window, cx));
+                ws.run(super::Act::SettingSave, window, cx);
+                assert_eq!(ws.cfg.provider_opts.max_in_flight["openai"], 3);
                 ws.run(super::Act::SettingReset, window, cx);
-                assert_eq!(ws.cfg.tui.symbol_preset, greencode_core::config::SymbolPreset::Unicode);
-                assert_eq!(ws.advanced.value.read(cx).value().as_ref(), "unicode");
+                assert!(ws.cfg.provider_opts.max_in_flight.is_empty());
+                assert_eq!(ws.cfg.provider_opts.retry.max_delay_ms, 1234);
             })
         });
-        assert!(!std::fs::read_to_string(&config).unwrap_or_default().contains("symbol_preset"));
+        assert!(!std::fs::read_to_string(&config).unwrap().contains("max_in_flight"));
     }
 
     #[gpui_kit::test]
@@ -15334,6 +16151,24 @@ mod tests {
                 "{t:?} accent_fg/accent"
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui_kit::test]
+    async fn window_glass_can_be_disabled_across_restarts(cx: &mut TestAppContext) {
+        let (ws, cx) = open(cx);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                assert!(ws.window_glass_preferred());
+                ws.run(super::Act::ToggleWindowGlass, window, cx);
+                assert!(!ws.window_glass);
+            });
+            let restored = cx.new(|cx| Workspace::new(Config::default(), None, window, cx));
+            restored.read_with(cx, |ws, _| {
+                assert!(!ws.window_glass_preferred());
+                assert!(!ws.window_glass);
+            });
+        });
     }
 
     #[gpui_kit::test]

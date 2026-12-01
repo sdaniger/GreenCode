@@ -1,6 +1,7 @@
 use super::{display, input::{plain, rows, Editor}, theme::Theme, App, Pending, Picker, KEYS};
 use greencode_core::config::{ComposerShape, SymbolPreset, TuiCfg};
 use greencode_core::permission::Mode;
+use greencode_core::todos;
 use ratatui::{
     layout::{Position, Rect}, style::{Color, Modifier, Style}, text::{Line, Span},
     widgets::{Block, BorderType, Borders}, Frame,
@@ -591,6 +592,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App<'_>) -> Option<Rect> {
     }
     if history_end > area.y + 3 {
         history_end -= 1;
+        let status_y = history_end;
         // Pinned live agents, hook notices and the shimmering activity label sit above the status row.
         let pinned = display::pinned_rows(&app.agents, app.tui.display.pinned_agents, app.tui.display.subagent_live_preview, app.cfg.task.show_resolved_model_badge, usize::from(width));
         let hook = app.hook_status.as_ref().filter(|_| app.tui.status_line.show_hook_status)
@@ -646,7 +648,36 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App<'_>) -> Option<Rect> {
             spans.push(Span::styled(glyph.to_string(), if filled { Style::default().fg(session_fg) } else { dim }));
         }
         spans.push(Span::styled(row.right.clone(), Style::default().fg(theme.muted)));
-        line(frame, Rect::new(x, history_end, width, 1), 0, Line::from(spans));
+        line(frame, Rect::new(x, status_y, width, 1), 0, Line::from(spans));
+    }
+    let room = usize::from(history_end.saturating_sub(area.y + 4)).min(6);
+    if room >= 2 {
+        // Kanban-style markers read at a glance; `shortcut: one row per task at 6 lines max, expand with /todo for the whole tree.`
+        let now = std::time::Instant::now();
+        let delay = app.cfg.bash_opts.todo.clear_delay;
+        let all = app.todos.phases();
+        let shown: Vec<_> = all.iter().flat_map(|phase| {
+            phase.tasks.iter().filter(|task| app.todos.shown(task, delay, now)).map(move |task| (phase, task))
+        }).collect();
+        let titled = shown.iter().map(|(phase, _)| phase.name.as_str()).collect::<std::collections::BTreeSet<_>>().len() > 1;
+        let entries: Vec<_> = shown.iter().take(room - 1).collect();
+        if !entries.is_empty() {
+            history_end -= 1 + entries.len() as u16;
+            let more = shown.len() - entries.len();
+            let title = if more == 0 { "TODO".into() } else { format!("TODO · {more} more (/todo)") };
+            let panel = Rect::new(x, history_end, width, 1 + entries.len() as u16);
+            line(frame, panel, 0, Line::styled(title, accent));
+            for (i, (phase, task)) in entries.into_iter().enumerate() {
+                let text = plain(task.content.lines().next().unwrap_or(""));
+                let label = if titled { format!("{} {} · {text}", task.status.marker(), plain(&phase.name)) } else { format!("{} {text}", task.status.marker()) };
+                let style = match task.status {
+                    todos::Status::Completed | todos::Status::Abandoned => dim,
+                    todos::Status::InProgress => accent,
+                    todos::Status::Pending => soft,
+                };
+                line(frame, panel, 1 + i as u16, Line::styled(label, style));
+            }
+        }
     }
     let mut history = Rect::new(x, area.y + 3, width, history_end.saturating_sub(area.y + 3));
     // The pending image takes rows off the bottom of history so its placement is not overdrawn.
@@ -691,6 +722,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App<'_>) -> Option<Rect> {
         match app.menu.as_ref().map(|m| &m.kind) {
             Some(Picker::Model) => "Select model  ·  ↑↓ Navigate · Enter Select · Esc Back",
             Some(Picker::Session) => "Select session  ·  ↑↓ Navigate · Enter Select · Esc Back",
+            Some(Picker::Tree) => "Select conversation branch · ↑↓ Navigate · Enter Switch · Esc Back",
             Some(Picker::History) => "Search history · ↑↓ Navigate · Enter Restore to draft · Esc Back",
             Some(Picker::Settings) => "Terminal preferences · ↑↓ Navigate · Enter Edit · Esc Back",
             Some(Picker::Review(_)) => "Review target · ↑↓ Navigate · Enter Select · Esc Back",

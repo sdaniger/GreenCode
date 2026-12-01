@@ -105,8 +105,8 @@ impl Thread {
     pub(super) fn load_items(&mut self) {
         if !self.loaded {
             if Session::open(&self.meta.id).is_some() {
-                self.items = thread_view::session_items(&self.meta.id)
-                    .unwrap_or_else(|e| vec![Item::Error(e.into())]);
+                self.replace_items(thread_view::session_items(&self.meta.id)
+                    .unwrap_or_else(|e| vec![Item::Error(e.into())]));
             }
             self.loaded = true;
         }

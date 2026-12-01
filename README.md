@@ -65,6 +65,10 @@ the running build, so an older or unrelated build is never installed silently. S
 record the commit they were built from, and a build without a recorded commit can install the
 published `main` build when you choose that channel explicitly. If the running build is
 unrelated to the published history, the updater explains why instead of installing it.
+If release CI is still building or failed before publishing, `main-build` may be
+older than your installed build. Check the
+[Release workflow](https://github.com/sdaniger/GreenCode/actions/workflows/release.yml);
+once it publishes a newer build, check for updates again.
 
 ```sh
 greencode-cli update --check --channel main  # show the available commit without installing
@@ -73,14 +77,19 @@ greencode-cli update                         # follow the installed channel
 greencode-cli update --channel stable        # install a newer stable release, if available
 ```
 
-In the desktop app, click **アップデート** in the top-right toolbar.
-Choose a channel, then click **更新を確認** to check without installing or
-**今すぐ更新** to install. The result appears below the buttons.
-The composer also accepts `/update check main`, `/update main`, and `/update stable`.
-The updater verifies the archive's SHA-256 before replacing the running executable
-and its GUI/CLI sibling if installed alongside it. Restart GreenCode after updating.
-Settings, sessions, and Git checkouts are not changed. If an older build reports a
-GitHub API rate limit, install a current archive from the downloads above once.
+On macOS, the desktop app checks for updates at launch and periodically while open.
+When a new build is available, the toolbar shows **更新あり** and opens the update panel.
+Click **更新して再起動** to download, verify, install, and relaunch in one step.
+The **アップデート** panel also lets you check manually and choose a channel; it remembers that choice.
+The composer accepts `/update check main`, `/update main`, and `/update stable`.
+Active turns, open terminals, and unsent attachments prevent an automatic restart.
+If work starts during the download, finish it and click **今すぐ再起動**.
+
+The updater verifies the offered archive's SHA-256 before replacing `GreenCode.app`
+as a unit, or replacing standalone binaries. CLI updates still require a manual restart.
+Settings, sessions, and Git checkouts are not changed. On Linux and Windows, install
+a new archive from the downloads above. If an older build reports a GitHub API rate
+limit, install a current archive once.
 The update source defaults to `sdaniger/GreenCode`; to use a trusted public fork,
 set `update_repo` in `config.toml`, `GREENCODE_UPDATE_REPO`, or CLI `--repo OWNER/REPO`.
 
@@ -97,6 +106,21 @@ This runs GreenCode's Rust agent, not OMP. Use `-p "PROMPT"` for one turn,
 `--text` for line-oriented input, and `--tui` to require a terminal. This is not
 a drop-in OMP replacement: use the installed OMP backend or its own terminal UI
 for OMP-only features. See the [supported mappings and differences](docs/parity.md#omp-execution-features).
+
+Use `greencode-cli -p "PROMPT" --output-schema schema.json` for a native turn
+whose stdout must be one JSON value. GreenCode buffers the final answer and
+validates it against the schema; invalid output exits nonzero without writing
+to stdout. Tool logs stay on stderr. Use embedded schema references (`$defs`);
+schemas are not fetched from URLs or other files. This flag is separate from
+`--json`, which streams events.
+
+To use GreenCode from an ACP editor such as Zed, register the absolute path to
+`greencode-cli` as the agent command with `["acp"]` as its arguments. The agent
+uses GreenCode's configured native model and credentials. It accepts text
+prompts, streams replies and tool activity, asks the editor for approvals, and
+can cancel or reload a saved session. The default `full` mode becomes `ask`
+over ACP. Configure MCP servers in GreenCode; client-supplied servers, image
+prompts, and interactive questions are not supported by this endpoint.
 
 The native agent uses Ponytail (full) by default: make the smallest complete change,
 reuse existing code, and verify it without cutting safety or error handling. No
@@ -130,8 +154,10 @@ it to the current model without tools or local image attachments. Only specify
 diffs you can share with that provider. `Esc` cancels the fetch; no comments are posted.
 While a turn runs, Enter queues the next prompt by default. `Ctrl+Q` (or `Ctrl+Enter`
 if the terminal distinguishes it) queues explicitly even when Enter is set to steer.
+The activity row shows how many prompts are queued.
 `Alt+Up` or `Shift+Up` recalls the last queued prompt into an empty composer.
 After interruption, `/queue run` resumes held prompts and `/queue clear` discards them.
+With `follow_up_mode = "all"`, queued messages are sent together in one turn, in the order entered.
 `Ctrl+O` expands or collapses tool output. `Ctrl+Shift+O` toggles tool activity
 and `Ctrl+T` toggles thinking traces. Tool failures remain visible.
 If your terminal cannot distinguish `Ctrl+Shift+O` from `Ctrl+O`, remap it.
@@ -220,6 +246,7 @@ Enter during a run queues a follow-up. ⇧⌘⏎ steers a running Pi/OMP or nati
 Native threads steer at the next model request boundary.
 Stopping holds the queue; resume it from the composer or palette. Drafts, held queues, pin/archive state and
 per-thread permission modes survive restarts. Use the palette to pin, archive or find archived threads.
+Desktop replies update on the next display frame. If you scroll back during a reply, incoming text keeps your reading position instead of jumping to the end.
 Pi/OMP's permission hook changes execution approval only; it adds no system text or tool definitions.
 
 ```sh
@@ -228,6 +255,7 @@ make run                              # GUI, debug build with backtraces
 make cli ARGS='-p "prompt"'           # headless
 make debug                            # GUI under lldb
 make test                             # all tests; make test ARGS=name for one
+make test-input                       # composer regressions, also required on PRs and before release
 make release                          # optimized binaries in target/release
 ```
 
@@ -261,6 +289,19 @@ Other built-in commands: `/new`, `/clear`,
 `/mode ask|auto-edit|full|plan`, `/plan`, `/compact`, `/status`, `/diff`, `/login [provider]`, `/logout [provider]`, `/usage`, `/provider`, `/undo`, `/fork`, `/export`, `/attach`,
 `/effort`, `/sandbox`, `/settings`, `/init`, `/review`, `/commit`, `/skill NAME`, `/help`; `!command` runs a shell command directly.
 
+In a saved native thread, `/branch-new NAME` starts a conversation branch from
+the current history. `/branch-points` lists earlier user prompts; pass a listed
+number to `/branch-new NAME NUMBER` to start before that prompt. Use `/tree`
+to list branches and `/tree NAME` to switch. This switches conversation history
+within the same thread, not Git branches or working files. `/undo` remains
+unavailable once a thread has multiple conversation branches; `/fork` still
+creates a separate thread.
+
+In the desktop composer and native TUI, `/skill NAME` loads the skill into the draft.
+`/skill NAME PROMPT` sends one message; the prompt can start on the next line or start with `/`.
+An advertised backend command of the same name still takes precedence. Unknown skills leave the draft intact.
+Desktop commands that take no arguments (such as `/clear`) leave the draft intact if you add text after them.
+
 `/webhook PROMPT` creates a loopback URL for the current thread while the app is running. Use `{{body.a.b}}`,
 `{{headers.name}}`, `{{query.name}}`, `{{body}}` or `{{request}}` to include untrusted request data;
 `/webhook` lists URLs and deletion actions, and `/webhook-secret ID SECRET` requires a GitHub-style HMAC-SHA256 signature.
@@ -269,21 +310,48 @@ The listener is local only; a public URL requires your own tunnel, such as `clou
 
 - **Tools**: `read`, `write`, `edit`, `bash` (`background: true` for servers and watchers), `grep`, `glob`, `web_fetch`,
   `web_search` (DuckDuckGo, no key), `todo`, `memory`, `task` (`task`, `scout`, `reviewer`, `security` agents), `mcp`, and `computer` on macOS.
-  The native `lsp` tool queries installed Rust, Go, TypeScript/JavaScript and Python language servers.
+  The native agent is instructed to create a TODO list before multi-step work, without a separate
+  request. Direct answers and one-step tasks skip it. In `[todo]`, `eager = "always"` also asks
+  for a checklist for one-step tool work; `eager = "default"` disables the extra instruction.
+  A checklist can group tasks into phases: `op: "init"` takes `list: [{"phase":"Build","items":["Edit","Test"]}]`.
+  `start`, `done`, `drop`, and `rm` target a task by its exact text; `done`, `drop`, and `rm` can also
+  target a phase. Use `append` to add tasks and `view` to read the list without changing it.
+  Desktop and TUI show the phases and active task above the composer. Successful updates survive
+  resume while their calls remain in the transcript. In `[todo]`, `clear_delay = -1` (default) keeps
+  finished items visible, `0` hides them immediately, and a positive number keeps them for that many
+  seconds during the current run. TUI `/todo` always shows the full list.
+  The native `lsp` tool queries installed Rust, Go, TypeScript/JavaScript, Python, Swift and C/C++ language
+  servers. Use `{"action":"move","path":"old.ts","destination":"new.ts"}` to move a UTF-8 file
+  within the workspace and apply reference edits from `workspace/willRenameFiles` when offered
+  by the server. If no installed server supports that request, the result says that references
+  were not updated. A refused or invalid server edit leaves the files unchanged.
+  To override a server, use `[lsp.servers.NAME]` in `config.toml` with
+  `extensions = ["ext"]` and optional `command`, `args`, `env`,
+  `initialization_options`, and `settings`. `command` defaults to `NAME`.
+  Move stays on the same filesystem and refuses to overwrite a destination.
   The lazy `ext` tool adds OMP-style tools listed by name only: `hread`/`hedit`, `ast`, `eval`, `debug`, `advisor`, `learn`, `ask`,
   `checkpoint`/`rewind`, `new_context`, `recall`, `wait`, `manage_skill`, `find` (files ranked by how many words of a plain-language
   query they contain), `github` (read-only `gh`: issues, PRs, diffs, checks, searches, Actions runs and failed logs) and
   `tts` (speech into a file: on-device `say` for .wav/.aiff/.m4a/.caf, xAI Grok Voice for other formats). Each can be turned off in Settings (`ext_off` in `ui.json`).
 - **Approvals**: new threads start in `full` (YOLO): nothing asks. Pick `ask`, `auto-edit` or `plan` per thread (⇧⌘A) or as the default in Settings. In the other modes, reads inside the project and shell commands that only look (`ls`, `cat`, `grep`, `find`, `git status|diff|log`, … joined by `|`, `&&`, `;`, with no redirection, `$()` or paths outside the project) never ask, in every mode. Anything else asks unless the mode or an "always allow" rule covers it. Writes to `.git/` always ask, because git hooks and config run commands.
 - **Plan mode** is read-only: tools that change anything are refused until you switch modes.
-- **Undo** (`/undo`, ⇧⌘Z) removes the last turn, restores files changed by `write`/`edit` (not by `bash`), and puts the prompt
-  back in the composer. `/fork` copies the thread; `/export` writes Markdown to `~/.greencode/exports`.
+- **Undo** (`/undo`, ⇧⌘Z) removes the last turn, restores files changed by `write`, `edit`, or an LSP
+  rename/move (not by `bash`), and puts the prompt back in the composer. `/fork` copies the thread;
+  `/export` writes Markdown to `~/.greencode/exports`.
 - **Images**: paste with ⌘V, `/attach`, or name an image file in the prompt (`@shot.png`); screenshots and reasoning are shown in the thread.
 - **File previews**: click a project file link in a reply or choose a file in the right-hand Files panel (⇧⌘E).
   On macOS, supported local video and audio files (such as MP4, MOV, and M4A) play in the panel with playback and seek controls.
   Use **外部で開く** for formats the system player cannot decode or on Windows/Linux.
   Open files refresh when they change; HTML/SVG/PDF use Quick Look thumbnails (no JavaScript) and can be attached as snapshots.
-- **Sandbox** (`sandbox = true`, macOS): `bash` can write only inside the project, temp directories and `~/.greencode`.
+- **Shell isolation** (`sandbox = true`): GreenCode's native `bash` runs with no
+  network and a clean environment. It can read and write the working directory
+  and a sandbox temp directory, and read system runtime files. On macOS, file
+  names and metadata outside those directories may still be visible. macOS uses
+  `sandbox-exec`; Linux needs Bubblewrap and usable namespaces. If isolation is
+  unavailable (including on Windows), the command does not run. This is not a
+  sandbox for the entire app, an external agent, or an interactive terminal.
+  Native eval, new debugger actions, and Claude/Pi/OMP compatibility hooks
+  are unavailable while shell isolation is on.
 - **Cost**: add `[prices]` with `"provider/model" = [input, output, cache_read, cache_write]` in USD per million tokens to see dollars.
 - **Composer**: **添付** adds a file; **音声入力** opens dictation or its settings. The send button names the
   action it will take, and **停止** remains separate while work is running. ↑/↓ recall messages, ⌘S
@@ -297,10 +365,13 @@ The listener is local only; a public URL requires your own tunnel, such as `clou
 - **Git**: the header shows the branch; the palette switches branches, commits through the agent, pushes and opens a pull request
   with `gh`. `/branch NAME`, `/push`, `/pr` do the same.
 - **Terminal** (⌘J): project-scoped PTY tabs with 5,000 lines of history; the terminal resizes with the panel. Close or add tabs in the drawer; selected output can be inserted into the composer. The last 500 lines are saved locally when a tab closes or the app exits.
-- **Settings**: open **設定** in the sidebar, press `⌘,`, or run `/settings`. **一般** contains notifications,
-  quitting, screenshots and automatic archiving. In **外観**, pick an appearance mode, then a color theme for
+- **Settings**: open **設定** in the sidebar or press `⌘,`. Run `/settings` to go straight to **動作設定**.
+  **一般** contains notifications, quitting, screenshots and automatic archiving. In **外観**, pick
+  an appearance mode, then a color theme for
   that mode. **システムに合わせる** edits the theme for the current system appearance; switch to **ライト**
   or **ダーク** to edit the other theme. **入力と会話** has send, work history and automatic writing options.
+  On macOS, **すりガラス** is on by default and blurs what's behind the conversation window.
+  It is suspended while a background image is visible or macOS Reduce Transparency is on.
   **音声入力**, **モデルと権限**, **接続**, and **自動化** have separate pages. Settings rows show the current
   choice in a dropdown and use switches for on/off options.
   **ショートカットとファイル** contains custom keybindings and configuration files. Changes
@@ -343,6 +414,20 @@ submit a request, but only the owner can send that request to the agent or
 dismiss it. Guests do not receive the owner's approval or question dialogs.
 **Unshare** revokes all guest links for the selected thread and closes their live streams.
 Remote prompts use the thread's saved permission mode, or the server default for a new thread.
+
+### Sign in to a remote MCP server
+
+For a remote server in `~/.greencode/mcp.json` or the workspace's `.mcp.json`,
+run `greencode-cli mcp auth SERVER` from that workspace and open the printed
+URL. The server entry under `mcpServers` needs a `url` (HTTPS or loopback HTTP).
+Set `oauth.client_id` for a pre-registered client; otherwise GreenCode attempts
+dynamic registration. `oauth.client_secret` and `oauth.scopes` are optional.
+An explicit `Authorization` header takes precedence.
+
+GreenCode refreshes saved credentials as needed. `greencode-cli mcp logout
+SERVER` removes the local credentials without revoking them at the provider.
+Remote tool discovery follows all `tools/list` pages. This sign-in is for the
+MCP client; it does not change the server below.
 
 ### Outside agents via MCP
 
@@ -448,18 +533,20 @@ Native provider IDs include `anthropic`, `openai`, `openrouter`, `google`,
 See **設定 → 接続** for the full list and the credentials each provider needs.
 A `[providers.NAME]` entry overrides the built-in configuration for that provider.
 
-On macOS native threads have a `computer` tool with Codex Computer Use's actions: `list_apps`, `get_app_state`, `click`,
-`drag`, `paste`, `perform_secondary_action`, `press_key`, `scroll`, `select_text`, `set_value` and `type_text`.
-Get the app state first, then use its screenshot coordinates for background clicks (including double-click and
-right-click), drags and scrolling. Input is addressed to that window without moving the physical cursor or
-asking macOS to bring the app forward. Use `element_index` when available; the app can still ignore a synthetic
-event or activate itself. If the target is observed in front afterwards, the reply reports it. `super+a` can select
-all text in a focused background text field through accessibility when the menu shortcut is unavailable.
-`get_app_state` returns indexed elements, secondary actions and a screenshot; later replies return changed elements
-unless `disable_diff` is set. Closed apps are launched in the background. `paste` restores the clipboard afterwards.
-Approvals are scoped per app (`computer:<app>`). The tool needs Accessibility permission (Screen Recording for
-screenshots), a vision-capable model, and `swiftc` on first use. Coordinate input uses macOS's private SkyLight API
-when available; the public fallback may not reach some background apps.
+On macOS, native threads can use `computer` to inspect apps, click, drag, paste, use keyboard shortcuts,
+scroll, select text, set values, and type. `list_apps` lists names and bundle IDs; `get_app_state` can
+open the approved app in the background and returns indexed accessibility elements, a screenshot when
+available, and a `state_id`. Pass the latest `state_id` with each action. Use `element_index` when available;
+pixel coordinates refer to the last screenshot. Input is rejected if the observed window is no longer current.
+Use `disable_diff` to return the full accessibility tree instead of changes.
+
+App access requires approval even in Full mode. Saved access is keyed to the resolved bundle ID and path and
+can be revoked in **Settings → モデルと権限 → 常に許可**. It covers observation, not input: each input requires a
+one-time confirmation. The helper blocks known terminal, agent, and system settings apps. It needs macOS
+Accessibility permission, Screen Recording for images, and `swiftc` for the first build. Window-addressed
+pointer input uses SkyLight where available; some apps ignore synthetic input. Only `computer.takeover = "always"`
+may bring the target forward after input approval. Locked sessions, Windows Computer Use, and Codex's
+managed app rules are not supported by the native helper.
 
 - Claude Code and Codex sessions of the current project appear in the palette as `…のセッションをインポート`.
 - Open any saved Claude Code/Codex transcript from the palette action `Claude Code / Codex セッションをファイルから開く…`, or use `/import PATH` in the GUI. Multiple files can be selected at once; each opens as a new native thread and the source remains unchanged.
@@ -490,16 +577,17 @@ greencode-cli config import-omp ~/.omp/agent/config.yml > omp-settings.toml
 greencode-cli --config omp-settings.toml
 ```
 
-The converter writes only to stdout and imports only explicitly set OMP keys that have a native
-equivalent: about 250 of OMP 19.1.1's 644 settings, covering the areas below. Every mapped key
-is a normal native TOML setting, so `config list/get/set` show them too (`/settings` edits the `[tui]` ones).
-In the desktop app, 設定 → 詳細設定 lists every `config.toml` setting with search and does the same
-set/reset (invalid values are refused, and the app reloads the config on save); credentials and backend
-environments stay under 接続.
-**設定 → 動作設定** groups the supported native settings for terminal appearance, conversation history,
-shell, tools and other runtime behavior. Choose a category, then change its settings with switches,
-dropdowns or value fields. Tool switches such as Grep and AST Edit update `tools` or `ext_off`.
-`config import-omp` still imports the corresponding OMP settings and tool switches.
+The converter writes only to stdout and imports only explicitly set OMP keys with a native
+equivalent. Those keys are also available through the native `config` CLI (the native TUI's
+`/settings` edits `[tui]` preferences).
+
+On desktop, **設定 → 詳細設定** searches native equivalents of settings editable from
+[OMP 19.1.1's `/settings` panel](https://github.com/can1357/oh-my-pi/blob/v19.1.1/packages/tui/src/overlays/settings-defs.ts)
+by label, OMP name, or native key. **動作設定** groups the same settings by category.
+Both views include entries that only appear under certain conditions in OMP.
+File-only settings are still read from `config.toml` and can be inspected with
+`greencode-cli config list`. Provider credentials and backend environments stay under
+**接続**. This does not change `config import-omp`.
 
 | Area | Native tables / keys |
 |---|---|
@@ -552,9 +640,12 @@ structured results, isolation and background execution. `[tui]` controls
 `hide_tools`, `hide_thinking`, `expand_tools`, `tight`, `show_usage` (footer),
 `show_turn_usage`, `show_turn_time`, and `follow_up`.
 
-`context_files_extra = ["TEAM.md"]` loads optional instruction files from the
-native thread's working directory after its standard instructions. Use filenames
-only; symlinks are not followed. `--no-context-files` disables both.
+Native threads read instructions from the nearest Git root down to the working
+directory, or just the working directory outside Git. At each level the first
+readable file wins: `AGENTS.override.md`, `AGENTS.md`, then `CLAUDE.md`.
+`context_files_extra = ["TEAM.md"]` adds files from the working directory after
+those instructions. Use filenames only; instruction-file symlinks are not
+followed. `--no-context-files` disables both.
 
 ```toml
 [tui]
@@ -618,17 +709,18 @@ For example, after signing in with `codex login`, run
 `cargo run -p greencode-core --bin greencode-cli -- --backend codex -p "Hello"`.
 Reopening an ACP thread resumes its external session when the agent supports loading sessions; otherwise an explicit error prevents silent context loss.
 
-## Sub-agent models (native mode)
+## Sub-agent and Advisor models (native mode)
 
-Open ⌘K and search `サブエージェント既定モデル` to select a model for the current thread or `親と同じ`
-to follow its parent. Choices come from `model`, `models`, and the configured/current sub-agent default.
-The selection is saved with the conversation; changes during a run apply after that turn, without resetting its context.
-The optional `subagent_model` setting above sets the default for new threads. CLI overrides also work on resume:
+Open **設定 → モデルと権限** to choose the sub-agent model for **this thread**, the default for **new threads**, or the **Advisor** model. The picker uses the native model catalog, including models added under **接続**. From the command palette (⌘K), search `サブエージェント既定モデル` or `Advisor モデル`.
+
+The thread's sub-agent selection is saved with the conversation. Clearing it uses the `task` model role if set, or the parent model otherwise. The new-thread default is saved as `subagent_model` in `~/.greencode/config.toml` and does not rewrite existing threads. Changes to a running thread apply after its current turn, without clearing its context. CLI overrides also work on resume:
 
 ```sh
 greencode-cli --model anthropic/claude-opus-5-5 --subagent-model openai/gpt-6-luna -p "Delegate a repository search"
 greencode-cli --resume THREAD_ID --subagent-model parent -p "Continue"
 ```
+
+`greencode-cli config set subagent_model provider/model` sets the default for new threads. Set or reset the Advisor model with `greencode-cli config set advisor_model provider/model` or `greencode-cli config reset advisor_model`. The Advisor setting applies to both the on-demand tool and automatic reviews; clearing it returns to `model_roles.advisor` if set. Automatic reviews still require **動作設定 → モデル → アドバイザーを有効化** (`advisor.enabled = true`).
 
 Native `task` calls accept `tasks[]` for parallel work, with optional shared `context`. Choose `task`, read-only `scout` or `reviewer`, or custom agents from `.greencode/agents/*.md` and `.claude/agents/*.md`. Set `isolated` on a task to retain its changes in a separate git worktree, or `background` on the call to receive results later. List definitions with `greencode-cli --subagents`.
 Sub-agents may start sub-agents of their own one level deep; a grandchild cannot.
@@ -636,7 +728,7 @@ A task can specify a JSON `schema` to receive a structured result submitted by t
 The Agent Hub card shows native sub-agent progress and offers steering and cancellation, including `/to NAME TEXT` for instructions.
 
 An individual task can override the model default with `{"tasks":[{"prompt":"Inspect tests","model":"openai/gpt-6-luna"}]}`.
-Order: task override → thread default → parent model. Cross-provider choices use the selected provider's configured credentials;
+Order: task override → agent-specific model → thread default → `task` role → parent model. Cross-provider choices use the selected provider's configured credentials;
 missing credentials or unknown providers return a tool error, with no fallback to a different model.
 Pi/OMP/Hermes and other external backends manage their own sub-agent settings; this selector does not change them.
 
@@ -664,7 +756,7 @@ One tool, `ext`, reaches OMP-style tools without adding their schemas to every r
 - `ast`: structural search and single-file rewrite through [ast-grep](https://ast-grep.github.io) (`brew install ast-grep`).
 - `eval`: a persistent Python or JS kernel per project (state survives between calls; `reset` clears it). Honors `sandbox`.
 - `debug`: a Debug Adapter Protocol client (`launch`, `break`, `continue`, `step`, `stack`, `vars`, `eval`, `stop`). `.py` programs use `debugpy` (`python3 -m pip install debugpy`), anything else `lldb-dap`; an `adapter` argv overrides.
-- `advisor`: one tool-less request to `advisor_model` with the tail of the conversation; its usage appears with the thread's. It runs only when the agent calls it.
+- `advisor`: one tool-less request to the configured Advisor model with the tail of the conversation; its usage appears with the thread's. The tool runs only when the agent calls it, independently of automatic reviews.
 
 Rules (OMP's TTSR): a markdown file in `~/.greencode/rules/` or `.greencode/rules/` with `trigger: <regex>` in its frontmatter. When the model's own reply (text or tool arguments) matches, the file body is sent as the next message, once per session. Rules cost no prompt bytes until they apply.
 
@@ -712,6 +804,17 @@ end)
 -- other events: session_start {cwd}, prompt_submit {prompt}, tool_result {tool,input,output,is_error}, context {messages}
 -- helpers: gc.notify(text), gc.exec(cmd) -> output, code, gc.read(path)
 ```
+
+Native threads also load enabled Claude plugins and supported command hooks
+from Claude settings. Plugins can contribute `skills/` and `commands/`; supported
+hook events are `SessionStart`, `UserPromptSubmit`, `PreToolUse` and `PostToolUse`.
+The native Pi/OMP host loads JavaScript or TypeScript from `~/.pi/agent/extensions`,
+`~/.omp/agent/extensions`, `.pi/extensions`, and `.omp/extensions`, using Bun
+or Node with TypeScript support. It maps tool and command registration and
+the `session_start`, `input`, `tool_call` and `tool_result` events. Project
+plugin code requires approval before it loads. Install dependencies separately;
+the compatibility host does not implement the upstream UI, renderer, or
+provider APIs. Use the original backend when an extension needs those APIs.
 
 ## Token use
 

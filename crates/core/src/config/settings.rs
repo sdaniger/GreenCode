@@ -2,6 +2,7 @@
 use super::Config;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::Value as Json;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub(crate) mod omp;
@@ -144,39 +145,36 @@ fn lookup<'a>(v: &'a Json, segs: &[String]) -> Option<&'a Json> {
     }
 }
 
-/// One leaf of the effective config, as `config list` shows it.
+/// One editable value in the desktop settings panel.
 pub struct Row {
-    pub key: String,
     pub value: Json,
     /// Set in a config file rather than a built-in default.
     pub set: bool,
-    /// `config set` accepts it (credentials and backend environments are edited elsewhere).
-    pub writable: bool,
 }
 
-/// The global config's leaves with credentials redacted, for settings UIs.
-pub fn rows() -> Result<Vec<Row>> {
+/// Reads the requested global settings, retaining whole TOML tables for record editors.
+pub fn rows(keys: impl Iterator<Item = &'static str>) -> Result<HashMap<&'static str, Row>> {
     let global = crate::home().join("config.toml");
     let merged = merged(&global, &[])?;
     let raw = serde_json::to_value(&merged)?;
     let mut tree = serde_json::to_value(decode(merged).with_context(|| global.display().to_string())?)?;
     redact(&mut tree, &[]);
-    let mut out = vec![];
-    flatten("", &tree, &raw, &mut out);
-    Ok(out)
+    Ok(keys.filter_map(|key| {
+        let segs = normalize(key);
+        check_writable(&segs).ok()?;
+        Some((key, Row {
+            value: lookup(&tree, &segs)?.clone(),
+            set: lookup(&raw, &segs).is_some(),
+        }))
+    }).collect())
 }
 
-fn flatten(prefix: &str, v: &Json, set: &Json, out: &mut Vec<Row>) {
+fn flatten(prefix: &str, v: &Json, set: &Json, out: &mut Vec<String>) {
     match v {
         Json::Object(o) if !o.is_empty() => {
             for (k, c) in o { flatten(&if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") }, c, set.get(k).unwrap_or(&Json::Null), out); }
         }
-        _ => out.push(Row {
-            writable: check_writable(&normalize(prefix)).is_ok(),
-            key: prefix.to_string(),
-            value: v.clone(),
-            set: !set.is_null(),
-        }),
+        _ => out.push(format!("{prefix} = {v}{}", if set.is_null() { "  (default)" } else { "" })),
     }
 }
 
@@ -351,9 +349,8 @@ pub fn cli(args: &[String]) -> Result<()> {
             if action == "list" {
                 ensure!(pos.len() <= 1, "list takes no key");
                 if json { println!("{}", serde_json::to_string_pretty(&tree)?) } else {
-                    let mut rows = vec![];
-                    flatten("", &tree, &raw, &mut rows);
-                    let lines: Vec<_> = rows.iter().map(|r| format!("{} = {}{}", r.key, r.value, if r.set { "" } else { "  (default)" })).collect();
+                    let mut lines = vec![];
+                    flatten("", &tree, &raw, &mut lines);
                     println!("{}", lines.join("\n"));
                 }
             } else {

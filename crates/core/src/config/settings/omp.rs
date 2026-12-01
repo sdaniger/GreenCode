@@ -262,9 +262,9 @@ pub struct UiSetting {
 /// OMP's `/settings` tabs in screen order.
 pub const UI_TABS: [&str; 10] = ["appearance", "model", "interaction", "context", "memory", "files", "shell", "tools", "tasks", "providers"];
 
-/// Every OMP 19.1.1 `/settings` entry in screen order (tab, then group), with its native target.
-/// `omp_settings.tsv` is extracted from OMP's settings schema: key, tab, group, label, `|`-joined values, description.
-/// `settings_ja.tsv` holds the Japanese group, label and description for the same rows in the same order.
+/// OMP 19.1.1's `/settings`-editable entries with native equivalents, excluding credentials.
+/// The TSVs follow OMP's `getSettingsForTab` (not every setting with `ui` metadata).
+/// `settings_ja.tsv` holds the Japanese group, label and description in the same order.
 pub fn ui_settings() -> Vec<UiSetting> {
     include_str!("omp_settings.tsv").lines().zip(include_str!("settings_ja.tsv").lines()).filter_map(|(line, ja)| {
         let [key, tab, _, _, values, _] = line.splitn(6, '\t').collect::<Vec<_>>().try_into().ok()?;
@@ -483,7 +483,9 @@ mcp: {renderMarkdownResults: false}\n";
     #[test]
     fn ui_catalog_targets_exist_natively() {
         let all = ui_settings();
-        assert_eq!(all.len(), 470);
+        for key in ["bash.patterns", "retry.maxDelayMs", "live.apiKey"] {
+            assert!(all.iter().all(|s| s.key != key), "{key} must not appear in the desktop editor");
+        }
         assert!(all.iter().all(|s| UI_TABS.contains(&s.tab) && !s.label.is_empty()));
         let tree = serde_json::to_value(crate::config::Config::default()).unwrap();
         for s in &all {

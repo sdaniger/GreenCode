@@ -379,6 +379,16 @@ fn auth(cfg: &mut Config, args: &[String]) -> anyhow::Result<()> {
 
 fn main() -> anyhow::Result<()> {
     let policy_args: Vec<String> = std::env::args().skip(1).collect();
+    if policy_args.first().is_some_and(|s| s == "acp") {
+        match &policy_args[1..] {
+            [] => return tokio::runtime::Runtime::new()?.block_on(greencode_core::acp_server::stdio(Config::load()?)),
+            [flag] if flag == "--help" || flag == "-h" => {
+                println!("greencode-cli acp   serve the native agent over newline-delimited ACP on stdio");
+                return Ok(());
+            }
+            _ => anyhow::bail!("usage: greencode-cli acp"),
+        }
+    }
     // Started by ACP agents without HTTP MCP; must not read config or touch the terminal.
     if policy_args.first().is_some_and(|s| s == "mcp-relay") {
         return tokio::runtime::Runtime::new()?.block_on(greencode_core::delegate::relay());
@@ -407,10 +417,42 @@ fn main() -> anyhow::Result<()> {
         return greencode_core::config::settings::cli(&policy_args[1..]);
     }
     if policy_args.first().is_some_and(|s| s == "mcp") {
-        anyhow::ensure!(policy_args.len() == 1, "usage: greencode-cli mcp");
-        let cfg = Config::load()?;
-        greencode_core::tools::SANDBOX.store(cfg.sandbox, std::sync::atomic::Ordering::Relaxed);
-        return tokio::runtime::Runtime::new()?.block_on(greencode_core::mcp_server::stdio());
+        use greencode_core::tools::mcp::{oauth, Mcp};
+        match &policy_args[1..] {
+            [] => {
+                let cfg = Config::load()?;
+                greencode_core::tools::SANDBOX.store(cfg.sandbox, std::sync::atomic::Ordering::Relaxed);
+                return tokio::runtime::Runtime::new()?.block_on(greencode_core::mcp_server::stdio());
+            }
+            [action, name] if action == "auth" => {
+                let cfg = Config::load()?;
+                let mcp = Mcp::load_with_project(&std::env::current_dir()?, cfg.mcp_project_config, &cfg.integration_opts.mcp);
+                let server = mcp.server(name).ok_or_else(|| anyhow::anyhow!("unknown MCP server {name:?}"))?;
+                let rt = tokio::runtime::Runtime::new()?;
+                let login = rt.block_on(oauth::login(name, server))?;
+                eprintln!("Open this URL in a browser:\n{}", login.url);
+                if let Some(paste) = login.paste.filter(|_| std::io::stdin().is_terminal()) {
+                    eprintln!("If the browser cannot return here, paste the callback URL and press Enter.");
+                    std::thread::spawn(move || {
+                        if let Ok(line) = read_line("") {
+                            let _ = paste.send(line);
+                        }
+                    });
+                }
+                rt.block_on(login.done)?;
+                println!("Signed in to MCP server {name}.");
+                return Ok(());
+            }
+            [action, name] if action == "logout" => {
+                if oauth::logout(name)? {
+                    println!("Removed saved MCP credentials for {name}.");
+                } else {
+                    println!("No saved MCP credentials for {name}.");
+                }
+                return Ok(());
+            }
+            _ => anyhow::bail!("usage: greencode-cli mcp [auth|logout SERVER]"),
+        }
     }
     if policy_args.first().is_some_and(|s| s == "serve") {
         greencode_core::service::load_env()?;
@@ -626,12 +668,14 @@ fn main() -> anyhow::Result<()> {
     let (mut native_controls, mut thinking_override) = (false, false);
     let (mut tui, mut text, mut use_latest) = (false, false, false);
     let mut no_resume = false;
+    let mut schema_path = None;
     let mut launch_agents_dir = None::<std::path::PathBuf>;
     let mut args = run_args.into_iter();
     while let Some(a) = args.next() {
         let mut val = || args.next().ok_or_else(|| anyhow::anyhow!("{a} needs a value"));
         match a.as_str() {
             "-p" | "--print" => prompt = Some(val()?),
+            "--output-schema" => schema_path = Some(PathBuf::from(val()?)),
             "--tui" => tui = true,
             "--text" => text = true,
             "-c" | "--continue" => use_latest = true,
@@ -748,11 +792,14 @@ fn main() -> anyhow::Result<()> {
             "--help" | "-h" => {
                 println!("greencode-cli [--tui | --text | -p PROMPT | --rpc JSON] [--json] [--config FILE] [--model provider/model] [--mode ask|auto-edit|full|plan] [--backend NAME] [--resume ID | --continue]");
                 println!("Interactive native sessions open in the TUI by default; --text uses the line-oriented runner");
+                println!("greencode-cli -p PROMPT --output-schema FILE   validate the native final answer and write one JSON value to stdout");
                 println!("--no-resume bypasses [tui] auto_resume for this launch");
                 println!("greencode-cli config path | list | get KEY | set KEY VALUE | reset KEY");
                 println!("greencode-cli config import-omp FILE [FILE...] | --profile NAME   print supported settings as a TOML overlay");
                 println!("Native controls: --plan --thinking LEVEL --tools NAME,... --no-tools --no-skills --no-rules --no-extensions --no-context-files --hide-thinking --system-prompt TEXT --append-system-prompt TEXT --prewalk --no-prewalk");
                 println!("greencode-cli serve [--host HOST] [--port PORT] [--rotate]   token-protected remote UI; reads ~/.greencode/service.env");
+                println!("greencode-cli mcp [auth|logout SERVER]   serve MCP over stdio or manage a remote MCP sign-in");
+                println!("greencode-cli acp   serve the native agent over stdio for ACP editors");
                 println!("greencode-cli --scheduled LABEL --resume ID -p PROMPT   run a launchd-scheduled turn (approvals are denied), then remove its job");
                 println!("greencode-cli thread list|show ID|start PROMPT|send ID PROMPT [--project DIR] [--backend NAME] [--model MODEL] [--wait] [--json]   script threads; `-` reads the prompt from stdin");
                 println!("greencode-cli service install [--lan] | status | restart | uninstall   run `greencode-cli serve` as a login service (service.env is read by serve)");
@@ -780,6 +827,8 @@ fn main() -> anyhow::Result<()> {
         }
     }
     if prompt.is_some() && rpc.is_some() { anyhow::bail!("use either -p or --rpc"); }
+    anyhow::ensure!(schema_path.is_none() || (prompt.is_some() && !text && !json_output),
+        "--output-schema requires -p and cannot be combined with --text or --json");
     anyhow::ensure!(!(tui && (text || prompt.is_some() || rpc.is_some() || json_output)), "--tui is incompatible with --text, -p, --rpc or --json");
     anyhow::ensure!(!use_latest || resume.is_none(), "use either --resume or --continue");
     anyhow::ensure!(!no_resume || (!use_latest && resume.is_none()), "--no-resume conflicts with --resume or --continue");
@@ -813,6 +862,18 @@ fn main() -> anyhow::Result<()> {
     // `--model` names an external backend's model there; native children still default to the configured one.
     if meta.backend != "native" { cfg.model = native_model; }
     anyhow::ensure!(!native_controls || meta.backend == "native", "native controls do not change external agents; use that backend's configuration");
+    let validator = if let Some(path) = schema_path {
+        use anyhow::Context as _;
+        anyhow::ensure!(meta.backend == "native", "--output-schema requires a native thread");
+        let bytes = std::fs::read(&path).with_context(|| format!("reading output schema {}", path.display()))?;
+        let schema = serde_json::from_slice::<Value>(&bytes).context("output schema is not JSON")?;
+        let validator = jsonschema::validator_for(&schema)
+            .map_err(|err| anyhow::anyhow!("invalid output schema: {err}"))?;
+        cfg.output_schema = Some(Arc::new(schema));
+        Some(validator)
+    } else {
+        None
+    };
     if let Some(level) = cfg.effort.as_deref().filter(|_| thinking_override) {
         anyhow::ensure!(greencode_core::provider::effort_levels(&cfg, &meta.model).contains(&level), "model {} does not support thinking level {level}", meta.model);
     }
@@ -847,22 +908,27 @@ fn main() -> anyhow::Result<()> {
     let perms = Arc::new(Perms::new(cfg.mode));
     let show_images = cfg.tui.terminal.show_images;
     let modes = cfg.modes.clone();
+    let structured = validator.is_some();
     let (tx, mut rx) = greencode_core::spawn(rt.handle(), Arc::new(cfg), meta, perms);
     let stdin = std::io::stdin();
+    let mut final_answer = None;
     let mut turn = |command: Command| -> bool {
         if tx.send(command).is_err() { return false; }
+        final_answer = None;
         let mut ok = true;
         let mut done = false;
         while let Some(ev) = rx.blocking_recv() {
             if json_output { println!("{}", greencode_core::event_json(&ev)); }
             match ev {
                 Event::Text(t) => {
-                    if !json_output { print!("{t}"); }
-                    let _ = std::io::stdout().flush();
+                    if !json_output && !structured {
+                        print!("{t}");
+                        let _ = std::io::stdout().flush();
+                    }
                 }
                 Event::Thinking(_) => {}
                 // Print mode is scrollback: the escape lands where the text cursor stands.
-                Event::Image(image) if !json_output && show_images => {
+                Event::Image(image) if !json_output && !structured && show_images => {
                     if let (Some(protocol), Some((media, bytes))) =
                         (greencode_core::image::protocol(), greencode_core::context::image_bytes(&image))
                     {
@@ -896,6 +962,9 @@ fn main() -> anyhow::Result<()> {
                 }
                 Event::Usage(u) => eprintln!("\n[in {} · cached {} · cache-write {} · out {}]", u.input, u.cache_read, u.cache_write, u.output),
                 Event::UsageAux(u) => eprintln!("\n[aux in {} · cached {} · out {}]", u.input, u.cache_read, u.output),
+                Event::Remote { command, data } if structured && command == "output_schema_final" => {
+                    final_answer = Some(data);
+                }
                 Event::Remote { command, data } => {
                     if !json_output && rpc.as_ref().is_some_and(|r| r["type"] == command) {
                         println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
@@ -920,7 +989,7 @@ fn main() -> anyhow::Result<()> {
                 Event::Done { waiting_for_delegates: false } => { done = true; break; }
             }
         }
-        if !json_output { println!(); }
+        if !json_output && !structured { println!(); }
         ok && done
     };
     if let Some(command) = rpc.clone().map(Command::Remote).or_else(|| prompt.map(Command::Prompt)) {
@@ -935,6 +1004,14 @@ fn main() -> anyhow::Result<()> {
                 .map(Command::Prompt);
         }
         if !ok { anyhow::bail!("turn failed or ended without completion"); }
+        if let Some(validator) = validator {
+            let value: Value = serde_json::from_str(final_answer.as_ref().and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("turn produced no structured final answer"))?)
+                .map_err(|err| anyhow::anyhow!("final answer is not one JSON value: {err}"))?;
+            validator.validate(&value)
+                .map_err(|err| anyhow::anyhow!("final answer does not match the output schema: {err}"))?;
+            println!("{value}");
+        }
         if let Some(claim) = claim.take() {
             claim.complete()?;
             let _ = std::io::stdout().flush();
@@ -972,7 +1049,7 @@ fn config_args(args: Vec<String>) -> anyhow::Result<(Vec<String>, Vec<PathBuf>)>
             "-p" | "--print" | "--model" | "--subagent-model" | "--backend" | "--scheduled" |
             "--launch-agents-dir" | "--resume" | "--rpc" | "--import-hermes" | "--models" |
             "--import-session" | "--export-session" | "--export-html" | "--mode" | "--thinking" | "--tools" |
-            "--system-prompt" | "--append-system-prompt" => {
+            "--system-prompt" | "--append-system-prompt" | "--output-schema" => {
                 rest.push(arg);
                 rest.extend(argv.next());
             }

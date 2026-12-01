@@ -98,7 +98,7 @@ pub fn help(tool: &str) -> Result<String> {
             &["action"],
         ),
         "advisor" => (
-            "Ask a second model that reads this conversation. Needs `advisor_model` in config.toml.",
+            "Ask a second model that reads this conversation. Configure `advisor_model` or `model_roles.advisor`.",
             json!({"question": s}), &["question"],
         ),
         "learn" => (
@@ -191,6 +191,9 @@ pub fn help(tool: &str) -> Result<String> {
 /// The tool and input that permission, plan-mode and undo checks should judge: `ext` itself says nothing about
 /// what a call does, so each inner tool maps onto the built-in it behaves like.
 pub fn effective(name: &str, input: &Value) -> (String, Value) {
+    if name == "lsp" && input["action"] == "move" {
+        return ("edit".into(), json!({"path": input["path"], "destination": input["destination"]}));
+    }
     // `lsp rename` rewrites files, so it asks and stops in plan mode like `edit`.
     if name == "lsp" && input["action"] == "rename" {
         return ("edit".into(), json!({"path": input["path"]}));

@@ -74,19 +74,35 @@ pub fn project_instructions(cwd: &Path, enabled: bool) -> String {
     if !enabled {
         return String::new();
     }
-    for name in ["AGENTS.md", "CLAUDE.md"] {
-        if let Ok(doc) = std::fs::read_to_string(cwd.join(name)) {
-            return format!("\n# Project instructions ({name})\n{}\n", doc.trim());
+    let physical = cwd.canonicalize().ok();
+    let cwd = physical.as_deref().unwrap_or(cwd);
+    let root = cwd.ancestors().find(|dir| {
+        std::fs::symlink_metadata(dir.join(".git")).is_ok_and(|meta| meta.is_dir() || meta.is_file())
+    }).unwrap_or(cwd);
+    let relative = cwd.strip_prefix(root).expect("root is an ancestor");
+    let mut dir = root.to_path_buf();
+    let mut out = String::new();
+    for next in relative.components().map(Some).chain(std::iter::once(None)) {
+        for name in ["AGENTS.override.md", "AGENTS.md", "CLAUDE.md"] {
+            let path = dir.join(name);
+            if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) { continue; }
+            if let Ok(doc) = std::fs::read_to_string(&path) {
+                use std::fmt::Write as _;
+                let label = path.strip_prefix(root).unwrap_or(&path);
+                let _ = writeln!(out, "\n# Project instructions ({})\n{}", label.display(), doc.trim());
+                break;
+            }
         }
+        if let Some(next) = next { dir.push(next); }
     }
-    String::new()
+    out
 }
 
 pub(crate) fn valid_extra_name(name: &str) -> bool {
     !name.trim().is_empty()
         && !name.contains(['/', '\\', ':'])
         && !name.chars().any(char::is_control)
-        && !matches!(name.to_ascii_lowercase().as_str(), "." | ".." | "agents.md" | "claude.md" | "gemini.md" | "copilot-instructions.md")
+        && !matches!(name.to_ascii_lowercase().as_str(), "." | ".." | "agents.md" | "agents.override.md" | "claude.md" | "gemini.md" | "copilot-instructions.md")
 }
 
 /// Snapshot for a thread; rebuild only when project instructions change.
@@ -274,7 +290,7 @@ pub fn session_context(cwd: &Path, cfg: &crate::config::Config) -> String {
     s.push_str(&cfg.context_opts.workspace.block(cwd));
     s.push_str(&project_instructions(cwd, cfg.context_files));
     if cfg.context_files {
-        // shortcut: only the native cwd, extend discovery when native context has parent and user scopes.
+        // Explicit extra files apply only to the native working directory.
         for (i, name) in cfg.context_files_extra.iter().enumerate() {
             if !valid_extra_name(name) || cfg.context_files_extra[..i].contains(name) { continue; }
             let path = cwd.join(name);
@@ -808,6 +824,33 @@ mod tests {
         cfg.context_files = false;
         let context = session_context(&cwd, &cfg);
         assert!(!context.contains("BASE INSTRUCTIONS") && !context.contains("EXTRA INSTRUCTIONS"));
+    }
+
+    #[test]
+    fn project_instructions_layer_from_nearest_git_root_to_cwd() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let cwd = repo.join("pkg/src");
+        std::fs::create_dir_all(&cwd).unwrap();
+        // Linked Git worktrees mark their root with a file, not a directory.
+        std::fs::write(repo.join(".git"), "gitdir: ../worktrees/repo").unwrap();
+        for (path, text) in [
+            (temp.path().join("AGENTS.md"), "OUTSIDE"),
+            (repo.join("AGENTS.md"), "ROOT RULES"),
+            (repo.join("pkg/AGENTS.md"), "OVERRIDDEN RULES"),
+            (repo.join("pkg/AGENTS.override.md"), "PACKAGE RULES"),
+            (cwd.join("CLAUDE.md"), "LOCAL FALLBACK"),
+        ] {
+            std::fs::write(path, text).unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(temp.path().join("AGENTS.md"), cwd.join("AGENTS.md")).unwrap();
+        let text = project_instructions(&cwd, true);
+        assert!(text.find("ROOT RULES").unwrap() < text.find("PACKAGE RULES").unwrap());
+        assert!(text.find("PACKAGE RULES").unwrap() < text.find("LOCAL FALLBACK").unwrap());
+        assert!(text.contains(&std::path::Path::new("pkg").join("src").join("CLAUDE.md").display().to_string()));
+        assert!(!text.contains("OUTSIDE") && !text.contains("OVERRIDDEN RULES"));
+        assert!(project_instructions(&cwd, false).is_empty());
     }
 
     #[test]

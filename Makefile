@@ -21,6 +21,11 @@ debug: ## start the GUI under lldb (type `run`; `bt` after a crash)
 test: ## run every test; one test: make test ARGS=name
 	cargo test $(ARGS)
 
+test-input: ## test desktop and TUI composer behavior without external APIs
+	cargo test --locked -p greencode-core --bin greencode-cli -- composer_regression
+	cargo test --locked -p greencode-core --test core -- composer_regression
+	cargo test --locked -p greencode-app --bin greencode -- composer_regression
+
 check: ## fast compile check without building binaries
 	cargo check --workspace --all-targets
 
@@ -39,4 +44,4 @@ bundle: release ## assemble target/GreenCode.app so greencode:// links and `gree
 clean: ## delete build output
 	cargo clean
 
-.PHONY: help run cli debug test check release bundle clean
+.PHONY: help run cli debug test test-input check release bundle clean

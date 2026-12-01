@@ -76,6 +76,16 @@ pub fn resolve(cwd: &Path, path: &str) -> PathBuf {
     normalize(&p)
 }
 
+/// Strips the image-question query suffix (`path.png?q=...`) from `read` paths so permission and
+/// restricted-folder checks canonicalize the actual underlying file (including symlinks).
+fn tool_path<'a>(tool: &str, raw: &'a str) -> &'a str {
+    if tool == "read" {
+        raw.split_once("?q=").map_or(raw, |(path, _)| path)
+    } else {
+        raw
+    }
+}
+
 fn physical(path: &Path) -> PathBuf {
     let mut existing = path;
     let mut suffix = Vec::new();
@@ -109,8 +119,19 @@ impl Perms {
     /// rules, a tool-wide `prompt`/`allow` policy, then the approval mode. None can bypass a
     /// restricted folder.
     pub fn verdict(&self, tool: &str, input: &Value, cwd: &Path) -> Verdict {
-        let cfg = crate::tools::config();
-        let policy = approval_policy(&cfg, tool);
+        self.verdict_with_target(&crate::tools::config(), tool, input, cwd, None)
+    }
+
+    pub(crate) fn computer_verdict(
+        &self, cfg: &Config, input: &Value, cwd: &Path, target: Option<&crate::tools::computer::Target>,
+    ) -> Verdict {
+        self.verdict_with_target(cfg, "computer", input, cwd, target)
+    }
+
+    pub(crate) fn verdict_with_target(
+        &self, cfg: &Config, tool: &str, input: &Value, cwd: &Path, target: Option<&crate::tools::computer::Target>,
+    ) -> Verdict {
+        let policy = approval_policy(cfg, tool);
         let pattern = (tool == "bash")
             .then(|| bash_patterns(&cfg.bash_opts.bash, input["command"].as_str().unwrap_or("")))
             .flatten();
@@ -120,12 +141,27 @@ impl Perms {
         if policy == Some(RuleApproval::Deny) {
             return Verdict::Deny(format!("tools.approval denies `{tool}`"));
         }
-        let key = || self.ask_key(tool, input, cwd);
+        let key = || self.ask_key(cfg, tool, input, cwd);
         if let Some(dir) = restricted_dir(&cfg.bash_opts.restricted_folders, tool, input, cwd) {
             return Verdict::Ask(Ask {
                 key: format!("!restricted:{}", dir.display()),
                 reason: Some(format!("Restricted folder: {}", dir.display())),
                 remember: false,
+            });
+        }
+        if tool == "computer" && input["action"] != "list_apps" {
+            let Some(target) = target else { return Verdict::Deny("computer use requires a resolved app".into()); };
+            let key = target.approval_key();
+            let observe = input["action"] == "get_app_state";
+            let remember = observe && policy != Some(RuleApproval::Prompt)
+                && self.approval(cfg) != ApprovalMode::AlwaysAsk;
+            if remember && self.allow.lock().unwrap().contains(&key) {
+                return Verdict::Allow;
+            }
+            return Verdict::Ask(Ask {
+                key,
+                reason: (!observe).then(|| "Approve this input once; app access does not authorize input.".into()),
+                remember,
             });
         }
         // `bash.patterns` is per-segment policy; `tools.approval` covers only unmatched segments.
@@ -145,12 +181,12 @@ impl Perms {
         if policy == Some(RuleApproval::Allow) {
             return Verdict::Allow;
         }
-        let approval = self.approval(&cfg);
+        let approval = self.approval(cfg);
         if approval == ApprovalMode::Yolo {
             return Verdict::Allow;
         }
         match key() {
-            Some(key) => Verdict::Ask(Ask { key, reason: None, remember: approval != ApprovalMode::AlwaysAsk }),
+            Some(key) => Verdict::Ask(Ask { remember: approval != ApprovalMode::AlwaysAsk && !key.starts_with('!'), key, reason: None }),
             None => Verdict::Allow,
         }
     }
@@ -174,16 +210,17 @@ impl Perms {
     }
 
     /// `None`: nothing to ask for. `Some(key)`: ask; `key` is what "always allow" stores.
-    fn ask_key(&self, tool: &str, input: &Value, cwd: &Path) -> Option<String> {
+    fn ask_key(&self, cfg: &Config, tool: &str, input: &Value, cwd: &Path) -> Option<String> {
         let mode = self.mode();
-        let approval = self.approval(&crate::tools::config());
+        let approval = self.approval(cfg);
         // OMP's "ask and remember" also asks before file reads; the other modes approve them.
         let asks_reads = approval == ApprovalMode::AlwaysAskCached;
-        let path = resolve(cwd, input["path"].as_str().unwrap_or(""));
+        let raw_path = tool_path(tool, input["path"].as_str().unwrap_or(""));
+        let path = resolve(cwd, raw_path);
         let target = physical(&path);
         // `workspace.additionalDirectories` are workspace roots too, so reading them needs no prompt.
-        let roots = crate::tools::config().context_opts.workspace.roots(cwd);
-        let inside = !input["path"].as_str().is_some_and(|s| s.contains("://"))
+        let roots = cfg.context_opts.workspace.roots(cwd);
+        let inside = !raw_path.contains("://")
             && (target.starts_with(physical(cwd))
                 || target.starts_with(physical(&crate::home()))
                 || roots.iter().any(|root| target.starts_with(physical(root))));
@@ -200,9 +237,19 @@ impl Perms {
             "write" | "edit" => {
                 // `.git/config` and hooks run commands, and read-only `git status` would then run them unasked.
                 // APFS is case-insensitive, and a symlink can point at `.git`: check the resolved path, any case.
-                if inside && (mode == Mode::AutoEdit || approval == ApprovalMode::Write)
+                let destination = input["destination"].as_str().map(|path| physical(&resolve(cwd, path)));
+                let destination_inside = destination.as_ref().is_none_or(|target| {
+                    !input["destination"].as_str().unwrap_or("").contains("://")
+                        && !target.components().any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+                        && (target.starts_with(physical(cwd))
+                            || roots.iter().any(|root| target.starts_with(physical(root))))
+                });
+                if inside && destination_inside && (mode == Mode::AutoEdit || approval == ApprovalMode::Write)
                     && !target.components().any(|c| c.as_os_str().eq_ignore_ascii_case(".git")) {
                     return None;
+                }
+                if let Some(destination) = destination {
+                    return Some(format!("!move:{} → {}", path.display(), destination.display()));
                 }
                 if inside { tool.to_string() } else { format!("{tool}:{}", path.display()) }
             }
@@ -219,13 +266,7 @@ impl Perms {
                     format!("bash:{}", cmd.split_whitespace().next().unwrap_or(""))
                 }
             }
-            // Approved per app, so "always allow" never covers an app the user has not seen named.
-            "computer" => {
-                if input["action"] == "list_apps" {
-                    return None;
-                }
-                format!("computer:{}", input["app"].as_str().unwrap_or("").to_lowercase())
-            }
+            "computer" if input["action"] == "list_apps" => return None,
             "mcp" => {
                 if input["action"] != "call" {
                     return None;
@@ -267,7 +308,7 @@ fn approval_policy(cfg: &Config, tool: &str) -> Option<RuleApproval> {
 /// The restricted folder covering a call, if any. A tool with a path target is matched by that
 /// target (and a search rooted above a restricted folder matches too); every other tool is
 /// matched by the directory it runs in, as OMP does.
-fn restricted_dir(folders: &[String], tool: &str, input: &Value, cwd: &Path) -> Option<PathBuf> {
+pub(crate) fn restricted_dir(folders: &[String], tool: &str, input: &Value, cwd: &Path) -> Option<PathBuf> {
     if folders.is_empty() {
         return None;
     }
@@ -280,11 +321,13 @@ fn restricted_dir(folders: &[String], tool: &str, input: &Value, cwd: &Path) -> 
         }
     } else {
         match names_path.then(|| input["path"].as_str()).flatten() {
-            Some(path) => resolve(cwd, path),
+            Some(path) => resolve(cwd, tool_path(tool, path)),
             None => cwd.to_path_buf(),
         }
     };
     let target = physical(&target);
+    let destination = (tool == "edit").then(|| input["destination"].as_str()).flatten()
+        .map(|path| physical(&resolve(cwd, path)));
     for folder in folders {
         if folder.trim().is_empty() {
             continue;
@@ -294,7 +337,10 @@ fn restricted_dir(folders: &[String], tool: &str, input: &Value, cwd: &Path) -> 
             None => cwd.join(folder),
         };
         let dir = physical(&normalize(&folder));
-        if target.starts_with(&dir) || (names_path && matches!(tool, "grep" | "glob") && dir.starts_with(&target)) {
+        if target.starts_with(&dir)
+            || destination.as_ref().is_some_and(|path| path.starts_with(&dir))
+            || (names_path && matches!(tool, "grep" | "glob") && dir.starts_with(&target))
+        {
             return Some(dir);
         }
     }
@@ -585,7 +631,7 @@ fn read_only_segment(seg: &str, cwd: &Path) -> bool {
 /// Tools that cannot change anything, and so stay available in plan mode.
 pub fn read_only(tool: &str, input: &Value) -> bool {
     matches!(tool, "read" | "grep" | "glob" | "web_fetch" | "web_search" | "todo" | "task" | "advisor" | "think")
-        || (tool == "lsp" && input["action"] != "rename")
+        || (tool == "lsp" && !matches!(input["action"].as_str(), Some("rename" | "move")))
         || (tool == "mcp" && input["action"] == "search")
 }
 
@@ -608,6 +654,9 @@ pub fn summary(tool: &str, input: &Value) -> String {
     let first = |keys: &[&str]| keys.iter().find_map(|k| input[*k].as_str().filter(|v| !v.is_empty())).map(String::from);
     let found = match tool {
         "bash" => first(&["command"]),
+        "edit" if input["destination"].is_string() => {
+            Some(format!("{} → {}", input["path"].as_str().unwrap_or(""), input["destination"].as_str().unwrap_or("")))
+        }
         "read" | "write" | "edit" => first(&["path"]),
         "ext" => {
             let inner = ["path", "command", "code", "pattern", "question", "action", "text", "scope"].iter().find_map(|k| input["args"][*k].as_str().filter(|v| !v.is_empty())).unwrap_or("");
@@ -622,6 +671,30 @@ pub fn summary(tool: &str, input: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn computer_approval_does_not_follow_aliases_or_authorize_input() {
+        use crate::tools::computer::Target;
+        let app: Target = serde_json::from_value(json!({"id":"test.app", "path":"/Applications/Test.app"})).unwrap();
+        let copy: Target = serde_json::from_value(json!({"id":"test.app", "path":"/tmp/Test.app"})).unwrap();
+        let perms = Perms {
+            mode: Mutex::new(Mode::Full),
+            allow: Mutex::new(BTreeSet::from(["computer:test".into()])),
+        };
+        let mut cfg = Config::default();
+        cfg.bash_opts.approval.insert("computer".into(), "allow".into());
+        let cwd = Path::new(".");
+        let inspect = json!({"action":"get_app_state", "app":"Test"});
+        let Verdict::Ask(first) = perms.computer_verdict(&cfg, &inspect, cwd, Some(&app)) else { panic!("must ask on first access") };
+        assert!(first.remember);
+        perms.allow.lock().unwrap().insert(first.key);
+        assert_eq!(perms.computer_verdict(&cfg, &inspect, cwd, Some(&app)), Verdict::Allow);
+        assert!(matches!(perms.computer_verdict(&cfg, &inspect, cwd, Some(&copy)), Verdict::Ask(_)));
+        let click = json!({"action":"click", "element_index":1});
+        assert!(matches!(perms.computer_verdict(&cfg, &click, cwd, Some(&app)), Verdict::Ask(Ask { remember: false, .. })));
+        cfg.bash_opts.approval.insert("computer".into(), "deny".into());
+        assert!(matches!(perms.computer_verdict(&cfg, &inspect, cwd, Some(&app)), Verdict::Deny(_)));
+    }
 
     fn rule(pattern: &str, approval: RuleApproval) -> BashRule {
         BashRule { pattern: pattern.into(), approval, env: Vec::new() }
@@ -656,8 +729,29 @@ mod tests {
         {
             std::os::unix::fs::symlink(secret.join("key.txt"), work.join("link.txt")).unwrap();
             let link = json!({"path": "link.txt"});
-            assert_eq!(restricted_dir(&folders, "read", &link, &work), Some(canon));
+            assert_eq!(restricted_dir(&folders, "read", &link, &work), Some(canon.clone()));
+            let query_link = json!({"path": "link.txt?q=describe"});
+            assert_eq!(restricted_dir(&folders, "read", &query_link, &work), Some(canon));
+            let perms = Perms { mode: Mutex::new(Mode::Ask), allow: Mutex::new(BTreeSet::new()) };
+            assert!(matches!(
+                perms.verdict_with_target(&Config::default(), "read", &query_link, &work, None),
+                Verdict::Ask(_)
+            ));
         }
+    }
+
+    #[test]
+    fn lsp_move_asks_once_for_a_restricted_destination() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("private")).unwrap();
+        let input = json!({"action":"move", "path":"open.rs", "destination":"private/new.rs"});
+        let (tool, input) = crate::tools::ext::effective("lsp", &input);
+        let mut cfg = Config::default();
+        cfg.bash_opts.restricted_folders = vec!["private".into()];
+        let perms = Perms { mode: Mutex::new(Mode::Full), allow: Mutex::new(BTreeSet::new()) };
+        assert!(matches!(perms.verdict_with_target(&cfg, &tool, &input, root.path(), None),
+            Verdict::Ask(Ask { remember: false, .. })));
+        assert_eq!(summary(&tool, &input), "open.rs → private/new.rs");
     }
 
     #[test]

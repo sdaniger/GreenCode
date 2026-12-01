@@ -428,6 +428,7 @@ async fn act(s: &mut Session, action: &str, args: &Value, cwd: &Path) -> Result<
 
 pub async fn run(args: &Value, cwd: &Path) -> Result<String> {
     let action = str_arg(args, "action")?;
+    anyhow::ensure!(action == "stop" || !super::sandbox_enabled(&super::config()), "debugging is unavailable in shell sandbox mode");
     let key = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let mut sessions = SESSIONS.lock().await;
     if action == "launch" {

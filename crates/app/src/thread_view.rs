@@ -331,15 +331,16 @@ pub struct Pal {
 
 impl Pal {
     pub fn for_theme(theme: ThemeId, window_dark: bool) -> Pal {
+        let macos = cfg!(target_os = "macos");
         match theme.resolve(window_dark) {
             ThemeId::Light => {
                 let fg = hsla(0., 0., 0., 0.88);
                 Pal {
-                    sidebar: hsla(0., 0., 0.975, 1.),
-                    panel: hsla(0., 0., 1., 1.),
-                    card: hsla(0., 0., 0.96, 1.),
+                    sidebar: if macos { hex(0xEEF0F3) } else { hsla(0., 0., 0.975, 1.) },
+                    panel: if macos { hex(0xFAFBFC) } else { hsla(0., 0., 1., 1.) },
+                    card: if macos { hex(0xF1F3F6) } else { hsla(0., 0., 0.96, 1.) },
                     fg,
-                    muted: fg.opacity(0.60),
+                    muted: fg.opacity(if macos { 0.67 } else { 0.60 }),
                     line: fg.opacity(0.08),
                     hover: fg.opacity(0.06),
                     selected: fg.opacity(0.10),
@@ -353,11 +354,11 @@ impl Pal {
             ThemeId::Dark => {
                 let fg = hsla(0., 0., 1., 0.92);
                 Pal {
-                    sidebar: hsla(0., 0., 0.035, 1.),
-                    panel: hsla(0., 0., 0.035, 1.),
-                    card: hsla(0., 0., 0.09, 1.),
+                    sidebar: if macos { hex(0x1C1D21) } else { hsla(0., 0., 0.035, 1.) },
+                    panel: if macos { hex(0x23252A) } else { hsla(0., 0., 0.035, 1.) },
+                    card: if macos { hex(0x303238) } else { hsla(0., 0., 0.09, 1.) },
                     fg,
-                    muted: fg.opacity(0.52),
+                    muted: fg.opacity(if macos { 0.62 } else { 0.52 }),
                     line: fg.opacity(0.08),
                     hover: fg.opacity(0.06),
                     selected: fg.opacity(0.10),

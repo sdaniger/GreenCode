@@ -13,6 +13,8 @@ var nextId = 0
 var targetPid: pid_t = 0
 var lastWindow: AXUIElement?
 var capturedWindow: WindowTarget?
+var client: String?
+var stateID: String?
 
 func attr(_ e: AXUIElement, _ name: String) -> AnyObject? {
     var v: AnyObject?
@@ -33,7 +35,7 @@ func apps() -> [NSRunningApplication] {
     return NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
 }
 
-struct Installed { let name: String; let id: String; let url: URL; let lastUsed: Date?; let uses: Int? }
+struct Installed { let name: String; let id: String; let url: URL }
 
 func installed() -> [Installed] {
     let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -42,11 +44,7 @@ func installed() -> [Installed] {
         ((try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []).filter { $0.hasSuffix(".app") }.compactMap { file -> Installed? in
             let url = URL(fileURLWithPath: dir).appendingPathComponent(file)
             guard let id = Bundle(url: url)?.bundleIdentifier else { return nil }
-            let item = MDItemCreateWithURL(nil, url as CFURL)
-            return Installed(
-                name: FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: ""), id: id, url: url,
-                lastUsed: item.flatMap { MDItemCopyAttribute($0, kMDItemLastUsedDate) as? Date },
-                uses: item.flatMap { MDItemCopyAttribute($0, "kMDItemUseCount" as CFString) as? Int })
+            return Installed(name: FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: ""), id: id, url: url)
         }
     }
 }
@@ -54,50 +52,77 @@ func installed() -> [Installed] {
 func listApps() -> String {
     let running = apps()
     var seen = Set<String>()
-    var rows: [(name: String, id: String, running: Bool, lastUsed: Date?, uses: Int?)] = []
+    var rows: [(name: String, id: String, running: Bool)] = []
     for app in installed() where seen.insert(app.id).inserted {
-        rows.append((app.name, app.id, running.contains { $0.bundleIdentifier == app.id }, app.lastUsed, app.uses))
+        rows.append((app.name, app.id, running.contains { $0.bundleIdentifier == app.id }))
     }
-    for app in running where seen.insert(app.bundleIdentifier ?? "").inserted {
-        rows.append((app.localizedName ?? "?", app.bundleIdentifier ?? "", true, nil, nil))
+    for app in running where app.bundleIdentifier.map({ seen.insert($0).inserted }) == true {
+        rows.append((app.localizedName ?? "?", app.bundleIdentifier ?? "", true))
     }
-    rows.sort { ($0.running ? 1 : 0, $0.lastUsed ?? .distantPast) > ($1.running ? 1 : 0, $1.lastUsed ?? .distantPast) }
-    let day = DateFormatter()
-    day.dateFormat = "yyyy-MM-dd"
-    return rows.map { row in
-        var line = "\(row.name)\t\(row.id)"
-        if row.running { line += "\trunning" }
-        if let date = row.lastUsed { line += "\tlast used \(day.string(from: date))" }
-        if let uses = row.uses { line += ", \(uses) uses" }
-        return line
-    }.joined(separator: "\n")
+    rows.sort { ($0.running ? 0 : 1, $0.name, $0.id) < ($1.running ? 0 : 1, $1.name, $1.id) }
+    return rows.map { "\($0.name)\t\($0.id)" + ($0.running ? "\trunning" : "") }.joined(separator: "\n")
 }
 
-/// `app` is a display name, bundle identifier or app path; a closed app is launched in the background.
-func find(_ name: String) throws -> NSRunningApplication {
-    let path = name.hasSuffix("/") ? String(name.dropLast()) : name
-    let match = {
-        apps().first {
-            $0.localizedName?.caseInsensitiveCompare(name) == .orderedSame || $0.bundleIdentifier?.caseInsensitiveCompare(name) == .orderedSame
-                || $0.bundleURL?.path == path
-        }
+func canonical(_ url: URL) -> URL { url.resolvingSymlinksInPath().standardizedFileURL }
+
+func checkedApp(_ url: URL) throws -> (URL, String) {
+    let url = canonical(url)
+    guard url.pathExtension.lowercased() == "app", let bundle = Bundle(url: url),
+          bundle.executableURL != nil, let id = bundle.bundleIdentifier else {
+        throw Fail(message: "target is not an application bundle")
     }
-    if let app = match() { return app }
-    let url = path.hasPrefix("/") ? URL(fileURLWithPath: path)
-        : NSWorkspace.shared.urlForApplication(withBundleIdentifier: name)
-            ?? installed().first { $0.name.caseInsensitiveCompare(name) == .orderedSame }?.url
+    let blocked = ["com.apple.terminal", "com.googlecode.iterm2", "dev.warp.warp-stable",
+                   "com.apple.loginwindow", "com.apple.securityagent", "com.apple.systempreferences",
+                   "com.openai.chat", "com.openai.codex", "dev.greencode.app"]
+    guard !blocked.contains(id.lowercased()) else { throw Fail(message: "Computer Use does not control \(id)") }
+    return (url, id)
+}
+
+/// Resolve names without launching anything. An ambiguous name/ID must be replaced by a path.
+func resolveApp(_ name: String) throws -> [String: String] {
+    let url: URL
+    if name.hasPrefix("/") {
+        url = URL(fileURLWithPath: name, isDirectory: true)
+    } else {
+        let known = installed() + apps().compactMap { app -> Installed? in
+            guard let id = app.bundleIdentifier, let url = app.bundleURL else { return nil }
+            return Installed(name: app.localizedName ?? id, id: id, url: url)
+        }
+        let byID = known.filter { $0.id.caseInsensitiveCompare(name) == .orderedSame }
+        let matches = byID.isEmpty ? known.filter { $0.name.caseInsensitiveCompare(name) == .orderedSame } : byID
+        let urls = Set(matches.map { canonical($0.url) })
+        guard urls.count <= 1 else { throw Fail(message: "ambiguous app `\(name)`; pass its exact .app path") }
+        guard let found = urls.first ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: name) else {
+            throw Fail(message: "no app named `\(name)`; use list_apps and pass its bundle identifier")
+        }
+        url = found
+    }
+    let (bundle, id) = try checkedApp(url)
+    return ["id": id, "path": bundle.path]
+}
+
+func find(_ target: [String: String], launch: Bool) throws -> NSRunningApplication {
+    guard let path = target["path"], let expectedID = target["id"] else { throw Fail(message: "an approved target is required") }
+    let (url, id) = try checkedApp(URL(fileURLWithPath: path, isDirectory: true))
+    guard url.path == path, id == expectedID else { throw Fail(message: "approved app changed; resolve it again") }
+    func running() -> NSRunningApplication? {
+        NSRunningApplication.runningApplications(withBundleIdentifier: id)
+            .first { !$0.isTerminated && $0.bundleURL.map(canonical)?.path == path }
+    }
+    if let app = running() { return app }
+    guard launch else { throw Fail(message: "target app is no longer running; call get_app_state again") }
     let open = Process()
     open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-    open.arguments = ["-g", "-a", url?.path ?? name]  // -g: launch without bringing it to the front
+    open.arguments = ["-g", "-a", path]  // launch the approved bundle without bringing it to the front
     open.standardError = FileHandle.nullDevice
     try open.run()
     open.waitUntilExit()
-    let id = url.flatMap { Bundle(url: $0)?.bundleIdentifier }
+    guard open.terminationStatus == 0 else { throw Fail(message: "could not launch \(id)") }
     for _ in 0..<50 {
-        if let app = match() ?? apps().first(where: { id != nil && $0.bundleIdentifier == id }) { usleep(500_000); return app }
-        usleep(100_000)
+        if let app = running() { return app }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
     }
-    throw Fail(message: "no app named `\(name)`; use list_apps and pass its bundle identifier")
+    throw Fail(message: "the approved copy of \(id) did not launch")
 }
 
 func label(_ e: AXUIElement) -> String {
@@ -162,19 +187,18 @@ func windowTarget(_ pid: pid_t, _ bounds: CGRect) -> WindowTarget? {
     return matches.count == 1 ? matches.first : nil
 }
 
-/// Scale from screenshot pixels to window points; below 1 when a capture hit `computer.maxWidth`/`maxHeight`.
-var captureScale = 1.0
+// The last successful screenshot may be scaled and rounded differently on each axis.
+var captureScale: CGSize?
 
 /// The display `computer.display` names: `active` the target window's, `all` the union, else a native id.
 func displayBounds(_ choice: String, _ window: CGRect) -> CGRect? {
-    if choice == "all" {
-        return NSScreen.screens.reduce(CGRect.null) { $0.union($1.frame) }
-    }
+    let screens = NSScreen.screens.compactMap { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value }
+    if choice == "all" { return screens.reduce(CGRect.null) { $0.union(CGDisplayBounds($1)) } }
     if choice.isEmpty || choice == "active" {
-        return NSScreen.screens.first(where: { $0.frame.intersects(window) })?.frame ?? window
+        return screens.lazy.map { CGDisplayBounds($0) }.first { $0.intersects(window) } ?? window
     }
-    guard let number = Int(choice) else { return nil }
-    return NSScreen.screens.first(where: { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.intValue == number })?.frame
+    guard let id = UInt32(choice), screens.contains(id) else { return nil }
+    return CGDisplayBounds(id)
 }
 
 func screenshot(_ target: WindowTarget, maxWidth: Int, maxHeight: Int, display choice: String = "active") -> String? {
@@ -182,8 +206,10 @@ func screenshot(_ target: WindowTarget, maxWidth: Int, maxHeight: Int, display c
     let visible = displayBounds(choice, bounds)
     // A window wholly on another display is not what `computer.display` asked for.
     if let visible, bounds.intersection(visible).isEmpty { return nil }
-    let path = NSTemporaryDirectory() + "greencode-computer-\(getpid()).png"
-    defer { try? FileManager.default.removeItem(atPath: path) }
+    let dir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true).appendingPathComponent(UUID().uuidString)
+    guard (try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])) != nil else { return nil }
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let path = dir.appendingPathComponent("window.png").path
     let capture = Process()
     capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
     capture.arguments = ["-x", "-o", "-l\(id)", path]
@@ -202,8 +228,15 @@ func screenshot(_ target: WindowTarget, maxWidth: Int, maxHeight: Int, display c
     ctx.interpolationQuality = .high
     ctx.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(ow), height: CGFloat(oh)))
     guard let scaled = ctx.makeImage() else { return nil }
-    captureScale = Double(ow) / Double(w)
-    return NSBitmapImageRep(cgImage: scaled).representation(using: .jpeg, properties: [.compressionFactor: 0.6])?.base64EncodedString()
+    guard let jpeg = NSBitmapImageRep(cgImage: scaled).representation(using: .jpeg, properties: [.compressionFactor: 0.6]) else { return nil }
+    captureScale = CGSize(width: CGFloat(ow) / bounds.width, height: CGFloat(oh) / bounds.height)
+    return jpeg.base64EncodedString()
+}
+
+func currentWindow(_ app: AXUIElement) -> AXUIElement? {
+    guard let window = attr(app, "AXFocusedWindow") ?? attr(app, "AXMainWindow") ?? (attr(app, "AXWindows") as? [AXUIElement])?.first,
+          CFGetTypeID(window) == AXUIElementGetTypeID() else { return nil }
+    return (window as! AXUIElement)
 }
 
 func state(_ app: NSRunningApplication, maxWidth: Int, maxHeight: Int, settle: Bool, full: Bool, display displayChoice: String = "active") throws -> [String: Any] {
@@ -213,14 +246,13 @@ func state(_ app: NSRunningApplication, maxWidth: Int, maxHeight: Int, settle: B
     // Chromium and Electron build their accessibility tree only when asked.
     AXUIElementSetAttributeValue(ax, "AXManualAccessibility" as CFString, kCFBooleanTrue)
     // The main window can be briefly missing while the app handles an event.
-    var window: AnyObject?
+    var window: AXUIElement?
     for attempt in 0..<5 {
-        window = attr(ax, "AXMainWindow") ?? attr(ax, "AXFocusedWindow") ?? (attr(ax, "AXWindows") as? [AXUIElement])?.first
+        window = currentWindow(ax)
         if window != nil || attempt == 4 { break }
         usleep(200_000)
     }
-    guard let window, CFGetTypeID(window) == AXUIElementGetTypeID() else { throw Fail(message: "\(app.localizedName ?? "app") has no open window") }
-    let root = window as! AXUIElement
+    guard let root = window else { throw Fail(message: "\(app.localizedName ?? "app") has no open window") }
     let snapshot = { () -> [Node] in var nodes: [Node] = []; walk(root, 0, &nodes); return nodes }
     // After an action, wait until the tree stops changing and no progress indicator is left (at most ~5 s).
     if settle { usleep(500_000) }
@@ -257,7 +289,11 @@ func state(_ app: NSRunningApplication, maxWidth: Int, maxHeight: Int, settle: B
     (shown, targetPid, lastWindow) = (current, pid, root)
     let bounds = frame(root) ?? .zero
     capturedWindow = windowTarget(pid, bounds)
+    captureScale = nil
+    let revision = UUID().uuidString
+    stateID = revision
     var text = "\(app.localizedName ?? "") — \(attr(root, "AXTitle") as? String ?? "") \(Int(bounds.width))x\(Int(bounds.height))\n"
+    text += "state_id: \(revision)\n"
     if diff && changes.count * 2 < lines.count {
         text += changes.isEmpty ? "No element changes since the last state." : "Changes since the last state (- removed, + added, ~ changed; disable_diff for the full tree):\n" + changes.joined(separator: "\n")
     } else {
@@ -298,9 +334,8 @@ func point(_ cmd: [String: Any], _ pid: pid_t, _ window: WindowTarget, _ x: Stri
         guard let px = cmd[x] as? Double, let py = cmd[y] as? Double else {
             throw Fail(message: "`element_index` or `\(x)`/`\(y)` is required")
         }
-        // `x`/`y` are pixels of the last returned screenshot; undo any `computer.maxWidth`/`maxHeight` scaling.
-        let scale = captureScale > 0 ? captureScale : 1
-        p = CGPoint(x: window.bounds.minX + px / scale, y: window.bounds.minY + py / scale)
+        guard let scale = captureScale else { throw Fail(message: "no current screenshot; use an element_index or call get_app_state") }
+        p = CGPoint(x: window.bounds.minX + px / scale.width, y: window.bounds.minY + py / scale.height)
     }
     guard window.bounds.contains(p) else { throw Fail(message: "point is outside the target window") }
     return p
@@ -315,7 +350,7 @@ private let postWindowEvent = eventSymbol("SLEventPostToPid", (@convention(c) (p
 private let setWindowLocation = eventSymbol("CGEventSetWindowLocation", (@convention(c) (CGEvent, CGPoint) -> Void).self)
 private let setEventField = eventSymbol("SLEventSetIntegerValueField", (@convention(c) (CGEvent, UInt32, Int64) -> Void).self)
 
-/// `computer.takeover`: whether window input may take the real pointer and keyboard.
+/// `always` may activate the app after input approval. The other modes never activate it.
 enum Takeover: String { case fallback, foreground, always, refuse }
 
 var takeover = Takeover.fallback
@@ -326,7 +361,7 @@ func takeForeground(_ app: NSRunningApplication) {
     usleep(80_000)
 }
 
-func routePointer(_ event: CGEvent, _ at: CGPoint, _ window: WindowTarget, _ pid: pid_t) {
+func routePointer(_ event: CGEvent, _ at: CGPoint, _ window: WindowTarget, _ pid: pid_t) throws {
     event.location = at
     event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(window.id))
     event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(window.id))
@@ -336,10 +371,11 @@ func routePointer(_ event: CGEvent, _ at: CGPoint, _ window: WindowTarget, _ pid
         setWindowLocation(event, local)
         setEventField(event, 51, Int64(window.id)) // NSEvent windowNumber, also needed for wheel events.
         postWindowEvent(pid, event)
-    } else if takeover == .refuse {
-        // Without the SkyLight route only a foreground post reaches the handler; `refuse` says not to.
-        return
-    } else { event.postToPid(pid) }
+    } else if takeover != .refuse, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+        event.postToPid(pid)
+    } else {
+        throw Fail(message: "window-addressed pointer input is unavailable; no pointer event was sent")
+    }
 }
 
 func mouse(_ type: NSEvent.EventType, _ at: CGPoint, _ button: CGMouseButton, _ window: WindowTarget, _ pid: pid_t,
@@ -349,7 +385,7 @@ func mouse(_ type: NSEvent.EventType, _ at: CGPoint, _ button: CGMouseButton, _ 
         timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.id, context: nil, eventNumber: number,
         clickCount: click, pressure: 1)?.cgEvent else { throw Fail(message: "cannot construct a window mouse event") }
     ev.setIntegerValueField(.mouseEventButtonNumber, value: Int64(button.rawValue))
-    routePointer(ev, at, window, pid)
+    try routePointer(ev, at, window, pid)
     usleep(30_000)
 }
 
@@ -483,6 +519,11 @@ func paste(_ text: String, _ format: String, _ pid: pid_t) throws -> String? {
         rich = (Data(text.utf8), .html)
     default: throw Fail(message: "`format` must be text, md or html")
     }
+    if NSWorkspace.shared.frontmostApplication?.processIdentifier != pid,
+       let focused = attr(AXUIElementCreateApplication(pid), "AXFocusedUIElement"), CFGetTypeID(focused) == AXUIElementGetTypeID(),
+       AXUIElementSetAttributeValue(focused as! AXUIElement, "AXSelectedText" as CFString, plain as CFString) == .success {
+        return rich == nil ? nil : "(inserted without formatting in the background)"
+    }
     let board = NSPasteboard.general
     let saved = (board.pasteboardItems ?? []).map { item -> NSPasteboardItem in
         let copy = NSPasteboardItem()
@@ -492,17 +533,15 @@ func paste(_ text: String, _ format: String, _ pid: pid_t) throws -> String? {
     board.clearContents()
     if let (data, type) = rich { board.setData(data, forType: type) }
     board.setString(plain, forType: .string)
+    let written = board.changeCount
     defer {
         usleep(500_000)  // the app reads the pasteboard asynchronously
-        board.clearContents()
-        board.writeObjects(saved)
+        if board.changeCount == written {
+            board.clearContents()
+            board.writeObjects(saved)
+        }
     }
     if menuKey(pid, "V", .maskCommand) == nil { return nil }
-    // An inactive app disables Edit > Paste; insert into the focused text element instead.
-    if let focused = attr(AXUIElementCreateApplication(pid), "AXFocusedUIElement"), CFGetTypeID(focused) == AXUIElementGetTypeID(),
-        AXUIElementSetAttributeValue(focused as! AXUIElement, "AXSelectedText" as CFString, plain as CFString) == .success {
-        return rich == nil ? nil : "(the app is in the background, so the text was inserted without formatting)"
-    }
     post(9, .maskCommand, pid)
     return nil
 }
@@ -536,12 +575,30 @@ func selectText(_ e: AXUIElement, _ cmd: [String: Any]) throws {
 func act(_ cmd: [String: Any]) throws -> [String: Any] {
     guard let action = cmd["action"] as? String else { throw Fail(message: "`action` is required") }
     if action == "list_apps" { return ["text": listApps()] }
+    if action == "resolve_app", let name = cmd["app"] as? String { return ["target": try resolveApp(name)] }
+    if (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool == true {
+        throw Fail(message: "the screen is locked; unlock it locally to inspect or operate an app")
+    }
+    guard let target = cmd["target"] as? [String: String], let owner = cmd["client"] as? String else {
+        throw Fail(message: "an approved target and client are required")
+    }
+    let observing = action == "get_app_state"
+    if !observing {
+        guard client == owner, let stateID, cmd["state_id"] as? String == stateID else {
+            throw Fail(message: "no matching current state; call get_app_state for this app again")
+        }
+    }
     guard AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary) else {
         throw Fail(message: "Accessibility permission is missing. Allow GreenCode (or the terminal running it) in System Settings > Privacy & Security > Accessibility, then retry.")
     }
-    guard let name = cmd["app"] as? String else { throw Fail(message: "`app` is required") }
-    let app = try find(name)
+    let app = try find(target, launch: observing)
     let pid = app.processIdentifier
+    if !observing {
+        guard pid == targetPid, let saved = lastWindow, let current = currentWindow(AXUIElementCreateApplication(pid)),
+              CFEqual(saved, current), attr(current, "AXMinimized") as? Bool != true else {
+            throw Fail(message: "the active window changed; call get_app_state for this app again")
+        }
+    }
     let hold = cmd["duration"] as? Double ?? 0
     guard (0...10).contains(hold) else { throw Fail(message: "`duration` must be 0–10 seconds") }
     takeover = Takeover(rawValue: cmd["takeover"] as? String ?? "fallback") ?? .fallback
@@ -550,12 +607,18 @@ func act(_ cmd: [String: Any]) throws -> [String: Any] {
     if displayBounds(displayChoice, .zero) == nil {
         throw Fail(message: "`computer.display` is `\(displayChoice)` but no display has that id (use `active`, `all`, or a native display id)")
     }
-    // `always` (and `foreground`) take the real pointer and keyboard; `refuse` only runs in the background.
-    if takeover == .always && NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
-        guard AXIsProcessTrusted() else { throw Fail(message: "`computer.takeover = always` needs Accessibility permission") }
-        takeForeground(app)
+    if client != owner {
+        (ids, elements, shown, nextId, lastWindow) = ([:], [:], [:], 0, nil)
     }
+    client = owner
+    stateID = nil   // a partial or failed action must not leave a reusable input state
     let frontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier
+    if !observing && takeover == .always && frontmost != pid {
+        takeForeground(app)
+        guard app.isActive, let saved = lastWindow, let current = currentWindow(AXUIElementCreateApplication(pid)), CFEqual(saved, current) else {
+            throw Fail(message: "the requested window did not become active; no input was sent")
+        }
+    }
     var note: String?
     switch action {
     case "get_app_state": break
@@ -568,8 +631,13 @@ func act(_ cmd: [String: Any]) throws -> [String: Any] {
         guard ["left", "right", "middle"].contains(button) else { throw Fail(message: "`mouse_button` must be left, right or middle") }
         let mods = try flags((cmd["key"] as? String ?? "").split(separator: "+").map(String.init))
         // AXPress needs no pointer at all; fall back to posted mouse events for everything else.
-        if button == "left", count == 1, mods.isEmpty, hold == 0, cmd["element_index"] != nil,
-            AXUIElementPerformAction(try element(cmd, pid), "AXPress" as CFString) == .success { break }
+        if button == "left", count == 1, mods.isEmpty, hold == 0, cmd["element_index"] != nil {
+            let result = AXUIElementPerformAction(try element(cmd, pid), "AXPress" as CFString)
+            if result == .success { break }
+            guard result == .actionUnsupported || result == .notImplemented else {
+                throw Fail(message: "AXPress returned AXError \(result.rawValue); inspect the app before trying again")
+            }
+        }
         let window = try pointerTarget(pid)
         let at = try point(cmd, pid, window)
         let (down, up, mb): (NSEvent.EventType, NSEvent.EventType, CGMouseButton) = switch button {
@@ -626,7 +694,7 @@ func act(_ cmd: [String: Any]) throws -> [String: Any] {
             let step = total * Int32(tick + 1) / 10 - total * Int32(tick) / 10
             if step == 0 { continue }
             guard let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: vertical ? step : 0, wheel2: vertical ? 0 : step, wheel3: 0) else { throw Fail(message: "cannot construct a window wheel event") }
-            routePointer(ev, at, window, pid)
+            try routePointer(ev, at, window, pid)
             usleep(15_000)
         }
     case "drag":

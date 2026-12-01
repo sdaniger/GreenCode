@@ -593,6 +593,7 @@ pub fn is_tool(name: &str) -> bool {
 
 /// Calls an eval-defined tool; the kernel keeps running whatever cell defined it.
 pub async fn call_tool(name: &str, args: &Value, cfg: &Config) -> Result<String> {
+    anyhow::ensure!(!super::sandbox_enabled(cfg), "eval tools are unavailable in shell sandbox mode");
     anyhow::ensure!(cfg.integration_opts.eval.tools.enabled, "eval: eval-defined tools are off (eval.tools.enabled)");
     let entry = TOOLS.lock().unwrap().get(name).map(|tool| tool.key.clone());
     let Some(key) = entry else { bail!("eval: no eval tool named `{name}`; define it in a py or js cell first") };
@@ -651,6 +652,7 @@ pub async fn run(args: &Value, cwd: &Path) -> Result<String> {
 }
 
 pub async fn run_with(cfg: &Config, args: &Value, cwd: &Path) -> Result<String> {
+    anyhow::ensure!(!super::sandbox_enabled(cfg), "eval is unavailable in shell sandbox mode");
     let (lang, code) = (str_arg(args, "lang")?, str_arg(args, "code")?);
     let opts = &cfg.integration_opts;
     if lang == "py" && !opts.eval.py {

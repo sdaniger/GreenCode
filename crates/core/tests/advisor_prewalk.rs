@@ -100,6 +100,7 @@ fn base() -> Config {
 async fn advisor_notes_inject_after_the_final_answer() {
     let mock = Arc::new(Mock { seen: Default::default() });
     let mut cfg = base();
+    cfg.advisor_model = Some("mock/selected-advisor".into());
     cfg.assist_opts.advisor.enabled = true;
     // `agent-end` keeps the cadence deterministic: one review at the final yield, no mid-turn noise.
     cfg.assist_opts.advisor.review_mode = greencode_core::config::advisor::ReviewMode::AgentEnd;
@@ -108,7 +109,7 @@ async fn advisor_notes_inject_after_the_final_answer() {
     let wake = events.iter().any(|e| matches!(e, Event::Notify(t) if t.contains("woken")));
     assert!(wake, "a blocker must wake the finished agent");
     // The review sees the transcript and the advisory lands in it as a message.
-    assert!(mock.seen.lock().unwrap().iter().any(|s| s.contains("passive advisor") && s.contains("go")));
+    assert!(mock.seen.lock().unwrap().iter().any(|s| s.starts_with("selected-advisor||") && s.contains("passive advisor") && s.contains("go")));
     assert!(a.messages.iter().any(|m| m.content.iter().any(|b| matches!(b, Block::Text { text } if text.contains("the file is wrong")))));
 }
 
