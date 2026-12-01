@@ -1039,6 +1039,8 @@ pub struct Workspace {
     /// Index into `SETTINGS_TABS`; opening settings starts at 一般.
     settings_tab: usize,
     show_update_panel: bool,
+    /// An installed update is waiting for `update_restart_blocker` to clear before restarting.
+    update_restart_waiting: bool,
     update_channel: Channel,
     update_status: UpdateStatus,
     /// Highlighted palette row; ↑/↓ move it, Enter runs it.
@@ -2157,6 +2159,7 @@ impl Workspace {
             settings_focus: cx.focus_handle(),
             settings_tab: 0,
             show_update_panel: false,
+            update_restart_waiting: false,
             update_channel,
             update_status: UpdateStatus::Unchecked,
             palette_ix: 0,
@@ -3138,10 +3141,6 @@ impl Workspace {
         }
         if !check_only {
             self.show_update_panel = true;
-            if self.update_restart_blocker().is_some() {
-                cx.notify();
-                return;
-            }
         }
         let next = if check_only { UpdateStatus::Checking } else { UpdateStatus::Installing };
         let previous = std::mem::replace(&mut self.update_status, next);
@@ -3166,7 +3165,7 @@ impl Workspace {
             this.update(cx, |this, cx| {
                 this.update_status = match result {
                     Ok(result) if result.installed => UpdateStatus::Installed(format!(
-                        "{} に更新しました。再起動すると新しい版を使います。", result.latest
+                        "{} に更新しました。", result.latest
                     ).into()),
                     Ok(result) if result.available => {
                         this.show_update_panel = true;
@@ -3197,11 +3196,11 @@ impl Workspace {
 
     fn update_restart_blocker(&self) -> Option<&'static str> {
         if self.threads.iter().any(|t| t.status != Status::Idle) || !self.handoffs.is_empty() {
-            Some("実行中の作業が終わってから再起動してください。")
+            Some("実行中の作業が終わると自動で再起動します。")
         } else if self.terminals.projects.values().any(|(terms, _)| !terms.is_empty()) {
-            Some("ターミナルを閉じてから再起動してください。")
+            Some("ターミナルを閉じると自動で再起動します。")
         } else if self.queue_edit.is_some() || self.threads.iter().any(|t| !t.images.is_empty()) || self.voice_recording.is_some() {
-            Some("キューの編集・添付・録音を完了してから再起動してください。")
+            Some("キューの編集・添付・録音が終わると自動で再起動します。")
         } else {
             None
         }
@@ -3209,6 +3208,23 @@ impl Workspace {
 
     fn restart_after_update(&mut self, cx: &mut Context<Self>) {
         if self.update_restart_blocker().is_some() {
+            // Restarting now would lose live work, so retry until it settles.
+            if !std::mem::replace(&mut self.update_restart_waiting, true) {
+                cx.spawn(async move |this, cx| loop {
+                    cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+                    let done = this.update(cx, |this, cx| {
+                        if this.update_restart_blocker().is_some() {
+                            return false;
+                        }
+                        this.update_restart_waiting = false;
+                        this.restart_after_update(cx);
+                        true
+                    });
+                    if done.unwrap_or(true) {
+                        break;
+                    }
+                }).detach();
+            }
             return;
         }
         let launch = (|| -> Result<(), String> {
@@ -11554,6 +11570,21 @@ mod tests {
             ws.threads[0].images.clear();
             assert!(ws.update_restart_blocker().is_none());
         });
+    }
+
+    #[gpui_kit::test]
+    async fn installed_update_waits_for_running_work_before_restarting(cx: &mut TestAppContext) {
+        let (ws, cx) = open(cx);
+        ws.update(cx, |ws, cx| {
+            ws.threads[0].status = Status::Running;
+            ws.update_status = super::UpdateStatus::Installed("v".into());
+            ws.restart_after_update(cx);
+            ws.restart_after_update(cx);
+        });
+        cx.executor().advance_clock(std::time::Duration::from_secs(5));
+        cx.run_until_parked();
+        // Still running: nothing relaunched, and the single retry loop is still armed.
+        assert!(ws.read_with(cx, |ws, _| ws.update_restart_waiting));
     }
 
     #[gpui_kit::test]

@@ -88,8 +88,8 @@ When a new build is available, the toolbar shows **更新あり** and opens the 
 Click **更新して再起動** to download, verify, install, and relaunch in one step.
 The **アップデート** panel also lets you check manually and choose a channel; it remembers that choice.
 The composer accepts `/update check main`, `/update main`, and `/update stable`.
-Active turns, open terminals, and unsent attachments prevent an automatic restart.
-If work starts during the download, finish it and click **今すぐ再起動**.
+The update installs even while work is in progress. The app then relaunches automatically
+once active turns finish, terminals are closed, and attachments or recordings are done.
 
 The updater verifies the offered archive's SHA-256 before replacing `GreenCode.app`
 as a unit, or replacing standalone binaries. CLI updates still require a manual restart.
