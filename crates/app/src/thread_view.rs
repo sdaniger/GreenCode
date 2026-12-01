@@ -87,8 +87,22 @@ pub fn elapsed(secs: u64) -> String {
     }
 }
 
-/// T3's live activity row: the current step, pulsing while the agent works, with muted details after it.
+/// Per-character colors of the working label: a bright band sweeps left to right over muted text,
+/// like ChatGPT desktop's "Thinking" shimmer. `delta` is the animation phase in `0..=1`.
+fn shimmer(text: &str, delta: f32, base: Hsla, shine: Hsla) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
+    const BAND: f32 = 0.3;
+    let n = text.chars().count().max(1) as f32;
+    // The band starts and ends fully outside the text, so each sweep begins from plain muted text.
+    let center = delta * (1. + 2. * BAND) - BAND;
+    text.char_indices().enumerate().map(|(i, (at, c))| {
+        let glow = (1. - ((i as f32 + 0.5) / n - center).abs() / BAND).max(0.);
+        (at..at + c.len_utf8(), HighlightStyle { color: Some(base.blend(shine.opacity(glow))), ..Default::default() })
+    }).collect()
+}
+
+/// T3's live activity row: the current step, shimmering while the agent works, with muted details after it.
 pub fn live_row(id: impl Into<ElementId>, label: String, trailing: String, pal: Pal) -> Stateful<Div> {
+    let label = SharedString::from(label);
     div()
         .id(id)
         .flex()
@@ -100,18 +114,11 @@ pub fn live_row(id: impl Into<ElementId>, label: String, trailing: String, pal: 
         .rounded_md()
         .text_sm()
         .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_color(pal.fg)
-                .child(SharedString::from(label))
-                .with_animation(
-                    "live-pulse",
-                    Animation::new(std::time::Duration::from_millis(1600))
-                        .repeat()
-                        .with_easing(pulsating_between(0.4, 1.0)),
-                    |el, delta| el.opacity(delta),
-                ),
+            div().min_w_0().truncate().with_animation(
+                "live-shimmer",
+                Animation::new(std::time::Duration::from_millis(2000)).repeat(),
+                move |el, delta| el.child(StyledText::new(label.clone()).with_highlights(shimmer(&label, delta, pal.muted, pal.fg))),
+            ),
         )
         .child(div().flex_none().text_color(pal.muted).child(SharedString::from(trailing)))
 }
@@ -654,5 +661,24 @@ pub fn render_item(
         Item::Thinking(text) => wrap(row().py_0p5().text_xs().italic().text_color(pal.muted).child(text.clone())),
         // A fixed height keeps the virtualized list stable while the image decodes.
         Item::Image(image) => wrap(row().child(img(image.clone()).h(px(260.)).max_w(relative(0.9)).object_fit(ObjectFit::Contain).rounded_md())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // A glob import would shadow `#[test]` with gpui's test macro.
+    use super::{hsla, shimmer};
+
+    #[test]
+    fn shimmer_band_sweeps_across_multibyte_labels() {
+        let (base, shine) = (hsla(0., 0., 0.5, 1.), hsla(0., 0., 1., 1.));
+        let lightness = |delta| shimmer("考え中です", delta, base, shine).iter().map(|(_, s)| s.color.unwrap().l).collect::<Vec<_>>();
+        // Each sweep starts and ends on plain muted text, so the loop has no visible jump.
+        assert!(lightness(0.).iter().chain(&lightness(1.)).all(|l| (l - 0.5).abs() < 1e-3));
+        let mid = lightness(0.5);
+        assert!(mid[2] > 0.95 && mid[0] < mid[1] && mid[1] < mid[2] && mid[4] < mid[3]);
+        let ranges: Vec<_> = shimmer("考え中です", 0.5, base, shine).into_iter().map(|(r, _)| r).collect();
+        assert_eq!(ranges.first(), Some(&(0..3)));
+        assert_eq!(ranges.last(), Some(&(12..15)));
     }
 }
