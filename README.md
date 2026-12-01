@@ -69,12 +69,18 @@ If release CI is still building or failed before publishing, `main-build` may be
 older than your installed build. Check the
 [Release workflow](https://github.com/sdaniger/GreenCode/actions/workflows/release.yml);
 once it publishes a newer build, check for updates again.
+`source` works like `hermes update`: it fetches `main` into `~/.greencode/src`, builds the
+newest commit there with `make app`, and installs it the same way, so a pushed commit is
+available without waiting for release CI. It needs Git, `make`, and a Rust toolchain; the
+first build takes a while, later builds are incremental. Build output goes to
+`~/.greencode/src/update-build.log`.
 
 ```sh
 greencode-cli update --check --channel main  # show the available commit without installing
 greencode-cli update --channel main          # install a newer main build, if available
 greencode-cli update                         # follow the installed channel
 greencode-cli update --channel stable        # install a newer stable release, if available
+greencode-cli update --channel source        # build and install the newest main commit locally
 ```
 
 On macOS, the desktop app checks for updates at launch and periodically while open.

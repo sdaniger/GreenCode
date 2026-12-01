@@ -586,7 +586,7 @@ fn main() -> anyhow::Result<()> {
     }
     if policy_args.first().is_some_and(|s| s == "update") {
         use greencode_core::update;
-        const USAGE: &str = "greencode-cli update [--check] [--channel stable|main] [--repo OWNER/REPO]";
+        const USAGE: &str = "greencode-cli update [--check] [--channel stable|main|source] [--repo OWNER/REPO]";
         let mut check = false;
         let mut repo = None;
         let mut channel = None;
@@ -594,7 +594,7 @@ fn main() -> anyhow::Result<()> {
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--check" => check = true,
-                "--channel" => channel = Some(args.next().ok_or_else(|| anyhow::anyhow!("--channel needs stable or main"))?.parse()?),
+                "--channel" => channel = Some(args.next().ok_or_else(|| anyhow::anyhow!("--channel needs stable, main, or source"))?.parse()?),
                 "--repo" => repo = Some(args.next().ok_or_else(|| anyhow::anyhow!("--repo needs OWNER/REPO"))?.as_str()),
                 "--help" | "-h" => { println!("{USAGE}"); return Ok(()); }
                 _ => anyhow::bail!("usage: {USAGE}"),
@@ -818,7 +818,7 @@ fn main() -> anyhow::Result<()> {
                 println!("greencode-cli --opencode-login [OPENCODE_ARGS...]    sign in using OpenCode's own login flow");
                 println!("Native sub-agents: --subagent-model provider/model (or parent to follow the parent model)");
                 println!("greencode-cli app [PATH] | open-link greencode://URL   open a folder or prompt link in the running GreenCode app");
-                println!("greencode-cli update [--check] [--channel stable|main] [--repo OWNER/REPO]   check or install a GitHub build");
+                println!("greencode-cli update [--check] [--channel stable|main|source] [--repo OWNER/REPO]   check or install a GitHub build");
                 println!("greencode-cli theme set FILE|NAME | theme clear | theme show   set, clear or list the default custom theme (GreenCode or VS Code theme JSON)");
                 println!("greencode-cli collab relay|list | share [THREAD] | share serve|open LINK | stream [THREAD] [--follow] | stream serve | skill search|install|publish   collab relay, encrypted shares, live streams and the skill registry");
                 return Ok(());

@@ -1276,7 +1276,7 @@ const HELP: &str = "/model [provider/model], /models  モデルを選ぶ（引�
 /side 質問（/btw も可）  スレッドを変えずに質問するサイドチャット。回答はパレットの「持ち帰る」で元のスレッドへ
 /schedule 30m プロンプト  定期実行（m・h・d、起動中のみ）。/schedule で一覧、/schedule clear で全削除
 /schedule HH:MM|+30m|+2h プロンプト  指定時刻に送信（アプリ起動中）。/schedule で予約を一覧・取り消し
-/update [check] [stable|main]  GitHub の安定版または main のコミットビルドを確認・適用
+/update [check] [stable|main|source]  GitHub の安定版・main のコミットビルド、またはソースから最新コミットをビルドして確認・適用
 /webhook プロンプト  Webhook を作成（/webhook で一覧）   /webhook-secret ID SECRET 署名を設定   /webhook-rotate ID URL を更新
 /rename 名前  スレッド名変更   /snooze [時間]  スレッドを一時的に隠す   /scratch  プロジェクトなしで開始
 /titleprompt 指示  スレッド名を付けるときの指示（設定 → 入力と会話）
@@ -3603,7 +3603,7 @@ impl Workspace {
                 match (channel, args.next()) {
                     (Ok(channel), None) => self.run(Act::Update(check, channel.unwrap_or(self.update_channel)), window, cx),
                     _ => {
-                        self.fail("使い方: /update [check] [stable|main]");
+                        self.fail("使い方: /update [check] [stable|main|source]");
                         cx.notify();
                     }
                 }
@@ -10354,6 +10354,7 @@ impl Workspace {
                 [
                     (Channel::Stable, "update-stable", "安定版 (stable)"),
                     (Channel::Main, "update-main", "コミット版 (main)"),
+                    (Channel::Source, "update-source", "ソース (source)"),
                 ].map(|(choice, id, label)| {
                     let selected = choice == channel;
                     button(id, label, selected, locked)

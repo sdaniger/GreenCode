@@ -4,7 +4,7 @@ use anyhow::{bail, Context, Result};
 use reqwest::Client;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{fs, path::Path, process::{Command, Stdio}, time::Duration};
+use std::{fs, path::{Path, PathBuf}, process::{Command, Stdio}, time::Duration};
 
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_REPO: &str = "sdaniger/GreenCode";
@@ -17,6 +17,8 @@ const MAX_FEED_BYTES: usize = 1024 * 1024;
 pub enum Channel {
     Stable,
     Main,
+    /// Build the latest `main` commit from a managed clone, without waiting for release CI.
+    Source,
 }
 
 impl Default for Channel {
@@ -32,7 +34,8 @@ impl std::str::FromStr for Channel {
         match value {
             "stable" => Ok(Self::Stable),
             "main" => Ok(Self::Main),
-            _ => bail!("update channel must be stable or main"),
+            "source" => Ok(Self::Source),
+            _ => bail!("update channel must be stable, main, or source"),
         }
     }
 }
@@ -46,7 +49,15 @@ pub struct UpdateResult {
     pub installed: bool,
     /// Why a published build was not offered, when the running build cannot be placed on its history.
     pub note: Option<String>,
-    archive: Option<(String, String)>,
+    archive: Option<Payload>,
+}
+
+#[derive(Clone, Debug)]
+enum Payload {
+    /// Release archive URL and its SHA-256.
+    Archive(String, String),
+    /// Managed clone and the commit to build there.
+    Source(PathBuf, String),
 }
 
 impl UpdateResult {
@@ -56,11 +67,17 @@ impl UpdateResult {
     }
 
     async fn install_with(mut self, client: &Client, executable: &Path) -> Result<Self> {
-        let Some((url, digest)) = self.archive.take() else { return Ok(self) };
-        let archive = download(client, &url, MAX_ASSET_BYTES).await
-            .context("could not download the update archive")?;
-        let actual = format!("{:x}", Sha256::digest(&archive));
-        anyhow::ensure!(actual == digest, "update checksum mismatch; retry after the release finishes publishing");
+        let archive = match self.archive.take() {
+            None => return Ok(self),
+            Some(Payload::Archive(url, digest)) => {
+                let archive = download(client, &url, MAX_ASSET_BYTES).await
+                    .context("could not download the update archive")?;
+                let actual = format!("{:x}", Sha256::digest(&archive));
+                anyhow::ensure!(actual == digest, "update checksum mismatch; retry after the release finishes publishing");
+                archive
+            }
+            Some(Payload::Source(dir, sha)) => tokio::task::spawn_blocking(move || build_source(&dir, &sha)).await??,
+        };
         let executable = executable.to_owned();
         tokio::task::spawn_blocking(move || replace_binary(&executable, &archive)).await?
             .context("could not replace the installed GreenCode app")?;
@@ -143,6 +160,14 @@ pub async fn run(repo: &str, channel: Channel, executable: Option<&Path>) -> Res
     let main = main_commit();
     let commit = build_commit();
     let current = main.map_or_else(|| CURRENT_VERSION.into(), |sha| format!("main@{}", &sha[..12]));
+    if channel == Channel::Source {
+        let (remote, dir) = (format!("https://github.com/{repo}.git"), crate::home().join("src"));
+        let result = tokio::task::spawn_blocking(move || check_source(&remote, &dir, current, commit)).await??;
+        return match executable {
+            Some(path) => result.install_with(&client, path).await,
+            None => Ok(result),
+        };
+    }
     let mut attempt = 0;
     loop {
         attempt += 1;
@@ -206,7 +231,7 @@ async fn update_from(
             }
             Some((tag.to_owned(), version.to_owned(), url.to_string()))
         }
-        Channel::Main => None,
+        Channel::Main | Channel::Source => None,
     };
     let stable_build = stable.is_some();
     let tag = stable.as_ref().map_or("main-build", |(tag, _, _)| tag.as_str());
@@ -228,21 +253,75 @@ async fn update_from(
         // A build without a recorded commit (an old archive or a source build) cannot
         // prove ancestry. The user picked this channel explicitly and the archive is
         // checksum-verified, so install the published build instead of dead-ending.
-        Channel::Main => matches!(standing, Standing::Newer | Standing::Unknown),
+        Channel::Main | Channel::Source => matches!(standing, Standing::Newer | Standing::Unknown),
     };
-    let note = (channel == Channel::Main && standing == Standing::Unrelated).then(|| {
-        "公開ビルドは現在のビルドの子孫ではないため、更新を保留しました。".to_string()
-    });
+    let note = (channel == Channel::Main && standing == Standing::Unrelated).then(unrelated_note);
     let digest = available.then(|| {
         feed.sha256.get(&name).and_then(|value| parse_digest(value))
             .with_context(|| format!("update manifest has no checksum for {name}"))
     }).transpose()?;
-    let archive = digest.map(|digest| (format!("{archive_url}/{name}"), digest));
+    let archive = digest.map(|digest| Payload::Archive(format!("{archive_url}/{name}"), digest));
     let result = UpdateResult { current, latest, url, available, installed: false, note, archive };
     match executable {
         Some(path) => result.install_with(client, path).await,
         None => Ok(result),
     }
+}
+
+fn unrelated_note() -> String {
+    "公開ビルドは現在のビルドの子孫ではないため、更新を保留しました。".to_string()
+}
+
+/// Fetches `main` into the managed clone (like `hermes update`) and offers its tip when it descends from this build.
+fn check_source(remote: &str, dir: &Path, current: String, commit: Option<&str>) -> Result<UpdateResult> {
+    if !dir.join(".git").is_dir() {
+        let parent = dir.parent().context("source directory has no parent")?;
+        fs::create_dir_all(parent)?;
+        git(parent, &["clone", "--quiet", "--no-checkout", remote, &dir.to_string_lossy()])?;
+    }
+    git(dir, &["fetch", "--quiet", remote, "main"])?;
+    let sha = git(dir, &["rev-parse", "FETCH_HEAD"])?;
+    anyhow::ensure!(valid_commit(&sha), "fetched main has no valid commit SHA");
+    let ancestors: Vec<String> = git(dir, &["rev-list", "--skip=1", &sha])?.lines().map(str::to_owned).collect();
+    let standing = standing(commit, &sha, &ancestors);
+    let available = matches!(standing, Standing::Newer | Standing::Unknown);
+    Ok(UpdateResult {
+        current,
+        latest: format!("main@{}", &sha[..12]),
+        url: format!("{}/commit/{sha}", remote.trim_end_matches(".git")),
+        available,
+        installed: false,
+        note: (standing == Standing::Unrelated).then(unrelated_note),
+        archive: available.then(|| Payload::Source(dir.to_owned(), sha)),
+    })
+}
+
+/// Builds `sha` in the managed clone and packs it like a release archive, so installation keeps the same checks.
+fn build_source(dir: &Path, sha: &str) -> Result<Vec<u8>> {
+    git(dir, &["reset", "--quiet", "--hard", sha])?;
+    let log_path = dir.join("update-build.log");
+    let log = fs::File::create(&log_path)?;
+    // A GUI launched from Finder has a minimal PATH; rustup installs cargo here.
+    let path = format!("{}/.cargo/bin:{}", std::env::var("HOME").unwrap_or_default(),
+        std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".into()));
+    let status = Command::new("make").arg("-C").arg(dir).arg("app")
+        .env("PATH", path).env("GREENCODE_MAIN_COMMIT", sha)
+        .stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log).status()
+        .context("could not run make; source updates need make, git, and a Rust toolchain")?;
+    anyhow::ensure!(status.success(), "source build failed; see {}", log_path.display());
+    let output = Command::new("tar").arg("-czf").arg("-")
+        .arg("-C").arg(dir.join("target/release")).args(["greencode", "greencode-cli"])
+        .arg("-C").arg(dir.join("target")).arg("GreenCode.app")
+        .stderr(Stdio::null()).output()?;
+    anyhow::ensure!(output.status.success(), "could not package the source build");
+    Ok(output.stdout)
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let output = Command::new("git").arg("-C").arg(dir).args(args).stdin(Stdio::null()).output()
+        .context("could not run git")?;
+    anyhow::ensure!(output.status.success(), "git {} failed: {}", args[0], String::from_utf8_lossy(&output.stderr).trim());
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
 async fn download(client: &Client, url: &str, limit: usize) -> Result<Vec<u8>> {
@@ -579,5 +658,39 @@ mod tests {
         assert!(transient(&anyhow::anyhow!("could not download the update archive")));
         assert!(transient(&anyhow::anyhow!("update checksum mismatch; retry after the release finishes publishing")));
         assert!(!transient(&anyhow::anyhow!("invalid update manifest")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn source_channel_builds_the_fetched_commit_and_refuses_unrelated_builds() {
+        let temp = tempfile::tempdir().unwrap();
+        let remote = temp.path().join("remote");
+        fs::create_dir(&remote).unwrap();
+        let commit = |message: &str| {
+            git(&remote, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--quiet", "--allow-empty", "-m", message]).unwrap();
+            git(&remote, &["rev-parse", "HEAD"]).unwrap()
+        };
+        git(&remote, &["init", "--quiet", "--initial-branch=main"]).unwrap();
+        // Stands in for the real `make app`: packs the commit it was asked to build.
+        fs::write(remote.join("Makefile"), "app:\n\tmkdir -p target/release target/GreenCode.app\n\tprintf $(GREENCODE_MAIN_COMMIT) > target/release/greencode\n\tprintf cli-$(GREENCODE_MAIN_COMMIT) > target/release/greencode-cli\n").unwrap();
+        git(&remote, &["add", "Makefile"]).unwrap();
+        let older = commit("older");
+        let latest = commit("latest");
+        let (url, dir) = (remote.to_string_lossy().into_owned(), temp.path().join("home/src"));
+
+        let current = check_source(&url, &dir, "old".into(), Some(&latest)).unwrap();
+        assert!(!current.available && current.note.is_none());
+        let unrelated = check_source(&url, &dir, "old".into(), Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")).unwrap();
+        assert!(!unrelated.available && unrelated.note.is_some());
+
+        let offer = check_source(&url, &dir, "old".into(), Some(&older)).unwrap();
+        assert_eq!(offer.latest, format!("main@{}", &latest[..12]));
+        let bin = temp.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        fs::write(bin.join("greencode"), "old").unwrap();
+        fs::write(bin.join("greencode-cli"), "old").unwrap();
+        assert!(offer.install(&bin.join("greencode-cli")).await.unwrap().installed);
+        assert_eq!(fs::read_to_string(bin.join("greencode")).unwrap(), latest);
+        assert_eq!(fs::read_to_string(bin.join("greencode-cli")).unwrap(), format!("cli-{latest}"));
     }
 }
