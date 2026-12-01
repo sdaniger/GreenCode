@@ -97,7 +97,21 @@ fn strip_block(text: &str, open: &str, close: &str) -> String {
 
 fn clean(text: &str) -> String {
     let text = strip_block(text, "<memories>", "</memories>");
+    // Harness reminders (todo nags, workspace snapshots) are not the user's words.
+    let text = strip_block(&text, "<system-reminder>", "</system-reminder>");
     strip_block(&text, "<mental_models>", "</mental_models>").trim().to_string()
+}
+
+/// Drops repeated hits and hits the conversation already holds, such as a resumed session's own
+/// retained lines or memories recalled in an earlier process.
+pub fn unseen(mut hits: Vec<Hit>, messages: &[Message]) -> Vec<Hit> {
+    let known: String = messages.iter().map(text_of).collect::<Vec<_>>().join("\n");
+    let mut seen = std::collections::HashSet::new();
+    hits.retain(|hit| {
+        let text = hit.text.trim();
+        !known.contains(text) && seen.insert(text.to_owned())
+    });
+    hits
 }
 
 /// The conversation as role-delimited blocks, skip-able when it has no words; `None` under 10 characters.
@@ -187,6 +201,23 @@ mod tests {
         // Like OMP, a short framed message clears the 10-character gate; only wordless text is dropped.
         assert_eq!(transcript(&[Message::user("... ?!")]), None);
         assert!(transcript(&[Message::user("hi")]).is_some());
+    }
+
+    #[test]
+    fn harness_reminders_are_not_retained_or_recalled_twice() {
+        let messages = vec![
+            Message::user("fix the login bug"),
+            assistant("The session token is refreshed in auth.rs now."),
+            Message::user("<system-reminder>\nYou stopped with 1 incomplete todo item(s)\n</system-reminder>"),
+        ];
+        let text = transcript(&messages).unwrap();
+        assert!(!text.contains("incomplete todo") && !text.contains("system-reminder"), "{text}");
+        let hit = |text: &str| Hit { text: text.into(), source: Some("local".into()), score: None };
+        let hits = unseen(
+            vec![hit("The session token is refreshed in auth.rs now."), hit("use pnpm, not npm"), hit(" use pnpm, not npm")],
+            &messages,
+        );
+        assert_eq!(hits, vec![hit("use pnpm, not npm")]);
     }
 
     #[test]

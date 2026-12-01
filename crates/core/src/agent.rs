@@ -285,8 +285,7 @@ pub struct Agent {
     memory_recalled: bool,
     /// A background summary started by `compaction.asyncEnabled`, with the message count it covers.
     speculative: Option<Speculative>,
-    /// Completion reminders sent for the current prompt, and mid-run nudge accounting.
-    todo_reminders: u64,
+    /// Mid-run todo nudge accounting for the current prompt.
     todo_mutations: u32,
     todo_nudges: u32,
     todo_nudge_gap: u32,
@@ -348,6 +347,24 @@ fn todo_tool_enabled(cfg: &Config) -> bool {
 
 fn incomplete_todos(messages: &[Message]) -> Vec<String> {
     todo_items(messages).into_iter().filter(|(_, done)| !done).map(|(text, _)| text).collect()
+}
+
+const TODO_REMINDER: &str = "<system-reminder>\nYou stopped with ";
+
+/// Reminders sent since the model last called `todo`. The budget spans turns and resumes, so an
+/// abandoned list stops costing a request per later turn once it is spent.
+fn todo_reminders_spent(messages: &[Message]) -> u64 {
+    let mut spent = 0;
+    for message in messages.iter().rev() {
+        for block in &message.content {
+            match block {
+                Block::ToolUse { name, .. } if name == "todo" => return spent,
+                Block::Text { text } if message.role == Role::User && text.starts_with(TODO_REMINDER) => spent += 1,
+                _ => {}
+            }
+        }
+    }
+    spent
 }
 
 fn broad_output(name: &str) -> bool {
@@ -707,7 +724,6 @@ impl Agent {
             memory,
             memory_turns: 0,
             memory_recalled: false,
-            todo_reminders: 0,
             todo_mutations: 0,
             todo_nudges: 0,
             todo_nudge_gap: 12,
@@ -1735,7 +1751,6 @@ Continue the work from this summary and the messages that follow it.\n\n<compact
         let mut verify_retries = 0u32;
         let request: String = prompt.chars().take(2000).collect();
         self.repair();
-        self.todo_reminders = 0;
         self.todo_mutations = 0;
         self.todo_nudges = 0;
         self.todo_nudge_gap = 12;
@@ -1757,7 +1772,7 @@ Continue the work from this summary and the messages that follow it.\n\n<compact
                 let query = crate::memory::recall_query(&prompt, &self.messages);
                 match memory.recall(&query, crate::memory::RECALL_LIMIT).await {
                     Ok(hits) => {
-                        let block = crate::memory::recall_block(&hits);
+                        let block = crate::memory::recall_block(&crate::memory::unseen(hits, &self.messages));
                         if !block.is_empty() {
                             prompt = format!("{block}\n\n{prompt}");
                         }
@@ -2067,20 +2082,20 @@ Continue the work from this summary and the messages that follow it.\n\n<compact
                     let _ = tx.send(Event::Text("\n\n".into()));
                     continue;
                 }
+                let reminders = todo_reminders_spent(&self.messages);
                 if self.agent.is_none()
                     && self.cfg.bash_opts.todo.reminders
                     && todo_tool_enabled(&self.cfg)
                     && self.perms.mode() != permission::Mode::Plan
-                    && self.todo_reminders < self.cfg.bash_opts.todo.reminders_max
+                    && reminders < self.cfg.bash_opts.todo.reminders_max
                 {
                     let pending = incomplete_todos(&self.messages);
                     if !pending.is_empty() {
-                        self.todo_reminders += 1;
                         self.push(Message::user(format!(
-                            "<system-reminder>\nYou stopped with {} incomplete todo item(s):\n{}\n\nPlease continue working on these tasks or mark them complete if finished.\n(Reminder {}/{})\n</system-reminder>",
+                            "{TODO_REMINDER}{} incomplete todo item(s):\n{}\n\nPlease continue working on these tasks or mark them complete if finished.\n(Reminder {}/{})\n</system-reminder>",
                             pending.len(),
                             pending.iter().map(|text| format!("- {text}")).collect::<Vec<_>>().join("\n"),
-                            self.todo_reminders,
+                            reminders + 1,
                             self.cfg.bash_opts.todo.reminders_max
                         )));
                         self.save_context()?;
@@ -3361,7 +3376,6 @@ Continue the work from this summary and the messages that follow it.\n\n<compact
                     fallback: Default::default(),
                     warming: Default::default(),
                     warmer: Default::default(),
-                    todo_reminders: 0,
                     todo_mutations: 0,
                     todo_nudges: 0,
                     todo_nudge_gap: 12,
@@ -3908,6 +3922,18 @@ impl Backend for Agent {
 mod tests {
     use super::*;
     use crate::config::agent_loop::ToolCallLoopGuardCfg;
+
+    #[test]
+    fn todo_reminder_budget_spans_turns_until_the_list_is_touched() {
+        let reminder = || Message::user(format!("{TODO_REMINDER}1 incomplete todo item(s)"));
+        let todo_call = Message { role: Role::Assistant, content: vec![Block::ToolUse {
+            id: "t".into(), name: "todo".into(), input: json!({}),
+        }] };
+        let mut messages = vec![todo_call.clone(), reminder(), Message::user("next request"), reminder()];
+        assert_eq!(todo_reminders_spent(&messages), 2);
+        messages.push(todo_call);
+        assert_eq!(todo_reminders_spent(&messages), 0);
+    }
 
     #[test]
     fn subagent_events_carry_the_resolved_model_for_the_badge() {
