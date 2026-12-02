@@ -3282,7 +3282,11 @@ Continue the work from this summary and the messages that follow it.\n\n<compact
                     bail!("task name `{name}` is already in use");
                 }
                 let backend = match item.get("backend") {
-                    None => None,
+                    None => self
+                        .cfg
+                        .task
+                        .agent_backend(&def)
+                        .filter(|b| b != "native"),
                     Some(v) => {
                         let b = v.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| anyhow::anyhow!("task `backend` must be a backend name"))?;
                         anyhow::ensure!(self.cfg.task.per_call_model == crate::subagents::PerCallModel::On, "a per-task `backend` is disabled by task.per_call_model");
@@ -3290,6 +3294,9 @@ Continue the work from this summary and the messages that follow it.\n\n<compact
                         Some(b.to_string())
                     }
                 };
+                if backend.is_some() {
+                    anyhow::ensure!(item.get("schema").is_none(), "task `schema` needs a native sub-agent; drop `backend` or `schema`");
+                }
                 let model = match item.get("model") {
                     // Another harness's own model id, checked by that harness.
                     Some(v) if backend.is_some() => Some(v.as_str().ok_or_else(|| anyhow::anyhow!("task `model` must be a string"))?.to_string()),
@@ -3303,7 +3310,7 @@ Continue the work from this summary and the messages that follow it.\n\n<compact
                             .map_err(anyhow::Error::msg)?;
                         Some(spec.to_string())
                     }
-                    None if backend.is_some() => None,
+                    None if backend.is_some() => self.cfg.task.agent_model(&def),
                     None => self
                         .cfg
                         .task
@@ -3333,6 +3340,7 @@ Continue the work from this summary and the messages that follow it.\n\n<compact
                     anyhow::ensure!(item.get("effort").is_none(), "a per-task `effort` is disabled by task.enableEffort");
                     None
                 };
+                let hint = hint.or_else(|| self.cfg.task.agent_effort_overrides.get(&def.name).map(|e| e.as_str().to_string()));
                 let target = model.as_deref().unwrap_or(&self.meta.model);
                 let effort = self.cfg.task.effective_effort(&provider::effort_levels(&self.cfg, target), hint, self.cfg.effort.as_deref());
                 let schema = match item.get("schema") {

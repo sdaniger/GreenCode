@@ -82,6 +82,8 @@ fn discover_in(cwd: &Path, user: &Path, home: &Path) -> Vec<AgentDef> {
         for path in paths {
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
             let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            // opencodex writes these for Claude Code behind its proxy; their model ids mean nothing here.
+            if text.contains("<!-- generated-by: opencodex -->") { continue; }
             let Some(def) = parse(&text, stem) else { continue };
             if let Some(existing) = defs.iter_mut().find(|d| d.name == def.name) { *existing = def; } else { defs.push(def); }
         }
@@ -160,6 +162,10 @@ impl Effort {
             "high" => Some(Effort::High), "xhigh" => Some(Effort::XHigh), "max" => Some(Effort::Max), _ => None,
         }
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self { Effort::Minimal => "minimal", Effort::Low => "low", Effort::Medium => "medium", Effort::High => "high", Effort::XHigh => "xhigh", Effort::Max => "max" }
+    }
 }
 
 /// The highest supported level at or below `hint` (and below `ceiling`); with no hint, none.
@@ -229,8 +235,12 @@ pub struct TaskConfig {
     /// Wall-clock limit per sub-agent once it runs; 0 = none.
     pub max_runtime_ms: u64,
     pub disabled_agents: Vec<String>,
-    /// Agent name -> `provider/model`; beats the agent definition's own model.
+    /// Agent name -> `provider/model` (or external backend model id); beats the agent definition's own model.
     pub agent_model_overrides: BTreeMap<String, String>,
+    /// Agent name -> harness/backend id (`native`, `codex`, `claude-code`, `opencode`, ...).
+    pub agent_backend_overrides: BTreeMap<String, String>,
+    /// Agent name -> thinking level for that agent's native spawns; a per-call `effort` wins. Capped by `max_effort`.
+    pub agent_effort_overrides: BTreeMap<String, Effort>,
     pub per_call_model: PerCallModel,
     /// Exact `provider/model` selectors a per-call model must be listed in; empty = any.
     pub per_call_model_allow: Vec<String>,
@@ -280,7 +290,7 @@ pub struct TaskConfig {
 
 impl Default for TaskConfig {
     fn default() -> Self {
-        Self { max_concurrency: 4, max_recursion_depth: 2, max_runtime_ms: 0, disabled_agents: vec![], agent_model_overrides: BTreeMap::new(), per_call_model: PerCallModel::On, per_call_model_allow: vec![], structured: true, isolation: TaskIsolation::default(), background: true, eager: Eager::default(), batch: true, enable_effort: false, enable_lsp: true, soft_request_budget: 200, agent_soft_request_budget: BTreeMap::new(), soft_request_budget_notice: true, max_effort: Effort::Max, agent_compaction_threshold_overrides: BTreeMap::new(), agent_advisor: BTreeMap::new(), show_resolved_model_badge: false, auto_parallel: crate::config::advisor::Auto::Off, prewalk: false,
+        Self { max_concurrency: 4, max_recursion_depth: 2, max_runtime_ms: 0, disabled_agents: vec![], agent_model_overrides: BTreeMap::new(), agent_backend_overrides: BTreeMap::new(), agent_effort_overrides: BTreeMap::new(), per_call_model: PerCallModel::On, per_call_model_allow: vec![], structured: true, isolation: TaskIsolation::default(), background: true, eager: Eager::default(), batch: true, enable_effort: false, enable_lsp: true, soft_request_budget: 200, agent_soft_request_budget: BTreeMap::new(), soft_request_budget_notice: true, max_effort: Effort::Max, agent_compaction_threshold_overrides: BTreeMap::new(), agent_advisor: BTreeMap::new(), show_resolved_model_badge: false, auto_parallel: crate::config::advisor::Auto::Off, prewalk: false,
             steps: false, speculative_launch: true, worker_threads: 4, cross_instance: false, completion_probe: true, agent_idle_ttl_ms: 420_000 }
     }
 }
@@ -333,9 +343,22 @@ impl TaskConfig {
         if self.max_recursion_depth > MAX_RECURSION_DEPTH { return Err(format!("task.max_recursion_depth must be 0..={MAX_RECURSION_DEPTH}")); }
         if self.max_runtime_ms > MAX_RUNTIME_MS { return Err(format!("task.max_runtime_ms must be 0..={MAX_RUNTIME_MS}")); }
         if self.disabled_agents.iter().any(|a| a.trim().is_empty()) { return Err("task.disabled_agents must not hold empty names".into()); }
+        for (agent, backend) in &self.agent_backend_overrides {
+            if agent.trim().is_empty() { return Err("task.agent_backend_overrides must not hold empty agent names".into()); }
+            if backend.trim().is_empty() || backend.chars().any(char::is_whitespace) {
+                return Err(format!("task.agent_backend_overrides.{agent}: backend must be a non-empty backend name"));
+            }
+        }
         for (agent, model) in &self.agent_model_overrides {
             if agent.trim().is_empty() { return Err("task.agent_model_overrides must not hold empty agent names".into()); }
-            model_spec(model).map_err(|e| format!("task.agent_model_overrides.{agent}: {e}"))?;
+            let external = self.agent_backend_overrides.get(agent).is_some_and(|b| b != "native");
+            if external {
+                if model.trim().is_empty() || model.chars().any(char::is_whitespace) {
+                    return Err(format!("task.agent_model_overrides.{agent}: model must be a non-empty model id"));
+                }
+            } else {
+                model_spec(model).map_err(|e| format!("task.agent_model_overrides.{agent}: {e}"))?;
+            }
         }
         for model in &self.per_call_model_allow { model_spec(model).map_err(|e| format!("task.per_call_model_allow: {e}"))?; }
         for agent in self.agent_soft_request_budget.keys() {
@@ -397,6 +420,16 @@ impl TaskConfig {
 
     /// The model an agent runs on when the call names none: settings override, then its definition.
     pub fn agent_model(&self, def: &AgentDef) -> Option<String> { self.agent_model_overrides.get(&def.name).cloned().or_else(|| def.model.clone()) }
+
+    /// The backend an agent runs on when the call names none (`native`, `codex`, `claude-code`, ...).
+    pub fn agent_backend(&self, def: &AgentDef) -> Option<String> {
+        self.agent_backend_overrides.get(&def.name).cloned().filter(|b| !b.trim().is_empty())
+    }
+
+    /// True when the agent's explicit tool allowlist contains neither `write` nor `edit`.
+    pub fn is_read_only(def: &AgentDef) -> bool {
+        def.tools.as_ref().is_some_and(|tools| !tools.iter().any(|t| matches!(t.as_str(), "write" | "edit")))
+    }
 
     /// Hides what the settings forbid from the `task` tool ad. Default settings leave it byte-identical (cached prefix).
     pub fn adjust_ad(&self, tool: &mut crate::ToolDef) {
@@ -521,8 +554,12 @@ mod tests {
         std::fs::create_dir_all(home.join("agents")).unwrap(); std::fs::create_dir_all(project.join(".greencode/agents")).unwrap();
         std::fs::write(home.join("agents/x.md"), "---\nname: scout\ndescription: user\n---\n").unwrap();
         std::fs::write(project.join(".greencode/agents/x.md"), "---\nname: scout\ndescription: project\n---\n").unwrap();
+        std::fs::create_dir_all(user.join(".claude/agents")).unwrap();
+        std::fs::write(user.join(".claude/agents/ocx-a.md"), "---\nname: ocx-a\nmodel: \"ocx-claude-native--a\"\n---\n\n<!-- generated-by: opencodex -->\nproxy\n").unwrap();
         let defs = discover_in(&project, &user, &home); let d = defs.iter().find(|d| d.name == "scout").unwrap();
-        assert_eq!(d.description, "project"); assert!(!d.bundled); let _ = std::fs::remove_dir_all(root);
+        assert_eq!(d.description, "project"); assert!(!d.bundled);
+        assert!(!defs.iter().any(|d| d.name == "ocx-a"));
+        let _ = std::fs::remove_dir_all(root);
     }
     #[test]
     fn task_settings_parse_validate_and_shape_the_ad() {
@@ -557,6 +594,13 @@ mod tests {
         let mut d = defs[1].clone(); d.model = Some("x/y".into());
         let mut c = TaskConfig::default(); assert_eq!(c.agent_model(&d).as_deref(), Some("x/y"));
         c.agent_model_overrides.insert("scout".into(), "p/q".into()); assert_eq!(c.agent_model(&d).as_deref(), Some("p/q"));
+        // External backend overrides allow bare model ids for that role.
+        c.agent_backend_overrides.insert("reviewer".into(), "codex".into());
+        c.agent_model_overrides.insert("reviewer".into(), "gpt-5.4".into());
+        assert!(c.validate().is_ok());
+        assert_eq!(c.agent_backend(&defs[2]).as_deref(), Some("codex"));
+        assert!(TaskConfig::is_read_only(&defs[1]));
+        assert!(!TaskConfig::is_read_only(&defs[0]));
     }
 
     #[test]

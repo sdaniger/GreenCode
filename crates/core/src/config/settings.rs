@@ -15,7 +15,7 @@ pub(crate) use omp::translate as translate_omp;
 const REDACTED: &str = "<redacted>";
 const PROVIDER_FIELDS: &[&str] = &["kind", "base_url", "api_key_env", "api_key", "models"];
 /// Maps whose values are scalars or arrays, so everything after the map name is one key (`prices.openai/gpt-4.1`).
-const FLAT_MAPS: &[&str] = &["model_roles", "model_compact_at", "prices", "task.agent_model_overrides", "system_prompt_templates", "max_in_flight", "retry.fallback_chains"];
+const FLAT_MAPS: &[&str] = &["model_roles", "model_compact_at", "prices", "task.agent_model_overrides", "task.agent_backend_overrides", "task.agent_effort_overrides", "system_prompt_templates", "max_in_flight", "retry.fallback_chains"];
 
 pub fn describe(global: &Path, overlays: &[PathBuf]) -> String {
     std::iter::once(global).chain(overlays.iter().map(PathBuf::as_path)).map(|p| p.display().to_string()).collect::<Vec<_>>().join(" + ")

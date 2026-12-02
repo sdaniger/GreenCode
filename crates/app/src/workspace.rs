@@ -14,6 +14,7 @@ mod media;
 mod mentions;
 mod models;
 mod nav;
+mod orchestration;
 mod providers;
 mod prs;
 mod queue;
@@ -758,6 +759,11 @@ enum Act {
     Model(String),
     SubagentModel(Option<String>),
     RoleModelPalette(&'static str),
+    AgentRoleModelPalette(String),
+    AgentRoleBackendPalette(String),
+    ModelRolePalette(String),
+    SetAgentBackend(String, Option<String>),
+    ToggleAgentEnabled(String, bool),
     Backend(String),
     Thread(String),
     Rpc(Value),
@@ -1165,12 +1171,13 @@ const RUNTIME_SETTINGS: &str = "動作設定";
 const THREAD_SUBAGENT_MODEL: &str = "サブエージェント既定モデル";
 const DEFAULT_SUBAGENT_MODEL: &str = "新規スレッドのサブエージェントモデル";
 const ADVISOR_MODEL: &str = "Advisor モデル";
-const SETTINGS_TABS: [(&str, Ic); 13] = [
+const SETTINGS_TABS: [(&str, Ic); 14] = [
     ("一般", Ic::Settings2),
     ("外観", Ic::Palette),
     ("入力と会話", Ic::FileText),
     (VOICE_SETTINGS, Ic::Mic),
     ("モデルと権限", Ic::Settings),
+    (orchestration::ORCHESTRATION_SETTINGS, Ic::Network),
     ("接続", Ic::Network),
     ("プロジェクト", Ic::Folder),
     (WORKFLOW_SETTINGS, Ic::Calendar),
@@ -5874,6 +5881,26 @@ impl Workspace {
         for label in [DEFAULT_SUBAGENT_MODEL, ADVISOR_MODEL] {
             v.push((format!("{label}を選択…"), Act::RoleModelPalette(label)));
         }
+        v.push((
+            "オーケストレーション設定（ロール・モデル割り当て）を開く".into(),
+            Act::SettingsTab(orchestration::ORCHESTRATION_SETTINGS),
+        ));
+        for def in greencode_core::subagents::discover(&self.thread().meta.cwd) {
+            v.push((
+                format!("ロールモデル[{}]を選択…", def.name),
+                Act::AgentRoleModelPalette(def.name.clone()),
+            ));
+            v.push((
+                format!("ロールバックエンド[{}]を選択…", def.name),
+                Act::AgentRoleBackendPalette(def.name),
+            ));
+        }
+        for &(role, label, _) in orchestration::MODEL_ROLES {
+            v.push((
+                format!("モデルロール[{role}]（{label}）を選択…"),
+                Act::ModelRolePalette(role.into()),
+            ));
+        }
         for m in &self.thread().models {
             v.push((format!("モデル: {m}"), Act::Model(m.clone())));
         }
@@ -6127,6 +6154,9 @@ impl Workspace {
         }
         if let Some((label, _)) = q.split_once(':') {
             if let Some(rows) = self.role_model_acts(label, q.trim_end()) {
+                return rows;
+            }
+            if let Some(rows) = self.orchestration_palette_acts(label, q.trim_end()) {
                 return rows;
             }
         }
@@ -7670,6 +7700,24 @@ impl Workspace {
             Act::RoleModelPalette(label) => {
                 self.advanced.outcome = None;
                 self.open_palette(&format!("{label}: "), window, cx);
+            }
+            Act::AgentRoleModelPalette(role) => {
+                self.advanced.outcome = None;
+                self.open_palette(&format!("{}: ", orchestration::agent_model_palette_label(&role)), window, cx);
+            }
+            Act::AgentRoleBackendPalette(role) => {
+                self.advanced.outcome = None;
+                self.open_palette(&format!("{}: ", orchestration::agent_backend_palette_label(&role)), window, cx);
+            }
+            Act::ModelRolePalette(role) => {
+                self.advanced.outcome = None;
+                self.open_palette(&format!("{}: ", orchestration::model_role_palette_label(&role)), window, cx);
+            }
+            Act::SetAgentBackend(role, backend) => {
+                self.set_agent_backend(&role, backend);
+            }
+            Act::ToggleAgentEnabled(name, enable) => {
+                self.toggle_agent_enabled(&name, enable);
             }
             Act::Backend(b) => {
                 let t = &mut self.threads[self.active];
@@ -11148,6 +11196,9 @@ impl Workspace {
                 }
             }
             "認証情報" => col = self.secrets_section(col, pal, cx),
+            orchestration::ORCHESTRATION_SETTINGS => {
+                col = self.orchestration_settings_section(col, pal, window, cx);
+            }
             ADVANCED_SETTINGS | RUNTIME_SETTINGS => {
                 col = self.config_settings_section(col, name == ADVANCED_SETTINGS, pal, window, cx);
             }

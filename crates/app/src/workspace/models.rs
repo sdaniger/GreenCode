@@ -162,6 +162,18 @@ impl Workspace {
         result
     }
 
+    /// Model ids offered for a single backend (native or an external harness).
+    pub(super) fn models_for_backend(&self, backend: &str) -> Vec<String> {
+        if backend == "native" {
+            return self.models();
+        }
+        self.offered_models()
+            .into_iter()
+            .filter(|r| r.backend == backend)
+            .map(|r| r.id)
+            .collect()
+    }
+
     /// The model option an ACP backend reported last, for its model names.
     pub(super) fn cached_model_option(&self, backend: &str) -> Option<&Value> {
         self.backend_options.get(backend)?.iter().find(|o| o["category"] == "model")

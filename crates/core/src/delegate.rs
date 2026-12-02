@@ -25,7 +25,7 @@ const WAIT_LIMIT: Duration = Duration::from_secs(45);
 
 /// Told to the parent agent once: with the tool list alone, agents that defer MCP tools never find them.
 pub const INSTRUCTIONS: &str = "## GreenCode delegation
-- `delegate_task` (GreenCode MCP) starts a child agent on any harness or model GreenCode runs: `native` (provider/model), `codex`, `claude`, `opencode`, `hermes`, `pi`, `omp` and other ACP agents, or on a linked machine (`target.environmentId`). Call `orchestrator_capabilities` once before the first delegation. Use it when the user asks for another provider, model or harness, a separate checkout (`isolation:\"worktree\"`), or delegated parallel work; for your own model use your native subagent tool. The child sees only `task`, not this conversation.
+- `delegate_task` (GreenCode MCP) starts a child agent on any harness or model GreenCode runs: `native` (provider/model), `codex`, `claude`, `opencode`, `hermes`, `pi`, `omp` and other ACP agents, or on a linked machine (`target.environmentId`). Call `orchestrator_capabilities` once before the first delegation to see available backends, models and configured sub-agent `roles` (`task`, `scout`, `reviewer`, `security` or custom roles). Pass `role` on `delegate_task` to apply that role's instructions and user-configured backend/model automatically. Use it when the user asks for another provider, model, role or harness, a separate checkout (`isolation:\"worktree\"`), or delegated parallel work; for your own model use your native subagent tool. The child sees only `task`, not this conversation.
 - Default `mode:\"async\"`: the child's completion wakes this thread with its result. Do not poll `task_status` or sleep; continue other work and end your turn when none is left. `mode:\"wait\"` only when this turn needs the result now (at most 45 s; a timeout does not cancel the child).
 - `task_cancel` stops a child you replace or no longer need. Never fall back to another provider or CLI when the requested one is unavailable; say so.
 - Other threads: `create_threads` (new top-level threads, not delegation), `thread_list`, `thread_read`, `thread_send`, `thread_wait`, `thread_interrupt`, `thread_update` (rename). Credentials: `request_secret`, never in chat. Recurring work: `schedule_task`. Long background work: `background_wait`.";
@@ -224,9 +224,22 @@ pub fn capabilities(cfg: &Config, parent: &Meta) -> Value {
         backends.push(json!({"backend": b.name, "models": models, "default_model": "default"}));
     }
     let environments: Vec<Value> = environments().into_iter().map(|e| json!({"environmentId": e.id, "url": e.url})).collect();
+    let roles: Vec<Value> = crate::subagents::discover(&parent.cwd)
+        .into_iter()
+        .filter(|def| cfg.task.agent_enabled(&def.name))
+        .map(|def| json!({
+            "name": def.name,
+            "description": def.description,
+            "bundled": def.bundled,
+            "readOnly": crate::subagents::TaskConfig::is_read_only(&def),
+            "backend": cfg.task.agent_backend(&def),
+            "model": cfg.task.agent_model(&def),
+        }))
+        .collect();
     json!({"current": {"backend": parent.backend, "model": parent.model}, "backends": backends,
+           "roles": roles, "modelRoles": cfg.model_roles,
            "modes": ["inherit", "plan", "ask", "auto-edit", "full"], "environments": environments,
-           "note": "Pass `target.backend` and optionally `target.model` and `target.mode` (never broader than yours). Models listed for external backends are the ones seen so far; that backend's own model ids work too. On a linked machine (`target.environmentId`) also pass `target.cwd`, a project directory there."})
+           "note": "Pass `role` (e.g. task, scout, reviewer, security, or a custom role) to apply its instructions and configured backend/model, and optionally `target.backend`, `target.model` and `target.mode` (never broader than yours). Models listed for external backends are the ones seen so far; that backend's own model ids work too. On a linked machine (`target.environmentId`) also pass `target.cwd`, a project directory there."})
 }
 
 #[derive(Default)]
@@ -805,13 +818,14 @@ fn tools() -> Vec<Value> {
     let env = json!({"type": "string", "description": "A linked machine from `environment_links`; default: this one."});
     let tool = |name: &str, description: &str, properties: Value, required: &[&str]| json!({"name": name, "description": description, "inputSchema": {"type": "object", "properties": properties, "required": required}});
     vec![
-        tool("orchestrator_capabilities", "List backends (harnesses), models, modes and linked machines for `delegate_task`.", json!({}), &[]),
-        tool("delegate_task", "Start one child agent on any backend/model with only `task` (no parent history). Separate checkout per child: `isolation:'worktree'`. Keep `taskId` for `task_status` and `task_cancel`. No secrets in `task`.", json!({
+        tool("orchestrator_capabilities", "List backends (harnesses), models, configured sub-agent roles, model roles, modes and linked machines for `delegate_task`.", json!({}), &[]),
+        tool("delegate_task", "Start one child agent on any backend/model with only `task` (no parent history). Pass `role` (e.g. scout, reviewer, security, task, or a custom role) to apply its instructions and configured backend/model. Separate checkout per child: `isolation:'worktree'`. Keep `taskId` for `task_status` and `task_cancel`. No secrets in `task`.", json!({
             "task": s, "title": s,
+            "role": {"type": "string", "description": "Optional sub-agent role from `orchestrator_capabilities` (e.g. task, scout, reviewer, security, or a custom role). Applies its instructions and user-configured backend/model unless `target` overrides them."},
             "target": {"type": "object", "properties": {
-                "backend": {"type": "string", "description": "From `orchestrator_capabilities`; default: yours."},
+                "backend": {"type": "string", "description": "From `orchestrator_capabilities`; default: role override or yours."},
                 "model": {"type": "string", "description": "`provider/model` for native; the backend's model id otherwise."},
-                "mode": {"enum": ["inherit", "plan", "ask", "auto-edit", "full"], "description": "Default inherit. Never broader than yours."},
+                "mode": {"enum": ["inherit", "plan", "ask", "auto-edit", "full"], "description": "Default inherit (or `plan` for read-only roles). Never broader than yours."},
                 "environmentId": env, "cwd": {"type": "string", "description": "With `environmentId`: a project directory on that machine."}}},
             "isolation": {"enum": ["shared", "worktree"], "description": "'shared' (default): your checkout. 'worktree': a new git worktree from HEAD; uncommitted edits stay out."},
             "mode": {"enum": ["async", "wait"], "description": "Default 'async': completion wakes this thread. 'wait' only if this turn needs the result."},
@@ -875,17 +889,64 @@ async fn call(parent: &str, name: &str, args: &Value) -> Result<Value> {
         "delegate_task" => {
             anyhow::ensure!(meta.parent.is_none(), "a delegated child cannot delegate further; do the work yourself");
             let target = object(&args["target"]);
-            let task = args["task"].as_str().context("missing `task`")?;
+            let raw_task = args["task"].as_str().context("missing `task`")?;
+            let role_name = args["role"].as_str().or_else(|| args["agent"].as_str()).map(str::trim).filter(|s| !s.is_empty());
+            let role_def = match role_name {
+                Some(name) => {
+                    let def = crate::subagents::find(&meta.cwd, name)
+                        .with_context(|| format!("unknown sub-agent role `{name}`; see `orchestrator_capabilities`"))?;
+                    anyhow::ensure!(cfg.task.agent_enabled(&def.name), "sub-agent role `{}` is disabled in settings", def.name);
+                    Some(def)
+                }
+                None => None,
+            };
+            let task = match &role_def {
+                Some(def) if !def.prompt.trim().is_empty() && def.name != "task" => {
+                    format!("[Role: {}]\n{}\n\n{}", def.name, def.prompt, raw_task)
+                }
+                _ => raw_task.to_string(),
+            };
             let id = if let Some(env) = target["environmentId"].as_str() {
-                start_remote(&meta, environment(env)?, &target, task, args["title"].as_str()).await?
+                start_remote(&meta, environment(env)?, &target, &task, args["title"].as_str()).await?
             } else {
+                let backend = target["backend"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| role_def.as_ref().and_then(|def| cfg.task.agent_backend(def)))
+                    .unwrap_or_else(|| meta.backend.clone());
+                let model = target["model"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| role_def.as_ref().and_then(|def| cfg.task.agent_model(def)))
+                    .or_else(|| (backend == "native").then(|| meta.subagent_model.clone().or_else(|| cfg.model_roles.get("task").cloned())).flatten());
+                let requested_mode = target["mode"].as_str().or_else(|| {
+                    role_def
+                        .as_ref()
+                        .filter(|def| crate::subagents::TaskConfig::is_read_only(def))
+                        .map(|_| "plan")
+                });
+                let name = args["title"].as_str().map(str::to_string).or_else(|| {
+                    role_def.as_ref().map(|d| {
+                        let tasks = TASKS.lock().unwrap();
+                        let taken = |n: &str| tasks.values().any(|t| t.parent == meta.id && t.name == n && t.cmd.is_some());
+                        if !taken(&d.name) {
+                            d.name.clone()
+                        } else {
+                            (2..).map(|i| format!("{}{i}", d.name)).find(|n| !taken(n)).unwrap()
+                        }
+                    })
+                });
                 let req = Request {
-                    backend: target["backend"].as_str().unwrap_or(&meta.backend).to_string(),
-                    model: target["model"].as_str().map(str::to_string),
-                    task: task.to_string(),
-                    name: args["title"].as_str().map(str::to_string),
+                    backend,
+                    model,
+                    task,
+                    name,
                     isolated: match args["isolation"].as_str() { None | Some("shared") => false, Some("worktree") => true, Some(o) => bail!("unknown isolation `{o}`") },
-                    mode: Some(child_mode(perms.mode(), target["mode"].as_str())?),
+                    mode: Some(child_mode(perms.mode(), requested_mode)?),
                     top_level: false,
                 };
                 start(&meta, cfg, perms.mode(), req, true, None)?
@@ -1192,5 +1253,23 @@ mod tests {
         assert!(take_wake("wake-parent").is_none(), "delivered results must not wake twice");
         assert!(outstanding("wake-parent"), "the running async task is still outstanding");
         TASKS.lock().unwrap().retain(|_, t| t.parent != "wake-parent");
+    }
+
+    #[test]
+    fn capabilities_expose_configured_roles_and_model_roles() {
+        let mut cfg = Config::default();
+        cfg.task.agent_backend_overrides.insert("reviewer".into(), "codex".into());
+        cfg.task.agent_model_overrides.insert("reviewer".into(), "gpt-5.4".into());
+        cfg.task.disabled_agents.push("security".into());
+        cfg.model_roles.insert("judge".into(), "openai/gpt-5-mini".into());
+        let parent = Meta::new(std::env::temp_dir(), cfg.model.clone(), "native".into());
+        let caps = capabilities(&cfg, &parent);
+        let roles = caps["roles"].as_array().expect("roles array");
+        let reviewer = roles.iter().find(|r| r["name"] == "reviewer").expect("reviewer role");
+        assert_eq!(reviewer["backend"], "codex");
+        assert_eq!(reviewer["model"], "gpt-5.4");
+        assert_eq!(reviewer["readOnly"], true);
+        assert!(roles.iter().all(|r| r["name"] != "security"), "disabled role must be omitted");
+        assert_eq!(caps["modelRoles"]["judge"], "openai/gpt-5-mini");
     }
 }
