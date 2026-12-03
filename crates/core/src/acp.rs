@@ -245,6 +245,9 @@ impl Acp {
                     "usage_update" => {
                         let _ = tx.send(Event::Remote { command:"usage_update".into(), data:u.clone() });
                     }
+                    "plan" => {
+                        let _ = tx.send(Event::Remote { command:"plan".into(), data:u.clone() });
+                    }
                     _ => {}
                 }
             }

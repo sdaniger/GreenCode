@@ -575,6 +575,13 @@ impl Pi {
                 });
             }
             "tool_execution_end" => {
+                let details = &v["result"]["details"];
+                if details["phases"].is_array() || details["todos"].is_array() || details["entries"].is_array() {
+                    let _ = tx.send(Event::Remote {
+                        command: "plan".into(),
+                        data: details.clone(),
+                    });
+                }
                 let _ = tx.send(Event::ToolEnd {
                     id: v["toolCallId"].as_str().unwrap_or("").into(),
                     output: text_content(&v["result"]["content"]),

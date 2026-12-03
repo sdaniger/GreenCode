@@ -23,6 +23,17 @@ pub enum Status {
 }
 
 impl Status {
+    /// Parses status strings from native, Claude Code (`TodoWrite`), Codex (`update_plan`), ACP `plan`, and OMP/Pi.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "pending" | "todo" | "open" | "not_started" | "queued" => Some(Status::Pending),
+            "in_progress" | "inprogress" | "active" | "running" | "working" => Some(Status::InProgress),
+            "completed" | "complete" | "done" | "finished" => Some(Status::Completed),
+            "abandoned" | "cancelled" | "canceled" | "dropped" | "skipped" => Some(Status::Abandoned),
+            _ => None,
+        }
+    }
+
     /// The markdown marker `/todo`, the panels and the tool output share.
     pub fn marker(self) -> &'static str {
         match self {
@@ -91,26 +102,140 @@ fn mutate(phases: &mut Vec<Phase>, input: &Value) -> Result<String> {
     }
 }
 
-/// Payloads without an op: the legacy full replacement, then the unambiguous repair OMP applies.
+/// Whether a tool name refers to a todo/plan tool on any harness (native, Claude Code, Codex, OpenCode, Pi/OMP, ACP).
+pub fn is_todo_tool(name: &str) -> bool {
+    let tail = name.rsplit([':', '/', '.']).next().unwrap_or(name);
+    let compact: String = tail
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    matches!(
+        compact.as_str(),
+        "todo"
+            | "todos"
+            | "todowrite"
+            | "writetodos"
+            | "todolist"
+            | "managetodos"
+            | "settodos"
+            | "updatetodos"
+            | "updateplan"
+            | "planwrite"
+            | "writeplan"
+            | "tasklist"
+    )
+}
+
+/// Whether a tool call carries a todo/plan update by tool name or payload shape.
+pub fn is_todo_call(name: &str, input: &Value) -> bool {
+    is_todo_tool(name)
+        || input["todos"].is_array()
+        || input["plan"].is_array()
+        || input["entries"].is_array()
+        || input["phases"].is_array()
+}
+
+fn item_content(item: &Value) -> Option<&str> {
+    ["content", "text", "step", "title", "description"]
+        .into_iter()
+        .find_map(|k| item[k].as_str().map(str::trim).filter(|s| !s.is_empty()))
+}
+
+fn item_status(item: &Value) -> Status {
+    if let Some(status) = item["status"].as_str().and_then(Status::parse) {
+        return status;
+    }
+    if item["done"] == true || item["completed"] == true {
+        Status::Completed
+    } else {
+        Status::Pending
+    }
+}
+
+fn replace_flat_list(phases: &mut Vec<Phase>, items: &[Value], legacy_done_only: bool) -> String {
+    let mut tasks = Vec::new();
+    for item in items {
+        let Some(content) = item_content(item) else {
+            continue;
+        };
+        let status = item_status(item);
+        tasks.push(Task { content: content.to_owned(), status });
+    }
+    *phases = if tasks.is_empty() {
+        Vec::new()
+    } else {
+        vec![Phase { name: "Tasks".into(), tasks }]
+    };
+    if legacy_done_only {
+        let text = phases
+            .first()
+            .map(|p| {
+                p.tasks
+                    .iter()
+                    .map(|task| format!("{} {}", if task.status == Status::Completed { "☑" } else { "☐" }, task.content))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        return if text.is_empty() { "Todo list cleared.".into() } else { text };
+    }
+    render(phases, "Updated the list.", "Todo list cleared.")
+}
+
+/// Payloads without an op: legacy replacement, Claude Code/OpenCode `todos`, Codex `plan`,
+/// ACP `plan` (`entries`), OMP/Pi `phases` / `ops`, and unambiguous native repairs.
 fn infer(phases: &mut Vec<Phase>, input: &Value) -> Result<String> {
     if let Some(todos) = input["todos"].as_array() {
-        let mut tasks = Vec::new();
-        for item in todos {
-            let content = item["text"].as_str().map(str::trim).unwrap_or("");
-            if content.is_empty() {
-                continue;
+        let has_status = todos.iter().any(|item| item["status"].is_string());
+        return Ok(replace_flat_list(phases, todos, !has_status));
+    }
+    if let Some(plan) = input["plan"].as_array() {
+        return Ok(replace_flat_list(phases, plan, false));
+    }
+    if let Some(entries) = input["entries"].as_array() {
+        return Ok(replace_flat_list(phases, entries, false));
+    }
+    if let Some(raw_phases) = input["phases"].as_array() {
+        let mut next = Vec::new();
+        for entry in raw_phases {
+            let name = entry["name"]
+                .as_str()
+                .or_else(|| entry["phase"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Tasks");
+            let raw_tasks = entry["tasks"]
+                .as_array()
+                .or_else(|| entry["items"].as_array())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let mut tasks = Vec::new();
+            for item in raw_tasks {
+                let content = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| item_content(item));
+                let Some(content) = content else { continue };
+                let status = if item.is_object() { item_status(item) } else { Status::Pending };
+                tasks.push(Task { content: content.to_owned(), status });
             }
-            let status = if item["done"] == true { Status::Completed } else { Status::Pending };
-            tasks.push(Task { content: content.to_owned(), status });
+            if !tasks.is_empty() {
+                next.push(Phase { name: name.to_owned(), tasks });
+            }
         }
-        // Legacy lists never carried an active task, so they are not normalized: an open item stays `[ ]`.
-        let text = tasks
-            .iter()
-            .map(|task| format!("{} {}", if task.status == Status::Completed { "☑" } else { "☐" }, task.content))
-            .collect::<Vec<_>>()
-            .join("\n");
-        *phases = if tasks.is_empty() { Vec::new() } else { vec![Phase { name: "Tasks".into(), tasks }] };
-        return Ok(if text.is_empty() { "Todo list cleared.".into() } else { text });
+        *phases = next;
+        return Ok(render(phases, "Updated the list.", "Todo list cleared."));
+    }
+    if let Some(ops) = input["ops"].as_array() {
+        let mut last = String::new();
+        for op in ops {
+            if let Ok(text) = mutate(phases, op) {
+                last = text;
+            }
+        }
+        return Ok(if last.is_empty() { render(phases, "", "Todo list is empty.") } else { last });
     }
     if input["list"].is_array() {
         return init(phases, input);
@@ -393,7 +518,7 @@ pub fn replayed(messages: &[Message]) -> Option<Vec<Phase>> {
     let mut pending: std::collections::HashMap<&str, &Value> = std::collections::HashMap::new();
     for block in messages.iter().flat_map(|message| &message.content) {
         match block {
-            Block::ToolUse { id, name, input } if name == "todo" => {
+            Block::ToolUse { id, name, input } if is_todo_call(name, input) => {
                 pending.insert(id.as_str(), input);
             }
             Block::ToolResult { tool_use_id, is_error, .. } => {
@@ -736,6 +861,44 @@ mod tests {
         apply(&mut phases, &json!({"op":"done","task":"Read code"})).unwrap();
         assert_eq!(checklist(&phases), "Plan\n[x] Read code\nBuild\n[/] Write fix");
         assert_eq!(checklist(&[]), "");
+    }
+
+    #[test]
+    fn external_harness_todo_and_plan_payloads_normalize_into_phases() {
+        let mut phases = Vec::new();
+        // Claude Code / OpenCode `TodoWrite`
+        assert!(is_todo_call("TodoWrite", &json!({})));
+        assert!(is_todo_call("todowrite", &json!({})));
+        apply(&mut phases, &json!({"todos":[
+            {"content":"Read files","status":"completed"},
+            {"content":"Patch code","status":"in_progress"},
+            {"content":"Run tests","status":"pending"},
+            {"content":"Old idea","status":"cancelled"}
+        ]})).unwrap();
+        assert_eq!(markers(&phases), ["[x] Read files", "[/] Patch code", "[ ] Run tests", "[-] Old idea"]);
+
+        // Codex `update_plan`
+        assert!(is_todo_call("update_plan", &json!({})));
+        apply(&mut phases, &json!({"plan":[
+            {"step":"Inspect crate","status":"completed"},
+            {"step":"Add support","status":"in_progress"}
+        ]})).unwrap();
+        assert_eq!(markers(&phases), ["[x] Inspect crate", "[/] Add support"]);
+
+        // ACP `sessionUpdate: "plan"` entries
+        apply(&mut phases, &json!({"sessionUpdate":"plan","entries":[
+            {"content":"Step A","status":"completed","priority":"high"},
+            {"content":"Step B","status":"in_progress"}
+        ]})).unwrap();
+        assert_eq!(markers(&phases), ["[x] Step A", "[/] Step B"]);
+
+        // OMP / Pi `phases` details
+        apply(&mut phases, &json!({"phases":[
+            {"name":"Setup","tasks":[{"content":"Init","status":"done"}]},
+            {"name":"Verify","tasks":[{"content":"Cargo test","status":"in_progress"}]}
+        ]})).unwrap();
+        assert_eq!(phases.len(), 2);
+        assert_eq!(checklist(&phases), "Setup\n[x] Init\nVerify\n[/] Cargo test");
     }
 
     #[test]

@@ -70,12 +70,82 @@ pub fn live_start(items: &[Item], running: bool) -> Option<usize> {
     (start < items.len()).then_some(start)
 }
 
-/// What the live row says: the newest tool call, or thinking.
+/// What the live header says: a natural present-tense phase label like ChatGPT desktop.
 pub fn live_label(items: &[Item]) -> String {
     match items.last() {
-        Some(Item::Tool { name, input, .. }) => clip(&format!("{name} {}", permission::summary(name, input)), 90),
-        _ => "考え中".into(),
+        Some(Item::Tool { name, input, output: None, .. }) => match name.as_str() {
+            "read" => "ファイルを読み込み中".into(),
+            "edit" | "write" => "コードを編集中".into(),
+            "bash" => "コマンドを実行中".into(),
+            "grep" | "glob" => "コードベースを検索中".into(),
+            "web_search" => "Web を検索中".into(),
+            "web_fetch" => "ページを確認中".into(),
+            "task" => "サブエージェントで作業中".into(),
+            "todo" => "タスクリストを更新中".into(),
+            "memory" => "メモリを参照中".into(),
+            "ext" => match input["tool"].as_str() {
+                Some("hedit") => "コードを編集中".into(),
+                Some("advisor") => "Advisor に相談中".into(),
+                _ => "ツールを実行中".into(),
+            },
+            _ => "作業中".into(),
+        },
+        _ => "思考中".into(),
     }
+}
+
+/// One compact step shown inside the ChatGPT-style live activity preview under the shimmering header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveStep {
+    pub text: String,
+    pub done: bool,
+    pub error: bool,
+    pub thinking: bool,
+}
+
+/// Recent thinking/tool steps for the current live work group (at most 4, newest last).
+pub fn live_steps(items: &[Item]) -> Vec<LiveStep> {
+    const MAX_STEPS: usize = 4;
+    let mut steps = Vec::new();
+    for item in items {
+        match item {
+            Item::Tool { name, input, output, is_error, .. } => {
+                let summary = permission::summary(name, input);
+                let text = if summary.trim().is_empty() {
+                    name.clone()
+                } else {
+                    clip(&format!("{name} {summary}"), 96)
+                };
+                steps.push(LiveStep {
+                    text,
+                    done: output.is_some(),
+                    error: *is_error,
+                    thinking: false,
+                });
+            }
+            Item::Thinking(body) => {
+                if let Some(line) = body
+                    .lines()
+                    .rev()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                {
+                    let text = clip(line, 110);
+                    // Coalesce consecutive thinking chunks so the preview shows the latest thought.
+                    if let Some(last) = steps.last_mut().filter(|s: &&mut LiveStep| s.thinking) {
+                        last.text = text;
+                    } else {
+                        steps.push(LiveStep { text, done: false, error: false, thinking: true });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if steps.len() > MAX_STEPS {
+        steps.drain(..steps.len() - MAX_STEPS);
+    }
+    steps
 }
 
 /// `12s`, `3m 4s`, `1h 2m`: how long a turn has been working.
@@ -87,40 +157,145 @@ pub fn elapsed(secs: u64) -> String {
     }
 }
 
-/// Per-character colors of the working label: a bright band sweeps left to right over muted text,
-/// like ChatGPT desktop's "Thinking" shimmer. `delta` is the animation phase in `0..=1`.
+/// Per-character colors of the working label: a smooth cosine highlight band sweeps left to right
+/// over muted text, like ChatGPT desktop's "Thinking" shimmer. `delta` is the animation phase in `0..=1`.
 fn shimmer(text: &str, delta: f32, base: Hsla, shine: Hsla) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
-    const BAND: f32 = 0.3;
+    const BAND: f32 = 0.34;
     let n = text.chars().count().max(1) as f32;
     // The band starts and ends fully outside the text, so each sweep begins from plain muted text.
     let center = delta * (1. + 2. * BAND) - BAND;
     text.char_indices().enumerate().map(|(i, (at, c))| {
-        let glow = (1. - ((i as f32 + 0.5) / n - center).abs() / BAND).max(0.);
+        let dist = ((i as f32 + 0.5) / n - center).abs();
+        let glow = if dist < BAND {
+            0.5 * (1. + (std::f32::consts::PI * dist / BAND).cos())
+        } else {
+            0.
+        };
         (at..at + c.len_utf8(), HighlightStyle { color: Some(base.blend(shine.opacity(glow))), ..Default::default() })
     }).collect()
 }
 
-/// T3's live activity row: the current step, shimmering while the agent works, with muted details after it.
-pub fn live_row(id: impl Into<ElementId>, label: String, trailing: String, pal: Pal) -> Stateful<Div> {
+/// ChatGPT desktop-style live activity view: a breathing indicator dot, shimmering phase label,
+/// muted metadata/chevron, and (while collapsed) a slim vertical-bar preview of recent steps.
+pub fn live_activity(
+    id: impl Into<ElementId>,
+    label: String,
+    trailing: String,
+    steps: &[LiveStep],
+    expanded: bool,
+    pal: Pal,
+) -> Stateful<Div> {
     let label = SharedString::from(label);
-    div()
-        .id(id)
+    let header = div()
         .flex()
         .items_center()
         .gap_2()
         .min_w_0()
-        .px_2()
-        .py_0p5()
-        .rounded_md()
         .text_sm()
         .child(
-            div().min_w_0().truncate().with_animation(
-                "live-shimmer",
-                Animation::new(std::time::Duration::from_millis(2000)).repeat(),
-                move |el, delta| el.child(StyledText::new(label.clone()).with_highlights(shimmer(&label, delta, pal.muted, pal.fg))),
+            div().flex_none().size(px(10.)).flex().items_center().justify_center().with_animation(
+                "live-pulse",
+                Animation::new(std::time::Duration::from_millis(1400)).repeat(),
+                move |el, delta| {
+                    let wave = 0.5 - 0.5 * (delta * std::f32::consts::TAU).cos();
+                    let size = 6.0 + 2.5 * wave;
+                    let opacity = 0.35 + 0.65 * wave;
+                    el.child(
+                        div()
+                            .size(px(size))
+                            .rounded_full()
+                            .bg(pal.fg.opacity(opacity)),
+                    )
+                },
             ),
         )
-        .child(div().flex_none().text_color(pal.muted).child(SharedString::from(trailing)))
+        .child(
+            div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).with_animation(
+                "live-shimmer",
+                Animation::new(std::time::Duration::from_millis(1700)).repeat(),
+                move |el, delta| {
+                    el.child(
+                        StyledText::new(label.clone())
+                            .with_highlights(shimmer(&label, delta, pal.muted, pal.fg)),
+                    )
+                },
+            ),
+        )
+        .when(!trailing.is_empty(), |d| {
+            d.child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(pal.muted)
+                    .child(SharedString::from(trailing)),
+            )
+        });
+
+    let mut container = div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .gap_1()
+        .min_w_0()
+        .px_2()
+        .py_1()
+        .rounded_lg()
+        .child(header);
+
+    if !expanded && !steps.is_empty() {
+        let mut trail = div()
+            .ml(px(4.))
+            .pl_3()
+            .py_0p5()
+            .border_l_2()
+            .border_color(pal.line)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .min_w_0();
+        for step in steps {
+            let line = if step.thinking {
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .italic()
+                    .text_color(pal.muted)
+                    .child(SharedString::from(step.text.clone()))
+            } else {
+                let (glyph, glyph_color, text_color) = if step.error {
+                    ("×", pal.removed, pal.removed)
+                } else if step.done {
+                    ("✓", pal.muted, pal.muted)
+                } else {
+                    ("•", pal.accent, pal.fg)
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .min_w_0()
+                    .text_xs()
+                    .child(div().flex_none().text_color(glyph_color).child(glyph))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(text_color)
+                            .child(SharedString::from(step.text.clone())),
+                    )
+            };
+            trail = trail.child(line);
+        }
+        container = container.child(trail);
+    }
+
+    container
+}
+
+/// Simple one-line live activity row (before the first tool/thinking event arrives).
+pub fn live_row(id: impl Into<ElementId>, label: String, trailing: String, pal: Pal) -> Stateful<Div> {
+    live_activity(id, label, trailing, &[], false, pal)
 }
 
 fn text<'a>(input: &'a Value, keys: &[&str]) -> &'a str {
@@ -668,7 +843,8 @@ pub fn render_item(
 #[cfg(test)]
 mod tests {
     // A glob import would shadow `#[test]` with gpui's test macro.
-    use super::{hsla, shimmer};
+    use super::{hsla, live_label, live_steps, shimmer, Item};
+    use serde_json::json;
 
     #[test]
     fn shimmer_band_sweeps_across_multibyte_labels() {
@@ -681,5 +857,47 @@ mod tests {
         let ranges: Vec<_> = shimmer("考え中です", 0.5, base, shine).into_iter().map(|(r, _)| r).collect();
         assert_eq!(ranges.first(), Some(&(0..3)));
         assert_eq!(ranges.last(), Some(&(12..15)));
+    }
+
+    #[test]
+    fn live_label_and_steps_summarize_current_phase_and_recent_activity() {
+        let running_tool = |name: &str, input: serde_json::Value| Item::Tool {
+            id: "1".into(),
+            name: name.into(),
+            input,
+            output: None,
+            is_error: false,
+            open: false,
+        };
+        let done_tool = |name: &str, input: serde_json::Value, is_error: bool| Item::Tool {
+            id: "2".into(),
+            name: name.into(),
+            input,
+            output: Some("ok".into()),
+            is_error,
+            open: false,
+        };
+
+        assert_eq!(live_label(&[]), "思考中");
+        assert_eq!(live_label(&[running_tool("read", json!({"path": "a.rs"}))]), "ファイルを読み込み中");
+        assert_eq!(live_label(&[running_tool("edit", json!({"path": "a.rs"}))]), "コードを編集中");
+        assert_eq!(live_label(&[running_tool("bash", json!({"command": "cargo test"}))]), "コマンドを実行中");
+        assert_eq!(live_label(&[running_tool("task", json!({"prompt": "check"}))]), "サブエージェントで作業中");
+        assert_eq!(live_label(&[done_tool("bash", json!({"command": "cargo test"}), false)]), "思考中");
+
+        let items = vec![
+            Item::Thinking("first thought\nsecond thought".into()),
+            done_tool("read", json!({"path": "a.rs"}), false),
+            done_tool("grep", json!({"pattern": "foo"}), false),
+            done_tool("bash", json!({"command": "false"}), true),
+            Item::Thinking("checking next step".into()),
+            running_tool("edit", json!({"path": "b.rs"}), ),
+        ];
+        let steps = live_steps(&items);
+        assert_eq!(steps.len(), 4);
+        assert!(steps[0].done && !steps[0].error);
+        assert!(steps[1].done && steps[1].error);
+        assert!(steps[2].thinking && steps[2].text == "checking next step");
+        assert!(!steps[3].done && !steps[3].thinking && steps[3].text.contains("edit"));
     }
 }

@@ -522,7 +522,7 @@ impl Thread {
     fn replace_items(&mut self, items: Vec<Item>) {
         let start = items.iter().rposition(|item| matches!(item, Item::Notice(text) if text.as_ref() == thread_view::NEW_SESSION)).map_or(0, |i| i + 1);
         let pending = items[start..].iter().filter_map(|item| match item {
-            Item::Tool { name, input, output: Some(_), is_error: false, .. } if name == "todo" => Some(input.clone()),
+            Item::Tool { name, input, output: Some(_), is_error: false, .. } if todos::is_todo_call(name, input) => Some(input.clone()),
             _ => None,
         }).collect::<Vec<_>>();
         self.todos = todos::List::default();
@@ -4683,6 +4683,21 @@ impl Workspace {
                 }
             },
             Event::ToolStart { id, name, input } => {
+                // External harnesses (ACP/Pi/OMP) may stream todo/plan arguments before ToolEnd arrives.
+                if t.meta.backend != "native" && todos::is_todo_call(&name, &input) {
+                    let now = std::time::Instant::now();
+                    if t.todos.apply(&input, now).unwrap_or(false) {
+                        let deadline = todos::clear_after(self.cfg.bash_opts.todo.clear_delay)
+                            .filter(|delay| !delay.is_zero())
+                            .and_then(|delay| now.checked_add(delay));
+                        if let Some(deadline) = deadline {
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor().timer(deadline.saturating_duration_since(std::time::Instant::now())).await;
+                                let _ = this.update(cx, |_, cx| cx.notify());
+                            }).detach();
+                        }
+                    }
+                }
                 // A repeated id carries the call's full arguments (ACP sends a stub first).
                 let known = t
                     .items
@@ -4714,7 +4729,7 @@ impl Workspace {
                     .map(|i| (i, false));
                 if let Some((i, _)) = changed {
                     if let Item::Tool { name, input, is_error: false, .. } = &t.items[i] {
-                        if name == "todo" {
+                        if todos::is_todo_call(name, input) {
                             let now = std::time::Instant::now();
                             // A rejected call (already reported as an error) leaves the panel at its last good state.
                             if t.todos.apply(input, now).unwrap_or(false) {
@@ -4831,6 +4846,20 @@ impl Workspace {
                         }
                         if let Some(amount) = data["cost"]["amount"].as_f64() {
                             t.cost = amount;
+                        }
+                    }
+                    "plan" | "todo_update" | "todos" => {
+                        let now = std::time::Instant::now();
+                        if t.todos.apply(&data, now).unwrap_or(false) {
+                            let deadline = todos::clear_after(self.cfg.bash_opts.todo.clear_delay)
+                                .filter(|delay| !delay.is_zero())
+                                .and_then(|delay| now.checked_add(delay));
+                            if let Some(deadline) = deadline {
+                                cx.spawn(async move |this, cx| {
+                                    cx.background_executor().timer(deadline.saturating_duration_since(std::time::Instant::now())).await;
+                                    let _ = this.update(cx, |_, cx| cx.notify());
+                                }).detach();
+                            }
                         }
                     }
                     "dialog_closed" => {
@@ -8842,17 +8871,28 @@ impl Workspace {
                 } else {
                     format!("作業内容 · ツール {n} 件 · エラー {errors}")
                 };
-                let chevron = if expanded { "‹" } else { "›" };
-                // The running turn's work is one live row naming the current step, as in T3 Code.
+                let chevron = if expanded { "⌄" } else { "›" };
+                // ChatGPT desktop-style live activity: pulsing dot, shimmering phase label, and vertical step preview.
                 let row = if live && thread_view::live_start(&t.items, running) == Some(start) {
-                    let mut trailing = format!("ツール {n} 件");
+                    let mut parts = Vec::new();
                     if let Some(started) = t.started {
-                        trailing += &format!(" · {}", thread_view::elapsed(started.elapsed().as_secs()));
+                        parts.push(thread_view::elapsed(started.elapsed().as_secs()));
                     }
-                    thread_view::live_row(
+                    if n > 0 {
+                        parts.push(format!("ツール {n} 件"));
+                    }
+                    let trailing = if parts.is_empty() {
+                        chevron.to_string()
+                    } else {
+                        format!("{} {chevron}", parts.join(" · "))
+                    };
+                    let steps = thread_view::live_steps(&t.items[start..]);
+                    thread_view::live_activity(
                         ("work", ix),
                         thread_view::live_label(&t.items),
-                        format!("{trailing} {chevron}"),
+                        trailing,
+                        &steps,
+                        expanded,
                         pal,
                     )
                 } else {
@@ -9081,7 +9121,7 @@ impl Workspace {
                 .unwrap_or_default();
             centred(column().py_0p5().child(thread_view::live_row(
                 ("thinking", ix),
-                "考え中".into(),
+                "思考中".into(),
                 trailing,
                 pal,
             )))
@@ -9207,10 +9247,16 @@ impl Workspace {
         }).collect();
         if !shown.is_empty() {
             let titled = shown.iter().map(|(phase, _)| phase.name.as_str()).collect::<std::collections::BTreeSet<_>>().len() > 1;
+            let total_tasks: usize = todos.iter().map(|p| p.tasks.len()).sum();
+            let done_tasks: usize = todos.iter().flat_map(|p| &p.tasks).filter(|t| t.status == todos::Status::Completed).count();
             col = col.child(
                 div().id("thread-todos").flex().flex_col().gap_1().p_3().rounded_lg().bg(pal.card)
                     .max_h(px(144.)).overflow_y_scroll()
-                    .child(div().text_sm().child("TODO"))
+                    .child(
+                        div().flex().items_center().justify_between()
+                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("TODO"))
+                            .child(div().text_xs().text_color(pal.muted).child(SharedString::from(format!("{done_tasks}/{total_tasks}")))),
+                    )
                     .children(shown.into_iter().map(|(phase, task)| {
                         let label = SharedString::from(if titled {
                             format!("{} {} · {}", task.status.glyph(), phase.name, task.content)
@@ -12184,6 +12230,61 @@ mod tests {
             begin_frame(window);
             window.render_frame(cx);
             assert!(!has_text(window, "☐ Plan · Read code"));
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn external_harnesses_render_todos_from_plan_events_and_todo_tools(cx: &mut TestAppContext) {
+        use gpui_kit::base::test_support::{begin_frame, texts};
+        use gpui_kit::test::TestWindowExt;
+
+        let (ws, cx) = open(cx);
+        cx.update(|window, cx| {
+            let has_text = |window: &gpui_kit::Window, label: &str| {
+                texts(window).iter().any(|text| text.visible() && text.text() == label)
+            };
+            // 1. ACP `plan` sessionUpdate (e.g. Codex / Claude Code / OpenCode / Hermes / Kiro).
+            ws.update(cx, |ws, cx| {
+                ws.threads[0].meta.backend = "codex".into();
+                let id = ws.thread().meta.id.clone();
+                ws.on_event(
+                    &id,
+                    Event::Remote {
+                        command: "plan".into(),
+                        data: json!({"sessionUpdate":"plan","entries":[
+                            {"content":"Read repo","status":"completed"},
+                            {"content":"Apply patch","status":"in_progress"}
+                        ]}),
+                    },
+                    cx,
+                );
+            });
+            begin_frame(window);
+            window.render_frame(cx);
+            assert!(has_text(window, "☑ Read repo"));
+            assert!(has_text(window, "◐ Apply patch"));
+
+            // 2. Claude Code `TodoWrite` tool call.
+            ws.update(cx, |ws, cx| {
+                ws.threads[0].meta.backend = "claude-code".into();
+                let id = ws.thread().meta.id.clone();
+                ws.on_event(
+                    &id,
+                    Event::ToolStart {
+                        id: "c1".into(),
+                        name: "TodoWrite".into(),
+                        input: json!({"todos":[
+                            {"content":"Check tests","status":"in_progress"},
+                            {"content":"Ship fix","status":"pending"}
+                        ]}),
+                    },
+                    cx,
+                );
+            });
+            begin_frame(window);
+            window.render_frame(cx);
+            assert!(has_text(window, "◐ Check tests"));
+            assert!(has_text(window, "☐ Ship fix"));
         });
     }
 

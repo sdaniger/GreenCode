@@ -1047,6 +1047,15 @@ impl<'a> App<'a> {
                     self.log.redraw_assistant(text);
                 }
             }
+            Event::Remote { command, data } if matches!(command.as_str(), "plan" | "todo_update" | "todos") => {
+                if self.todos.apply(&data, Instant::now()).is_ok() {
+                    let plan = todos::plan(self.todos.phases());
+                    if replan_refreshes(self.cfg.tui.title.refresh_on_replan, self.last_plan.as_deref(), &plan) {
+                        self.spawn_title();
+                    }
+                    self.last_plan = Some(plan);
+                }
+            }
             Event::Remote { command, data } if command == "subagent" => {
                 if let (Some(name), Some(state)) = (data["name"].as_str(), data["state"].as_str()) {
                     // `task.showResolvedModelBadge` / `display.subagentLivePreview` read these off the event.
