@@ -539,6 +539,7 @@ mod tests {
     };
     use crate::workspace::{tests::open, Act, SETTINGS_TABS};
     use gpui_kit::TestAppContext;
+    use gpui_kit::test::{TestQueryExt, TestWindowExt};
     use greencode_core::subagents::{Effort, Eager};
 
     #[gpui_kit::test]
@@ -629,6 +630,14 @@ mod tests {
                 ws.run(Act::SettingWrite("task.agent_effort_overrides.scout".into(), None), window, cx);
                 assert!(!ws.cfg.task.agent_effort_overrides.contains_key("scout"));
             });
+            // The rendered settings page offers that picker for native roles only.
+            window.render_frame(cx);
+            assert!(window.try_find_by_label("scout effort").is_some());
+            ws.update(cx, |ws, cx| {
+                ws.run(Act::SetAgentBackend("scout".into(), Some("codex".into())), window, cx)
+            });
+            window.render_frame(cx);
+            assert!(window.try_find_by_label("scout effort").is_none());
         });
 
         // Verify palette acts resolve for role model, role backend, and model role.
