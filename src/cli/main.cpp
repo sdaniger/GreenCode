@@ -104,6 +104,8 @@ void log_event_stderr(const Event& ev, bool include_text_deltas) {
         case Event::Kind::CommandResult:
             std::fprintf(stderr, "note: %s\n", ev.text.c_str());
             break;
+        case Event::Kind::SessionSwitch:
+            break;
         case Event::Kind::Error:
             std::fprintf(stderr, "error: %s\n", ev.text.c_str());
             break;

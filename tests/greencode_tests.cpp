@@ -5423,6 +5423,94 @@ TEST(shell_desktop_queue_while_running_and_drains_on_done) {
     ASSERT_FALSE(rt->running);
 }
 
+TEST(slash_fork_and_resume_emit_session_switch) {
+    TestHomeGuard home("gc_slash_switch");
+    auto store = std::make_shared<SessionStore>();
+    const fs::path cwd = make_temp_dir("gc_slash_cwd");
+    SessionMeta meta = make_slash_meta(cwd);
+    ASSERT_OK(store->save_meta(meta));
+    Message m;
+    m.role = Role::User;
+    m.timestamp_ms = 1;
+    m.content.push_back(Block::make_text("hello"));
+    ASSERT_OK(store->append_message(meta.id, m));
+
+    AgentSession session(Config::defaults(), meta, store);
+
+    // /fork: store op + SessionSwitch carrying the new id and confirmation.
+    auto fork_evs = run_prompt_events(session, "/fork");
+    std::string switch_id;
+    std::string switch_text;
+    for (const Event& e : fork_evs) {
+        if (e.kind == Event::Kind::SessionSwitch) {
+            switch_id = e.id;
+            switch_text = e.text;
+        }
+    }
+    ASSERT_FALSE(switch_id.empty());
+    ASSERT_NE(switch_id, meta.id);
+    ASSERT_TRUE(switch_text.find("forked to") != std::string::npos);
+    auto fork_full = store->load_full(switch_id);
+    ASSERT_OK(fork_full);
+    ASSERT_EQ(fork_full.value().messages.size(), 1u);  // transcript copied
+
+    // /resume <prefix> switches back to the original session.
+    AgentSession fork_session_obj(Config::defaults(), fork_full.value().meta, store);
+    auto resume_evs = run_prompt_events(fork_session_obj, "/resume " + meta.id.substr(0, 8));
+    std::string resume_id;
+    std::string resume_text;
+    for (const Event& e : resume_evs) {
+        if (e.kind == Event::Kind::SessionSwitch) {
+            resume_id = e.id;
+            resume_text = e.text;
+        }
+    }
+    ASSERT_EQ(resume_id, meta.id);
+    ASSERT_TRUE(resume_text.find("resumed") != std::string::npos);
+
+    // /resume to the current session: message, no switch.
+    auto same_evs = run_prompt_events(session, "/resume " + meta.id);
+    ASSERT_FALSE(events_have_kind(same_evs, Event::Kind::SessionSwitch));
+    ASSERT_TRUE(events_text_of(same_evs, Event::Kind::CommandResult).find("already on this session") !=
+                std::string::npos);
+
+    // /resume with an unknown id: error, no switch.
+    auto bad_evs = run_prompt_events(session, "/resume zzzzzzzz");
+    ASSERT_TRUE(events_have_kind(bad_evs, Event::Kind::Error));
+    ASSERT_FALSE(events_have_kind(bad_evs, Event::Kind::SessionSwitch));
+
+    // /resume with no argument lists recents.
+    auto list_evs = run_prompt_events(session, "/resume");
+    const std::string list = events_text_of(list_evs, Event::Kind::CommandResult);
+    ASSERT_TRUE(list.find("recent sessions:") != std::string::npos);
+    ASSERT_TRUE(list.find("usage: /resume <id>") != std::string::npos);
+}
+
+TEST(shell_desktop_session_switch_event_navigates) {
+    TestHomeGuard home("gc_desktop_switch");
+    auto store = std::make_shared<SessionStore>(2);
+    SessionMeta a = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    SessionMeta b = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_TRUE(store->save_meta(a).ok);
+    ASSERT_TRUE(store->save_meta(b).ok);
+
+    ui::AppState state(Config::defaults(), store, nullptr);
+    state.active_cwd = home.dir;
+    state.reload_sessions();
+    state.navigate(ui::RouteKind::Thread, a.id);
+    auto rt = state.ensure_runtime(a.id);
+    ASSERT_TRUE(rt != nullptr);
+    ASSERT_EQ(state.active_session_id, a.id);
+
+    // The core emitted SessionSwitch for the other session.
+    Event ev;
+    ev.kind = Event::Kind::SessionSwitch;
+    ev.id = b.id;
+    rt->agent->events().push(ev);
+    state.poll_agent_events();
+    ASSERT_EQ(state.active_session_id, b.id);
+}
+
 // ===========================================================================
 // Main
 // ===========================================================================

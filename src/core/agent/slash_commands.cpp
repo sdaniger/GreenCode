@@ -1,5 +1,6 @@
 #include "greencode/core/agent.hpp"
 
+#include <algorithm>
 #include <fstream>
 #include <sstream>
 
@@ -14,6 +15,14 @@ namespace {
 void emit_command(EventQueue& events, const std::string& text) {
     Event event;
     event.kind = Event::Kind::CommandResult;
+    event.text = text;
+    events.push(std::move(event));
+}
+
+void emit_session_switch(EventQueue& events, const std::string& session_id, const std::string& text) {
+    Event event;
+    event.kind = Event::Kind::SessionSwitch;
+    event.id = session_id;
     event.text = text;
     events.push(std::move(event));
 }
@@ -60,6 +69,8 @@ std::vector<SlashCommandInfo> AgentSession::slash_commands() {
         {"export", "/export [path]", "export the transcript (Markdown, or HTML for .html paths; no overwrite)"},
         {"compact", "/compact", "compact the context now (native sessions)"},
         {"clear", "/clear", "clear the context; the previous transcript is kept as a fork"},
+        {"fork", "/fork", "fork this thread into a new session and switch to it"},
+        {"resume", "/resume [id]", "switch to another session (id or unambiguous prefix); lists recents with no argument"},
     };
 }
 
@@ -359,6 +370,77 @@ bool AgentSession::try_run_slash_command(const std::string& text, SessionMeta& m
         }
         persist();
         emit_command(events_, "context cleared; previous transcript kept as " + short_id(forked.value().id));
+        return true;
+    }
+
+    if (name == "fork") {
+        if (!store) {
+            emit_error(events_, "fork failed: no session store");
+            return true;
+        }
+        auto forked = store->fork_session(meta.id);
+        if (!forked) {
+            emit_error(events_, "fork failed: " + forked.err);
+            return true;
+        }
+        // A fork starts a fresh context: drop any queued follow-ups the copy
+        // inherited, so they are not auto-sent on the new thread.
+        if (!forked.value().queue.empty()) {
+            SessionMeta fresh = forked.value();
+            fresh.queue.clear();
+            (void)store->save_meta(fresh);
+        }
+        emit_session_switch(events_, forked.value().id,
+                            "forked to " + short_id(forked.value().id));
+        return true;
+    }
+
+    if (name == "resume") {
+        if (!store) {
+            emit_error(events_, "resume failed: no session store");
+            return true;
+        }
+        if (arg.empty()) {
+            auto metas = store->list_metas(false);
+            if (!metas) {
+                emit_error(events_, "resume: " + metas.err);
+                return true;
+            }
+            std::vector<SessionMeta> list = std::move(metas.value());
+            std::sort(list.begin(), list.end(), [](const SessionMeta& a, const SessionMeta& b) {
+                return a.updated > b.updated;
+            });
+            if (list.empty()) {
+                emit_command(events_, "no saved sessions");
+                return true;
+            }
+            std::string out = "recent sessions:";
+            size_t shown = 0;
+            for (const SessionMeta& m : list) {
+                if (shown >= 10) break;
+                out += "\n  " + short_id(m.id) + "  " + m.model + "  " +
+                       (m.title.empty() ? "(untitled)" : m.title);
+                ++shown;
+            }
+            out += "\nusage: /resume <id>";
+            emit_command(events_, out);
+            return true;
+        }
+        auto resolved = store->resolve_id(arg);
+        if (!resolved) {
+            emit_error(events_, "resume failed: " + resolved.err);
+            return true;
+        }
+        if (resolved.value() == meta.id) {
+            emit_command(events_, "already on this session");
+            return true;
+        }
+        auto target = store->load_meta(resolved.value());
+        if (!target) {
+            emit_error(events_, "resume failed: " + target.err);
+            return true;
+        }
+        emit_session_switch(events_, resolved.value(), "resumed " + short_id(resolved.value()));
         return true;
     }
 

@@ -1151,6 +1151,21 @@ bool AppState::poll_agent_events() {
                     }
                     break;
                 }
+                case Event::Kind::SessionSwitch: {
+                    // Core /fork or /resume performed the store operation;
+                    // switch the view to the target session. The emitting
+                    // runtime goes idle and is evicted by the normal path.
+                    if (ev.id != sid) navigate(RouteKind::Thread, ev.id);
+                    if (!ev.text.empty()) {
+                        if (auto nrt = active_runtime()) {
+                            TranscriptTurn turn;
+                            turn.kind = TranscriptTurn::Kind::Assistant;
+                            turn.text = ev.text;
+                            nrt->turns.push_back(std::move(turn));
+                        }
+                    }
+                    break;
+                }
                 case Event::Kind::Done: {
                     rt->running = false;
                     if (!rt->turns.empty()) settle_answer(rt->turns.back());
@@ -1194,8 +1209,10 @@ bool AppState::poll_agent_events() {
                     }
                     // Follow-up queue: a completed (not cancelled) turn drains
                     // the next queued prompt. Cancelled turns leave the queue
-                    // intact for the user to review.
-                    if (ev.text != "cancelled") {
+                    // intact for the user to review, and only the focused
+                    // thread auto-sends (a background switch must not fire
+                    // queued prompts on its own).
+                    if (ev.text != "cancelled" && sid == active_session_id) {
                         if (auto next = rt->agent->pop_next_queued_turn()) {
                             rt->running = true;
                             book_set_turn_start(this, sid, now);

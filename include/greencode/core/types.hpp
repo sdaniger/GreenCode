@@ -241,6 +241,11 @@ struct Event {
         // it as command output (stdout in headless, a transcript entry on the
         // desktop) rather than a transient toast.
         CommandResult,
+        // The core performed a session-replacing command (/fork, /resume):
+        // `id` is the session to switch to and `text` the confirmation to
+        // show after the switch. Frontends swap their session object / view;
+        // the emitting agent is done (Done follows).
+        SessionSwitch,
     };
 
     Kind kind = Kind::Notify;

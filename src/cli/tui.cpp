@@ -683,80 +683,6 @@ void slash_clear(TuiState& st) {
     push_line(st, LineKind::Info, "new session " + short_id(meta.id));
 }
 
-void slash_fork(TuiState& st) {
-    if (st.running) {
-        push_line(st, LineKind::Error, "wait for the turn to finish");
-        return;
-    }
-    st.session->wait_idle();
-    auto forked = st.store->fork_session(st.session->meta().id);
-    if (!forked.ok) {
-        push_line(st, LineKind::Error, "fork failed: " + forked.err);
-        return;
-    }
-    st.session = std::make_unique<AgentSession>(st.cfg, forked.value(), st.store);
-    st.session->set_mode(st.mode);
-    push_line(st, LineKind::Info, "forked to " + short_id(forked.value().id));
-}
-
-void slash_resume(TuiState& st, const std::string& arg) {
-    if (arg.empty()) {
-        auto metas = st.store->list_metas(false);
-        if (!metas.ok) {
-            push_line(st, LineKind::Error, "resume: " + metas.err);
-            return;
-        }
-        auto list = metas.value();
-        std::sort(list.begin(), list.end(), [](const SessionMeta& a, const SessionMeta& b) {
-            return a.updated > b.updated;
-        });
-        if (list.empty()) {
-            push_line(st, LineKind::Info, "no saved sessions");
-            return;
-        }
-        size_t shown = 0;
-        for (const auto& m : list) {
-            if (shown >= 10) break;
-            push_line(st, LineKind::Info,
-                      short_id(m.id) + "  " + format_timestamp_ms(m.updated) + "  " + m.model + "  " +
-                          truncate_text(m.title, 40));
-            shown++;
-        }
-        push_line(st, LineKind::Info, "usage: /resume <id>");
-        return;
-    }
-    if (st.running) {
-        push_line(st, LineKind::Error, "wait for the turn to finish");
-        return;
-    }
-    auto meta = st.store->load_meta(arg);
-    if (!meta.ok) {
-        // Allow unambiguous id prefixes.
-        auto metas = st.store->list_metas(false);
-        if (metas.ok) {
-            for (const auto& m : metas.value()) {
-                if (m.id.size() > arg.size() && m.id.compare(0, arg.size(), arg) == 0) {
-                    meta = st.store->load_meta(m.id);
-                    break;
-                }
-            }
-        }
-    }
-    if (!meta.ok) {
-        push_line(st, LineKind::Error, "resume failed: " + meta.err);
-        return;
-    }
-    st.session->wait_idle();
-    st.session = std::make_unique<AgentSession>(st.cfg, meta.value(), st.store);
-    st.session->set_mode(st.mode);
-    st.lines.clear();
-    st.usage = Usage{};
-    for (const auto& m : st.session->messages()) append_message_lines(st, m);
-    push_line(st, LineKind::Info,
-              "resumed " + short_id(meta.value().id) + " (" + std::to_string(st.session->messages().size()) +
-                  " messages)");
-}
-
 void handle_slash(TuiState& st, const std::string& text) {
     size_t sp = text.find(' ');
     std::string cmd = text.substr(1, sp == std::string::npos ? std::string::npos : sp - 1);
@@ -832,10 +758,6 @@ void handle_slash(TuiState& st, const std::string& text) {
         slash_compact(st);
     } else if (cmd == "clear") {
         slash_clear(st);
-    } else if (cmd == "resume") {
-        slash_resume(st, arg);
-    } else if (cmd == "fork") {
-        slash_fork(st);
     } else if (cmd == "quit" || cmd == "exit") {
         st.quit = true;
     } else if (cmd == "queue") {
@@ -1042,6 +964,29 @@ void process_events(TuiState& st) {
             case Event::Kind::CommandResult:
                 push_line(st, LineKind::Info, ev.text);
                 break;
+            case Event::Kind::SessionSwitch: {
+                // Core /fork or /resume performed the store operation; swap the
+                // session object and reload the transcript. The emitting
+                // agent's trailing Done is discarded with it, so clear the
+                // running flag here.
+                auto meta = st.store->load_meta(ev.id);
+                if (!meta.ok) {
+                    push_line(st, LineKind::Error, "switch failed: " + meta.err);
+                    break;
+                }
+                st.session->wait_idle();
+                st.session = std::make_unique<AgentSession>(st.cfg, meta.value(), st.store);
+                st.session->set_mode(st.mode);
+                st.lines.clear();
+                st.usage = Usage{};
+                st.running = false;
+                st.stream_assistant = false;
+                st.stream_thinking = false;
+                for (const auto& m : st.session->messages()) append_message_lines(st, m);
+                if (!ev.text.empty()) push_line(st, LineKind::Info, ev.text);
+                st.dirty = true;
+                break;
+            }
             case Event::Kind::Error:
                 push_line(st, LineKind::Error, ev.text);
                 break;

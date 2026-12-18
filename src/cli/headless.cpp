@@ -63,6 +63,9 @@ void emit_json_event(const Event& ev, const std::string& decision) {
         case Event::Kind::CommandResult:
             j = json_obj({{"type", "command"}, {"text", ev.text}});
             break;
+        case Event::Kind::SessionSwitch:
+            j = json_obj({{"type", "session_switch"}, {"id", ev.id}, {"text", ev.text}});
+            break;
     }
     rpc_send(j);
 }
@@ -109,6 +112,16 @@ void handle_event(const CliOptions& opts, const Config& cfg, const Event& ev, Tu
                 emit_json_event(ev, "");
             } else {
                 // Slash-command output is the point of the invocation: stdout.
+                std::fprintf(stdout, "%s\n", ev.text.c_str());
+            }
+            break;
+        case Event::Kind::SessionSwitch:
+            // Single-turn process: the store operation already happened; there
+            // is no interactive session to swap here. Interactive frontends
+            // handle the switch and show the confirmation.
+            if (opts.json) {
+                emit_json_event(ev, "");
+            } else if (!ev.text.empty()) {
                 std::fprintf(stdout, "%s\n", ev.text.c_str());
             }
             break;
