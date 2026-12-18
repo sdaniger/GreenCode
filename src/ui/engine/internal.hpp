@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string_view>
 #include <vector>
 
 #include "greencode/ui/engine.hpp"
@@ -14,6 +15,10 @@ namespace greencode::ui {
 inline constexpr uint32_t QUAD_KIND_ROUNDED_RECT = 0;
 inline constexpr uint32_t QUAD_KIND_RING = 1;
 inline constexpr uint32_t QUAD_KIND_SEGMENT = 2;
+
+// Alpha coverage of assets/harness/<name>.svg drawn at w x h device pixels, rows top-down.
+// False when the asset is missing or the platform cannot render SVG.
+bool rasterize_harness_icon(std::string_view name, uint32_t w, uint32_t h, std::vector<uint8_t>& alpha);
 
 class FontAtlas {
 public:
@@ -47,6 +52,9 @@ public:
         float max_width,
         float size_px,
         FontStyle style);
+
+    // Emits assets/harness/<name>.svg as a color-tinted mask centered in rect.
+    bool emit_icon(std::string_view name, Rect rect, Color color, Rect clip, std::vector<GlyphCmd>& out);
 
     // The Metal renderer uploads only when this version changes. Pixel
     // coordinates in the cache are converted to UVs using the current width.

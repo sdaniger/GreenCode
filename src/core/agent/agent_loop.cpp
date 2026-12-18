@@ -54,6 +54,24 @@ void emit_error(EventQueue& events, const std::string& text) {
     events.push(std::move(event));
 }
 
+// The thread so far as plain text, for an external agent that starts without it. Keeps the tail.
+std::string transcript_text(const std::vector<Message>& messages) {
+    std::string out;
+    for (const Message& m : messages) {
+        std::string text;
+        for (const Block& b : m.content)
+            if (b.kind == Block::Kind::Text) text += b.text;
+        if (text.empty()) continue;
+        out += m.role == Role::User ? "User: " : "Assistant: ";
+        out += text;
+        out += "\n\n";
+    }
+    constexpr size_t kMax = 24000;
+    if (out.size() > kMax) out = "...\n" + out.substr(out.size() - kMax);
+    while (!out.empty() && out.back() == '\n') out.pop_back();
+    return out;
+}
+
 void emit_notify(EventQueue& events, const std::string& text) {
     Event event;
     event.kind = Event::Kind::Notify;
@@ -250,7 +268,9 @@ void AgentSession::set_model(std::string model) {
 
 void AgentSession::set_backend(std::string backend) {
     std::lock_guard<std::mutex> lock(state_mu_);
-    meta_.backend = backend.empty() ? "native" : std::move(backend);
+    if (backend.empty()) backend = "native";
+    if (backend != meta_.backend) meta_.backend_session.clear();  // belongs to the previous agent
+    meta_.backend = std::move(backend);
 }
 
 void AgentSession::set_mode(PermissionMode mode) {
@@ -336,6 +356,9 @@ Result<void> AgentSession::rewind_to(size_t message_index) {
     auto rewritten = store->rewrite_messages(meta.id, messages);
     if (!rewritten) return Result<void>::failure(rewritten.err);
     meta.updated = unix_time_ms();
+    // The agent's own session still holds the dropped turns: start it over from the transcript.
+    meta.backend_session.clear();
+    backend_reset_ = true;
     {
         std::lock_guard<std::mutex> lock(state_mu_);
         meta_ = meta;
@@ -365,6 +388,7 @@ void AgentSession::run_turn_worker(std::string prompt) {
         meta_.total_usage = meta.total_usage;
         meta_.updated = meta.updated;
         meta_.mode = permissions->mode();
+        if (meta_.backend == meta.backend) meta_.backend_session = meta.backend_session;
         (void)store->save_meta(meta_);
     });
 
@@ -389,6 +413,8 @@ void AgentSession::run_turn_worker(std::string prompt) {
         Message user = Message::user(prompt);
         user.timestamp_ms = unix_time_ms();
         if (meta.backend != "native") {
+            auto earlier = store->load_full(meta.id);
+            const std::string history = earlier ? transcript_text(earlier.value().messages) : std::string();
             auto appended = store->append_message(meta.id, user);
             if (!appended) {
                 emit_error(events_, "Unable to persist user message: " + appended.err);
@@ -400,12 +426,17 @@ void AgentSession::run_turn_worker(std::string prompt) {
             committed.text = prompt;
             events_.push(std::move(committed));
 
-            auto backend_result = ProviderRegistry::create_external_backend(cfg, meta.backend);
-            if (!backend_result) {
-                emit_error(events_, backend_result.err);
-                return;
+            // The backend (and an ACP agent's live session) lives across this thread's turns.
+            if (backend_reset_.exchange(false) || (backend_ && backend_->name() != meta.backend)) backend_.reset();
+            if (!backend_) {
+                auto backend_result = ProviderRegistry::create_external_backend(cfg, meta.backend);
+                if (!backend_result) {
+                    emit_error(events_, backend_result.err);
+                    return;
+                }
+                backend_ = std::shared_ptr<IBackend>(std::move(backend_result.value()));
             }
-            std::shared_ptr<IBackend> backend = std::shared_ptr<IBackend>(std::move(backend_result.value()));
+            std::shared_ptr<IBackend> backend = backend_;
             {
                 std::lock_guard<std::mutex> lock(active_backends_mutex);
                 active_backends[this] = backend;
@@ -418,18 +449,68 @@ void AgentSession::run_turn_worker(std::string prompt) {
             EventQueue backend_events;
             std::atomic<bool> finished{false};
             Result<void> backend_status;
-            std::string text;
-            std::string thinking;
-            auto forward = [this, &meta, &text, &thinking](Event event) {
-                if (event.kind == Event::Kind::Done || event.kind == Event::Kind::UserMessageCommitted) return;
-                if (event.kind == Event::Kind::TextDelta) text += event.text;
-                else if (event.kind == Event::Kind::ThinkingDelta) thinking += event.text;
-                else if (event.kind == Event::Kind::UsageUpdate) meta.total_usage.add(event.usage);
+            // Persisted like a native turn: assistant blocks in order, then the tool results.
+            Message assistant;
+            assistant.role = Role::Assistant;
+            Message results;
+            results.role = Role::User;
+            auto flush = [&]() {
+                const uint64_t now = unix_time_ms();
+                for (Message* m : {&assistant, &results}) {
+                    if (m->content.empty()) continue;
+                    m->timestamp_ms = now;
+                    (void)store->append_message(meta.id, *m);
+                    m->content.clear();
+                }
+            };
+            auto append_delta = [&](Block::Kind kind, const std::string& delta) {
+                if (assistant.content.empty() || assistant.content.back().kind != kind)
+                    assistant.content.push_back(kind == Block::Kind::Text ? Block::make_text({}) : Block::make_thinking({}));
+                assistant.content.back().text += delta;
+            };
+            auto forward = [&](Event event) {
+                switch (event.kind) {
+                    case Event::Kind::Done:
+                        return;
+                    case Event::Kind::UserMessageCommitted: {  // steering the backend sent as a new prompt
+                        flush();
+                        Message steered = Message::user(event.text);
+                        steered.timestamp_ms = unix_time_ms();
+                        (void)store->append_message(meta.id, steered);
+                        return;  // the UI already shows it
+                    }
+                    case Event::Kind::TextDelta:
+                        append_delta(Block::Kind::Text, event.text);
+                        break;
+                    case Event::Kind::ThinkingDelta:
+                        append_delta(Block::Kind::Thinking, event.text);
+                        break;
+                    case Event::Kind::ToolStart:
+                        // Provider APIs require an object input when the thread later runs natively.
+                        assistant.content.push_back(Block::make_tool_use(
+                            event.id, event.name, event.input.is_object() ? event.input : Json::object()));
+                        break;
+                    case Event::Kind::ToolEnd:
+                        results.content.push_back(Block::make_tool_result(event.id, event.text, event.is_error));
+                        break;
+                    case Event::Kind::UsageUpdate:
+                        meta.total_usage.add(event.usage);
+                        break;
+                    default:
+                        break;
+                }
                 events_.push(std::move(event));
             };
             std::thread backend_thread([&]() {
                 try {
-                    backend_status = backend->run_prompt(prompt, meta.cwd, meta.model, backend_events, cancel_flag_);
+                    BackendTurn turn;
+                    turn.prompt = prompt;
+                    turn.cwd = meta.cwd;
+                    turn.model = meta.model;
+                    turn.mode = permissions->mode();
+                    turn.resume_id = meta.backend_session;
+                    turn.history = history;
+                    backend_status = backend->run_prompt(turn, backend_events, cancel_flag_);
                 } catch (const std::exception& exception) {
                     backend_status = Result<void>::failure(std::string("External backend failed: ") + exception.what());
                 } catch (...) {
@@ -443,15 +524,8 @@ void AgentSession::run_turn_worker(std::string prompt) {
             }
             backend_thread.join();
             for (Event& event : backend_events.drain()) forward(std::move(event));
-
-            if (!text.empty() || !thinking.empty()) {
-                Message assistant;
-                assistant.role = Role::Assistant;
-                assistant.timestamp_ms = unix_time_ms();
-                if (!thinking.empty()) assistant.content.push_back(Block::make_thinking(std::move(thinking)));
-                if (!text.empty()) assistant.content.push_back(Block::make_text(std::move(text)));
-                (void)store->append_message(meta.id, assistant);
-            }
+            flush();
+            meta.backend_session = backend->session_id().empty() ? meta.backend_session : backend->session_id();
             if (!backend_status) emit_error(events_, backend_status.err);
             return;
         }
@@ -481,6 +555,8 @@ void AgentSession::run_turn_worker(std::string prompt) {
             return;
         }
         std::unique_ptr<IProvider> provider = std::move(provider_result.value());
+        // APIs take the bare id; "anthropic/claude-x" only picks the provider.
+        const std::string api_model = ProviderRegistry::split_model_spec(model).second;
         const std::string system = build_system_prompt(cfg, meta.cwd);
         auto registry = ToolRegistry::create_default(cfg);
         const int64_t delegate_depth = cfg.raw_extra.get_int("_delegate_depth", 0);
@@ -520,7 +596,7 @@ void AgentSession::run_turn_worker(std::string prompt) {
                 (completed_tool_rounds == 0 || cfg.compaction_mid_turn)) {
                 const uint64_t estimated = ContextCompactor::estimate_tokens(system, history);
                 if (estimated > cfg.compact_at) {
-                    auto compacted = ContextCompactor::compact(provider.get(), model, history, cfg.compaction_method);
+                    auto compacted = ContextCompactor::compact(provider.get(), api_model, history, cfg.compaction_method);
                     if (compacted) {
                         history = std::move(compacted.value());
                         auto rewritten = store->rewrite_messages(meta.id, history);
@@ -532,7 +608,7 @@ void AgentSession::run_turn_worker(std::string prompt) {
             }
 
             CompletionRequest request;
-            request.model = model;
+            request.model = api_model;
             request.system = system;
             request.messages = history;
             request.tools = tool_definitions;

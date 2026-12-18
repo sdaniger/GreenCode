@@ -77,6 +77,7 @@ struct WorkLogEntry {
     bool is_error = false;
     uint64_t started_ms = 0;
     uint64_t finished_ms = 0;
+    bool note = false;  // assistant narration between tool calls; the text is in `summary`
 };
 
 struct TranscriptTurn {
@@ -90,6 +91,7 @@ struct TranscriptTurn {
     std::vector<WorkLogEntry> work_logs;
     bool work_logs_expanded = false;
     uint64_t duration_ms = 0;
+    std::string error;  // why the turn failed, shown inline under the reply
 };
 
 struct ThreadRuntime {

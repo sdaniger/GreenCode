@@ -106,19 +106,19 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
         }
         case HitKind::ModelButton:
             st.model_picker_open = !st.model_picker_open;
-            if (st.model_picker_open) st.access_picker_open = false;
+            if (st.model_picker_open) {
+                st.access_picker_open = false;
+                chat::model_picker_select_tab(ctx, "");  // reopen on the active model's tab
+                ctx.model_picker.sync->dirty = true;     // pick up models cached by recent runs
+            }
             return true;
         case HitKind::ModelSelect:
             if (!st.model_picker_open) return false;
-            st.set_active_model(hit.payload);
-            st.model_picker_open = false;
+            chat::model_picker_choose(ctx, hit.payload);
             return true;
-        case HitKind::BackendSelect:
+        case HitKind::PickerTab:
             if (!st.model_picker_open) return false;
-            // Contract: AppState::set_active_model routes a spec equal to a
-            // configured backend name to AgentSession::set_backend.
-            st.set_active_model(hit.payload);
-            st.model_picker_open = false;
+            chat::model_picker_select_tab(ctx, hit.payload);
             return true;
         case HitKind::EffortSelect:
             if (!st.model_picker_open) return false;
@@ -203,6 +203,11 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
                         if (it->kind == chat::HitKind::EffortBarClick) {
                             hovered_bar = static_cast<int>(it->a);
                         }
+                        if (it->kind == chat::HitKind::ModelSelect &&
+                            ctx.model_picker.active != it->a) {
+                            ctx.model_picker.active = it->a;
+                            ctx.state.window->request_redraw();
+                        }
                         break;
                     }
                 }
@@ -260,11 +265,8 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
             return false;
         }
         case InputEvent::Type::KeyDown: {
+            if (ctx.state.model_picker_open) return chat::model_picker_handle_key(ctx, ev);
             if (ev.key == KeyCode::Escape) {
-                if (ctx.state.model_picker_open) {
-                    ctx.state.model_picker_open = false;
-                    return true;
-                }
                 if (ctx.state.access_picker_open) {
                     ctx.state.access_picker_open = false;
                     return true;
@@ -276,6 +278,10 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
         case InputEvent::Type::TextInput:
         case InputEvent::Type::ImeMarkedText:
         case InputEvent::Type::ImeUnmark:
+            if (ctx.state.model_picker_open) {
+                chat::model_picker_handle_text(ctx, ev);
+                return true;
+            }
             return chat::composer_handle_text(ctx, ev);
         default:
             return false;

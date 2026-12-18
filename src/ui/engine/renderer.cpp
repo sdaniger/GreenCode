@@ -340,38 +340,27 @@ void ArenaRenderer::draw_provider_badge(
     Rect bounds,
     Color fallback_accent) {
     (void)fallback_accent;
-    BadgePen pen(*this, bounds);
-    if (pen.empty()) return;
-
-    constexpr float kPi = 3.14159265358979323846f;
+    // Brand marks are the SVGs in assets/harness; colored marks without one are drawn below.
+    std::string_view asset = provider_id;
+    Color tint = theme_.foreground;
     if (is_any(provider_id, {"anthropic", "claude"})) {
-        const Color claude = Color::hex(0xd97757);
-        for (int i = 0; i < 12; ++i) {
-            const float angle = -kPi * 0.5f + static_cast<float>(i) * kPi / 6.f;
-            const float c = std::cos(angle);
-            const float s = std::sin(angle);
-            const bool long_ray = i % 2 == 0;
-            const float middle = long_ray ? 0.27f : 0.24f;
-            const float outer = long_ray ? 0.43f : 0.35f;
-            const Color ray_color = long_ray ? claude : claude.with_alpha(0.88f);
-            pen.line(
-                0.50f + c * 0.10f,
-                0.50f + s * 0.10f,
-                0.50f + c * middle,
-                0.50f + s * middle,
-                long_ray ? 0.085f : 0.070f,
-                ray_color);
-            pen.line(
-                0.50f + c * middle,
-                0.50f + s * middle,
-                0.50f + c * outer,
-                0.50f + s * outer,
-                long_ray ? 0.045f : 0.035f,
-                ray_color);
-        }
-        pen.circle(0.50f, 0.50f, 0.045f, claude);
+        asset = "claude";
+        tint = Color::hex(0xd97757);
+    } else if (is_any(provider_id, {"openai", "codex", "gpt"})) {
+        asset = "codex";
+    } else if (is_any(provider_id, {"xai", "grok"})) {
+        asset = "grok";
+    } else if (is_any(provider_id, {"omp"})) {
+        tint = theme_.purple;
+    }
+    const uint32_t start = static_cast<uint32_t>(arena_.glyphs.size());
+    if (atlas_.emit_icon(asset, bounds, tint, current_clip(), arena_.glyphs)) {
+        record_batch(true, start, 1);
         return;
     }
+
+    BadgePen pen(*this, bounds);
+    if (pen.empty()) return;
 
     if (is_any(provider_id, {"mistral", "vibe"})) {
         const Color yellow = Color::hex(0xf5b44a);
@@ -401,28 +390,6 @@ void ArenaRenderer::draw_provider_badge(
         pen.line(0.32f, 0.65f, 0.68f, 0.65f, 0.075f, gold);
         pen.line(0.28f, 0.69f, 0.47f, 0.30f, 0.030f, Color::hex(0x8ab4f8));
         pen.line(0.53f, 0.30f, 0.72f, 0.69f, 0.030f, Color::hex(0x6ee7b7));
-        return;
-    }
-
-    if (is_any(provider_id, {"openai", "codex", "gpt"})) {
-        const Color emerald = Color::hex(0x10a37f);
-        float xs[6];
-        float ys[6];
-        for (int i = 0; i < 6; ++i) {
-            const float angle = -kPi * 0.5f + static_cast<float>(i) * kPi / 3.f;
-            xs[i] = 0.50f + std::cos(angle) * 0.35f;
-            ys[i] = 0.50f + std::sin(angle) * 0.35f;
-        }
-        for (int i = 0; i < 6; ++i) {
-            const int next = (i + 1) % 6;
-            pen.line(xs[i], ys[i], xs[next], ys[next], 0.065f, emerald);
-        }
-        for (int i = 0; i < 3; ++i) {
-            pen.line(
-                xs[i], ys[i], xs[i + 3], ys[i + 3],
-                0.032f, emerald.with_alpha(0.82f));
-        }
-        pen.circle_outline(0.50f, 0.50f, 0.065f, 0.030f, emerald);
         return;
     }
 

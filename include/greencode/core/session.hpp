@@ -27,6 +27,7 @@ struct SessionMeta {
     std::string model;
     std::optional<std::string> subagent_model;
     std::string backend = "native";
+    std::string backend_session;  // the external agent's own session id, for resuming it
     uint64_t created = 0;
     uint64_t updated = 0;
     std::optional<std::filesystem::path> repo;

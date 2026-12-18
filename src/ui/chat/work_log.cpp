@@ -6,6 +6,7 @@ namespace {
 constexpr float kStripH = 26.f;
 constexpr float kCardH = 30.f;
 constexpr float kCardGap = 3.f;
+constexpr float kNoteGap = 6.f;
 constexpr size_t kOutputMaxChars = 1600;
 constexpr size_t kOutputMaxLines = 12;
 
@@ -73,26 +74,38 @@ void draw_status_icon(IRenderer& r, const WorkLogEntry& e, Rect box, float anim_
 
 }  // namespace
 
-float measure_work_log(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& t, float col_w) {
+float measure_work_log(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& t, float col_w, TurnLayout& L) {
+    L.notes.clear();
     if (t.work_logs.empty()) return 0.f;
     float h = kStripH;
-    if (!t.work_logs_expanded) return h;
+    if (!t.work_logs_expanded && !L.worklog_live) return h;
     h += 4.f;
     for (const WorkLogEntry& e : t.work_logs) {
+        if (e.note) {
+            TurnLayout::Note& n = L.notes.emplace_back();
+            for (const MdBlock& b : parse_markdown_cached(n.cache, e.summary)) {
+                BlockGeom g = layout_block(r, b, col_w);
+                g.y = n.h;
+                n.h += g.h + block_gap_after(b.kind);
+                n.geoms.push_back(std::move(g));
+            }
+            if (!n.cache.blocks.empty()) n.h -= block_gap_after(n.cache.blocks.back().kind);
+            h += n.h + kNoteGap * 2.f;
+            continue;
+        }
         h += kCardH + kCardGap;
         if (ctx.expanded_outputs.count(e.id) != 0 && !e.output.empty()) {
             h += output_preview_height(r, output_preview(e)) + kCardGap;
         }
     }
-    (void)col_w;
     return h;
 }
 
-void render_work_log(IRenderer& r, ChatCtx& ctx, TranscriptTurn& t, size_t turn_idx, Point origin,
-                     float col_w, Rect view) {
+void render_work_log(IRenderer& r, ChatCtx& ctx, TranscriptTurn& t, const TurnLayout& L, size_t turn_idx,
+                     Point origin, float col_w, Rect view) {
     if (t.work_logs.empty()) return;
     const Theme& tk = r.theme();
-    const bool running = turn_any_running(t);
+    const bool running = L.worklog_live || turn_any_running(t);
     const float strip_y = origin.y;
 
     // --- Summary strip: minimalist Synara row ------------------------------
@@ -125,7 +138,7 @@ void render_work_log(IRenderer& r, ChatCtx& ctx, TranscriptTurn& t, size_t turn_
         // Chevron affordance (› when collapsed, ⌄ when expanded).
         const float chev = 11.f;
         x += 5.f;
-        r.draw_icon(t.work_logs_expanded ? IconId::ChevronDown : IconId::ChevronRightSm,
+        r.draw_icon(t.work_logs_expanded || L.worklog_live ? IconId::ChevronDown : IconId::ChevronRightSm,
                     Rect{x, cy - chev * 0.5f, chev, chev}, tk.text_tertiary);
         x += chev + 2.f;
 
@@ -133,11 +146,24 @@ void render_work_log(IRenderer& r, ChatCtx& ctx, TranscriptTurn& t, size_t turn_
                             HitKind::ToggleWorkLog, static_cast<uint32_t>(turn_idx));
     }
 
-    if (!t.work_logs_expanded) return;
+    if (!t.work_logs_expanded && !L.worklog_live) return;
 
-    // --- Expanded tool cards ------------------------------------------------
+    // --- Expanded narration + tool cards ------------------------------------
     float y = strip_y + kStripH + 4.f;
+    size_t note_i = 0;
     for (const WorkLogEntry& e : t.work_logs) {
+        if (e.note) {
+            if (note_i >= L.notes.size()) break;  // layout predates this entry
+            const TurnLayout::Note& n = L.notes[note_i++];
+            y += kNoteGap;
+            if (y + n.h >= view.y && y <= view.y + view.h) {
+                const size_t count = std::min(n.cache.blocks.size(), n.geoms.size());
+                for (size_t bi = 0; bi < count; ++bi)
+                    render_block(r, ctx, n.cache.blocks[bi], n.geoms[bi], Point{origin.x, y + n.geoms[bi].y}, view);
+            }
+            y += n.h + kNoteGap;
+            continue;
+        }
         bool out_expanded = ctx.expanded_outputs.count(e.id) != 0 && !e.output.empty();
         float card_block_h = kCardH + (out_expanded ? output_preview_height(r, output_preview(e)) + kCardGap : 0.f);
         if (y + card_block_h >= view.y && y <= view.y + view.h) {
@@ -149,19 +175,23 @@ void render_work_log(IRenderer& r, ChatCtx& ctx, TranscriptTurn& t, size_t turn_
 
             float tx = card.x + 9.f + sicon + 8.f;
             float name_size = metrics::TEXT_CHAT_SM;
-            draw_text(r, e.tool_name, tx, y + (kCardH - nat_line_h(r, name_size, FontStyle::Mono)) * 0.5f,
-                      name_size, tk.foreground, FontStyle::Mono);
-            tx += text_width(r, e.tool_name, name_size, FontStyle::Mono) + 10.f;
-
             // Right-side expand affordance when there is output to show.
             float right_reserve = 20.f;
+            // ACP agents title tools with the whole command line; keep it inside the card.
+            const std::string name = truncate_to_width(r, e.tool_name, name_size, FontStyle::Mono,
+                                                       std::max(30.f, card.x + col_w - right_reserve - tx));
+            draw_text(r, name, tx, y + (kCardH - nat_line_h(r, name_size, FontStyle::Mono)) * 0.5f,
+                      name_size, tk.foreground, FontStyle::Mono);
+            tx += text_width(r, name, name_size, FontStyle::Mono) + 10.f;
+
             if (out_expanded || !e.output.empty()) {
                 const float ch = 10.f;
                 r.draw_icon(out_expanded ? IconId::ChevronDown : IconId::ChevronRightSm,
                             Rect{card.x + col_w - 8.f - ch, y + (kCardH - ch) * 0.5f, ch, ch},
                             tk.text_tertiary);
             }
-            if (!e.summary.empty()) {
+            // ACP titles often already name the target ("read: a.txt"); don't repeat it.
+            if (!e.summary.empty() && e.tool_name.find(e.summary) == std::string::npos) {
                 float avail = card.x + col_w - right_reserve - tx;
                 if (avail > 30.f) {
                     std::string summ = truncate_to_width(r, e.summary, name_size, FontStyle::Ui, avail);

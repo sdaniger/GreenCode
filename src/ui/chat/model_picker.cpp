@@ -1,32 +1,34 @@
 #include "internal.hpp"
 
 #include <cctype>
+#include <thread>
+
+#include "greencode/core/auth.hpp"
+#include "greencode/core/provider.hpp"
 
 namespace greencode::ui::chat {
 namespace {
 
-struct PickerRow {
-    enum Kind : uint8_t { Header, Model, Backend, Effort } kind = Header;
+// One selectable model inside a tab.
+struct PickerItem {
     std::string label;
-    std::string sub;
-    std::string payload;
-    bool selected = false;
-    bool disabled = false;
+    std::string model;    // id as the provider/agent knows it
+    std::string payload;  // spec for AppState::set_active_model
 };
 
-constexpr float kPickerW = 340.f;
-constexpr float kPad = 8.f;
-constexpr float kHeaderH = 26.f;
-constexpr float kRowH = 30.f;
-constexpr float kEffortH = 40.f;
+// One icon tab: a native API provider or an external agent backend.
+struct PickerTab {
+    std::string id;  // provider or backend name; also the badge id
+    std::string label;
+    std::vector<PickerItem> items;
+};
 
-float row_height(PickerRow::Kind k) {
-    switch (k) {
-        case PickerRow::Header: return kHeaderH;
-        case PickerRow::Effort: return kEffortH;
-        default: return kRowH;
-    }
-}
+constexpr float kPickerW = 360.f;
+constexpr float kPad = 8.f;
+constexpr float kTabH = 40.f;
+constexpr float kSearchH = 40.f;
+constexpr float kRowH = 32.f;
+constexpr float kFooterH = 44.f;
 
 Color mode_color(const Theme& tk, PermissionMode m) {
     switch (m) {
@@ -48,58 +50,238 @@ const char* mode_label(PermissionMode m) {
     return "Ask before edits";
 }
 
+std::string ascii_lower(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
+// Badge brand of an agent's "<provider>/.../<model>" row: the model family when its name shows
+// one (opencode nests "codex-web-gpt/chatgpt-web/gpt-5.6-sol"), else the provider segment.
+std::string row_brand(const std::string& model) {
+    const std::string_view name = std::string_view(model).substr(model.rfind('/') + 1);
+    static constexpr std::pair<std::string_view, std::string_view> kFamilies[] = {
+        {"claude-", "anthropic"}, {"gpt-", "openai"},       {"o3", "openai"},       {"o4", "openai"},
+        {"gemini-", "google"},    {"mistral-", "mistral"},  {"devstral-", "mistral"},
+        {"codestral-", "mistral"}, {"magistral-", "mistral"}, {"grok-", "xai"},
+    };
+    for (const auto& [prefix, brand] : kFamilies)
+        if (name.substr(0, prefix.size()) == prefix) return std::string(brand);
+    return model_provider(model);
+}
+
+// The API provider whose models a vendor's own CLI runs.
+const char* vendor_api(std::string_view backend) {
+    if (backend == "claude") return "anthropic";
+    if (backend == "codex") return "openai";
+    return nullptr;
+}
+
+std::vector<PickerTab> build_tabs(const AppState& st, const ModelPickerState& mp,
+                                  const std::string& cur_payload) {
+    std::vector<PickerTab> tabs;
+    auto tab_for = [&tabs](const std::string& id) -> PickerTab& {
+        for (PickerTab& t : tabs)
+            if (t.id == id) return t;
+        std::string label = id;
+        if (id == "anthropic" || id == "claude") label = "Claude";
+        else if (id == "openai" || id == "codex") label = "OpenAI";
+        else if (const ApiProviderDef* p = find_api_provider(id)) label = p->label;
+        else if (const HarnessDef* h = find_harness(id)) label = h->label;
+        tabs.push_back(PickerTab{id, std::move(label), {}});
+        return tabs.back();
+    };
+    auto add = [](PickerTab& t, const std::string& model, std::string payload) {
+        for (const PickerItem& it : t.items)
+            if (it.payload == payload) return;
+        t.items.push_back(PickerItem{humanize_model(model), model, std::move(payload)});
+    };
+
+    // Native providers: the live /models list first, then configured extras.
+    for (const auto& [prov, ids] : mp.api_models) {
+        PickerTab& t = tab_for(prov);
+        for (const std::string& id : ids) add(t, prov + "/" + id, prov + "/" + id);
+    }
+    for (const std::string& m : st.cfg.all_picker_models()) {
+        std::string id = model_provider(m);
+        if (id.empty()) id = "models";
+        add(tab_for(id), m, m);
+    }
+    // Providers without credentials cannot run their models; keep only the active one.
+    std::erase_if(tabs, [&](const PickerTab& t) {
+        if (!st.cfg.providers.count(t.id) || mp.connected.count(t.id) || mp.api_models.count(t.id))
+            return false;
+        return std::none_of(t.items.begin(), t.items.end(),
+                            [&](const PickerItem& it) { return it.payload == cur_payload; });
+    });
+
+    for (const BackendCfg& b : st.cfg.backends) {
+        if (!b.available || !b.enabled) continue;
+        PickerTab& t = tab_for(b.name);
+        // set_active_model routes "<backend>/<model>" to that backend.
+        if (auto it = mp.backend_models.find(b.name); it != mp.backend_models.end()) {
+            for (const std::string& m : it->second) add(t, m, b.name + "/" + m);
+        } else if (const char* api = vendor_api(b.name)) {
+            // No cached list: the vendor CLI runs the ids its vendor's API lists.
+            for (const PickerTab& v : tabs) {
+                if (v.id != api) continue;
+                for (const PickerItem& it : v.items) {
+                    const std::string m = ProviderRegistry::split_model_spec(it.model).second;
+                    add(t, m, b.name + "/" + m);
+                }
+            }
+        }
+        if (t.items.empty()) t.items.push_back(PickerItem{"Agent default", {}, b.name});
+    }
+
+    // Dated snapshots ("claude-haiku-4-5-20251001") repeat their alias; list the alias only.
+    for (PickerTab& t : tabs) {
+        std::set<std::string_view> models;
+        for (const PickerItem& it : t.items) models.insert(it.model);
+        std::vector<bool> dated(t.items.size());
+        for (size_t i = 0; i < t.items.size(); ++i) {
+            const std::string& m = t.items[i].model;
+            dated[i] = t.items[i].payload != cur_payload && m.size() >= 10 && m[m.size() - 9] == '-' &&
+                       std::all_of(m.end() - 8, m.end(), [](unsigned char c) { return std::isdigit(c); }) &&
+                       models.count(std::string_view(m).substr(0, m.size() - 9));
+        }
+        std::vector<PickerItem> kept;
+        for (size_t i = 0; i < t.items.size(); ++i)
+            if (!dated[i]) kept.push_back(std::move(t.items[i]));
+        t.items = std::move(kept);
+    }
+
+    // One tab per vendor, kept separate only while the current thread runs on the folded side.
+    // Claude Code folds into the Anthropic API; the OpenAI API folds into Codex, since a
+    // ChatGPT sign-in only works through Codex.
+    auto fold = [&](std::string_view from, std::string_view into) {
+        const bool has_into =
+            std::any_of(tabs.begin(), tabs.end(), [&](const PickerTab& t) { return t.id == into; });
+        if (!has_into || cur_payload == from ||
+            (cur_payload.size() > from.size() && cur_payload.starts_with(from) && cur_payload[from.size()] == '/'))
+            return;
+        std::erase_if(tabs, [&](const PickerTab& t) { return t.id == from; });
+    };
+    fold("claude", "anthropic");
+    fold("openai", "codex");
+    return tabs;
+}
+
+void select_tab(ModelPickerState& mp, std::string id) {
+    mp.tab = std::move(id);
+    mp.query.clear();
+    mp.active = 0;
+    mp.scroll = 0.f;
+}
+
+void pick_row(ChatCtx& ctx, size_t i) {
+    if (i < ctx.model_picker.row_payloads.size()) model_picker_choose(ctx, ctx.model_picker.row_payloads[i]);
+}
+
 }  // namespace
+
+void model_picker_choose(ChatCtx& ctx, const std::string& payload) {
+    AppState& st = ctx.state;
+    st.set_active_model(payload);
+    // Outside a thread the next prompt creates one; remember the choice for it.
+    // The picker stays open so effort can be set next.
+    ctx.model_picker.pending = st.route == RouteKind::Thread ? std::string() : payload;
+}
 
 void render_model_picker(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     const Theme& tk = r.theme();
     AppState& st = ctx.state;
+    ModelPickerState& mp = ctx.model_picker;
 
-    // --- Build the row model -------------------------------------------------
-    std::vector<PickerRow> rows;
+    if (mp.sync->dirty.exchange(false)) {
+        mp.backend_models = load_backend_models();
+        {
+            std::lock_guard<std::mutex> lk(mp.sync->mu);
+            mp.api_models = mp.sync->api_models;
+        }
+        mp.connected.clear();
+        for (const auto& [name, p] : st.cfg.providers)
+            if (p.enabled && AuthStore::status(name, st.cfg).signed_in) mp.connected.insert(name);
+        // Ask each usable provider for its full model list once per run.
+        if (!mp.api_listed) {
+            mp.api_listed = true;
+            std::vector<std::string> names;
+            for (const auto& [name, p] : st.cfg.providers)
+                if (p.enabled && (mp.connected.count(name) || p.api_key_env.empty())) names.push_back(name);
+            std::thread([cfg = st.cfg, names, sync = mp.sync, win = st.window]() {
+                for (const std::string& name : names) {
+                    auto ids = ProviderRegistry::list_models(cfg, name);
+                    if (!ids || ids.value().empty() || sync->destroyed) continue;
+                    {
+                        std::lock_guard<std::mutex> lk(sync->mu);
+                        sync->api_models[name] = std::move(ids.value());
+                    }
+                    sync->dirty = true;
+                    if (win) win->request_redraw();
+                }
+            }).detach();
+        }
+        // Agents never run yet have no cached list: ask each ACP agent once in the background.
+        for (const BackendCfg& b : st.cfg.backends) {
+            if (!b.available || !b.enabled || b.protocol != ExternalProtocol::Acp ||
+                mp.backend_models.count(b.name) || !mp.probed.insert(b.name).second)
+                continue;
+            std::thread([b, cwd = st.active_cwd, sync = mp.sync, win = st.window]() {
+                if (probe_acp_models(b, cwd).empty() || sync->destroyed) return;
+                sync->dirty = true;
+                if (win) win->request_redraw();
+            }).detach();
+        }
+    }
+
+    // --- Model ---------------------------------------------------------------
     const std::string cur_model = current_model_spec(ctx);
     const std::string cur_backend = current_backend(ctx);
+    const std::string cur_payload =
+        cur_backend == "native" ? cur_model : cur_backend + "/" + cur_model;
+    const std::vector<PickerTab> tabs = build_tabs(st, mp, cur_payload);
+    auto is_current = [&](const PickerItem& it) {
+        return it.payload == cur_payload || it.payload == cur_backend;
+    };
 
-    rows.push_back(PickerRow{PickerRow::Header, "Models", {}, {}, false, false});
-    std::vector<std::string> models = st.cfg.all_picker_models();
-    if (models.empty()) {
-        rows.push_back(PickerRow{PickerRow::Model, "No models configured", {}, {}, false, true});
-    } else {
-        for (const std::string& m : models) {
-            PickerRow row;
-            row.kind = PickerRow::Model;
-            row.label = humanize_model(m);
-            row.sub = model_provider(m);
-            row.payload = m;
-            row.selected = (m == cur_model);
-            rows.push_back(std::move(row));
+    const PickerTab* tab = nullptr;
+    for (const PickerTab& t : tabs)
+        if (t.id == mp.tab) tab = &t;
+    if (!tab) {
+        // Open on the tab holding the active model.
+        for (const PickerTab& t : tabs)
+            for (const PickerItem& it : t.items)
+                if (!tab && is_current(it)) tab = &t;
+        if (!tab && !tabs.empty()) tab = &tabs.front();
+        mp.tab = tab ? tab->id : std::string();
+    }
+
+    mp.tab_ids.clear();
+    for (const PickerTab& t : tabs) mp.tab_ids.push_back(t.id);
+
+    std::vector<const PickerItem*> rows;
+    if (tab) {
+        const std::string q = ascii_lower(mp.query);
+        for (const PickerItem& it : tab->items) {
+            if (q.empty() || ascii_lower(it.label).find(q) != std::string::npos ||
+                ascii_lower(it.model).find(q) != std::string::npos)
+                rows.push_back(&it);
         }
     }
+    mp.row_payloads.clear();
+    for (const PickerItem* it : rows) mp.row_payloads.push_back(it->payload);
+    if (mp.active >= rows.size()) mp.active = rows.empty() ? 0 : rows.size() - 1;
 
-    std::vector<const BackendCfg*> backends;
-    for (const BackendCfg& b : st.cfg.backends) {
-        if (b.available && b.enabled) backends.push_back(&b);
-    }
-    if (!backends.empty()) {
-        rows.push_back(PickerRow{PickerRow::Header, "External backends", {}, {}, false, false});
-        for (const BackendCfg* b : backends) {
-            PickerRow row;
-            row.kind = PickerRow::Backend;
-            row.label = b->name;
-            row.sub = "external";
-            row.payload = b->name;
-            row.selected = (b->name == cur_backend);
-            rows.push_back(std::move(row));
-        }
-    }
-
-    rows.push_back(PickerRow{PickerRow::Header, "Reasoning effort", {}, {}, false, false});
-    rows.push_back(PickerRow{PickerRow::Effort, {}, {}, {}, false, false});
-
-    // --- Geometry -------------------------------------------------------------
-    float content_h = 2.f * kPad;
-    for (const PickerRow& row : rows) content_h += row_height(row.kind);
-    const float max_h = std::min(460.f, bounds.h - 180.f);
-    const float pop_h = std::min(content_h, max_h);
+    // --- Geometry ------------------------------------------------------------
+    const float fixed_h = kTabH + 1.f + kSearchH + 1.f + 1.f + kFooterH;
+    const float list_content = static_cast<float>(std::max<size_t>(rows.size(), 1)) * kRowH + 8.f;
+    // Sized by the largest tab so the tab row stays put while switching tabs or typing.
+    size_t tab_rows = 1;
+    for (const PickerTab& t : tabs) tab_rows = std::max(tab_rows, t.items.size());
+    const float max_h = std::min(520.f, bounds.h - 180.f);
+    const float list_h = std::max(kRowH + 8.f, std::min(static_cast<float>(tab_rows) * kRowH + 8.f,
+                                                        max_h - fixed_h));
+    const float pop_h = fixed_h + list_h;
 
     float x = ctx.model_button_rect.x;
     if (x + kPickerW > bounds.x + bounds.w - 8.f) x = bounds.x + bounds.w - 8.f - kPickerW;
@@ -109,102 +291,198 @@ void render_model_picker(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     Rect pop{x, bottom - pop_h, kPickerW, pop_h};
     ctx.model_picker_rect = pop;
 
-    const float max_scroll = std::max(0.f, content_h - pop_h);
-    ctx.model_picker.scroll = clampf(ctx.model_picker.scroll, 0.f, max_scroll);
-
     r.push_quad(pop, tk.popover_bg, 14.f, 1.f, tk.popover_border, 24.f);
-    r.push_clip(pop.inset(1.f));
+    float y = pop.y;
 
-    const float size = metrics::TEXT_UI_SM;
-    float y = pop.y + kPad - ctx.model_picker.scroll;
-    for (const PickerRow& row : rows) {
-        const float rh = row_height(row.kind);
-        const bool visible = (y + rh >= pop.y && y <= pop.y + pop.h);
-        if (visible) {
-            switch (row.kind) {
-                case PickerRow::Header: {
-                    draw_text(r, row.label, pop.x + 12.f,
-                              y + (rh - nat_line_h(r, metrics::TEXT_UI_XS, FontStyle::UiSemiBold)) * 0.5f,
-                              metrics::TEXT_UI_XS, tk.text_tertiary, FontStyle::UiSemiBold);
-                    break;
-                }
-                case PickerRow::Model: {
-                    Rect row_rect{pop.x + 4.f, y, kPickerW - 8.f, rh};
-                    if (row.selected) r.push_quad(row_rect, tk.list_active, 7.f);
-                    const float cy = y + rh * 0.5f;
-                    float ix = row_rect.x + 8.f;
-                    if (!row.disabled) {
-                        r.draw_provider_badge(row.sub, Rect{ix, cy - 7.f, 14.f, 14.f}, tk.accent);
-                        ix += 14.f + 8.f;
-                    }
-                    draw_text(r, row.label, ix, cy - nat_line_h(r, size, FontStyle::Ui) * 0.5f, size,
-                              row.disabled ? tk.text_tertiary
-                                           : (row.selected ? tk.foreground : tk.text_secondary),
-                              row.selected ? FontStyle::UiSemiBold : FontStyle::Ui);
-                    if (row.selected) {
-                        r.draw_icon(IconId::Check,
-                                    Rect{row_rect.x + row_rect.w - 20.f, cy - 6.f, 12.f, 12.f}, tk.success);
-                    }
-                    if (!row.disabled) {
-                        ctx.add_hit(row_rect, HitKind::ModelSelect, 0, row.payload);
-                    }
-                    break;
-                }
-                case PickerRow::Backend: {
-                    Rect row_rect{pop.x + 4.f, y, kPickerW - 8.f, rh};
-                    if (row.selected) r.push_quad(row_rect, tk.list_active, 7.f);
-                    const float cy = y + rh * 0.5f;
-                    float ix = row_rect.x + 8.f;
-                    r.draw_icon(IconId::Terminal, Rect{ix, cy - 7.f, 14.f, 14.f}, tk.text_tertiary);
-                    ix += 14.f + 8.f;
-                    draw_text(r, row.label, ix, cy - nat_line_h(r, size, FontStyle::Ui) * 0.5f, size,
-                              row.selected ? tk.foreground : tk.text_secondary,
-                              row.selected ? FontStyle::UiSemiBold : FontStyle::Ui);
-                    ix += text_width(r, row.label, size, FontStyle::Ui) + 8.f;
-                    draw_text(r, row.sub, ix, cy - nat_line_h(r, metrics::TEXT_UI_2XS, FontStyle::Ui) * 0.5f,
-                              metrics::TEXT_UI_2XS, tk.text_tertiary, FontStyle::Ui);
-                    if (row.selected) {
-                        r.draw_icon(IconId::Check,
-                                    Rect{row_rect.x + row_rect.w - 20.f, cy - 6.f, 12.f, 12.f}, tk.success);
-                    }
-                    // Integration contract: AppState::set_active_model() routes a
-                    // spec equal to a configured backend name to AgentSession::set_backend.
-                    ctx.add_hit(row_rect, HitKind::BackendSelect, 0, row.payload);
-                    break;
-                }
-                case PickerRow::Effort: {
-                    static const char* kEffortLabels[] = {"Low", "Medium", "High", "Max"};
-                    static const char* kEffortValues[] = {"low", "medium", "high", "max"};
-                    std::string cur = current_effort(ctx).value_or("");
-                    for (char& c : cur) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                    const float gap = 6.f;
-                    const float inner_w = kPickerW - 2.f * kPad - 8.f;
-                    const float pw = (inner_w - 3.f * gap) / 4.f;
-                    const float ph = 26.f;
-                    const float py = y + (rh - ph) * 0.5f;
-                    for (int i = 0; i < 4; ++i) {
-                        Rect pill{pop.x + kPad + 4.f + static_cast<float>(i) * (pw + gap), py, pw, ph};
-                        const bool sel = (cur == kEffortValues[i]);
-                        if (sel) {
-                            r.push_quad(pill, Color::mix(tk.accent, tk.popover_bg, 0.22f), ph * 0.5f, 1.f,
-                                        tk.accent.with_alpha(0.7f));
-                        } else {
-                            r.push_quad(pill, Color{}, ph * 0.5f, 1.f, tk.border);
-                        }
-                        float tw = text_width(r, kEffortLabels[i], metrics::TEXT_UI_XS, FontStyle::UiMedium);
-                        draw_text(r, kEffortLabels[i], pill.x + (pw - tw) * 0.5f,
-                                  pill.y + (ph - nat_line_h(r, metrics::TEXT_UI_XS, FontStyle::UiMedium)) * 0.5f,
-                                  metrics::TEXT_UI_XS,
-                                  sel ? tk.foreground : tk.text_tertiary, FontStyle::UiMedium);
-                        ctx.add_hit(pill, HitKind::EffortSelect, 0, kEffortValues[i]);
-                    }
-                    break;
-                }
-            }
+    // --- Tabs ----------------------------------------------------------------
+    if (!tabs.empty()) {
+        const float tab_w = std::min(36.f, (kPickerW - 2.f * kPad) / static_cast<float>(tabs.size()));
+        const float icon = std::min(18.f, tab_w - 8.f);
+        float tx = pop.x + kPad;
+        for (const PickerTab& t : tabs) {
+            Rect tr{tx, y + 4.f, tab_w, kTabH - 4.f};
+            const float cx = tr.x + tab_w * 0.5f;
+            const float cy = tr.y + (tr.h - 4.f) * 0.5f;
+            r.draw_provider_badge(t.id, Rect{cx - icon * 0.5f, cy - icon * 0.5f, icon, icon},
+                                  tk.accent);
+            if (&t == tab) r.push_quad(Rect{cx - 9.f, tr.bottom() - 4.f, 18.f, 2.f}, tk.accent, 1.f);
+            ctx.add_hit(tr, HitKind::PickerTab, 0, t.id);
+            tx += tab_w;
         }
-        y += rh;
+    }
+    y += kTabH;
+    r.push_quad(Rect{pop.x, y, pop.w, 1.f}, tk.border);
+    y += 1.f;
+
+    // --- Search --------------------------------------------------------------
+    {
+        Rect sr{pop.x, y, pop.w, kSearchH};
+        const float cy = sr.y + sr.h * 0.5f;
+        r.draw_icon(IconId::Search, Rect{sr.x + 14.f, cy - 7.f, 14.f, 14.f}, tk.text_tertiary);
+        const float tx = sr.x + 38.f;
+        const float size = metrics::TEXT_UI_SM;
+        const bool empty = mp.query.empty();
+        const std::string shown =
+            empty ? "Search " + (tab ? tab->label : std::string("models")) + " models..." : mp.query;
+        r.push_clipped_text(shown, Rect{tx, sr.y, sr.w - 52.f, sr.h}, size,
+                            empty ? tk.text_tertiary : tk.foreground, FontStyle::Ui, true);
+        if (!empty) {
+            const float caret_x = std::min(tx + text_width(r, mp.query, size) + 1.f, sr.right() - 14.f);
+            r.push_quad(Rect{caret_x, cy - 8.f, 1.5f, 16.f}, tk.accent);
+        }
+        if (st.window) st.window->set_ime_rect(sr);
+    }
+    y += kSearchH;
+    r.push_quad(Rect{pop.x, y, pop.w, 1.f}, tk.border);
+    y += 1.f;
+
+    // --- Model list ----------------------------------------------------------
+    const Rect list{pop.x, y, pop.w, list_h};
+    if (mp.reveal_active) {
+        mp.reveal_active = false;
+        const float top = 4.f + static_cast<float>(mp.active) * kRowH;
+        if (top < mp.scroll) mp.scroll = top - 4.f;
+        if (top + kRowH > mp.scroll + list_h) mp.scroll = top + kRowH - list_h + 4.f;
+    }
+    mp.scroll = clampf(mp.scroll, 0.f, std::max(0.f, list_content - list_h));
+
+    r.push_clip(list);
+    const float size = metrics::TEXT_UI_SM;
+    if (rows.empty()) {
+        draw_text(r, "No models match", list.x + 16.f,
+                  list.y + 4.f + (kRowH - nat_line_h(r, size)) * 0.5f, size, tk.text_tertiary);
+    }
+    float ry = list.y + 4.f - mp.scroll;
+    for (size_t i = 0; i < rows.size(); ++i, ry += kRowH) {
+        if (ry + kRowH < list.y || ry > list.bottom()) continue;
+        const PickerItem& it = *rows[i];
+        const bool selected = is_current(it);
+        Rect rr{list.x + 6.f, ry + 1.f, list.w - 12.f, kRowH - 2.f};
+        if (selected) r.push_quad(rr, tk.list_active, 7.f);
+        else if (i == mp.active) r.push_quad(rr, tk.list_hover, 7.f);
+        const float cy = rr.y + rr.h * 0.5f;
+        float ix = rr.x + 10.f;
+        // Agents like omp serve several providers; badge rows whose provider differs from the tab.
+        const std::string prov = model_provider(it.model).empty() ? std::string() : row_brand(it.model);
+        const char* vendor = vendor_api(tab->id);
+        if (!prov.empty() && prov != tab->id && !(vendor && prov == vendor)) {
+            r.draw_provider_badge(prov, Rect{ix, cy - 7.f, 14.f, 14.f}, tk.accent);
+            ix += 14.f + 8.f;
+        }
+        float right = rr.right() - 8.f;
+        if (i < 9) {
+            const std::string key = "\xE2\x8C\x98" + std::to_string(i + 1);  // ⌘N
+            const float kw = text_width(r, key, metrics::TEXT_UI_XS) + 12.f;
+            Rect pill{right - kw, cy - 10.f, kw, 20.f};
+            r.push_quad(pill, tk.btn_secondary_bg, 10.f);
+            draw_text(r, key, pill.x + 6.f, cy - nat_line_h(r, metrics::TEXT_UI_XS) * 0.5f,
+                      metrics::TEXT_UI_XS, tk.text_tertiary);
+            right = pill.x - 8.f;
+        }
+        if (selected) {
+            r.draw_icon(IconId::Check, Rect{right - 12.f, cy - 6.f, 12.f, 12.f}, tk.success);
+            right -= 20.f;
+        }
+        r.push_clipped_text(it.label, Rect{ix, rr.y, std::max(0.f, right - ix), rr.h}, size,
+                            selected ? tk.foreground : tk.text_secondary,
+                            selected ? FontStyle::UiSemiBold : FontStyle::Ui, true);
+        ctx.add_hit_clipped(rr, list, HitKind::ModelSelect, static_cast<uint32_t>(i), it.payload);
     }
     r.pop_clip();
+    y += list_h;
+    r.push_quad(Rect{pop.x, y, pop.w, 1.f}, tk.border);
+    y += 1.f;
+
+    // --- Effort footer -------------------------------------------------------
+    {
+        static const char* kEffortLabels[] = {"Low", "Medium", "High", "Max"};
+        static const char* kEffortValues[] = {"low", "medium", "high", "max"};
+        const std::string cur = ascii_lower(current_effort(ctx).value_or(""));
+        const float cy = y + kFooterH * 0.5f;
+        draw_text(r, "Effort", pop.x + 14.f, cy - nat_line_h(r, metrics::TEXT_UI_XS, FontStyle::UiSemiBold) * 0.5f,
+                  metrics::TEXT_UI_XS, tk.text_tertiary, FontStyle::UiSemiBold);
+        const float gap = 6.f;
+        const float left = pop.x + 70.f;
+        const float pw = (pop.right() - kPad - left - 3.f * gap) / 4.f;
+        const float ph = 26.f;
+        for (int i = 0; i < 4; ++i) {
+            Rect pill{left + static_cast<float>(i) * (pw + gap), cy - ph * 0.5f, pw, ph};
+            const bool sel = (cur == kEffortValues[i]);
+            if (sel) {
+                r.push_quad(pill, Color::mix(tk.accent, tk.popover_bg, 0.22f), ph * 0.5f, 1.f,
+                            tk.accent.with_alpha(0.7f));
+            } else {
+                r.push_quad(pill, Color{}, ph * 0.5f, 1.f, tk.border);
+            }
+            const float tw = text_width(r, kEffortLabels[i], metrics::TEXT_UI_XS, FontStyle::UiMedium);
+            draw_text(r, kEffortLabels[i], pill.x + (pw - tw) * 0.5f,
+                      pill.y + (ph - nat_line_h(r, metrics::TEXT_UI_XS, FontStyle::UiMedium)) * 0.5f,
+                      metrics::TEXT_UI_XS, sel ? tk.foreground : tk.text_tertiary, FontStyle::UiMedium);
+            ctx.add_hit(pill, HitKind::EffortSelect, 0, kEffortValues[i]);
+        }
+    }
+}
+
+bool model_picker_handle_key(ChatCtx& ctx, const InputEvent& ev) {
+    ModelPickerState& mp = ctx.model_picker;
+    if (ev.key == KeyCode::Char && ev.mods.cmd && ev.codepoint >= '1' && ev.codepoint <= '9') {
+        pick_row(ctx, ev.codepoint - '1');
+        return true;
+    }
+    if (ev.mods.cmd || ev.mods.ctrl) return false;  // app shortcuts still work
+
+    auto cycle_tab = [&](int dir) {
+        const size_t n = mp.tab_ids.size();
+        if (n == 0) return;
+        size_t i = 0;
+        while (i < n && mp.tab_ids[i] != mp.tab) ++i;
+        select_tab(mp, mp.tab_ids[static_cast<size_t>(static_cast<int>(i + n) + dir) % n]);
+    };
+    switch (ev.key) {
+        case KeyCode::Escape:
+            ctx.state.model_picker_open = false;
+            break;
+        case KeyCode::Enter:
+            pick_row(ctx, mp.active);
+            break;
+        case KeyCode::Up:
+            if (mp.active > 0) --mp.active;
+            mp.reveal_active = true;
+            break;
+        case KeyCode::Down:
+            if (mp.active + 1 < mp.row_payloads.size()) ++mp.active;
+            mp.reveal_active = true;
+            break;
+        case KeyCode::Tab:
+            cycle_tab(ev.mods.shift ? -1 : 1);
+            break;
+        case KeyCode::Left:
+            cycle_tab(-1);
+            break;
+        case KeyCode::Right:
+            cycle_tab(1);
+            break;
+        case KeyCode::Backspace:
+            mp.query.erase(utf8_prev(mp.query, mp.query.size()));
+            mp.active = 0;
+            mp.scroll = 0.f;
+            break;
+        default:
+            break;  // printable keys arrive as TextInput
+    }
+    return true;
+}
+
+void model_picker_handle_text(ChatCtx& ctx, const InputEvent& ev) {
+    if (ev.type != InputEvent::Type::TextInput) return;  // IME composition: wait for the commit
+    ModelPickerState& mp = ctx.model_picker;
+    mp.query += ev.text;
+    mp.active = 0;
+    mp.scroll = 0.f;
+}
+
+void model_picker_select_tab(ChatCtx& ctx, const std::string& id) {
+    select_tab(ctx.model_picker, id);
 }
 
 void render_mode_menu(IRenderer& r, ChatCtx& ctx, Rect bounds) {

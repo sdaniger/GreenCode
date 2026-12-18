@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdlib>
 #include <map>
 #include <memory>
@@ -181,6 +182,62 @@ Result<std::unique_ptr<IProvider>> ProviderRegistry::create_provider(
     }
 
     return Result<std::unique_ptr<IProvider>>::success(std::move(provider));
+}
+
+Result<std::vector<std::string>> ProviderRegistry::list_models(const Config& cfg,
+                                                               std::string_view provider_name) {
+    using R = Result<std::vector<std::string>>;
+    auto it = cfg.providers.find(std::string(provider_name));
+    if (it == cfg.providers.end()) return R::failure("unknown provider: " + std::string(provider_name));
+    ProviderCfg pcfg = it->second;
+    if (pcfg.name.empty()) pcfg.name = it->first;
+    const std::string key = provider::detail::resolve_api_key(pcfg);
+    if (key.empty() && !pcfg.api_key_env.empty()) return R::failure(pcfg.name + ": not signed in");
+
+    std::map<std::string, std::string> headers = provider::detail::base_headers(pcfg);
+    std::string base = provider::detail::effective_base_url(pcfg);
+    while (!base.empty() && base.back() == '/') base.pop_back();
+    std::string url;
+    switch (pcfg.wire) {
+        case WireKind::Anthropic:
+            url = provider::detail::anthropic_root(pcfg.base_url) + "/v1/models?limit=1000";
+            provider::detail::add_anthropic_auth(headers, key);
+            break;
+        case WireKind::Gemini:
+            url = base + "/models?pageSize=1000";
+            headers["x-goog-api-key"] = key;
+            break;
+        default:
+            url = base + "/models";
+            headers["Authorization"] = "Bearer " + key;
+            break;
+    }
+    const HttpResponse resp = HttpClient::get(url, headers, 10000);
+    if (!resp.error.empty()) return R::failure(pcfg.name + ": " + resp.error);
+    if (resp.status >= 400) return R::failure(pcfg.name + ": HTTP " + std::to_string(resp.status));
+    const auto body = Json::parse(resp.body);
+    if (!body) return R::failure(pcfg.name + ": unexpected /models reply");
+
+    // {"data": [...]} (OpenAI, Anthropic, Mistral), {"models": [...]} (Gemini), or a bare array.
+    const Json& root = *body;
+    const Json& list = root.is_array() ? root : root["data"].is_array() ? root["data"] : root["models"];
+    std::vector<std::string> ids;
+    for (const Json& m : list.as_array()) {
+        // Skip embedding/OCR/etc. entries when the provider says what a model can do.
+        const Json& caps = m["capabilities"];
+        if (caps.is_object() && caps.contains("completion_chat") && !caps.get_bool("completion_chat"))
+            continue;
+        const Json& methods = m["supportedGenerationMethods"];
+        if (methods.is_array() &&
+            std::find(methods.as_array().begin(), methods.as_array().end(), Json("generateContent")) ==
+                methods.as_array().end())
+            continue;
+        std::string id = m.get_str("id");
+        if (id.empty()) id = m.get_str("name");
+        if (id.rfind("models/", 0) == 0) id.erase(0, 7);
+        if (!id.empty()) ids.push_back(std::move(id));
+    }
+    return R::success(std::move(ids));
 }
 
 Result<std::unique_ptr<IBackend>> ProviderRegistry::create_external_backend(

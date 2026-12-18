@@ -361,16 +361,20 @@ public:
     std::string name() const override { return cfg_.name.empty() ? "cli" : cfg_.name; }
 
     Result<void> run_prompt(
-        std::string_view prompt,
-        const std::filesystem::path& cwd,
-        std::string_view model,
+        const BackendTurn& turn,
         EventQueue& events,
         const std::atomic<bool>& cancel_flag) override {
         shutdown();
 
+        const std::filesystem::path& cwd = turn.cwd;
+        // Each run is a fresh CLI process, so it gets the thread so far as context.
+        std::string prompt(turn.prompt);
+        if (!turn.history.empty())
+            prompt = "Earlier conversation in this thread, for context:\n" + std::string(turn.history) +
+                     "\n\nCurrent request:\n" + prompt;
         const std::string backend_name = cfg_.name.empty() ? "cli" : cfg_.name;
         std::vector<std::string> cmd =
-            build_cli_command(backend_name, prompt, cwd, model, cfg_);
+            build_cli_command(backend_name, prompt, cwd, turn.model, cfg_);
 
         if (cmd.empty()) {
             return Result<void>::failure("no command configured for backend '" + backend_name + "'");

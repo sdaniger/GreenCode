@@ -606,8 +606,6 @@ const std::vector<HarnessDef>& harness_defs() {
          "https://github.com/mistralai/mistral-vibe"},
         {"hermes", "Hermes", "hermes", P::CliStream, {"hermes"}, "hermes setup",
          "https://github.com/NousResearch/hermes-agent"},
-        {"gemini", "Gemini CLI", "gemini", P::Acp, {"gemini", "--experimental-acp"}, "gemini",
-         "https://github.com/google-gemini/gemini-cli"},
     };
     return defs;
 }
@@ -658,12 +656,78 @@ const ApiProviderDef* find_api_provider(std::string_view name) {
     return nullptr;
 }
 
+namespace {
+std::filesystem::path backend_models_path() { return home_dir() / "backend-models.json"; }
+
+Json read_backend_models_json() {
+    std::ifstream in(backend_models_path(), std::ios::binary);
+    if (!in) return Json::object();
+    std::stringstream ss;
+    ss << in.rdbuf();
+    auto parsed = Json::parse(ss.str());
+    return parsed && parsed->is_object() ? std::move(*parsed) : Json::object();
+}
+}  // namespace
+
+std::map<std::string, std::vector<std::string>> load_backend_models() {
+    std::map<std::string, std::vector<std::string>> out;
+    const Json root = read_backend_models_json();
+    for (const auto& [name, list] : root.as_object()) {
+        if (!list.is_array()) continue;  // e.g. "_projects" written by older builds
+        auto& ids = out[name];
+        for (const Json& m : list.as_array())
+            if (m.is_string() && !m.as_string().empty()) ids.push_back(m.as_string());
+    }
+    return out;
+}
+
+void save_backend_models(const std::string& backend, const std::vector<std::string>& models) {
+    // shortcut: read-modify-write without a lock; concurrent writers can drop one backend's
+    // list until its next run refreshes it. Add flock if that ever matters.
+    Json root = read_backend_models_json();
+    Json arr = Json::array();
+    for (const auto& m : models) arr.push_back(m);
+    root[backend] = std::move(arr);
+
+    const auto path = backend_models_path();
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    const auto tmp = path.parent_path() / ("backend-models." + std::to_string(getpid()) + ".tmp");
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) return;
+        out << root.dump();
+    }
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) std::filesystem::remove(tmp, ec);
+}
+
+std::optional<std::pair<std::string, std::string>> Config::backend_spec(std::string_view spec) const {
+    for (const auto& b : backends) {
+        if (spec == b.name) return std::pair{b.name, std::string()};
+        if (spec.size() > b.name.size() + 1 && spec.starts_with(b.name) &&
+            spec[b.name.size()] == '/' && !providers.count(b.name))
+            return std::pair{b.name, std::string(spec.substr(b.name.size() + 1))};
+    }
+    return std::nullopt;
+}
+
 void Config::detect_installed_backends() {
+    // Gemini CLI was retired for Antigravity; older builds keep writing its entry back.
+    std::erase_if(backends, [](const BackendCfg& b) {
+        return b.name == "gemini" && !b.command.empty() && b.command[0] == "gemini";
+    });
     for (const auto& def : harness_defs()) {
         // Check if already configured
         bool found = false;
         for (auto& b : backends) {
             if (b.name == def.name) {
+                // Older builds saved just the harness name (e.g. `vibe`, not `vibe-acp`); follow the
+                // built-in command then, but keep a command the user configured.
+                if (b.command.empty() || (b.command.size() == 1 && b.command[0] == def.name)) {
+                    b.command = def.command;
+                    b.protocol = def.protocol;
+                }
                 b.available = find_executable(def.executable).has_value();
                 found = true;
                 break;

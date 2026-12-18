@@ -72,17 +72,28 @@ public:
         const std::atomic<bool>* cancel_flag = nullptr) = 0;
 };
 
+// One turn handed to an external agent.
+struct BackendTurn {
+    std::string_view prompt;
+    std::filesystem::path cwd;
+    std::string_view model;
+    PermissionMode mode = PermissionMode::Ask;
+    std::string_view resume_id;  // agent session saved by an earlier turn ("" = none)
+    std::string_view history;    // earlier transcript, for an agent that starts without it
+};
+
 class IBackend {
 public:
     virtual ~IBackend() = default;
     virtual std::string name() const = 0;
     virtual Result<void> run_prompt(
-        std::string_view prompt,
-        const std::filesystem::path& cwd,
-        std::string_view model,
+        const BackendTurn& turn,
         EventQueue& events,
         const std::atomic<bool>& cancel_flag) = 0;
+    // Queues text for the agent while a turn runs.
     virtual void steer(std::string_view text) { (void)text; }
+    // Agent-side session to resume in a later process ("" when the agent has none).
+    virtual std::string session_id() const { return {}; }
 };
 
 class ProviderRegistry {
@@ -97,7 +108,13 @@ public:
     static Result<std::unique_ptr<IBackend>> create_external_backend(
         const Config& cfg,
         std::string_view backend_name);
+
+    // Chat model ids (without the provider prefix) from a configured provider's /models endpoint.
+    static Result<std::vector<std::string>> list_models(const Config& cfg, std::string_view provider_name);
 };
+
+// Starts an ACP agent session just to read the models it advertises; caches and returns them.
+std::vector<std::string> probe_acp_models(const BackendCfg& cfg, const std::filesystem::path& cwd);
 
 class ContextCompactor {
 public:

@@ -4,6 +4,8 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "greencode/core/json.hpp"
@@ -99,10 +101,13 @@ struct Config {
     static std::filesystem::path config_path();
     static std::optional<std::filesystem::path> find_executable(std::string_view name);
     std::vector<std::string> all_picker_models() const;
+    // "<backend>" or "<backend>/<model>" naming a configured backend -> {backend, model};
+    // nullopt for native "provider/model" specs (a provider of the same name wins).
+    std::optional<std::pair<std::string, std::string>> backend_spec(std::string_view spec) const;
     void detect_installed_backends();
 };
 
-// Coding-agent CLIs GreenCode can drive (Synara/t3code set plus vibe, hermes, gemini).
+// Coding-agent CLIs GreenCode can drive (Synara/t3code set plus vibe and hermes).
 struct HarnessDef {
     const char* name;
     const char* label;
@@ -125,6 +130,10 @@ struct ApiProviderDef {
     const char* key_url;  // where to create a key
 };
 const std::vector<ApiProviderDef>& api_provider_defs();
+
+// Model ids each external backend advertised, cached in ~/.greencode/backend-models.json.
+std::map<std::string, std::vector<std::string>> load_backend_models();
+void save_backend_models(const std::string& backend, const std::vector<std::string>& models);
 const ApiProviderDef* find_api_provider(std::string_view name);
 
 }  // namespace greencode

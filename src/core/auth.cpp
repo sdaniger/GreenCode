@@ -1,5 +1,6 @@
 #include "greencode/core/auth.hpp"
 
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -167,17 +168,42 @@ bool keychain_delete(std::string_view provider) {
 }
 #endif  // __APPLE__
 
-// Read-only: try to get secret from ~/.claude/.credentials.json
-std::optional<std::string> try_claude_cli_credentials() {
-    auto path = user_home_dir() / ".claude" / ".credentials.json";
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec)) return std::nullopt;
+#ifdef __APPLE__
+// Claude Code keeps its live login in the Keychain; read it through `security`, which the
+// item's ACL trusts, so no access prompt appears.
+std::optional<Json> claude_keychain_credentials() {
+    // Isolated homes (tests, GREENCODE_HOME) must not pick up the real login.
+    if (home_dir().lexically_normal() != (user_home_dir() / ".greencode").lexically_normal())
+        return std::nullopt;
+    FILE* p = popen("/usr/bin/security find-generic-password -s 'Claude Code-credentials' -w 2>/dev/null", "r");
+    if (!p) return std::nullopt;
+    std::string out;
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), p)) > 0) out.append(buf, n);
+    pclose(p);
+    return Json::parse(out);
+}
+#endif
 
-    std::ifstream file(path);
-    if (!file) return std::nullopt;
-    std::stringstream ss;
-    ss << file.rdbuf();
-    auto j = Json::parse(ss.str());
+// Read-only: Claude Code's login from the Keychain or ~/.claude/.credentials.json,
+// whichever expires later (the file copy is often a stale, revoked token).
+std::optional<std::string> try_claude_cli_credentials() {
+    std::optional<Json> j;
+    {
+        std::ifstream file(user_home_dir() / ".claude" / ".credentials.json");
+        if (file) {
+            std::stringstream ss;
+            ss << file.rdbuf();
+            j = Json::parse(ss.str());
+        }
+    }
+#ifdef __APPLE__
+    if (auto kc = claude_keychain_credentials()) {
+        auto expires = [](const Json& c) { return c["claudeAiOauth"].get_int("expiresAt", 0); };
+        if (!j || expires(*kc) >= expires(*j)) j = std::move(kc);
+    }
+#endif
     if (!j) return std::nullopt;
 
     // Try claudeAiOauth.accessToken

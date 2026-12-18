@@ -1483,11 +1483,8 @@ void ShellView::Impl::render_usage_popover(IRenderer& r) {
     hits.usage_popover_settings = Rect{};
     hits.usage_popover_refresh = Rect{};
 
-    // Translucent frosted-glass card matching Synara overlay surface.
-    const Color card_bg = (tk.variant == ThemeVariant::Dark)
-                              ? Color::rgba8(24, 24, 26, 0.92f)
-                              : Color::rgba8(250, 250, 252, 0.94f);
-    r.push_quad(card, card_bg, 12.f, 1.f, tk.popover_border, 24.f);
+    // Opaque: the renderer has no backdrop blur, so a translucent card lets the transcript bleed through.
+    r.push_quad(card, tk.popover_bg, 12.f, 1.f, tk.popover_border, 24.f);
 
     const float cx = card.x + pm.pad_x;
     const float cw = card.w - 2.f * pm.pad_x;

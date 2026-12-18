@@ -232,8 +232,8 @@ enum class HitKind : uint8_t {
     ModeButton,
     ModeSelect,        // a = 0 Full, 1 Ask, 2 Plan, 3 ReadOnly
     ModelButton,
-    ModelSelect,       // payload = model spec ("provider/model")
-    BackendSelect,     // payload = backend name
+    ModelSelect,       // a = row index, payload = spec for AppState::set_active_model
+    PickerTab,         // payload = model picker tab id (provider or backend name)
     EffortSelect,      // payload = "low" | "medium" | "high" | "max" (model picker popover)
     EffortBarClick,    // a = 0..3 bar index (control-bar 4-bar meter, direct set)
     AtSelect,          // payload = relative file path
@@ -340,8 +340,31 @@ struct ChatTokens {
 // Model picker state
 // ---------------------------------------------------------------------------
 
+// Shared with background model probes, which may outlive the view.
+struct BackendModelsSync {
+    std::atomic<bool> dirty{true};  // reload backend-models.json on next picker render
+    std::atomic<bool> destroyed{false};
+    std::mutex mu;
+    std::map<std::string, std::vector<std::string>> api_models;  // guarded by mu
+};
+
 struct ModelPickerState {
-    float scroll = 0.f;
+    float scroll = 0.f;  // model list scroll
+    std::string tab;     // provider/backend id; empty = the active model's tab
+    std::string query;
+    size_t active = 0;   // keyboard-highlighted row
+    std::string pending;  // choice made outside a thread; composer_send applies it to the new one
+    bool reveal_active = false;
+    // Filled by render for key handling.
+    std::vector<std::string> tab_ids;
+    std::vector<std::string> row_payloads;
+    std::map<std::string, std::vector<std::string>> backend_models;
+    std::map<std::string, std::vector<std::string>> api_models;  // native provider -> /models ids
+    std::set<std::string> connected;  // native providers with credentials
+    std::set<std::string> probed;     // ACP backends already asked for models this run
+    bool api_listed = false;          // /models fetch started this run
+    std::shared_ptr<BackendModelsSync> sync = std::make_shared<BackendModelsSync>();
+    ~ModelPickerState() { sync->destroyed = true; }
 };
 
 // ---------------------------------------------------------------------------
@@ -370,6 +393,17 @@ struct TurnLayout {
     float thinking_line_h = 0.f;
     float worklog_y = 0.f;
     float worklog_h = 0.f;
+    bool worklog_live = false;  // turn still running: log shown open, strip says "Working..."
+    struct Note {
+        MdParseCache cache;
+        std::vector<BlockGeom> geoms;
+        float h = 0.f;
+    };
+    std::vector<Note> notes;  // laid-out narration entries of an open work log, in order
+    float actions_y = -1.f;   // message action row (copy); < 0 when absent
+    float error_y = -1.f;     // inline error callout; < 0 when absent
+    float error_h = 0.f;
+    std::vector<LineGeom> error_lines;  // over the turn's `error`
 };
 
 // ---------------------------------------------------------------------------
@@ -477,8 +511,8 @@ struct ChatCtx {
 // ---------------------------------------------------------------------------
 
 // work_log.cpp
-float measure_work_log(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& t, float col_w);
-void render_work_log(IRenderer& r, ChatCtx& ctx, TranscriptTurn& t, size_t turn_idx, Point origin,
+float measure_work_log(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& t, float col_w, TurnLayout& L);
+void render_work_log(IRenderer& r, ChatCtx& ctx, TranscriptTurn& t, const TurnLayout& L, size_t turn_idx, Point origin,
                      float col_w, Rect view);
 
 // transcript.cpp
@@ -503,6 +537,10 @@ void composer_accept_slash(ChatCtx& ctx, size_t match_pos);
 
 // model_picker.cpp
 void render_model_picker(IRenderer& r, ChatCtx& ctx, Rect bounds);
+void model_picker_choose(ChatCtx& ctx, const std::string& payload);
+bool model_picker_handle_key(ChatCtx& ctx, const InputEvent& ev);
+void model_picker_handle_text(ChatCtx& ctx, const InputEvent& ev);
+void model_picker_select_tab(ChatCtx& ctx, const std::string& id);
 void render_mode_menu(IRenderer& r, ChatCtx& ctx, Rect bounds);
 
 // Shared session-state accessors (defined in composer.cpp).

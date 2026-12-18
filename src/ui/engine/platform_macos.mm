@@ -1779,4 +1779,38 @@ std::unique_ptr<PlatformWindow> PlatformWindow::create(const WindowConfig& cfg) 
     }
 }
 
+bool rasterize_harness_icon(std::string_view name, uint32_t w, uint32_t h, std::vector<uint8_t>& alpha) {
+    @autoreleasepool {
+        NSString* file = [[NSString alloc] initWithBytes:name.data()
+                                                  length:name.size()
+                                                encoding:NSUTF8StringEncoding];
+        // The .app ships assets/harness in Resources; dev builds read the source tree.
+        NSString* path = [[NSBundle mainBundle] pathForResource:file ofType:@"svg" inDirectory:@"harness"];
+        if (!path) path = [NSString stringWithFormat:@"%s/assets/harness/%@.svg", GREENCODE_SOURCE_DIR, file];
+        NSImage* image = [[NSImage alloc] initWithContentsOfFile:path];
+        const NSSize size = image ? image.size : NSZeroSize;
+        if (size.width <= 0 || size.height <= 0) return false;
+
+        // NSImage cannot draw into alpha-only contexts; render RGBA and keep the alpha.
+        std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4, 0);
+        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+        CGContextRef ctx = CGBitmapContextCreate(rgba.data(), w, h, 8, w * 4, space,
+                                                 static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedLast));
+        CGColorSpaceRelease(space);
+        if (!ctx) return false;
+        const CGFloat fit = std::min(w / size.width, h / size.height);
+        const NSRect dst = NSMakeRect((w - size.width * fit) * 0.5, (h - size.height * fit) * 0.5,
+                                      size.width * fit, size.height * fit);
+        [NSGraphicsContext saveGraphicsState];
+        NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:NO];
+        [image drawInRect:dst];
+        [NSGraphicsContext restoreGraphicsState];
+        CGContextRelease(ctx);
+
+        alpha.resize(static_cast<size_t>(w) * h);
+        for (size_t i = 0; i < alpha.size(); ++i) alpha[i] = rgba[i * 4 + 3];
+        return true;
+    }
+}
+
 }  // namespace greencode::ui

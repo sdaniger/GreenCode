@@ -14,6 +14,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <tuple>
 #include <utility>
 
 namespace greencode::ui {
@@ -169,6 +170,32 @@ TranscriptTurn& active_assistant_turn(ThreadRuntime& rt) {
     return rt.turns.back();
 }
 
+// Text written before a tool call is narration, not the answer: move it into the
+// work log so only the text after the last tool shows as the reply (Synara/Codex).
+void fold_narration(TranscriptTurn& t) {
+    const size_t b = t.text.find_first_not_of(" \t\r\n");
+    if (b != std::string::npos) {
+        WorkLogEntry note;
+        note.note = true;
+        note.running = false;
+        note.summary = t.text.substr(b, t.text.find_last_not_of(" \t\r\n") + 1 - b);
+        t.work_logs.push_back(std::move(note));
+    }
+    t.text.clear();
+}
+
+// A finished turn whose last text came before a trailing tool (an ACP plan, a final todo
+// update) still answers with that text: the last narration becomes the reply.
+void settle_answer(TranscriptTurn& t) {
+    if (!t.text.empty()) return;
+    for (auto e = t.work_logs.rbegin(); e != t.work_logs.rend(); ++e) {
+        if (!e->note) continue;
+        t.text = std::move(e->summary);
+        t.work_logs.erase(std::next(e).base());
+        return;
+    }
+}
+
 // Convert a persisted transcript into display turns. Tool-result messages are
 // folded into the originating assistant turn's work logs, and consecutive
 // assistant messages merge into one turn (matching live streaming behavior).
@@ -182,6 +209,7 @@ std::vector<TranscriptTurn> turns_from_messages(const std::vector<Message>& mess
     }
 
     std::vector<TranscriptTurn> turns;
+    uint64_t asked_ms = 0;  // when the user turn the current reply answers was sent
     for (const auto& m : messages) {
         if (m.role == Role::User) {
             std::string text;
@@ -191,6 +219,8 @@ std::vector<TranscriptTurn> turns_from_messages(const std::vector<Message>& mess
                 text += b.text;
             }
             if (text.empty()) continue;  // pure tool-result message
+            asked_ms = m.timestamp_ms;
+            if (!turns.empty()) settle_answer(turns.back());
             TranscriptTurn turn;
             turn.kind = TranscriptTurn::Kind::User;
             turn.text = std::move(text);
@@ -207,6 +237,7 @@ std::vector<TranscriptTurn> turns_from_messages(const std::vector<Message>& mess
             turns.push_back(std::move(turn));
             target = &turns.back();
         }
+        if (asked_ms > 0 && m.timestamp_ms > asked_ms) target->duration_ms = m.timestamp_ms - asked_ms;
         for (const auto& b : m.content) {
             switch (b.kind) {
                 case Block::Kind::Text:
@@ -218,6 +249,7 @@ std::vector<TranscriptTurn> turns_from_messages(const std::vector<Message>& mess
                     target->thinking += b.text;
                     break;
                 case Block::Kind::ToolUse: {
+                    fold_narration(*target);
                     WorkLogEntry entry;
                     entry.id = b.id;
                     entry.tool_name = b.name;
@@ -238,6 +270,7 @@ std::vector<TranscriptTurn> turns_from_messages(const std::vector<Message>& mess
             }
         }
     }
+    if (!turns.empty()) settle_answer(turns.back());
     // Drop assistant turns that ended up completely empty.
     turns.erase(std::remove_if(turns.begin(), turns.end(),
                                [](const TranscriptTurn& t) {
@@ -652,24 +685,23 @@ void AppState::answer_permission(Decision d) {
 
 void AppState::set_active_model(const std::string& model_spec) {
     if (model_spec.empty()) return;
-    bool is_backend = (model_spec == "native");
-    if (!is_backend) {
-        for (const auto& b : cfg.backends) {
-            if (b.name == model_spec) {
-                is_backend = true;
-                break;
-            }
-        }
-    }
+    // "native", "<backend>" or "<backend>/<model>" select an agent backend.
+    std::string backend, backend_model;
+    if (model_spec == "native") backend = model_spec;
+    else if (auto bs = cfg.backend_spec(model_spec)) std::tie(backend, backend_model) = *bs;
     auto rt = active_runtime();
-    if (is_backend) {
-        if (rt && rt->agent) rt->agent->set_backend(model_spec);
+    if (!backend.empty()) {
+        if (rt && rt->agent) {
+            rt->agent->set_backend(backend);
+            if (!backend_model.empty()) rt->agent->set_model(backend_model);
+        }
         for (auto& m : sessions) {
             if (m.id != active_session_id) continue;
-            m.backend = model_spec;
+            m.backend = backend;
+            if (!backend_model.empty()) m.model = backend_model;
             if (store) (void)store->save_meta(m);
             for (auto& tab : tabs) {
-                if (tab.session_id == m.id) tab.provider_hint = model_spec;
+                if (tab.session_id == m.id) tab.provider_hint = backend;
             }
             break;
         }
@@ -865,6 +897,7 @@ bool AppState::poll_agent_events() {
                 }
                 case Event::Kind::ToolStart: {
                     auto& turn = active_assistant_turn(*rt);
+                    fold_narration(turn);
                     WorkLogEntry entry;
                     entry.id = ev.id;
                     entry.tool_name = ev.name;
@@ -894,6 +927,7 @@ bool AppState::poll_agent_events() {
                     if (!matched) {
                         // Tolerate a missing ToolStart (e.g. hydrated mid-turn).
                         auto& turn = active_assistant_turn(*rt);
+                        fold_narration(turn);
                         WorkLogEntry entry;
                         entry.id = ev.id;
                         entry.tool_name = ev.name;
@@ -932,9 +966,15 @@ bool AppState::poll_agent_events() {
                 case Event::Kind::Notify:
                     push_toast("Notice", ev.text, false);
                     break;
-                case Event::Kind::Error:
-                    push_toast("Error", ev.text, true);
+                case Event::Kind::Error: {
+                    // Inline in the thread, where the reply would have been; a toast only
+                    // when the failing thread is not on screen.
+                    std::string& err = active_assistant_turn(*rt).error;
+                    if (!err.empty()) err += "\n";
+                    err += ev.text;
+                    if (sid != active_session_id) push_toast("Error", ev.text, true);
                     break;
+                }
                 case Event::Kind::UserMessageCommitted: {
                     // send_user_prompt already appended the user turn
                     // optimistically; only append when no optimistic turn is
@@ -949,6 +989,7 @@ bool AppState::poll_agent_events() {
                 }
                 case Event::Kind::Done: {
                     rt->running = false;
+                    if (!rt->turns.empty()) settle_answer(rt->turns.back());
                     if (rt->pending_permission) answer_pending_permission(*rt, Decision::Deny);
 
                     const uint64_t started = book_take_turn_start(this, sid);

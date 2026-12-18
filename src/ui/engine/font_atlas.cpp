@@ -323,6 +323,7 @@ struct FontAtlas::Impl {
     std::map<uint64_t, CTFontRef> font_cache;
     std::vector<CTFontRef> identified_fonts;
     std::map<GlyphKey, GlyphEntry> glyph_cache;
+    std::map<std::pair<std::string, uint32_t>, GlyphEntry> icon_cache;  // w == 0: no such icon
     std::vector<CGGlyph> glyph_buffer;
     std::vector<CGPoint> position_buffer;
     std::vector<CFIndex> string_index_buffer;
@@ -600,6 +601,61 @@ void FontAtlas::release_unused_memory() {
         impl_->string_index_buffer.shrink_to_fit();
     }
     if (impl_->advance_buffer.capacity() > 4096) impl_->advance_buffer.shrink_to_fit();
+#endif
+}
+
+bool FontAtlas::emit_icon(
+    std::string_view name,
+    Rect rect,
+    Color color,
+    Rect clip,
+    std::vector<GlyphCmd>& out) {
+#ifdef __APPLE__
+    const float side = std::min(rect.w, rect.h);
+    const float scale = impl_->scale;
+    const auto px = static_cast<uint32_t>(std::lround(side * scale));
+    if (px == 0 || px > 256 || clip.empty()) return false;
+    auto key = std::make_pair(std::string(name), px);
+    auto it = impl_->icon_cache.find(key);
+    if (it == impl_->icon_cache.end()) {
+        Impl::GlyphEntry entry;
+        std::vector<uint8_t> alpha;
+        if (rasterize_harness_icon(name, px, px, alpha)) {
+            // A full atlas is not cached as missing: it may only be full for now.
+            if (!impl_->allocate_glyph(px, px, entry.x, entry.y)) return false;
+            for (uint32_t row = 0; row < px; ++row) {
+                std::memcpy(
+                    impl_->pixels.data() + (static_cast<size_t>(entry.y) + row) * impl_->atlas_width + entry.x,
+                    alpha.data() + static_cast<size_t>(row) * px,
+                    px);
+            }
+            entry.w = entry.h = px;
+            ++impl_->atlas_version;
+        }
+        it = impl_->icon_cache.emplace(std::move(key), entry).first;
+    }
+    const Impl::GlyphEntry& e = it->second;
+    if (e.w == 0) return false;
+    const float size = static_cast<float>(px) / scale;
+    GlyphCmd command{};
+    command.x = rect.x + (rect.w - size) * 0.5f;
+    command.y = rect.y + (rect.h - size) * 0.5f;
+    command.w = command.h = size;
+    const auto aw = static_cast<float>(impl_->atlas_width);
+    const auto ah = static_cast<float>(impl_->atlas_height);
+    command.u0 = static_cast<float>(e.x) / aw;
+    command.v0 = static_cast<float>(e.y) / ah;
+    command.u1 = static_cast<float>(e.x + e.w) / aw;
+    command.v1 = static_cast<float>(e.y + e.h) / ah;
+    command.clip_x = clip.x;
+    command.clip_y = clip.y;
+    command.clip_w = clip.w;
+    command.clip_h = clip.h;
+    command.color = color;
+    out.push_back(command);
+    return true;
+#else
+    return false;
 #endif
 }
 

@@ -33,6 +33,13 @@ std::string resolve_api_key(const ProviderCfg& cfg);
 // thinking budget in tokens. Returns 0 when effort is empty/unknown.
 uint32_t anthropic_thinking_budget(std::string_view effort, uint32_t max_tokens);
 
+// Anthropic base URL without a trailing "/v1" (configs store it either way).
+std::string anthropic_root(const std::string& base);
+
+// Adds Anthropic auth headers: OAuth tokens (sk-ant-oat…) as a bearer with the OAuth beta,
+// API keys as x-api-key.
+void add_anthropic_auth(std::map<std::string, std::string>& headers, const std::string& key);
+
 // Builds the common HTTP headers map from a ProviderCfg (custom headers only;
 // auth headers are added by each provider).
 std::map<std::string, std::string> base_headers(const ProviderCfg& cfg);

@@ -68,6 +68,8 @@ private:
     std::mutex steer_mu_;
     std::vector<std::string> steer_queue_;
     std::thread worker_;
+    std::shared_ptr<IBackend> backend_;       // external agent kept across turns; worker thread only
+    std::atomic<bool> backend_reset_{false};  // drop backend_ before the next turn
 
     void join_worker();
     void run_turn_worker(std::string prompt);

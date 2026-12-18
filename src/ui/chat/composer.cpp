@@ -461,8 +461,8 @@ void render_control_strip(IRenderer& r, ChatCtx& ctx) {
     // --- Right side: model pill + effort bars + context ring (right-aligned) ---
     // Compute widths right-to-left so everything hugs the right edge.
     const std::string spec = current_model_spec(ctx);
-    std::string provider = model_provider(spec);
-    if (provider.empty()) provider = current_backend(ctx);
+    std::string provider = current_backend(ctx);
+    if (provider == "native") provider = model_provider(spec);
     const std::string name = humanize_model(spec);
     const std::string eff = effort_label(current_effort(ctx));
 
@@ -671,13 +671,21 @@ PermissionMode current_mode(const ChatCtx& ctx) {
     return ctx.state.cfg.mode;
 }
 
+// A backend picked outside a thread waits for the thread the next prompt creates.
+static std::optional<std::pair<std::string, std::string>> pending_backend(const ChatCtx& ctx) {
+    if (ctx.state.route == RouteKind::Thread || ctx.model_picker.pending.empty()) return std::nullopt;
+    return ctx.state.cfg.backend_spec(ctx.model_picker.pending);
+}
+
 std::string current_model_spec(const ChatCtx& ctx) {
+    if (auto p = pending_backend(ctx)) return p->second.empty() ? p->first : p->second;
     auto rt = ctx.state.active_runtime();
     if (rt && rt->agent) return rt->agent->meta().model;
     return ctx.state.cfg.model;
 }
 
 std::string current_backend(const ChatCtx& ctx) {
+    if (auto p = pending_backend(ctx)) return p->first;
     auto rt = ctx.state.active_runtime();
     if (rt && rt->agent) return rt->agent->meta().backend;
     return "native";
@@ -1219,7 +1227,13 @@ void composer_send(ChatCtx& ctx) {
     c.at_open = false;
     c.slash_open = false;
     ctx.stick_bottom = true;
-    ctx.state.send_user_prompt(text);
+    AppState& st = ctx.state;
+    if (!ctx.model_picker.pending.empty() && st.route != RouteKind::Thread) {
+        (void)st.create_new_thread(st.active_cwd);
+        st.set_active_model(ctx.model_picker.pending);
+    }
+    ctx.model_picker.pending.clear();
+    st.send_user_prompt(text);
 }
 
 void run_slash_command(ChatCtx& ctx, const std::string& cmd) {

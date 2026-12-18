@@ -331,11 +331,7 @@ void choose_model(AppState& st, const std::string& dd, const std::string& spec) 
         // Integration contract: set_active_model routes a spec equal to a
         // configured backend name to the agent session's backend instead.
         st.set_active_model(spec);
-        bool is_backend = (spec == "native");
-        for (const auto& b : st.cfg.backends) {
-            if (b.name == spec) { is_backend = true; break; }
-        }
-        if (!is_backend) st.cfg.model = spec;
+        if (spec != "native" && !st.cfg.backend_spec(spec)) st.cfg.model = spec;
     }
     save_cfg(st);
 }

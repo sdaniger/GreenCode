@@ -939,6 +939,157 @@ TEST(config_all_picker_models) {
     ASSERT_TRUE(found_anthropic);
 }
 
+TEST(config_backend_spec_routes_backend_models) {
+    Config cfg = Config::defaults();
+    BackendCfg omp;
+    omp.name = "omp";
+    cfg.backends.push_back(omp);
+    BackendCfg clash;
+    clash.name = "anthropic";  // a provider of the same name keeps native routing
+    cfg.backends.push_back(clash);
+
+    auto full = cfg.backend_spec("omp/anthropic/claude-fable-5");
+    ASSERT_TRUE(full.has_value());
+    ASSERT_EQ(full->first, "omp");
+    ASSERT_EQ(full->second, "anthropic/claude-fable-5");
+    auto bare = cfg.backend_spec("omp");
+    ASSERT_TRUE(bare.has_value());
+    ASSERT_TRUE(bare->second.empty());
+    ASSERT_FALSE(cfg.backend_spec("ompx/model").has_value());
+    ASSERT_FALSE(cfg.backend_spec("anthropic/claude-sonnet-5-5").has_value());
+}
+
+TEST(acp_probe_caches_grouped_model_options) {
+    TestHomeGuard home("gc_acp_models");
+    write_file(home.dir / "backend-models.json", R"({"_projects":{"x":["y"]},"pi":["p1"]})");
+    const fs::path agent = home.dir / "fake-acp.sh";
+    write_file(agent, R"(#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}' ;;
+    *'"session/new"'*) echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","configOptions":[{"id":"mode","type":"select","options":[{"value":"plan"}]},{"id":"model","category":"model","type":"select","currentValue":"a/one","options":[{"group":"g","name":"G","options":[{"value":"a/one"},{"value":"b/two"}]}]}]}}' ;;
+  esac
+done
+)");
+    fs::permissions(agent, fs::perms::owner_all);
+
+    BackendCfg b;
+    b.name = "fake";
+    b.command = {agent.string()};
+    auto ids = probe_acp_models(b, home.dir);
+    ASSERT_EQ(ids.size(), size_t(2));
+    ASSERT_EQ(ids[1], "b/two");
+
+    auto cached = load_backend_models();
+    ASSERT_EQ(cached["fake"].size(), size_t(2));
+    ASSERT_EQ(cached["pi"].size(), size_t(1));  // other backends' lists survive the merge
+    ASSERT_TRUE(read_file(home.dir / "backend-models.json").find("_projects") != std::string::npos);
+}
+
+// Runs one ACP turn, answering permission prompts with `decision`; returns the events.
+static std::vector<Event> run_acp_turn(IBackend& backend, const BackendTurn& turn, Result<void>& status,
+                                       Decision decision = Decision::Allow) {
+    EventQueue q;
+    std::atomic<bool> cancel{false};
+    std::atomic<bool> done{false};
+    std::thread th([&] {
+        status = backend.run_prompt(turn, q, cancel);
+        done = true;
+    });
+    std::vector<Event> seen;
+    for (bool last = false; !last;) {
+        last = done.load();
+        for (Event& ev : q.drain()) {
+            if (ev.kind == Event::Kind::PermissionRequest) ev.permission_reply->set_value(decision);
+            seen.push_back(std::move(ev));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    th.join();
+    return seen;
+}
+
+TEST(acp_backend_keeps_session_and_answers_agent_requests) {
+    TestHomeGuard home("gc_acp_turns");
+    const fs::path log = home.dir / "calls.log";
+    const fs::path agent = home.dir / "fake-acp.sh";
+    // Asks permission with a string id and agent-defined option ids, then makes a request GreenCode
+    // does not serve; reports what came back in its reply text.
+    write_file(agent, R"(#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"initialize"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"sessionCapabilities\":{\"resume\":{}}}}}" ;;
+    *'"session/new"'*) echo new >> ")" + log.string() + R"("; echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"s1\"}}" ;;
+    *'"session/resume"'*) echo resume >> ")" + log.string() + R"("; echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+    *'"session/prompt"'*)
+      echo '{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"t1","title":"Write a.txt","kind":"edit","rawInput":{"path":"a.txt"}},"options":[{"optionId":"ok-once","kind":"allow_once"},{"optionId":"nope","kind":"reject_once"}]}}'
+      IFS= read -r perm
+      echo '{"jsonrpc":"2.0","id":7,"method":"fs/read_text_file","params":{"sessionId":"s1","path":"/etc/hosts"}}'
+      IFS= read -r fs
+      msg=denied
+      case "$perm" in *'"id":"p1"'*'"optionId":"ok-once"'*) msg=allowed ;; esac
+      case "$fs" in *'"id":7'*) case "$fs" in *'"error"'*) msg="$msg+fs-error" ;; esac ;; esac
+      echo "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"$msg\"}}}}"
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":5,\"outputTokens\":2}}}" ;;
+  esac
+done
+)");
+    fs::permissions(agent, fs::perms::owner_all);
+    Config cfg = Config::defaults();
+    BackendCfg b;
+    b.name = "fake";
+    b.protocol = ExternalProtocol::Acp;
+    b.available = b.enabled = true;
+    b.command = {agent.string()};
+    cfg.backends.push_back(b);
+
+    auto text_of = [](const std::vector<Event>& evs) {
+        std::string t;
+        for (const Event& e : evs)
+            if (e.kind == Event::Kind::TextDelta) t += e.text;
+        return t;
+    };
+    BackendTurn turn;
+    turn.prompt = "hi";
+    turn.cwd = home.dir;
+    Result<void> st;
+    {
+        auto backend = ProviderRegistry::create_external_backend(cfg, "fake");
+        ASSERT_OK(backend);
+        auto evs = run_acp_turn(*backend.value(), turn, st);
+        ASSERT_OK(st);
+        ASSERT_EQ(text_of(evs), std::string("allowed+fs-error"));
+        bool asked = false;
+        uint64_t input = 0;
+        for (const Event& e : evs) {
+            if (e.kind == Event::Kind::PermissionRequest) asked = e.name == "Write a.txt" && e.id == "t1";
+            if (e.kind == Event::Kind::UsageUpdate) input = e.usage.input;
+        }
+        ASSERT_TRUE(asked);
+        ASSERT_EQ(input, uint64_t(5));
+        // A denial selects the agent's reject option; the same session serves the next turn.
+        evs = run_acp_turn(*backend.value(), turn, st, Decision::Deny);
+        ASSERT_OK(st);
+        ASSERT_EQ(text_of(evs), std::string("denied+fs-error"));
+        ASSERT_EQ(backend.value()->session_id(), std::string("s1"));
+        ASSERT_EQ(read_file(log), std::string("new\n"));
+
+        // Plan / Read-only fail closed for an agent without a plan or approval mode.
+        turn.mode = PermissionMode::ReadOnly;
+        (void)run_acp_turn(*backend.value(), turn, st);
+        ASSERT_FALSE(st.ok);
+        turn.mode = PermissionMode::Ask;
+    }
+    // A later process resumes the saved session instead of starting over.
+    auto again = ProviderRegistry::create_external_backend(cfg, "fake");
+    ASSERT_OK(again);
+    turn.resume_id = "s1";
+    (void)run_acp_turn(*again.value(), turn, st);
+    ASSERT_OK(st);
+    ASSERT_EQ(read_file(log), std::string("new\nresume\n"));
+}
+
 // ===========================================================================
 // Auth tests (isolated via set_test_home_override, no real Keychain)
 // ===========================================================================
@@ -3094,7 +3245,7 @@ TEST(types_usage_accumulation) {
 
 TEST(provider_and_harness_tables) {
     using namespace greencode;
-    ASSERT_TRUE(harness_defs().size() >= 13);
+    ASSERT_TRUE(find_harness("gemini") == nullptr);  // Gemini CLI was dropped for Antigravity
     for (const auto& h : harness_defs()) {
         ASSERT_FALSE(h.command.empty());
         ASSERT_TRUE(*h.login && *h.docs_url && *h.executable);
@@ -3279,6 +3430,44 @@ TEST(shell_sidebar_thread_menu_pin_and_archive) {
     ASSERT_TRUE(click(*arch, 0));
     ASSERT_TRUE(store->load_meta(meta.id).value().archived);
     ASSERT_TRUE(state.sessions.empty());
+}
+
+TEST(transcript_folds_narration_into_work_log) {
+    TestHomeGuard home("gc_narration");
+    auto store = std::make_shared<SessionStore>(2);
+    SessionMeta meta = SessionMeta::create_new(home.dir, "anthropic/claude-sonnet-5-5");
+    ASSERT_TRUE(store->save_meta(meta).ok);
+    auto msg = [](Role role, std::vector<Block> blocks, uint64_t ts) {
+        Message m;
+        m.role = role;
+        m.content = std::move(blocks);
+        m.timestamp_ms = ts;
+        return m;
+    };
+    const std::vector<Message> msgs = {
+        msg(Role::User, {Block::make_text("go")}, 1000),
+        msg(Role::Assistant, {Block::make_text("Reading a.\n"), Block::make_tool_use("t1", "read", Json::object())}, 2000),
+        msg(Role::User, {Block::make_tool_result("t1", "alpha")}, 2000),
+        // An ACP turn ends with its plan after the answer: the answer must stay the reply.
+        msg(Role::Assistant, {Block::make_text("Done: alpha"), Block::make_tool_use("p", "Plan", Json::object())}, 9000),
+    };
+    for (const Message& m : msgs) ASSERT_TRUE(store->append_message(meta.id, m).ok);
+
+    ui::AppState state(Config::defaults(), store, nullptr);
+    state.active_cwd = home.dir;
+    state.reload_sessions();
+    state.open_thread(meta.id);
+    auto rt = state.active_runtime();
+    ASSERT_TRUE(rt != nullptr);
+    ASSERT_EQ(rt->turns.size(), size_t{2});
+    const ui::TranscriptTurn& t = rt->turns[1];
+    ASSERT_EQ(t.text, std::string("Done: alpha"));
+    ASSERT_EQ(t.work_logs.size(), size_t{3});
+    ASSERT_TRUE(t.work_logs[0].note);
+    ASSERT_EQ(t.work_logs[0].summary, std::string("Reading a."));
+    ASSERT_EQ(t.work_logs[1].output, std::string("alpha"));
+    ASSERT_EQ(t.work_logs[2].tool_name, std::string("Plan"));
+    ASSERT_EQ(t.duration_ms, uint64_t{8000});
 }
 
 TEST(shell_dock_file_tabs_open_switch_close) {

@@ -34,6 +34,7 @@ Json SessionMeta::to_json() const {
     j["model"] = model;
     if (subagent_model) j["subagent_model"] = *subagent_model;
     j["backend"] = backend;
+    if (!backend_session.empty()) j["backend_session"] = backend_session;
     j["created"] = static_cast<int64_t>(created);
     j["updated"] = static_cast<int64_t>(updated);
     if (repo) j["repo"] = repo->string();
@@ -76,6 +77,7 @@ SessionMeta SessionMeta::from_json(const Json& j) {
     meta.model = j.get_str("model");
     if (j.contains("subagent_model")) meta.subagent_model = j.get_str("subagent_model");
     meta.backend = j.get_str("backend", "native");
+    meta.backend_session = j.get_str("backend_session");
     meta.created = static_cast<uint64_t>(j.get_int("created", 0));
     meta.updated = static_cast<uint64_t>(j.get_int("updated", 0));
     if (j.contains("repo")) {
@@ -469,6 +471,7 @@ Result<SessionMeta> SessionStore::fork_session(std::string_view source_id, std::
     new_meta.created = unix_time_ms();
     new_meta.updated = new_meta.created;
     new_meta.parent = src_id;
+    new_meta.backend_session.clear();  // a fork must not continue the source's agent session
     new_meta.title = src.meta.title.empty() ? "Fork" : src.meta.title + " (fork)";
 
     // Copy messages up to the specified index

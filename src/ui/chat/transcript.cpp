@@ -13,12 +13,15 @@ constexpr float kUserMaxWidthRatio = 0.78f;
 constexpr float kUserMaxWidthCap = 520.f;
 constexpr float kUserBubbleRadius = 16.f;
 constexpr float kThinkingStripH = 24.f;
+constexpr float kActionH = 22.f;
+constexpr float kErrorPad = 10.f;
 
 // Hash of everything that affects a turn's layout, so cached layouts are
 // rebuilt only when the underlying content actually changed.
 uint64_t turn_content_hash(ChatCtx& ctx, const TranscriptTurn& t, size_t idx, bool running, bool last) {
     uint64_t h = fnv1a(t.text);
     fnv1a_mix(h, t.thinking);
+    fnv1a_mix(h, t.error);
     h ^= static_cast<uint64_t>(t.kind) * 0x9E3779B97F4A7C15ull;
     h ^= t.duration_ms * 0x100000001B3ull;
     h ^= static_cast<uint64_t>(t.work_logs_expanded) << 8;
@@ -99,7 +102,8 @@ void ensure_turn_layout(IRenderer& r, ChatCtx& ctx, size_t idx, float col_w) {
     }
 
     L.worklog_y = y;
-    L.worklog_h = measure_work_log(r, ctx, t, col_w);
+    L.worklog_live = running && last;
+    L.worklog_h = measure_work_log(r, ctx, t, col_w, L);
     if (L.worklog_h > 0.f) y += L.worklog_h + 8.f;
 
     const std::vector<MdBlock>& blocks = parse_markdown_cached(L.text_cache, t.text);
@@ -112,6 +116,19 @@ void ensure_turn_layout(IRenderer& r, ChatCtx& ctx, size_t idx, float col_w) {
         L.geoms.push_back(std::move(g));
     }
     if (!blocks.empty()) y -= block_gap_after(blocks.back().kind);  // no trailing gap
+    if (!t.error.empty()) {
+        if (!blocks.empty()) y += 10.f;
+        const float line_h = nat_line_h(r, metrics::TEXT_CHAT_SM, FontStyle::Ui) + 3.f;
+        wrap_text_block(r, t.error, std::max(60.f, col_w - 2.f * kErrorPad - 18.f), metrics::TEXT_CHAT_SM,
+                        FontStyle::Ui, line_h, 0.f, L.error_lines);
+        L.error_y = y;
+        L.error_h = (L.error_lines.empty() ? line_h : L.error_lines.back().y + line_h) + 2.f * kErrorPad;
+        y += L.error_h;
+    }
+    if (!L.worklog_live && !t.text.empty()) {
+        L.actions_y = y + 6.f;
+        y = L.actions_y + kActionH;
+    }
     L.height = y;
 }
 
@@ -184,12 +201,30 @@ void render_turn(IRenderer& r, ChatCtx& ctx, size_t idx, Point origin, float col
         render_thinking(r, ctx, t, idx, Point{origin.x, origin.y + L.thinking_y}, col_w, view, L);
     }
     if (L.worklog_h > 0.f) {
-        render_work_log(r, ctx, t, idx, Point{origin.x, origin.y + L.worklog_y}, col_w, view);
+        render_work_log(r, ctx, t, L, idx, Point{origin.x, origin.y + L.worklog_y}, col_w, view);
     }
     const std::vector<MdBlock>& blocks = L.text_cache.blocks;
     const size_t count = std::min(blocks.size(), L.geoms.size());
     for (size_t bi = 0; bi < count; ++bi) {
         render_block(r, ctx, blocks[bi], L.geoms[bi], Point{origin.x, origin.y + L.geoms[bi].y}, view);
+    }
+    if (L.error_y >= 0.f) {
+        const Rect box{origin.x, origin.y + L.error_y, col_w, L.error_h};
+        r.push_quad(box, tk.destructive.with_alpha(0.08f), metrics::RADIUS_MD, 1.f, tk.destructive.with_alpha(0.35f));
+        r.draw_icon(IconId::Close, Rect{box.x + kErrorPad, box.y + kErrorPad + 2.f, 12.f, 12.f}, tk.destructive);
+        const float nat = nat_line_h(r, metrics::TEXT_CHAT_SM, FontStyle::Ui);
+        for (const LineGeom& ln : L.error_lines) {
+            const float sy = box.y + kErrorPad + ln.y;
+            if (sy + ln.h < view.y || sy > view.y + view.h) continue;
+            draw_text(r, std::string_view(t.error).substr(ln.start, ln.end - ln.start), box.x + kErrorPad + 18.f,
+                      sy + (ln.h - nat) * 0.5f, metrics::TEXT_CHAT_SM, tk.foreground, FontStyle::Ui);
+        }
+    }
+    if (L.actions_y >= 0.f) {
+        // Message actions under a finished reply (Synara): copy the whole answer.
+        const Rect btn{origin.x - 4.f, origin.y + L.actions_y, kActionH, kActionH};
+        r.draw_icon(IconId::Copy, btn.inset(5.f), tk.text_tertiary);
+        ctx.add_hit_clipped(btn, view, HitKind::CopyCode, 0, t.text);
     }
 }
 

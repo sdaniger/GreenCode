@@ -8,15 +8,28 @@
 #include "internal.hpp"
 
 namespace greencode::provider::detail {
+
+std::string anthropic_root(const std::string& base) {
+    std::string b = base.empty() ? "https://api.anthropic.com" : base;
+    while (!b.empty() && b.back() == '/') b.pop_back();
+    if (b.ends_with("/v1")) b.resize(b.size() - 3);
+    return b;
+}
+
+void add_anthropic_auth(std::map<std::string, std::string>& headers, const std::string& key) {
+    headers["anthropic-version"] = "2023-06-01";
+    if (key.rfind("sk-ant-oat", 0) == 0) {
+        headers["Authorization"] = "Bearer " + key;
+        headers["anthropic-beta"] = "oauth-2025-04-20";
+    } else {
+        headers["x-api-key"] = key;
+    }
+}
+
 namespace {
 
-constexpr const char* kAnthropicVersion = "2023-06-01";
-constexpr const char* kDefaultBaseUrl = "https://api.anthropic.com";
-
 std::string anthropic_url(const std::string& base) {
-    std::string b = base.empty() ? kDefaultBaseUrl : base;
-    while (!b.empty() && b.back() == '/') b.pop_back();
-    return b + "/v1/messages";
+    return anthropic_root(base) + "/v1/messages";
 }
 
 Json build_content_blocks(const Message& msg, bool is_last) {
@@ -313,13 +326,7 @@ public:
 
         std::map<std::string, std::string> headers = base_headers(cfg_);
         headers["content-type"] = "application/json";
-        headers["anthropic-version"] = kAnthropicVersion;
-
-        if (api_key.rfind("sk-ant-oat", 0) == 0) {
-            headers["Authorization"] = "Bearer " + api_key;
-        } else {
-            headers["x-api-key"] = api_key;
-        }
+        add_anthropic_auth(headers, api_key);
 
         AnthropicStreamState st;
         st.on_text = &on_text;
