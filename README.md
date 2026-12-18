@@ -111,6 +111,27 @@ server), and `update` (show current commit and update repo).
 The desktop binary accepts `--cwd <dir>` and `greencode://` links
 (`greencode://open?path=…`, `greencode://new?prompt=…`, `greencode://thread/ID`).
 
+### Slash commands
+
+Commands the agent core handles itself — no model call, no persisted user message —
+work in every frontend (headless `-p`, the TUI, and the desktop composer):
+
+| Command | Action |
+|---|---|
+| `/help` | list the core commands |
+| `/model [spec]` | show or set the active model |
+| `/models` | list the configured models |
+| `/mode [ask\|full\|plan\|readonly]` | show or set the permission mode |
+| `/plan` | toggle plan mode (restores the previous mode) |
+| `/thinking [off\|minimal\|low\|medium\|high\|max\|xhigh]` | show or set the reasoning effort |
+| `/usage` | show the session's token usage |
+| `/export [path]` | export the transcript as Markdown (never overwrites) |
+| `/compact` | compact the context now (native sessions) |
+| `/clear` | clear the context; the previous transcript is kept as a fork |
+
+The TUI additionally intercepts `/resume`, `/fork`, `/quit` and friends itself.
+Any other `/…` text is sent to the model as an ordinary prompt.
+
 ### TUI shortcuts
 
 | Key | Action |

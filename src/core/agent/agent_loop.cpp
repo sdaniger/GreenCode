@@ -467,6 +467,12 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
             emit_error(events_, "Unable to save session metadata: " + saved.err);
             return;
         }
+
+        // Core slash commands run instead of a turn: no user message is
+        // persisted and the model is never called. Frontends share these
+        // through AgentSession::is_slash_command / slash_commands().
+        if (try_run_slash_command(prompt, meta, store, cfg, permissions)) return;
+
         if (meta.title.empty()) {
             meta.title = make_title(prompt.empty() && !images.empty() ? "Image message" : prompt);
             std::lock_guard<std::mutex> lock(state_mu_);

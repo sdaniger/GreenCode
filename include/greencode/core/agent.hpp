@@ -20,6 +20,13 @@ namespace greencode {
 // Hierarchical context builder (AGENTS.md, CLAUDE.md, skills, rules, git status hint).
 std::string build_system_prompt(const Config& cfg, const std::filesystem::path& cwd);
 
+// A slash command handled natively by the agent core (no model call).
+struct SlashCommandInfo {
+    std::string name;         // command name without the leading '/'
+    std::string usage;        // e.g. "/model [spec]"
+    std::string description;  // one line shown by /help
+};
+
 // Manages one live conversation thread (native agent loop or external ACP/CLI backend)
 // on an asynchronous worker thread, emitting UI/CLI events via EventQueue.
 class AgentSession {
@@ -60,6 +67,11 @@ public:
     // Checkpoint / rewind exploration to message index `at`.
     Result<void> rewind_to(size_t message_index);
 
+    // Slash commands interpreted by the core itself (every frontend shares them):
+    // the text is not sent to the model and no user message is persisted.
+    static std::vector<SlashCommandInfo> slash_commands();
+    static bool is_slash_command(const std::string& text);
+
     EventQueue& events() noexcept { return events_; }
 
 private:
@@ -78,9 +90,15 @@ private:
     std::thread worker_;
     std::shared_ptr<IBackend> backend_;       // external agent kept across turns; worker thread only
     std::atomic<bool> backend_reset_{false};  // drop backend_ before the next turn
+    PermissionMode pre_plan_mode_ = PermissionMode::Ask;  // /plan toggle remembers the prior mode
 
     void join_worker();
     void run_turn_worker(std::string prompt, std::vector<ImageAttachment> images);
+    // Runs a core slash command on the worker thread, emitting Notify/Error events.
+    // Returns true when the text was a known command (no turn should run).
+    bool try_run_slash_command(const std::string& text, SessionMeta& meta,
+                               const std::shared_ptr<SessionStore>& store, const Config& cfg,
+                               const std::shared_ptr<PermissionEngine>& permissions);
 };
 
 // Lightweight multi-step YAML/JSON/TOML workflow executor (serial or parallel steps).

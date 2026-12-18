@@ -610,6 +610,12 @@ void slash_help(TuiState& st) {
         "keys: Enter send | Alt+Enter or Ctrl+J newline | Up/Down history | Esc cancel turn | Ctrl+C clear draft (twice to quit)",
     };
     for (const char* line : kLines) push_line(st, LineKind::Info, line);
+    // Commands only the core handles (this TUI does not intercept them).
+    for (const auto& info : AgentSession::slash_commands()) {
+        if (info.name == "usage" || info.name == "export") {
+            push_line(st, LineKind::Info, info.usage + " - " + info.description + " (core)");
+        }
+    }
 }
 
 void slash_compact(TuiState& st) {
@@ -826,6 +832,17 @@ void handle_slash(TuiState& st, const std::string& text) {
         slash_fork(st);
     } else if (cmd == "quit" || cmd == "exit") {
         st.quit = true;
+    } else if (AgentSession::is_slash_command(text)) {
+        // Core-handled command (e.g. /usage, /export): run it through the session;
+        // the event pump renders the Notify/Error output as lines.
+        auto res = st.session->send_prompt(text);
+        if (!res.ok) {
+            push_line(st, LineKind::Error, "send failed: " + res.err);
+            return;
+        }
+        st.running = true;
+        st.stream_assistant = false;
+        st.stream_thinking = false;
     } else {
         push_line(st, LineKind::Error, "unknown command: /" + cmd + " (try /help)");
     }

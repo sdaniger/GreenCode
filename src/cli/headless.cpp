@@ -9,6 +9,7 @@ namespace {
 struct TurnStats {
     bool wrote_text = false;
     bool had_error = false;
+    bool command_mode = false;  // the prompt is a core slash command: Notify goes to stdout
     std::string error_text;
     Usage usage;
 };
@@ -99,7 +100,12 @@ void handle_event(const CliOptions& opts, const Config& cfg, const Event& ev, Tu
         case Event::Kind::ToolEnd:
         case Event::Kind::Notify:
             if (opts.json) emit_json_event(ev, "");
-            log_event_stderr(ev, false);
+            if (st.command_mode) {
+                // Slash-command output is the point of the invocation: stdout, not stderr.
+                std::fprintf(stdout, "%s\n", ev.text.c_str());
+            } else {
+                log_event_stderr(ev, false);
+            }
             break;
         case Event::Kind::Error:
             if (opts.json) emit_json_event(ev, "");
@@ -132,6 +138,7 @@ void handle_event(const CliOptions& opts, const Config& cfg, const Event& ev, Tu
 
 int run_turn(AgentSession& session, const std::string& prompt, const CliOptions& opts, const Config& cfg,
              TurnStats& st) {
+    st.command_mode = AgentSession::is_slash_command(prompt);
     auto res = session.send_prompt(prompt);
     if (!res.ok) {
         std::fprintf(stderr, "greencode-cli: %s\n", res.err.c_str());

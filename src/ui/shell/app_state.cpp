@@ -740,26 +740,38 @@ void AppState::send_user_prompt(const std::string& text, std::vector<ImageAttach
         return;
     }
 
-    // Optimistic user turn so the UI feels instant.
-    TranscriptTurn user_turn;
-    user_turn.kind = TranscriptTurn::Kind::User;
-    user_turn.text = text;
-    user_turn.image_count = static_cast<uint32_t>(images.size());
-    rt->turns.push_back(std::move(user_turn));
+    // Core slash commands run locally in the agent (no model call, no persisted
+    // user message), so they must not create an optimistic user bubble.
+    const bool core_command = AgentSession::is_slash_command(text);
+    if (steering && core_command) {
+        push_toast("Turn in progress", "Wait for the current turn to finish before running a command", true);
+        return;
+    }
+
+    if (!core_command) {
+        // Optimistic user turn so the UI feels instant.
+        TranscriptTurn user_turn;
+        user_turn.kind = TranscriptTurn::Kind::User;
+        user_turn.text = text;
+        user_turn.image_count = static_cast<uint32_t>(images.size());
+        rt->turns.push_back(std::move(user_turn));
+    }
 
     if (steering) {
         rt->agent->steer(text);
     } else {
         rt->running = true;
         book_set_turn_start(this, sid, unix_time_ms());
-        book_note_optimistic_turn(this, sid, true);
+        if (!core_command) book_note_optimistic_turn(this, sid, true);
         auto res = rt->agent->send_prompt(text, std::move(images));
         if (!res) {
             rt->running = false;
             (void)book_take_turn_start(this, sid);
-            book_note_optimistic_turn(this, sid, false);
-            if (!rt->turns.empty() && rt->turns.back().kind == TranscriptTurn::Kind::User) {
-                rt->turns.pop_back();
+            if (!core_command) {
+                book_note_optimistic_turn(this, sid, false);
+                if (!rt->turns.empty() && rt->turns.back().kind == TranscriptTurn::Kind::User) {
+                    rt->turns.pop_back();
+                }
             }
             push_toast("Unable to send message", res.err, true);
         }

@@ -4354,6 +4354,360 @@ TEST(orchestrator_validation_pipeline_fanout_and_failure_skip) {
 }
 
 // ===========================================================================
+// Core slash commands (shared by headless, TUI and desktop)
+// ===========================================================================
+
+namespace {
+
+// Runs one prompt through the session worker and returns every event it emitted.
+std::vector<Event> run_prompt_events(AgentSession& session, const std::string& text) {
+    auto res = session.send_prompt(text);
+    if (!res.ok) {
+        fail(__FILE__, __LINE__, "send_prompt failed: " + res.err);
+        return {};
+    }
+    session.wait_idle();
+    return session.events().drain();
+}
+
+std::string events_text_of(const std::vector<Event>& evs, Event::Kind kind) {
+    std::string out;
+    for (const Event& e : evs) {
+        if (e.kind != kind) continue;
+        if (!out.empty()) out += "\n";
+        out += e.text;
+    }
+    return out;
+}
+
+bool events_have_kind(const std::vector<Event>& evs, Event::Kind kind) {
+    for (const Event& e : evs) {
+        if (e.kind == kind) return true;
+    }
+    return false;
+}
+
+SessionMeta make_slash_meta(const fs::path& cwd, const std::string& model = "anthropic/claude-sonnet-5-5") {
+    SessionMeta meta = SessionMeta::create_new(cwd, model);
+    meta.title = "slash test";
+    return meta;
+}
+
+}  // namespace
+
+TEST(slash_command_detection_matches_table) {
+    ASSERT_TRUE(AgentSession::is_slash_command("/help"));
+    ASSERT_TRUE(AgentSession::is_slash_command("/model openai/gpt-x"));
+    ASSERT_TRUE(AgentSession::is_slash_command("/mode plan"));
+    ASSERT_TRUE(AgentSession::is_slash_command("/export /tmp/x.md"));
+    ASSERT_FALSE(AgentSession::is_slash_command("/nonexistent"));
+    ASSERT_FALSE(AgentSession::is_slash_command("/"));
+    ASSERT_FALSE(AgentSession::is_slash_command("hello"));
+    ASSERT_FALSE(AgentSession::is_slash_command(""));
+    bool has_help = false;
+    bool has_export = false;
+    for (const auto& info : AgentSession::slash_commands()) {
+        if (info.name == "help") has_help = true;
+        if (info.name == "export") has_export = true;
+        ASSERT_FALSE(info.usage.empty());
+    }
+    ASSERT_TRUE(has_help);
+    ASSERT_TRUE(has_export);
+}
+
+TEST(slash_help_lists_commands_without_touching_transcript) {
+    TestHomeGuard home("gc_slash_help");
+    auto store = std::make_shared<SessionStore>();
+    const fs::path cwd = make_temp_dir("gc_slash_cwd");
+    SessionMeta meta = make_slash_meta(cwd);
+    ASSERT_OK(store->save_meta(meta));
+    AgentSession session(Config::defaults(), meta, store);
+
+    auto evs = run_prompt_events(session, "/help");
+    const std::string out = events_text_of(evs, Event::Kind::Notify);
+    ASSERT_TRUE(out.find("/model") != std::string::npos);
+    ASSERT_TRUE(out.find("/compact") != std::string::npos);
+    ASSERT_TRUE(events_have_kind(evs, Event::Kind::Done));
+    ASSERT_FALSE(events_have_kind(evs, Event::Kind::Error));
+    // No user message persisted, no title derived from the command text.
+    auto loaded = store->load_full(meta.id);
+    ASSERT_OK(loaded);
+    ASSERT_EQ(loaded.value().messages.size(), 0u);
+    ASSERT_EQ(session.meta().title, "slash test");
+}
+
+TEST(slash_model_show_set_and_persist) {
+    TestHomeGuard home("gc_slash_model");
+    auto store = std::make_shared<SessionStore>();
+    const fs::path cwd = make_temp_dir("gc_slash_cwd");
+    SessionMeta meta = make_slash_meta(cwd);
+    ASSERT_OK(store->save_meta(meta));
+    AgentSession session(Config::defaults(), meta, store);
+
+    auto shown = run_prompt_events(session, "/model");
+    ASSERT_TRUE(events_text_of(shown, Event::Kind::Notify).find("anthropic/claude-sonnet-5-5") !=
+                std::string::npos);
+
+    auto set = run_prompt_events(session, "/model openai/gpt-test");
+    ASSERT_TRUE(events_text_of(set, Event::Kind::Notify).find("openai/gpt-test") != std::string::npos);
+    ASSERT_EQ(session.meta().model, "openai/gpt-test");
+    auto persisted = store->load_meta(meta.id);
+    ASSERT_OK(persisted);
+    ASSERT_EQ(persisted.value().model, "openai/gpt-test");
+
+    auto bad = run_prompt_events(session, "/model a b");
+    ASSERT_TRUE(events_have_kind(bad, Event::Kind::Error));
+    ASSERT_EQ(session.meta().model, "openai/gpt-test");
+}
+
+TEST(slash_mode_set_invalid_and_persist) {
+    TestHomeGuard home("gc_slash_mode");
+    auto store = std::make_shared<SessionStore>();
+    const fs::path cwd = make_temp_dir("gc_slash_cwd");
+    SessionMeta meta = make_slash_meta(cwd);
+    ASSERT_OK(store->save_meta(meta));
+    AgentSession session(Config::defaults(), meta, store);
+
+    auto set = run_prompt_events(session, "/mode readonly");
+    ASSERT_TRUE(events_text_of(set, Event::Kind::Notify).find("readonly") != std::string::npos);
+    ASSERT_TRUE(session.meta().mode == PermissionMode::ReadOnly);
+    auto persisted = store->load_meta(meta.id);
+    ASSERT_OK(persisted);
+    ASSERT_TRUE(persisted.value().mode == PermissionMode::ReadOnly);
+
+    auto bad = run_prompt_events(session, "/mode bogus");
+    ASSERT_TRUE(events_have_kind(bad, Event::Kind::Error));
+    ASSERT_TRUE(session.meta().mode == PermissionMode::ReadOnly);
+
+    auto show = run_prompt_events(session, "/mode");
+    ASSERT_TRUE(events_text_of(show, Event::Kind::Notify).find("readonly") != std::string::npos);
+}
+
+TEST(slash_plan_toggles_and_restores_previous_mode) {
+    TestHomeGuard home("gc_slash_plan");
+    auto store = std::make_shared<SessionStore>();
+    const fs::path cwd = make_temp_dir("gc_slash_cwd");
+    SessionMeta meta = make_slash_meta(cwd);
+    ASSERT_OK(store->save_meta(meta));
+    AgentSession session(Config::defaults(), meta, store);
+
+    auto on = run_prompt_events(session, "/plan");
+    ASSERT_TRUE(session.meta().mode == PermissionMode::Plan);
+    auto off = run_prompt_events(session, "/plan");
+    ASSERT_TRUE(session.meta().mode == PermissionMode::Ask);
+
+    // From a non-default mode the toggle restores that mode.
+    (void)run_prompt_events(session, "/mode readonly");
+    (void)run_prompt_events(session, "/plan");
+    ASSERT_TRUE(session.meta().mode == PermissionMode::Plan);
+    (void)run_prompt_events(session, "/plan");
+    ASSERT_TRUE(session.meta().mode == PermissionMode::ReadOnly);
+    ASSERT_TRUE(events_text_of(on, Event::Kind::Notify).find("plan") != std::string::npos);
+    ASSERT_TRUE(events_text_of(off, Event::Kind::Notify).find("ask") != std::string::npos);
+}
+
+TEST(slash_thinking_set_show_off_and_invalid) {
+    TestHomeGuard home("gc_slash_thinking");
+    auto store = std::make_shared<SessionStore>();
+    const fs::path cwd = make_temp_dir("gc_slash_cwd");
+    SessionMeta meta = make_slash_meta(cwd);
+    ASSERT_OK(store->save_meta(meta));
+    AgentSession session(Config::defaults(), meta, store);
+
+    auto set = run_prompt_events(session, "/thinking high");
+    ASSERT_TRUE(events_text_of(set, Event::Kind::Notify).find("thinking: high") != std::string::npos);
+    auto show = run_prompt_events(session, "/thinking");
+    ASSERT_TRUE(events_text_of(show, Event::Kind::Notify).find("thinking: high") != std::string::npos);
+    auto off = run_prompt_events(session, "/thinking off");
+    ASSERT_TRUE(events_text_of(off, Event::Kind::Notify).find("thinking: default") != std::string::npos);
+    auto bad = run_prompt_events(session, "/thinking bogus");
+    ASSERT_TRUE(events_have_kind(bad, Event::Kind::Error));
+}
+
+TEST(slash_usage_reports_session_totals) {
+    TestHomeGuard home("gc_slash_usage");
+    auto store = std::make_shared<SessionStore>();
+    const fs::path cwd = make_temp_dir("gc_slash_cwd");
+    SessionMeta meta = make_slash_meta(cwd);
+    meta.total_usage.input = 123;
+    meta.total_usage.output = 45;
+    meta.total_usage.cache_read = 67;
+    ASSERT_OK(store->save_meta(meta));
+    AgentSession session(Config::defaults(), meta, store);
+
+    auto evs = run_prompt_events(session, "/usage");
+    const std::string out = events_text_of(evs, Event::Kind::Notify);
+    ASSERT_TRUE(out.find("123 in / 45 out") != std::string::npos);
+    ASSERT_TRUE(out.find("67 cache read") != std::string::npos);
+}
+
+TEST(slash_export_writes_markdown_and_never_overwrites) {
+    TestHomeGuard home("gc_slash_export");
+    auto store = std::make_shared<SessionStore>();
+    const fs::path cwd = make_temp_dir("gc_slash_cwd");
+    SessionMeta meta = make_slash_meta(cwd);
+    ASSERT_OK(store->save_meta(meta));
+
+    Message user;
+    user.role = Role::User;
+    user.timestamp_ms = 1;
+    user.content.push_back(Block::make_text("hello world"));
+    ASSERT_OK(store->append_message(meta.id, user));
+    Message assistant;
+    assistant.role = Role::Assistant;
+    assistant.timestamp_ms = 2;
+    assistant.content.push_back(Block::make_text("hi there"));
+    ASSERT_OK(store->append_message(meta.id, assistant));
+
+    AgentSession session(Config::defaults(), meta, store);
+    const fs::path out_path = cwd / "export.md";
+    auto evs = run_prompt_events(session, "/export " + out_path.string());
+    const std::string out = events_text_of(evs, Event::Kind::Notify);
+    ASSERT_TRUE(out.find("exported 2 messages") != std::string::npos);
+    const std::string md = read_file(out_path);
+    ASSERT_TRUE(md.find("# slash test") != std::string::npos);
+    ASSERT_TRUE(md.find("## User") != std::string::npos);
+    ASSERT_TRUE(md.find("hello world") != std::string::npos);
+    ASSERT_TRUE(md.find("## Assistant") != std::string::npos);
+    ASSERT_TRUE(md.find("hi there") != std::string::npos);
+
+    // No overwrite: the same path fails with an error event.
+    auto again = run_prompt_events(session, "/export " + out_path.string());
+    ASSERT_TRUE(events_have_kind(again, Event::Kind::Error));
+    ASSERT_TRUE(events_text_of(again, Event::Kind::Error).find("no overwrite") != std::string::npos);
+}
+
+TEST(slash_compact_snap_truncates_old_tool_outputs_in_place) {
+    TestHomeGuard home("gc_slash_compact");
+    auto store = std::make_shared<SessionStore>();
+    const fs::path cwd = make_temp_dir("gc_slash_cwd");
+    SessionMeta meta = make_slash_meta(cwd);
+    ASSERT_OK(store->save_meta(meta));
+
+    // 10 messages; the 4 oldest carry 5000-char tool results (snap keeps the
+    // newest 6 verbatim and truncates older tool outputs to ~500 chars).
+    for (int i = 0; i < 10; ++i) {
+        Message m;
+        m.role = (i % 2 == 0) ? Role::User : Role::Assistant;
+        m.timestamp_ms = static_cast<uint64_t>(i + 1);
+        if (i < 4) {
+            Block result = Block::make_tool_result("call-" + std::to_string(i), std::string(5000, 'x'), false);
+            m.content.push_back(std::move(result));
+        } else {
+            m.content.push_back(Block::make_text("message " + std::to_string(i)));
+        }
+        ASSERT_OK(store->append_message(meta.id, m));
+    }
+
+    Config cfg = Config::defaults();
+    cfg.compaction_method = "snap";
+    AgentSession session(cfg, meta, store);
+    auto evs = run_prompt_events(session, "/compact");
+    const std::string out = events_text_of(evs, Event::Kind::Notify);
+    ASSERT_TRUE(out.find("compacted") != std::string::npos);
+    ASSERT_FALSE(events_have_kind(evs, Event::Kind::Error));
+
+    auto loaded = store->load_full(meta.id);
+    ASSERT_OK(loaded);
+    ASSERT_EQ(loaded.value().messages.size(), 10u);  // snap truncates, never drops
+    const Block& first = loaded.value().messages.front().content.front();
+    ASSERT_TRUE(first.kind == Block::Kind::ToolResult);
+    ASSERT_TRUE(first.text.size() < 1000u);
+}
+
+TEST(slash_compact_small_history_and_external_backend) {
+    TestHomeGuard home("gc_slash_compact_small");
+    auto store = std::make_shared<SessionStore>();
+    const fs::path cwd = make_temp_dir("gc_slash_cwd");
+
+    SessionMeta meta = make_slash_meta(cwd);
+    ASSERT_OK(store->save_meta(meta));
+    Config cfg = Config::defaults();
+    cfg.compaction_method = "snap";
+    AgentSession session(cfg, meta, store);
+    auto evs = run_prompt_events(session, "/compact");
+    ASSERT_TRUE(events_text_of(evs, Event::Kind::Notify).find("nothing to compact") != std::string::npos);
+
+    SessionMeta external = make_slash_meta(cwd);
+    external.backend = "acp";
+    ASSERT_OK(store->save_meta(external));
+    Message m;
+    m.role = Role::User;
+    m.timestamp_ms = 1;
+    m.content.push_back(Block::make_text("hi"));
+    ASSERT_OK(store->append_message(external.id, m));
+    Message m2;
+    m2.role = Role::Assistant;
+    m2.timestamp_ms = 2;
+    m2.content.push_back(Block::make_text("hello"));
+    ASSERT_OK(store->append_message(external.id, m2));
+    AgentSession ext_session(cfg, external, store);
+    auto ext_evs = run_prompt_events(ext_session, "/compact");
+    ASSERT_TRUE(events_text_of(ext_evs, Event::Kind::Error).find("native") != std::string::npos);
+}
+
+TEST(slash_clear_empties_context_and_keeps_transcript_as_fork) {
+    TestHomeGuard home("gc_slash_clear");
+    auto store = std::make_shared<SessionStore>();
+    const fs::path cwd = make_temp_dir("gc_slash_cwd");
+    SessionMeta meta = make_slash_meta(cwd);
+    ASSERT_OK(store->save_meta(meta));
+    Message m;
+    m.role = Role::User;
+    m.timestamp_ms = 1;
+    m.content.push_back(Block::make_text("remember me"));
+    ASSERT_OK(store->append_message(meta.id, m));
+
+    AgentSession session(Config::defaults(), meta, store);
+    auto evs = run_prompt_events(session, "/clear");
+    const std::string out = events_text_of(evs, Event::Kind::Notify);
+    ASSERT_TRUE(out.find("context cleared") != std::string::npos);
+
+    // Current session is empty...
+    auto loaded = store->load_full(meta.id);
+    ASSERT_OK(loaded);
+    ASSERT_EQ(loaded.value().messages.size(), 0u);
+    // ...and the fork kept the transcript, linked as a child of this session.
+    auto metas = store->list_metas(true);
+    ASSERT_OK(metas);
+    bool found_fork = false;
+    for (const SessionMeta& m2 : metas.value()) {
+        if (m2.id == meta.id) continue;
+        if (m2.parent.has_value() && *m2.parent == meta.id) {
+            found_fork = true;
+            auto fork_full = store->load_full(m2.id);
+            ASSERT_OK(fork_full);
+            ASSERT_EQ(fork_full.value().messages.size(), 1u);
+            ASSERT_TRUE(fork_full.value().messages.front().content.front().text == "remember me");
+        }
+    }
+    ASSERT_TRUE(found_fork);
+
+    // Clearing an empty context is a no-op notice.
+    auto again = run_prompt_events(session, "/clear");
+    ASSERT_TRUE(events_text_of(again, Event::Kind::Notify).find("already empty") != std::string::npos);
+}
+
+TEST(slash_unknown_command_still_runs_a_turn) {
+    TestHomeGuard home("gc_slash_unknown");
+    auto store = std::make_shared<SessionStore>();
+    const fs::path cwd = make_temp_dir("gc_slash_cwd");
+    // Unknown provider: the turn fails fast at provider creation, no network.
+    SessionMeta meta = make_slash_meta(cwd, "zzunknownprovider/model-x");
+    ASSERT_OK(store->save_meta(meta));
+    AgentSession session(Config::defaults(), meta, store);
+
+    auto evs = run_prompt_events(session, "/nonexistent command");
+    // Not intercepted: a real turn ran, persisted the user message and failed
+    // at provider creation.
+    ASSERT_TRUE(events_text_of(evs, Event::Kind::Error).find("unknown provider") != std::string::npos);
+    auto loaded = store->load_full(meta.id);
+    ASSERT_OK(loaded);
+    ASSERT_EQ(loaded.value().messages.size(), 1u);
+    ASSERT_TRUE(loaded.value().messages.front().content.front().text == "/nonexistent command");
+}
+
+// ===========================================================================
 // Main
 // ===========================================================================
 
