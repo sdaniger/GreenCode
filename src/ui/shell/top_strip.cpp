@@ -48,7 +48,11 @@ void draw_strip_divider(IRenderer& r, float x, const Rect& strip, float height, 
 
 ShellView::ShellView(AppState& state) : impl_(std::make_unique<Impl>(state)) {}
 
-ShellView::~ShellView() = default;
+ShellView::~ShellView() {
+    if (impl_ && impl_->quota_cache) {
+        impl_->quota_cache->destroyed.store(true, std::memory_order_release);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Frame composition — Synara flush unified container
@@ -126,6 +130,13 @@ void ShellView::render_overlays(IRenderer& r, Size viewport) {
     Impl& impl = *impl_;
     impl.layout.viewport = viewport;
     impl.render_toasts(r);
+    if (!impl.open_usage_provider.empty()) {
+        impl.render_usage_popover(r);
+    } else {
+        impl.hits.usage_popover_card = Rect{};
+        impl.hits.usage_popover_settings = Rect{};
+        impl.hits.usage_popover_refresh = Rect{};
+    }
     if (impl.state.command_palette_open) {
         impl.render_palette(r);
     } else {
@@ -170,6 +181,12 @@ bool ShellView::handle_event(const InputEvent& ev, Size viewport) {
         return true;
     }
 
+    // Rail provider usage popover (dismisses on Escape or outside click).
+    if (!impl.open_usage_provider.empty() && impl.event_usage_popover(ev)) {
+        impl.update_cursor();
+        return true;
+    }
+
     // Global keyboard shortcuts.
     if (ev.type == InputEvent::Type::KeyDown) {
         if (ev.key == KeyCode::Escape) {
@@ -184,6 +201,7 @@ bool ShellView::handle_event(const InputEvent& ev, Size viewport) {
             return true;
         }
         if (shell::is_cmd_key(ev, 'k') || shell::is_cmd_key(ev, 'p')) {
+            impl.open_usage_provider.clear();
             st.command_palette_open = !st.command_palette_open;
             return true;
         }
@@ -200,6 +218,7 @@ bool ShellView::handle_event(const InputEvent& ev, Size viewport) {
             return true;
         }
         if (shell::is_cmd_key(ev, '/')) {
+            impl.open_usage_provider.clear();
             st.shortcuts_modal_open = !st.shortcuts_modal_open;
             return true;
         }
@@ -210,6 +229,7 @@ bool ShellView::handle_event(const InputEvent& ev, Size viewport) {
             return true;
         }
         if (shell::is_cmd_key(ev, ',')) {
+            impl.open_usage_provider.clear();
             st.navigate(RouteKind::Settings);
             return true;
         }
@@ -312,8 +332,13 @@ bool ShellView::Impl::over_shell_button(Point p) const {
     for (const auto& h : H.rail_routes) {
         if (h.rect.contains(p)) return true;
     }
-    for (const auto& rc : H.usage_rings) {
-        if (rc.contains(p)) return true;
+    for (const auto& h : H.usage_rings) {
+        if (h.rect.contains(p)) return true;
+    }
+    if (!open_usage_provider.empty()) {
+        if (H.usage_popover_settings.contains(p) || H.usage_popover_refresh.contains(p)) {
+            return true;
+        }
     }
     for (const auto& h : H.sidebar_projects) {
         if (h.rect.contains(p)) return true;

@@ -8,11 +8,15 @@
 // frame and handle_event hit-tests against the most recent frame's regions.
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <initializer_list>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -362,6 +366,11 @@ inline FrameLayout compute_layout(const AppState& st, Size viewport) {
 // ---------------------------------------------------------------------------
 
 struct ShellHits {
+    struct KeyedHit {
+        Rect rect{};
+        std::string key;
+    };
+
     // Top strip
     Rect top_strip{};
     // Zone A: leading nav cluster
@@ -405,7 +414,12 @@ struct ShellHits {
     Rect rail_palette{};   // MoreDots → command palette
     Rect rail_help{};      // HelpCircle → shortcuts modal
     Rect rail_account{};   // UserCircle → settings general
-    std::vector<Rect> usage_rings{};
+    std::vector<KeyedHit> usage_rings{};
+
+    // Rail usage popover
+    Rect usage_popover_card{};
+    Rect usage_popover_settings{};
+    Rect usage_popover_refresh{};
 
     // Sidebar
     Rect sidebar_panel{};
@@ -415,10 +429,6 @@ struct ShellHits {
     Rect sidebar_new_thread{};
     Rect sidebar_filter{};
     Rect sidebar_header_chevron{};
-    struct KeyedHit {
-        Rect rect{};
-        std::string key;
-    };
     std::vector<KeyedHit> sidebar_projects{};
     std::vector<KeyedHit> sidebar_threads{};  // key = session id
     std::vector<KeyedHit> sidebar_show_more{};
@@ -479,11 +489,62 @@ struct PaletteEntry {
     std::string provider;  // provider id for thread rows (badge)
 };
 
+struct UsageLimitRow {
+    std::string label;           // e.g. "5h", "Weekly", "7d Opus"
+    float remaining_pct = 0.f;   // 0..100
+    uint64_t resets_at_s = 0;    // Unix seconds, 0 when unknown
+    uint64_t window_secs = 0;    // Total window duration (e.g. 18000 for 5h, 604800 for Weekly)
+};
+
+struct UsagePace {
+    bool has_pace = false;
+    float time_remaining_frac = 0.f;  // 0..1 position of vertical pace tick
+    bool in_deficit = false;
+    std::string left_label;           // e.g. "18% in deficit" / "15% in reserve" / "Limit reached"
+    std::string right_label;          // e.g. "Runs out in 1h 33m" / "Lasts until reset"
+};
+
+UsagePace compute_usage_pace(const UsageLimitRow& row, uint64_t now_s);
+
+struct UsageModelRow {
+    std::string model;
+    Usage usage;
+    double cost_usd = 0.0;
+};
+
 struct UsageRingInfo {
     std::string provider_id;
+    std::string display_name;
+    std::string plan_badge;      // e.g. "OAuth", "API Key", "Local", "Pro"
     Color accent{};
-    float progress = 0.f;  // 0..1 activity share
-    uint64_t tokens = 0;
+    float progress = 0.12f;      // 0..1 ring arc
+    bool has_live_quota = false;
+    float live_remaining_pct = 100.f;
+    uint64_t tokens = 0;         // 30d (or all-time fallback) total tokens
+    double cost_30d_usd = 0.0;
+    bool using_all_time_fallback = false;
+    Usage usage_today{};
+    double cost_today_usd = 0.0;
+    Usage usage_30d{};
+    std::vector<UsageModelRow> models_30d;
+    std::vector<UsageLimitRow> limits;
+    std::string status_note;     // error / hint if any
+    bool loading_quota = false;
+};
+
+struct QuotaEntry {
+    std::vector<UsageLimitRow> limits;
+    std::string plan_name;
+    std::string status_note;
+    bool loading = false;
+    uint64_t fetched_ms = 0;
+};
+
+struct QuotaCache {
+    std::mutex mu;
+    std::map<std::string, QuotaEntry> entries;
+    std::atomic<bool> dirty{false};
+    std::atomic<bool> destroyed{false};
 };
 
 }  // namespace shell
@@ -528,9 +589,12 @@ struct ShellView::Impl {
     float shortcuts_list_height = 0.f;
     bool shortcuts_was_open = false;
 
-    // Provider usage rings (refreshed at most every few seconds).
+    // Provider usage rings & popover (rail.cpp).
     uint64_t usage_refreshed_ms = 0;
     std::vector<shell::UsageRingInfo> usage_rings;
+    std::string open_usage_provider;
+    Rect open_usage_anchor{};
+    std::shared_ptr<shell::QuotaCache> quota_cache = std::make_shared<shell::QuotaCache>();
 
     // Frame sections (top_strip.cpp / rail.cpp / sidebar.cpp).
     void render_top_strip(IRenderer& r);
@@ -539,7 +603,8 @@ struct ShellView::Impl {
     void render_sidebar_workspace(IRenderer& r, float x, float& y, float w);
     void render_sidebar_settings(IRenderer& r, float x, float& y, float w);
 
-    // Overlays (palette.cpp / toasts.cpp / shortcuts_modal.cpp).
+    // Overlays (rail.cpp / palette.cpp / toasts.cpp / shortcuts_modal.cpp).
+    void render_usage_popover(IRenderer& r);
     void render_palette(IRenderer& r);
     void render_toasts(IRenderer& r);
     void render_shortcuts_modal(IRenderer& r);
@@ -547,6 +612,7 @@ struct ShellView::Impl {
     // Event handling per region.
     bool event_top_strip(const InputEvent& ev);
     bool event_rail(const InputEvent& ev);
+    bool event_usage_popover(const InputEvent& ev);
     bool event_sidebar(const InputEvent& ev);
     bool event_palette(const InputEvent& ev);
     bool event_toasts(const InputEvent& ev);
@@ -559,7 +625,8 @@ struct ShellView::Impl {
     void move_palette_selection(int delta);
 
     // Shared chrome helpers (top_strip.cpp / rail.cpp).
-    void refresh_usage_rings(const Theme& tk);
+    void refresh_usage_rings(const Theme& tk, bool force = false);
+    void trigger_quota_fetch(const std::string& provider_id, bool force = false);
     void update_cursor();
     bool over_shell_button(Point p) const;
 };

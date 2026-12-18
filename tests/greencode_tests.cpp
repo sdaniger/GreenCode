@@ -46,6 +46,18 @@
 // binary so Vt100Screen can be exercised.
 #include "../src/ui/inspector/vt100.cpp"
 
+// Shell views are compiled into the `greencode` executable target as well;
+// include them directly so Rail usage aggregation, hit-testing, and popover
+// toggling can be verified without live window or network calls.
+#include "../src/ui/shell/internal.hpp"
+#include "../src/ui/shell/app_state.cpp"
+#include "../src/ui/shell/top_strip.cpp"
+#include "../src/ui/shell/rail.cpp"
+#include "../src/ui/shell/sidebar.cpp"
+#include "../src/ui/shell/palette.cpp"
+#include "../src/ui/shell/toasts.cpp"
+#include "../src/ui/shell/shortcuts_modal.cpp"
+
 namespace fs = std::filesystem;
 using namespace greencode;
 
@@ -2562,6 +2574,252 @@ TEST(types_role_string_roundtrip) {
     ASSERT_EQ(role_from_str("user"), Role::User);
     ASSERT_EQ(role_from_str("assistant"), Role::Assistant);
     ASSERT_EQ(role_from_str("unknown"), Role::User);
+}
+
+// ===========================================================================
+// Shell Rail Usage Popover tests
+// ===========================================================================
+
+namespace {
+
+class MockUiRenderer final : public ui::IRenderer {
+public:
+    ui::Theme th = ui::Theme::dark();
+    ui::Size vp{1280.f, 800.f};
+    std::vector<ui::Rect> clip_stack{{0.f, 0.f, 1280.f, 800.f}};
+    size_t quad_count = 0;
+    size_t ring_count = 0;
+    std::vector<std::string> texts;
+
+    void clear_frame() {
+        quad_count = 0;
+        ring_count = 0;
+        texts.clear();
+        clip_stack = {{0.f, 0.f, vp.w, vp.h}};
+    }
+
+    bool has_text_containing(std::string_view needle) const {
+        for (const auto& t : texts) {
+            if (t.find(needle) != std::string::npos) return true;
+        }
+        return false;
+    }
+
+    const ui::Theme& theme() const noexcept override { return th; }
+    void set_theme(ui::ThemeVariant variant) override { th = ui::Theme::for_variant(variant); }
+    ui::Size viewport() const noexcept override { return vp; }
+    float scale_factor() const noexcept override { return 2.f; }
+    float animation_time() const noexcept override { return 0.f; }
+
+    void push_clip(ui::Rect r) override { clip_stack.push_back(clip_stack.back().intersect(r)); }
+    void pop_clip() override {
+        if (clip_stack.size() > 1) clip_stack.pop_back();
+    }
+    ui::Rect current_clip() const noexcept override { return clip_stack.back(); }
+
+    void push_quad(ui::Rect, ui::Color, float, float, ui::Color, float) override { ++quad_count; }
+    void push_quad_radii(ui::Rect, ui::Color, ui::Radii, float, ui::Color, float) override {
+        ++quad_count;
+    }
+    void push_ring(ui::Rect, float, ui::Color, ui::Color, float) override { ++ring_count; }
+    void push_line(ui::Point, ui::Point, float, ui::Color) override {}
+
+    void push_text(std::string_view utf8, ui::Point, float, ui::Color, ui::FontStyle) override {
+        texts.emplace_back(utf8);
+    }
+    void push_clipped_text(std::string_view utf8, ui::Rect, float, ui::Color, ui::FontStyle,
+                           bool) override {
+        texts.emplace_back(utf8);
+    }
+
+    ui::Size measure_text(std::string_view utf8, float size_px, ui::FontStyle) override {
+        return {static_cast<float>(utf8.size()) * size_px * 0.55f, size_px * 1.25f};
+    }
+    float line_height(float size_px, ui::FontStyle) override { return size_px * 1.25f; }
+    size_t char_offset_at_x(std::string_view utf8, float size_px, ui::FontStyle,
+                            float x) override {
+        const float cw = size_px * 0.55f;
+        if (cw <= 0.f || x <= 0.f) return 0;
+        return std::min(utf8.size(), static_cast<size_t>(x / cw));
+    }
+    std::vector<ui::ByteSpan> wrap_text(std::string_view utf8, float, float,
+                                        ui::FontStyle) override {
+        return {{0, utf8.size()}};
+    }
+
+    void draw_icon(ui::IconId, ui::Rect, ui::Color, float) override {}
+    void draw_provider_badge(std::string_view, ui::Rect, ui::Color) override {}
+};
+
+}  // namespace
+
+TEST(shell_rail_usage_popover_click_and_dismiss) {
+    TestHomeGuard home("gc_rail_usage");
+    const uint64_t now_s = unix_time_s();
+    std::ostringstream jsonl;
+    jsonl << "{\"at\":" << now_s
+          << ",\"provider\":\"anthropic\",\"model\":\"claude-sonnet-5-5\","
+             "\"input\":4000,\"output\":1200,\"cache_read\":8000,\"cache_write\":500}\n";
+    write_file(home.dir / "usage-log" / "2026-12.jsonl", jsonl.str());
+
+    Config cfg = Config::defaults();
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(cfg, store, nullptr);
+    ui::ShellView shell(state);
+    MockUiRenderer renderer;
+
+    const ui::Size vp = renderer.vp;
+    auto render_pass = [&]() {
+        renderer.clear_frame();
+        ui::Rect main_rc, insp_rc;
+        shell.render_frame(renderer, vp, main_rc, insp_rc);
+        shell.render_overlays(renderer, vp);
+    };
+
+    // Baseline frame: usage rings render, popover closed.
+    render_pass();
+    ASSERT_TRUE(renderer.ring_count >= 1u);
+    ASSERT_FALSE(renderer.has_text_containing("Usage Settings"));
+    const size_t baseline_quads = renderer.quad_count;
+
+    // First usage ring cell sits right above the Help button at x=25, y=674..710.
+    ui::InputEvent click_ring;
+    click_ring.type = ui::InputEvent::Type::MouseDown;
+    click_ring.button = 0;
+    click_ring.pos = {25.f, 692.f};
+    ASSERT_TRUE(shell.handle_event(click_ring, vp));
+
+    render_pass();
+    ASSERT_TRUE(renderer.quad_count > baseline_quads);
+    ASSERT_TRUE(renderer.has_text_containing("Claude"));
+    ASSERT_TRUE(renderer.has_text_containing("Today"));
+    ASSERT_TRUE(renderer.has_text_containing("Last 30 days"));
+    ASSERT_TRUE(renderer.has_text_containing("Usage Settings"));
+    ASSERT_TRUE(renderer.has_text_containing("$"));
+
+    // Outside click closes popover cleanly.
+    ui::InputEvent outside_click;
+    outside_click.type = ui::InputEvent::Type::MouseDown;
+    outside_click.button = 0;
+    outside_click.pos = {700.f, 400.f};
+    ASSERT_TRUE(shell.handle_event(outside_click, vp));
+    render_pass();
+    ASSERT_FALSE(renderer.has_text_containing("Usage Settings"));
+
+    // Re-open, then press Escape to dismiss.
+    ASSERT_TRUE(shell.handle_event(click_ring, vp));
+    render_pass();
+    ASSERT_TRUE(renderer.has_text_containing("Usage Settings"));
+
+    ui::InputEvent esc;
+    esc.type = ui::InputEvent::Type::KeyDown;
+    esc.key = ui::KeyCode::Escape;
+    ASSERT_TRUE(shell.handle_event(esc, vp));
+    render_pass();
+    ASSERT_FALSE(renderer.has_text_containing("Usage Settings"));
+
+    // Re-open, then click the same ring again to toggle closed.
+    ASSERT_TRUE(shell.handle_event(click_ring, vp));
+    render_pass();
+    ASSERT_TRUE(renderer.has_text_containing("Usage Settings"));
+    ASSERT_TRUE(shell.handle_event(click_ring, vp));
+    render_pass();
+    ASSERT_FALSE(renderer.has_text_containing("Usage Settings"));
+}
+
+TEST(shell_rail_usage_pace_and_dual_rings) {
+    const uint64_t now_s = 1800000000ULL;
+
+    // 1. 5h window: 47% left with 3h 14m (11640s) left -> 64.7% time left -> 18% in deficit
+    {
+        ui::shell::UsageLimitRow row{"5h", 47.f, now_s + 11640ULL, 18000ULL};
+        const auto pace = ui::shell::compute_usage_pace(row, now_s);
+        ASSERT_TRUE(pace.has_pace);
+        ASSERT_TRUE(pace.in_deficit);
+        ASSERT_EQ(pace.left_label, "18% in deficit");
+        ASSERT_TRUE(pace.right_label.rfind("Runs out in 1h 3", 0) == 0);
+    }
+
+    // 2. Weekly window: 18% left with 2d 21h (248400s) left -> 41.1% time left -> 23% in deficit
+    {
+        ui::shell::UsageLimitRow row{"Weekly", 18.f, now_s + 248400ULL, 604800ULL};
+        const auto pace = ui::shell::compute_usage_pace(row, now_s);
+        ASSERT_TRUE(pace.has_pace);
+        ASSERT_TRUE(pace.in_deficit);
+        ASSERT_EQ(pace.left_label, "23% in deficit");
+        ASSERT_TRUE(pace.right_label.rfind("Runs out in 21h 4", 0) == 0);
+    }
+
+    // 3. Healthy pace: 75% left with 3h (10800s) left -> 60% time left -> 15% in reserve
+    {
+        ui::shell::UsageLimitRow row{"5h", 75.f, now_s + 10800ULL, 18000ULL};
+        const auto pace = ui::shell::compute_usage_pace(row, now_s);
+        ASSERT_TRUE(pace.has_pace);
+        ASSERT_FALSE(pace.in_deficit);
+        ASSERT_EQ(pace.left_label, "15% in reserve");
+        ASSERT_EQ(pace.right_label, "Lasts until reset");
+    }
+
+    // 4. End-to-end cached dual concentric rings + Synara popover rendering
+    TestHomeGuard home("gc_rail_dual_rings");
+    const uint64_t live_now_s = unix_time_s();
+    Json cache = Json::object();
+    Json prov = Json::object();
+    prov["planName"] = "Pro";
+    prov["fetchedMs"] = live_now_s * 1000ULL;
+    Json limits = Json::array();
+    {
+        Json r1 = Json::object();
+        r1["label"] = "5h";
+        r1["remainingPct"] = 47.0;
+        r1["resetsAtS"] = live_now_s + 11640ULL;
+        r1["windowSecs"] = 18000ULL;
+        limits.push_back(std::move(r1));
+    }
+    {
+        Json r2 = Json::object();
+        r2["label"] = "Weekly";
+        r2["remainingPct"] = 18.0;
+        r2["resetsAtS"] = live_now_s + 248400ULL;
+        r2["windowSecs"] = 604800ULL;
+        limits.push_back(std::move(r2));
+    }
+    prov["limits"] = std::move(limits);
+    cache["google"] = std::move(prov);
+    write_file(home.dir / "quota-cache.json", cache.dump(2));
+
+    Config cfg = Config::defaults();
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(cfg, store, nullptr);
+    ui::ShellView shell(state);
+    MockUiRenderer renderer;
+
+    const ui::Size vp = renderer.vp;
+    auto render_pass = [&]() {
+        renderer.clear_frame();
+        ui::Rect main_rc, insp_rc;
+        shell.render_frame(renderer, vp, main_rc, insp_rc);
+        shell.render_overlays(renderer, vp);
+    };
+
+    render_pass();
+    // 3 provider slots, where the cached dual-limit provider emits 2 rings => 4 total rings.
+    ASSERT_TRUE(renderer.ring_count >= 4u);
+
+    ui::InputEvent click_ring;
+    click_ring.type = ui::InputEvent::Type::MouseDown;
+    click_ring.button = 0;
+    click_ring.pos = {25.f, 692.f};
+    ASSERT_TRUE(shell.handle_event(click_ring, vp));
+
+    render_pass();
+    ASSERT_TRUE(renderer.has_text_containing("Antigravity"));
+    ASSERT_TRUE(renderer.has_text_containing("Weekly · outer"));
+    ASSERT_TRUE(renderer.has_text_containing("5h · inner"));
+    ASSERT_TRUE(renderer.has_text_containing("47% left"));
+    ASSERT_TRUE(renderer.has_text_containing("18% left"));
+    ASSERT_TRUE(renderer.has_text_containing("in deficit"));
+    ASSERT_TRUE(renderer.has_text_containing("Runs out in"));
 }
 
 // ===========================================================================

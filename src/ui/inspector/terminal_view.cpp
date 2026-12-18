@@ -51,7 +51,6 @@ std::string key_to_escape(KeyCode key, const Modifiers& mods) {
         case KeyCode::End: return "\x1b[F";
         case KeyCode::PageUp: return "\x1b[5~";
         case KeyCode::PageDown: return "\x1b[6~";
-        case KeyCode::Space: return " ";
         default: return "";
     }
 }
@@ -358,17 +357,29 @@ bool TerminalView::handle_event(const InputEvent& ev, Rect bounds) {
                 impl.pty.write_string(seq);
                 return true;
             }
-            if (ev.key == KeyCode::Char && ev.codepoint >= 0x20) {
+            if (ev.key == KeyCode::Space) {
+                if (ev.mods.cmd) return false;
+                if (ev.mods.ctrl) {
+                    const char nul = '\0';
+                    impl.pty.write_bytes(&nul, 1);
+                    return true;
+                }
+                // Printable space arrives via TextInput.
+                return true;
+            }
+            if (ev.key == KeyCode::Char) {
+                if (ev.mods.cmd) return false;
                 // Ctrl+letter -> control code.
-                if ((ev.mods.ctrl || ev.mods.cmd) && ev.codepoint >= 'a' &&
-                    ev.codepoint <= 'z') {
+                if (ev.mods.ctrl && ev.codepoint >= 'a' && ev.codepoint <= 'z') {
                     char ctrl = static_cast<char>(ev.codepoint - 'a' + 1);
                     impl.pty.write_bytes(&ctrl, 1);
                     return true;
                 }
-                std::string utf8 = cell_to_utf8(ev.codepoint);
-                impl.pty.write_string(utf8);
-                return true;
+                // Printable input arrives via TextInput; consume the key so the
+                // shell does not treat it as a shortcut while focused.
+                if (ev.codepoint >= 0x20 && !ev.mods.ctrl) {
+                    return true;
+                }
             }
             return false;
         }

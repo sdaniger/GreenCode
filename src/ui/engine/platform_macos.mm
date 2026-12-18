@@ -13,6 +13,7 @@
 #include <string>
 #include <utility>
 
+@class GCAppDelegate;
 @class GCMetalView;
 @class GCWindow;
 @class GCWindowDelegate;
@@ -612,12 +613,17 @@ public:
     void handle_resize(Size size);
     void layout_traffic_lights();
     void wake_event_loop();
+    void on_app_launched();
+    void bring_to_front();
 
 private:
     GCWindow* window_ = nil;
     NSVisualEffectView* vibrancy_view_ = nil;
     GCMetalView* view_ = nil;
     GCWindowDelegate* window_delegate_ = nil;
+    GCAppDelegate* app_delegate_ = nil;
+    NSTimer* tick_timer_ = nil;
+    CFRunLoopObserverRef redraw_observer_ = nullptr;
     id<MTLDevice> device_ = nil;
     std::unique_ptr<MacMetalRenderer> metal_renderer_;
     std::unique_ptr<ArenaRenderer> renderer_;
@@ -627,6 +633,7 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> needs_redraw_{true};
     bool valid_ = false;
+    bool launched_ = false;
     double animation_start_ = 0.0;
     Point last_mouse_position_{};
 };
@@ -648,13 +655,11 @@ private:
 
 @interface GCMetalView : NSView <NSTextInputClient> {
 @private
-    void* _owner_context;
     NSTimer* _animation_timer;
     NSMutableAttributedString* _marked_text;
     NSRange _marked_range;
     NSRange _selected_range;
     NSRect _ime_rect;
-    NSEvent* _last_mouse_down;
     NSTrackingArea* _tracking_area;
     BOOL _animating;
 }
@@ -667,10 +672,11 @@ private:
 - (void)layoutTrafficLights;
 @end
 
-@interface GCWindowDelegate : NSObject <NSWindowDelegate> {
-@private
-    void* _owner_context;
-}
+@interface GCWindowDelegate : NSObject <NSWindowDelegate>
+@property(nonatomic, assign) void* ownerContext;
+@end
+
+@interface GCAppDelegate : NSObject <NSApplicationDelegate>
 @property(nonatomic, assign) void* ownerContext;
 @end
 
@@ -871,7 +877,7 @@ KeyCode key_code_for_event(NSEvent* event) {
 }
 
 - (greencode::ui::MacPlatformWindow*)owner {
-    return static_cast<greencode::ui::MacPlatformWindow*>(_owner_context);
+    return static_cast<greencode::ui::MacPlatformWindow*>(self.ownerContext);
 }
 
 - (void)setAnimating:(BOOL)active {
@@ -993,6 +999,31 @@ KeyCode key_code_for_event(NSEvent* event) {
     };
     input.mods = greencode::ui::modifiers_from_flags(event.modifierFlags);
     owner->handle_event(input);
+}
+
+- (void)doCommandBySelector:(SEL)selector {
+    (void)selector;
+}
+
+- (BOOL)performKeyEquivalent:(NSEvent*)event {
+    if (!self.window.isKeyWindow || self.window.firstResponder != self) return NO;
+    if (event.type != NSEventTypeKeyDown) return NO;
+    const NSEventModifierFlags flags = event.modifierFlags;
+    if ((flags & NSEventModifierFlagCommand) == 0) return NO;
+    const uint32_t codepoint = greencode::ui::first_codepoint(event.charactersIgnoringModifiers);
+    if (codepoint == 'h' || codepoint == 'm' || codepoint == 'q') {
+        return NO;
+    }
+    greencode::ui::MacPlatformWindow* owner = [self owner];
+    if (!owner) return NO;
+    greencode::ui::InputEvent input{};
+    input.type = greencode::ui::InputEvent::Type::KeyDown;
+    input.pos = [self eventPosition:event];
+    input.key = greencode::ui::key_code_for_event(event);
+    input.codepoint = codepoint;
+    input.mods = greencode::ui::modifiers_from_flags(flags);
+    input.text = greencode::ui::string_from_ns(event.characters);
+    return owner->handle_event(input) ? YES : NO;
 }
 
 - (void)keyDown:(NSEvent*)event {
@@ -1120,6 +1151,14 @@ KeyCode key_code_for_event(NSEvent* event) {
 
 @implementation GCWindow
 
+- (BOOL)canBecomeKeyWindow {
+    return YES;
+}
+
+- (BOOL)canBecomeMainWindow {
+    return YES;
+}
+
 - (BOOL)pointHitsTrafficLights:(NSPoint)locationInWindow {
     const NSWindowButton buttons[] = {
         NSWindowCloseButton,
@@ -1180,13 +1219,14 @@ KeyCode key_code_for_event(NSEvent* event) {
 @implementation GCWindowDelegate
 
 - (greencode::ui::MacPlatformWindow*)owner {
-    return static_cast<greencode::ui::MacPlatformWindow*>(_owner_context);
+    return static_cast<greencode::ui::MacPlatformWindow*>(self.ownerContext);
 }
 
 - (BOOL)windowShouldClose:(NSWindow*)sender {
+    (void)sender;
     greencode::ui::MacPlatformWindow* owner = [self owner];
     if (owner) owner->quit();
-    return NO;
+    return YES;
 }
 
 - (void)windowDidResize:(NSNotification*)notification {
@@ -1200,8 +1240,46 @@ KeyCode key_code_for_event(NSEvent* event) {
 }
 
 - (void)windowDidChangeBackingProperties:(NSNotification*)notification {
+    (void)notification;
     greencode::ui::MacPlatformWindow* owner = [self owner];
     if (owner) owner->request_redraw();
+}
+
+@end
+
+@implementation GCAppDelegate
+
+- (greencode::ui::MacPlatformWindow*)owner {
+    return static_cast<greencode::ui::MacPlatformWindow*>(self.ownerContext);
+}
+
+- (void)applicationDidFinishLaunching:(NSNotification*)notification {
+    (void)notification;
+    greencode::ui::MacPlatformWindow* owner = [self owner];
+    if (owner) owner->on_app_launched();
+}
+
+- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication*)sender {
+    (void)sender;
+    return YES;
+}
+
+- (BOOL)applicationShouldHandleReopen:(NSApplication*)sender hasVisibleWindows:(BOOL)flag {
+    (void)sender;
+    (void)flag;
+    greencode::ui::MacPlatformWindow* owner = [self owner];
+    if (owner) owner->bring_to_front();
+    return YES;
+}
+
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication*)sender {
+    (void)sender;
+    greencode::ui::MacPlatformWindow* owner = [self owner];
+    if (owner) {
+        owner->quit();
+        return NSTerminateCancel;
+    }
+    return NSTerminateNow;
 }
 
 @end
@@ -1211,11 +1289,44 @@ namespace greencode::ui {
 MacPlatformWindow::MacPlatformWindow(const WindowConfig& cfg) {
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    if (NSApp.mainMenu == nil) {
+        NSMenu* main_menu = [NSMenu new];
+        NSMenuItem* app_item = [NSMenuItem new];
+        [main_menu addItem:app_item];
+        NSMenu* app_menu = [NSMenu new];
+        NSString* app_name = string_from_view(cfg.title);
+        if (app_name.length == 0) app_name = @"GreenCode";
+        [app_menu addItemWithTitle:[NSString stringWithFormat:@"Hide %@", app_name]
+                            action:@selector(hide:)
+                     keyEquivalent:@"h"];
+        [app_menu addItem:[NSMenuItem separatorItem]];
+        [app_menu addItemWithTitle:[NSString stringWithFormat:@"Quit %@", app_name]
+                            action:@selector(terminate:)
+                     keyEquivalent:@"q"];
+        [app_item setSubmenu:app_menu];
+
+        NSMenuItem* win_item = [NSMenuItem new];
+        [main_menu addItem:win_item];
+        NSMenu* win_menu = [[NSMenu alloc] initWithTitle:@"Window"];
+        [win_menu addItemWithTitle:@"Minimize"
+                            action:@selector(performMiniaturize:)
+                     keyEquivalent:@"m"];
+        [win_item setSubmenu:win_menu];
+        [NSApp setWindowsMenu:win_menu];
+        [NSApp setMainMenu:main_menu];
+    }
+
     device_ = MTLCreateSystemDefaultDevice();
     if (!device_) return;
 
     const NSRect screen_frame = NSScreen.mainScreen.visibleFrame;
-    NSRect frame = NSMakeRect(0, 0, cfg.width, cfg.height);
+    const CGFloat win_w = screen_frame.size.width > 0.0
+                              ? std::min<CGFloat>(cfg.width, screen_frame.size.width)
+                              : cfg.width;
+    const CGFloat win_h = screen_frame.size.height > 0.0
+                              ? std::min<CGFloat>(cfg.height, screen_frame.size.height)
+                              : cfg.height;
+    NSRect frame = NSMakeRect(0, 0, win_w, win_h);
     frame.origin.x = screen_frame.origin.x + (screen_frame.size.width - frame.size.width) * 0.5;
     frame.origin.y = screen_frame.origin.y + (screen_frame.size.height - frame.size.height) * 0.5;
     const NSWindowStyleMask style = NSWindowStyleMaskTitled |
@@ -1233,18 +1344,19 @@ MacPlatformWindow::MacPlatformWindow(const WindowConfig& cfg) {
     if (@available(macOS 11.0, *)) {
         window_.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
     }
+    window_.movableByWindowBackground = NO;
     window_.ignoresMouseEvents = NO;
     window_.acceptsMouseMovedEvents = YES;
     window_.minSize = NSMakeSize(cfg.min_width, cfg.min_height);
     window_.releasedWhenClosed = NO;
     window_.opaque = NO;
-    window_.backgroundColor = [NSColor clearColor];
+    window_.backgroundColor = [NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:0.001];
     NSAppearanceName appearance_name = cfg.dark
         ? NSAppearanceNameDarkAqua
         : NSAppearanceNameAqua;
     window_.appearance = [NSAppearance appearanceNamed:appearance_name];
 
-    NSView* content_view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, cfg.width, cfg.height)];
+    NSView* content_view = window_.contentView;
     content_view.wantsLayer = YES;
     content_view.layer.opaque = NO;
 
@@ -1260,12 +1372,19 @@ MacPlatformWindow::MacPlatformWindow(const WindowConfig& cfg) {
     view_.ownerContext = this;
     view_.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     [content_view addSubview:view_];
-    window_.contentView = content_view;
     window_.metalView = view_;
     window_delegate_ = [GCWindowDelegate new];
     window_delegate_.ownerContext = this;
     window_.delegate = window_delegate_;
     [window_ makeFirstResponder:view_];
+
+    const NSSize view_size = view_.bounds.size;
+    const float init_w = view_size.width > 0.0
+                             ? static_cast<float>(view_size.width)
+                             : static_cast<float>(win_w);
+    const float init_h = view_size.height > 0.0
+                             ? static_cast<float>(view_size.height)
+                             : static_cast<float>(win_h);
 
     CAMetalLayer* layer = (CAMetalLayer*)view_.layer;
     layer.device = device_;
@@ -1275,11 +1394,11 @@ MacPlatformWindow::MacPlatformWindow(const WindowConfig& cfg) {
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
     layer.presentsWithTransaction = NO;
     layer.contentsScale = window_.backingScaleFactor;
-    layer.drawableSize = CGSizeMake(cfg.width * layer.contentsScale, cfg.height * layer.contentsScale);
+    layer.drawableSize = CGSizeMake(init_w * layer.contentsScale, init_h * layer.contentsScale);
 
     const float scale = static_cast<float>(layer.contentsScale);
     renderer_ = std::make_unique<ArenaRenderer>(
-        Size{cfg.width, cfg.height},
+        Size{init_w, init_h},
         scale,
         cfg.dark ? ThemeVariant::Dark : ThemeVariant::Light);
     metal_renderer_ = std::make_unique<MacMetalRenderer>(device_, layer);
@@ -1289,6 +1408,20 @@ MacPlatformWindow::MacPlatformWindow(const WindowConfig& cfg) {
 
 MacPlatformWindow::~MacPlatformWindow() {
     running_ = false;
+    if (tick_timer_) {
+        [tick_timer_ invalidate];
+        tick_timer_ = nil;
+    }
+    if (redraw_observer_) {
+        CFRunLoopRemoveObserver(CFRunLoopGetMain(), redraw_observer_, kCFRunLoopCommonModes);
+        CFRelease(redraw_observer_);
+        redraw_observer_ = nullptr;
+    }
+    if (app_delegate_) {
+        if (NSApp.delegate == app_delegate_) [NSApp setDelegate:nil];
+        app_delegate_.ownerContext = nullptr;
+        app_delegate_ = nil;
+    }
     [view_ setAnimating:NO];
     view_.ownerContext = nullptr;
     window_delegate_.ownerContext = nullptr;
@@ -1303,6 +1436,42 @@ MacPlatformWindow::~MacPlatformWindow() {
     device_ = nil;
 }
 
+void MacPlatformWindow::on_app_launched() {
+    if (launched_) return;
+    launched_ = true;
+    if (@available(macOS 14.0, *)) {
+        [NSApp activate];
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        [NSApp activateIgnoringOtherApps:YES];
+#pragma clang diagnostic pop
+    }
+    [window_ makeKeyAndOrderFront:nil];
+    [window_ makeFirstResponder:view_];
+    [view_ layoutTrafficLights];
+
+    InputEvent appearance{};
+    appearance.type = InputEvent::Type::AppearanceChanged;
+    appearance.dark_appearance = system_is_dark();
+    handle_event(appearance);
+    needs_redraw_.store(false, std::memory_order_release);
+    render_frame();
+}
+
+void MacPlatformWindow::bring_to_front() {
+    if (@available(macOS 14.0, *)) {
+        [NSApp activate];
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        [NSApp activateIgnoringOtherApps:YES];
+#pragma clang diagnostic pop
+    }
+    [window_ makeKeyAndOrderFront:nil];
+    [window_ makeFirstResponder:view_];
+}
+
 void MacPlatformWindow::run(
     std::function<void(IRenderer&, Size)> on_render,
     std::function<bool(const InputEvent&)> on_event,
@@ -1311,40 +1480,59 @@ void MacPlatformWindow::run(
     on_event_ = std::move(on_event);
     on_tick_ = std::move(on_tick);
     running_ = true;
+    launched_ = false;
     animation_start_ = CACurrentMediaTime();
-    [NSApp finishLaunching];
-    [NSApp activateIgnoringOtherApps:YES];
-    [window_ makeKeyAndOrderFront:nil];
-    [window_ makeFirstResponder:view_];
 
-    InputEvent appearance{};
-    appearance.type = InputEvent::Type::AppearanceChanged;
-    appearance.dark_appearance = system_is_dark();
-    handle_event(appearance);
-    needs_redraw_.store(false, std::memory_order_release);
-    render_frame();
+    app_delegate_ = [GCAppDelegate new];
+    app_delegate_.ownerContext = this;
+    [NSApp setDelegate:app_delegate_];
 
-    while (running_) {
-        @autoreleasepool {
-            NSEvent* event = [NSApp nextEventMatchingMask:NSEventMaskAny
-                                                untilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]
-                                                   inMode:NSDefaultRunLoopMode
-                                                  dequeue:YES];
-            while (event && running_) {
-                if (event.type != NSEventTypeApplicationDefined) {
-                    [NSApp sendEvent:event];
-                }
-                event = [NSApp nextEventMatchingMask:NSEventMaskAny
-                                           untilDate:[NSDate distantPast]
-                                              inMode:NSDefaultRunLoopMode
-                                             dequeue:YES];
+    MacPlatformWindow* self = this;
+    redraw_observer_ = CFRunLoopObserverCreateWithHandler(
+        kCFAllocatorDefault,
+        kCFRunLoopBeforeWaiting,
+        true,
+        0,
+        ^(CFRunLoopObserverRef observer, CFRunLoopActivity activity) {
+            (void)observer;
+            (void)activity;
+            if (self->running_.load(std::memory_order_acquire) &&
+                self->needs_redraw_.exchange(false, std::memory_order_acq_rel)) {
+                self->render_frame();
             }
-            [NSApp updateWindows];
-            if (on_tick_) on_tick_();
-            if (needs_redraw_.exchange(false, std::memory_order_acq_rel)) {
-                render_frame();
-            }
+        });
+    if (redraw_observer_) {
+        CFRunLoopAddObserver(CFRunLoopGetMain(), redraw_observer_, kCFRunLoopCommonModes);
+    }
+
+    tick_timer_ = [NSTimer timerWithTimeInterval:0.05
+                                         repeats:YES
+                                           block:^(NSTimer* timer) {
+        (void)timer;
+        if (self->running_.load(std::memory_order_acquire) && self->on_tick_) {
+            self->on_tick_();
         }
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:tick_timer_ forMode:NSRunLoopCommonModes];
+
+    @autoreleasepool {
+        [NSApp run];
+    }
+
+    running_ = false;
+    if (tick_timer_) {
+        [tick_timer_ invalidate];
+        tick_timer_ = nil;
+    }
+    if (redraw_observer_) {
+        CFRunLoopRemoveObserver(CFRunLoopGetMain(), redraw_observer_, kCFRunLoopCommonModes);
+        CFRelease(redraw_observer_);
+        redraw_observer_ = nullptr;
+    }
+    if (NSApp.delegate == app_delegate_) [NSApp setDelegate:nil];
+    if (app_delegate_) {
+        app_delegate_.ownerContext = nullptr;
+        app_delegate_ = nil;
     }
 }
 
@@ -1406,23 +1594,12 @@ void MacPlatformWindow::render_frame() {
 
 void MacPlatformWindow::wake_event_loop() {
     if (!running_.load(std::memory_order_acquire)) return;
-    NSEvent* wakeup = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
-                                         location:NSZeroPoint
-                                    modifierFlags:0
-                                        timestamp:0
-                                     windowNumber:0
-                                          context:nil
-                                          subtype:0
-                                            data1:0
-                                            data2:0];
-    if (wakeup) [NSApp postEvent:wakeup atStart:NO];
+    CFRunLoopWakeUp(CFRunLoopGetMain());
 }
 
 void MacPlatformWindow::request_redraw() {
     needs_redraw_.store(true, std::memory_order_release);
-    if (![NSThread isMainThread]) {
-        wake_event_loop();
-    }
+    CFRunLoopWakeUp(CFRunLoopGetMain());
 }
 
 void MacPlatformWindow::set_animating(bool active) {
@@ -1525,14 +1702,24 @@ void MacPlatformWindow::quit() {
     running_ = false;
     GCMetalView* view = view_;
     NSApplication* application = NSApp;
-    if ([NSThread isMainThread]) {
+    void (^stop_app)(void) = ^{
         [view setAnimating:NO];
         [application stop:nil];
+        NSEvent* wakeup = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                             location:NSZeroPoint
+                                        modifierFlags:0
+                                            timestamp:0
+                                         windowNumber:0
+                                              context:nil
+                                              subtype:0
+                                                data1:0
+                                                data2:0];
+        if (wakeup) [application postEvent:wakeup atStart:YES];
+    };
+    if ([NSThread isMainThread]) {
+        stop_app();
     } else {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [view setAnimating:NO];
-            [application stop:nil];
-        });
+        dispatch_async(dispatch_get_main_queue(), stop_app);
     }
 }
 
