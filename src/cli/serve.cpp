@@ -9,6 +9,8 @@
 #include <chrono>
 #include <cstring>
 #include <fstream>
+#include <map>
+#include <mutex>
 #include <thread>
 
 #include "greencode/core/crypto.hpp"
@@ -21,6 +23,41 @@ namespace fs = std::filesystem;
 constexpr size_t kMaxHeaderBytes = 64 * 1024;
 constexpr size_t kMaxBodyBytes = 1024 * 1024;
 constexpr int kTurnTimeoutSeconds = 120;
+
+// ---------------------------------------------------------------------------
+// Async turn registry: ?async=1 starts a turn on a detached thread and
+// GET /api/threads/<id>/turn polls its state. The registry lives for the
+// process lifetime; the cross-process turn marker covers turns started by
+// other frontends.
+// ---------------------------------------------------------------------------
+struct TurnRecord {
+    bool running = false;
+    bool done = false;
+    std::string reply;
+    std::string error;
+    uint64_t started_ms = 0;
+    uint64_t finished_ms = 0;
+};
+
+std::mutex g_turns_mu;
+std::map<std::string, TurnRecord> g_turns;
+
+uint64_t now_ms() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+            .count());
+}
+
+// Best-effort "is a turn running on this thread" across this process
+// (registry) and any other process (turn marker file).
+bool turn_running(const std::string& thread_id) {
+    {
+        std::lock_guard<std::mutex> lock(g_turns_mu);
+        const auto it = g_turns.find(thread_id);
+        if (it != g_turns.end() && it->second.running) return true;
+    }
+    return session_turn_active(thread_id);
+}
 
 fs::path token_path() {
     return home_dir() / "serve-token";
@@ -201,6 +238,73 @@ bool tool_is_read_only(const std::string& name) {
     return false;
 }
 
+// Detached-thread entry point for ?async=1 prompts. Owns the AgentSession
+// for the whole turn and publishes progress into the registry so
+// GET /api/threads/<id>/turn can poll it.
+void async_turn_main(Config cfg, SessionMeta meta, std::string thread_id, std::string text) {
+    auto store = std::make_shared<SessionStore>();
+    AgentSession session(cfg, meta, store);
+    auto started = session.send_prompt(text);
+    if (!started.ok) {
+        std::lock_guard<std::mutex> lock(g_turns_mu);
+        auto& rec = g_turns[thread_id];
+        rec.running = false;
+        rec.done = true;
+        rec.error = started.err;
+        rec.finished_ms = now_ms();
+        return;
+    }
+    std::string reply;
+    std::string turn_error;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kTurnTimeoutSeconds);
+    bool done = false;
+    while (!done && std::chrono::steady_clock::now() < deadline) {
+        Event ev;
+        if (!session.events().wait_pop(ev, 100)) {
+            if (!session.is_running()) break;
+            continue;
+        }
+        switch (ev.kind) {
+            case Event::Kind::TextDelta:
+                reply += ev.text;
+                break;
+            case Event::Kind::CommandResult:
+                if (!reply.empty()) reply += "\n";
+                reply += ev.text;
+                break;
+            case Event::Kind::Error:
+                turn_error = ev.text;
+                break;
+            case Event::Kind::PermissionRequest:
+                if (ev.permission_reply) {
+                    ev.permission_reply->set_value(tool_is_read_only(ev.name) ? Decision::Allow
+                                                                                : Decision::Deny);
+                }
+                break;
+            case Event::Kind::Done:
+                done = true;
+                break;
+            default:
+                break;
+        }
+        // Publish incremental progress so polls see the reply growing.
+        {
+            std::lock_guard<std::mutex> lock(g_turns_mu);
+            auto& rec = g_turns[thread_id];
+            rec.reply = reply;
+            rec.error = turn_error;
+        }
+    }
+    session.wait_idle();
+    std::lock_guard<std::mutex> lock(g_turns_mu);
+    auto& rec = g_turns[thread_id];
+    rec.reply = reply;
+    rec.error = turn_error.empty() && !done ? "turn timed out" : turn_error;
+    rec.running = false;
+    rec.done = true;
+    rec.finished_ms = now_ms();
+}
+
 void handle_connection(int fd, const Config& cfg, const std::string& token) {
     Request req;
     if (!read_request(fd, req)) {
@@ -240,6 +344,40 @@ void handle_connection(int fd, const Config& cfg, const std::string& token) {
             for (const SessionMeta& m : metas.value()) arr.push_back(m.to_json());
             Json root = Json::object();
             root["threads"] = std::move(arr);
+            send_json(fd, 200, root.dump());
+        }
+    } else if (req.method == "GET" && req.path.rfind("/api/threads/", 0) == 0 &&
+               req.path.size() > std::string("/api/threads/").size() + 5 &&
+               req.path.compare(req.path.size() - 5, 5, "/turn") == 0) {
+        // Poll the state of an API-started turn (registry) plus any turn
+        // running on this thread from another process (marker file).
+        const std::string id_arg = req.path.substr(std::string("/api/threads/").size(),
+                                                   req.path.size() - std::string("/api/threads/").size() - 5);
+        auto resolved = store.resolve_id(id_arg);
+        if (!resolved.ok) {
+            send_json(fd, 404, "{\"error\":" + json_string(resolved.err) + "}");
+        } else if (guest.has_value() && guest->thread_id != resolved.value()) {
+            send_json(fd, 403, "{\"error\":\"guest link covers a different thread\"}");
+        } else {
+            TurnRecord rec;
+            bool known = false;
+            {
+                std::lock_guard<std::mutex> lock(g_turns_mu);
+                const auto it = g_turns.find(resolved.value());
+                if (it != g_turns.end()) {
+                    known = true;
+                    rec = it->second;
+                }
+            }
+            const bool marker = session_turn_active(resolved.value());
+            Json root = Json::object();
+            root["known"] = known;
+            root["running"] = (known && rec.running) || marker;
+            root["done"] = known && rec.done;
+            root["reply"] = rec.reply;
+            root["error"] = rec.error;
+            root["started_ms"] = static_cast<int64_t>(rec.started_ms);
+            root["finished_ms"] = static_cast<int64_t>(rec.finished_ms);
             send_json(fd, 200, root.dump());
         }
     } else if (req.method == "GET" && req.path.rfind("/api/threads/", 0) == 0) {
@@ -295,6 +433,33 @@ void handle_connection(int fd, const Config& cfg, const std::string& token) {
         // The event frames mirror the headless --json NDJSON shapes.
         const bool stream = query_param(req.query, "stream") == "1" ||
                             (body.has_value() && body->get_bool("stream", false));
+        // Async is opt-in too: ?async=1 or {"async": true} starts the turn on
+        // a detached thread and returns immediately; GET .../turn polls it.
+        const bool async_mode = query_param(req.query, "async") == "1" ||
+                                (body.has_value() && body->get_bool("async", false));
+        if (turn_running(resolved.value())) {
+            send_json(fd, 409, "{\"error\":\"a turn is already running on this thread\"}");
+            ::close(fd);
+            return;
+        }
+        if (async_mode) {
+            {
+                std::lock_guard<std::mutex> lock(g_turns_mu);
+                TurnRecord rec;
+                rec.running = true;
+                rec.started_ms = now_ms();
+                g_turns[resolved.value()] = rec;
+            }
+            std::thread([cfg, meta = meta.value(), thread_id = resolved.value(), text]() {
+                async_turn_main(cfg, meta, thread_id, text);
+            }).detach();
+            Json root = Json::object();
+            root["started"] = true;
+            root["thread"] = resolved.value();
+            send_json(fd, 200, root.dump());
+            ::close(fd);
+            return;
+        }
         auto store_shared = std::make_shared<SessionStore>();
         AgentSession session(cfg, meta.value(), store_shared);
         auto started = session.send_prompt(text);
@@ -436,7 +601,9 @@ int run_serve(const CliOptions& opts, const Config& cfg) {
 
     std::printf("greencode serve: http://127.0.0.1:%u/?token=%s\n", port, token.c_str());
     std::printf("API: GET /api/health | GET /api/threads | GET /api/threads/<id> | "
-                "POST /api/threads/<id>/prompt {\"text\":\"...\"} (add \"stream\":true or ?stream=1 for SSE)\n");
+                "GET /api/threads/<id>/turn | POST /api/threads/<id>/prompt {\"text\":\"...\" "
+                "(add \"stream\":true or ?stream=1 for SSE, \"async\":true or ?async=1 to start "
+                "a background turn and poll /turn)}\n");
     std::fflush(stdout);
 
     for (;;) {

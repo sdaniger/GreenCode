@@ -5828,6 +5828,62 @@ TEST(serve_prompt_streams_sse_and_keeps_buffered_json) {
     }
 }
 
+TEST(serve_async_turn_starts_and_polls) {
+    TestHomeGuard home("gc_serve_async_unit");
+    SessionStore store;
+    // Unknown provider: the turn fails fast without any network; the poll
+    // loop below waits for the registry to settle.
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_OK(store.save_meta(meta));
+    SessionMeta idle = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_OK(store.save_meta(idle));
+
+    Config cfg = Config::defaults();
+    const std::string token = "testtoken123";
+    const std::string prompt_path = "/api/threads/" + meta.id + "/prompt";
+    const std::string turn_path = "/api/threads/" + meta.id + "/turn";
+
+    // Async POST returns started:true immediately (the turn runs detached).
+    {
+        const std::string raw = serve_post_request(prompt_path + "?async=1", "{\"text\":\"hi\"}", token);
+        const std::string res = serve_roundtrip(cfg, token, raw);
+        ASSERT_TRUE(res.find("\"started\":true") != std::string::npos);
+    }
+
+    // Poll /turn until the detached turn settles (fast with this provider).
+    std::string final_poll;
+    for (int i = 0; i < 50; ++i) {
+        const std::string raw =
+            "GET " + turn_path + "?token=" + token + " HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        final_poll = serve_roundtrip(cfg, token, raw);
+        if (final_poll.find("\"done\":true") != std::string::npos) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    ASSERT_TRUE(final_poll.find("\"known\":true") != std::string::npos);
+    ASSERT_TRUE(final_poll.find("\"done\":true") != std::string::npos);
+    ASSERT_TRUE(final_poll.find("\"running\":false") != std::string::npos);
+    // The provider error is published through the registry.
+    ASSERT_TRUE(final_poll.find("\"error\":\"") != std::string::npos);
+    ASSERT_TRUE(final_poll.find("\"finished_ms\":0") == std::string::npos);
+
+    // A thread with no API turn reports known:false and running:false.
+    {
+        const std::string raw = "GET /api/threads/" + idle.id + "/turn?token=" + token +
+                                " HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        const std::string res = serve_roundtrip(cfg, token, raw);
+        ASSERT_TRUE(res.find("\"known\":false") != std::string::npos);
+        ASSERT_TRUE(res.find("\"running\":false") != std::string::npos);
+    }
+
+    // Unknown thread id on the poll route is a JSON 404.
+    {
+        const std::string raw = "GET /api/threads/zzzzzzzz/turn?token=" + token +
+                                " HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        const std::string res = serve_roundtrip(cfg, token, raw);
+        ASSERT_TRUE(res.find("404 Not Found") != std::string::npos);
+    }
+}
+
 TEST(shell_desktop_session_switch_event_navigates) {
     TestHomeGuard home("gc_desktop_switch");
     auto store = std::make_shared<SessionStore>(2);
