@@ -114,7 +114,8 @@ on an existing thread),
 read-only until the user confirms a fix), `serve [--port N] [--rotate]` (token-authenticated JSON
 API on 127.0.0.1: `GET /api/health`, `GET /api/threads`, `GET /api/threads/<id>`,
 `POST /api/threads/<id>/prompt`; no web UI yet), `service install [--dry-run] \| status \| restart \| uninstall`
-(launchd user agent on macOS, systemd user unit on Linux, wrapping `serve`), `acp` (ACP JSON-RPC stdio server), `mcp` (MCP JSON-RPC stdio
+(launchd user agent on macOS, systemd user unit on Linux, wrapping `serve`), `guest-link create <thread-id> [hours] \| list \| revoke <token>`
+(read-only expiring links for `serve`, default 24h), `acp` (ACP JSON-RPC stdio server), `mcp` (MCP JSON-RPC stdio
 server; exposes the workspace tools plus read-only `search_threads`, `wait_thread`, and
 cooperative `stop_thread` over saved threads), and `update` (show current commit and update repo).
 

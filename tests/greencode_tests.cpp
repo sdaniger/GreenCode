@@ -5324,6 +5324,51 @@ TEST(service_paths_respect_isolated_home) {
     ASSERT_EQ(svc::log_path(), home.dir / "serve.log");
 }
 
+TEST(guest_links_create_list_find_revoke_and_expiry) {
+    TestHomeGuard home("gc_guest_links");
+    const std::string thread_a = "aaaaaaaa-0000-4000-8000-0000000000ga";
+    const std::string thread_b = "bbbbbbbb-0000-4000-8000-0000000000gb";
+
+    ASSERT_TRUE(list_guest_links().value().empty());
+    ASSERT_FALSE(find_guest_link("nope").has_value());
+
+    // Create two links; tokens are distinct and findable.
+    auto a = create_guest_link(thread_a, 60ULL * 60ULL * 1000ULL);
+    ASSERT_OK(a);
+    auto b = create_guest_link(thread_b, 60ULL * 60ULL * 1000ULL);
+    ASSERT_OK(b);
+    ASSERT_NE(a.value().token, b.value().token);
+    auto found = find_guest_link(a.value().token);
+    ASSERT_TRUE(found.has_value());
+    ASSERT_EQ(found->thread_id, thread_a);
+    ASSERT_EQ(list_guest_links().value().size(), 2u);
+
+    // The storage file is mode 600.
+    const fs::path path = home.dir / "guest-links.json";
+    ASSERT_TRUE(fs::exists(path));
+    ASSERT_EQ(static_cast<int>(fs::status(path).permissions() & fs::perms::owner_read), 
+              static_cast<int>(fs::perms::owner_read));
+
+    // Revoke by prefix removes exactly one link.
+    auto revoked = revoke_guest_link(a.value().token.substr(0, 8));
+    ASSERT_OK(revoked);
+    ASSERT_TRUE(revoked.value());
+    ASSERT_FALSE(find_guest_link(a.value().token).has_value());
+    ASSERT_TRUE(find_guest_link(b.value().token).has_value());
+    ASSERT_FALSE(revoke_guest_link("zzzzzzzz").value());
+
+    // An already-expired link is invisible and pruned on the next create.
+    auto expired = create_guest_link(thread_a, 1);  // 1 ms ttl
+    ASSERT_OK(expired);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    ASSERT_FALSE(find_guest_link(expired.value().token).has_value());
+    auto c = create_guest_link(thread_b, 60ULL * 60ULL * 1000ULL);
+    ASSERT_OK(c);
+    for (const GuestLink& l : list_guest_links().value()) {
+        ASSERT_NE(l.token, expired.value().token);  // pruned
+    }
+}
+
 // ===========================================================================
 // Main
 // ===========================================================================

@@ -229,6 +229,79 @@ int cmd_triage(const std::vector<std::string>& args, CliOptions opts, const Conf
     return run_headless(opts, cfg);
 }
 
+int usage_guest_link() {
+    std::fprintf(stderr,
+                 "usage: greencode-cli guest-link create <thread-id> [hours] | list | revoke <token-prefix>\n"
+                 "creates read-only expiring links for `serve` (default 24h, max 168h)\n");
+    return 2;
+}
+
+int cmd_guest_link(const std::vector<std::string>& args, const CliOptions& opts) {
+    if (args.empty()) return usage_guest_link();
+    const std::string& action = args[0];
+    SessionStore store;
+
+    if (action == "create") {
+        if (args.size() < 2) return usage_guest_link();
+        auto resolved = store.resolve_id(args[1]);
+        if (!resolved.ok) {
+            std::fprintf(stderr, "guest-link: %s\n", resolved.err.c_str());
+            return 1;
+        }
+        uint64_t hours = 24;
+        if (args.size() >= 3) {
+            hours = static_cast<uint64_t>(std::atol(args[2].c_str()));
+            if (hours == 0 || hours > 168) {
+                std::fprintf(stderr, "guest-link: hours must be 1..168\n");
+                return 2;
+            }
+        }
+        auto link = create_guest_link(resolved.value(), hours * 60ULL * 60ULL * 1000ULL);
+        if (!link.ok) {
+            std::fprintf(stderr, "guest-link: %s\n", link.err.c_str());
+            return 1;
+        }
+        std::printf("http://127.0.0.1:%u/api/threads/%s?token=%s\n", opts.serve_port,
+                    resolved.value().c_str(), link.value().token.c_str());
+        std::printf("read-only, expires in %llu hours\n", static_cast<unsigned long long>(hours));
+        return 0;
+    }
+    if (action == "list") {
+        auto links = list_guest_links();
+        if (!links.ok) {
+            std::fprintf(stderr, "guest-link: %s\n", links.err.c_str());
+            return 1;
+        }
+        if (links.value().empty()) {
+            std::printf("no active guest links\n");
+            return 0;
+        }
+        std::printf("%-10s %-10s %s\n", "token", "thread", "expires");
+        for (const GuestLink& l : links.value()) {
+            const std::string tok = l.token.size() > 8 ? l.token.substr(0, 8) : l.token;
+            const std::string tid = l.thread_id.size() > 8 ? l.thread_id.substr(0, 8) : l.thread_id;
+            std::printf("%-10s %-10s %s\n", tok.c_str(), tid.c_str(),
+                        format_timestamp_ms(l.expires_ms).c_str());
+        }
+        return 0;
+    }
+    if (action == "revoke") {
+        if (args.size() < 2) return usage_guest_link();
+        auto revoked = revoke_guest_link(args[1]);
+        if (!revoked.ok) {
+            std::fprintf(stderr, "guest-link: %s\n", revoked.err.c_str());
+            return 1;
+        }
+        if (!revoked.value()) {
+            std::fprintf(stderr, "guest-link: no link matches '%s'\n", args[1].c_str());
+            return 1;
+        }
+        std::printf("revoked\n");
+        return 0;
+    }
+    return usage_guest_link();
+}
+
 int cmd_thread(const std::vector<std::string>& args, CliOptions opts, const Config& cfg) {
     if (args.empty()) return usage_thread();
     SessionStore store;
@@ -435,6 +508,7 @@ int run_subcommand(const CliOptions& opts, const Config& cfg) {
     if (opts.subcommand == "auth") return cmd_auth(opts.sub_args, cfg);
     if (opts.subcommand == "thread") return cmd_thread(opts.sub_args, opts, cfg);
     if (opts.subcommand == "config") return cmd_config(opts.sub_args);
+    if (opts.subcommand == "guest-link") return cmd_guest_link(opts.sub_args, opts);
     if (opts.subcommand == "triage") return cmd_triage(opts.sub_args, opts, cfg);
     if (opts.subcommand == "workflow") return cmd_workflow(opts.sub_args, cfg);
     if (opts.subcommand == "update") return cmd_update(cfg);

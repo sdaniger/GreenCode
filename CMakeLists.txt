@@ -95,6 +95,7 @@ set(GREENCODE_CORE_SOURCES
     src/core/agent/triage.cpp
     src/core/config_edit.cpp
     src/core/export.cpp
+    src/core/guest_links.cpp
 )
 
 if(APPLE)

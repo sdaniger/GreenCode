@@ -63,7 +63,8 @@ void send_all(int fd, const std::string& data) {
 }
 
 void send_json(int fd, int status, const std::string& body) {
-    const char* reason = status == 200 ? "OK" : status == 401 ? "Unauthorized"
+    const char* reason = status == 200 ? "OK" : status == 400 ? "Bad Request"
+                         : status == 401 ? "Unauthorized" : status == 403 ? "Forbidden"
                          : status == 404 ? "Not Found" : status == 405 ? "Method Not Allowed"
                          : "Internal Server Error";
     std::string head = "HTTP/1.1 " + std::to_string(status) + " " + reason + "\r\n"
@@ -167,6 +168,15 @@ bool token_ok(const Request& req, const std::string& token) {
     return false;
 }
 
+// The presented credential: query ?token= or Authorization: Bearer.
+std::string presented_token(const Request& req) {
+    std::string presented = query_param(req.query, "token");
+    if (presented.empty() && req.authorization.rfind("Bearer ", 0) == 0) {
+        presented = req.authorization.substr(7);
+    }
+    return presented;
+}
+
 // Read-only tools may run without asking when a prompt arrives over the API;
 // anything mutating is denied (the API has no interactive approver).
 bool tool_is_read_only(const std::string& name) {
@@ -184,16 +194,31 @@ void handle_connection(int fd, const Config& cfg, const std::string& token) {
         ::close(fd);
         return;
     }
-    if (!token_ok(req, token)) {
+    // Auth: the master token grants everything; a valid guest link grants
+    // read-only GET access to its own thread only.
+    const bool master = token_ok(req, token);
+    std::optional<GuestLink> guest;
+    if (!master) {
+        guest = find_guest_link(presented_token(req));
+    }
+    if (!master && !guest.has_value()) {
         send_json(fd, 401, "{\"error\":\"unauthorized\"}");
         ::close(fd);
         return;
     }
+    const auto forbid_guest = [&]() {
+        send_json(fd, 403, "{\"error\":\"guest links are read-only for one thread\"}");
+        ::close(fd);
+    };
 
     SessionStore store;
     if (req.method == "GET" && req.path == "/api/health") {
         send_json(fd, 200, "{\"ok\":true}");
     } else if (req.method == "GET" && req.path == "/api/threads") {
+        if (guest.has_value()) {
+            forbid_guest();
+            return;
+        }
         auto metas = store.list_metas(true);
         if (!metas.ok) {
             send_json(fd, 500, "{\"error\":" + json_string(metas.err) + "}");
@@ -209,6 +234,8 @@ void handle_connection(int fd, const Config& cfg, const std::string& token) {
         auto resolved = store.resolve_id(id_arg);
         if (!resolved.ok) {
             send_json(fd, 404, "{\"error\":" + json_string(resolved.err) + "}");
+        } else if (guest.has_value() && guest->thread_id != resolved.value()) {
+            send_json(fd, 403, "{\"error\":\"guest link covers a different thread\"}");
         } else {
             auto full = store.load_full(resolved.value());
             if (!full.ok) {
@@ -225,6 +252,10 @@ void handle_connection(int fd, const Config& cfg, const std::string& token) {
     } else if (req.method == "POST" && req.path.rfind("/api/threads/", 0) == 0 &&
                req.path.size() > std::string("/api/threads/").size() &&
                req.path.compare(req.path.size() - 7, 7, "/prompt") == 0) {
+        if (guest.has_value()) {
+            forbid_guest();
+            return;
+        }
         const std::string id_arg = req.path.substr(std::string("/api/threads/").size(),
                                                    req.path.size() - std::string("/api/threads/").size() - 7);
         auto resolved = store.resolve_id(id_arg);

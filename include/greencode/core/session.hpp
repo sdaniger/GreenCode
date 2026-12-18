@@ -145,4 +145,18 @@ std::filesystem::path cancel_request_path(const std::string& session_id);
 void request_turn_cancel(const std::string& session_id);
 bool cancel_file_requested(const std::string& session_id);
 
+// Read-only guest links for `serve`: a token grants GET access to one
+// thread until it expires (default 24h). Stored in ~/.greencode/guest-links.json
+// (mode 600); expired entries are pruned on create/list.
+struct GuestLink {
+    std::string token;
+    std::string thread_id;
+    uint64_t created_ms = 0;
+    uint64_t expires_ms = 0;
+};
+Result<GuestLink> create_guest_link(const std::string& thread_id, uint64_t ttl_ms);
+Result<std::vector<GuestLink>> list_guest_links();
+std::optional<GuestLink> find_guest_link(const std::string& token);
+Result<bool> revoke_guest_link(const std::string& token_prefix);
+
 }  // namespace greencode
