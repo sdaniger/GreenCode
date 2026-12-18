@@ -128,4 +128,13 @@ std::string transcript_html(const SessionMeta& meta, const std::vector<Message>&
 Result<void> export_transcript_file(const SessionMeta& meta, const std::vector<Message>& messages,
                                     const std::filesystem::path& path);
 
+// Cross-process turn-activity markers. AgentSession writes a marker file
+// while a turn runs so other processes (e.g. the MCP wait_thread tool) can
+// observe it. Markers naming a dead process or older than a day are stale:
+// session_turn_active reports false and removes them.
+std::filesystem::path turn_marker_path(const std::string& session_id);
+void write_turn_marker(const std::string& session_id);
+void clear_turn_marker(const std::string& session_id);
+bool session_turn_active(const std::string& session_id);
+
 }  // namespace greencode

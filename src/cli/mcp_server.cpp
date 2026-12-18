@@ -1,8 +1,10 @@
 #include "internal.hpp"
 
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <thread>
 
 namespace greencode::cli {
 namespace {
@@ -13,7 +15,7 @@ namespace fs = std::filesystem;
 // tools (search_threads). Names not present in the core ToolRegistry fall
 // back to the native implementations below.
 const char* kSafeTools[] = {"read", "write", "edit", "glob", "grep", "ls", "git_status", "git_diff",
-                            "search_threads"};
+                            "search_threads", "wait_thread"};
 
 struct McpToolEntry {
     ToolDef def;
@@ -348,6 +350,31 @@ ToolOutput native_search_threads(const Json& args) {
     return ToolOutput{out, false};
 }
 
+// Polls the cross-process turn marker until the thread is idle or the timeout
+// elapses. Reads only; never cancels anything.
+ToolOutput native_wait_thread(const Json& args) {
+    const std::string id_arg = args.get_str("id");
+    if (id_arg.empty()) return ToolOutput{"wait_thread: missing 'id'", true};
+    int64_t timeout_ms = args.get_int("timeout_ms", 30000);
+    if (timeout_ms < 0) timeout_ms = 0;
+    if (timeout_ms > 300000) timeout_ms = 300000;
+    SessionStore store;
+    auto resolved = store.resolve_id(id_arg);
+    if (!resolved.ok) return ToolOutput{"wait_thread: " + resolved.err, true};
+    const std::string id = resolved.value();
+    const std::string short_id = id.size() > 8 ? id.substr(0, 8) : id;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+        if (!session_turn_active(id)) {
+            return ToolOutput{"thread " + short_id + " is idle", false};
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return ToolOutput{"timeout: thread " + short_id + " is still running", false};
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+}
+
 ToolOutput call_native_tool(const std::string& name, const Json& args, const fs::path& cwd) {
     if (name == "read") return native_read(args, cwd);
     if (name == "write") return native_write(args, cwd);
@@ -358,6 +385,7 @@ ToolOutput call_native_tool(const std::string& name, const Json& args, const fs:
     if (name == "git_status") return native_git_status(args, cwd);
     if (name == "git_diff") return native_git_diff(args, cwd);
     if (name == "search_threads") return native_search_threads(args);
+    if (name == "wait_thread") return native_wait_thread(args);
     return ToolOutput{"unknown tool: " + name, true};
 }
 
@@ -450,6 +478,16 @@ ToolDef native_definition(const std::string& name) {
                 {"limit", prop_schema("integer", "Maximum results (default 20, max 100)")}
             })},
             {"required", json_arr({"query"})}
+        });
+    } else if (name == "wait_thread") {
+        d.description = "Wait until a GreenCode thread finishes its running turn (cross-process, via the turn marker). Returns immediately when the thread is idle.";
+        d.schema = json_obj({
+            {"type", "object"},
+            {"properties", json_obj({
+                {"id", prop_schema("string", "Session id or unambiguous prefix")},
+                {"timeout_ms", prop_schema("integer", "Maximum wait in milliseconds (default 30000, max 300000)")}
+            })},
+            {"required", json_arr({"id"})}
         });
     } else {
         d.description = "Workspace tool.";

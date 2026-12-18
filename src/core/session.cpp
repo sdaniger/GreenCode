@@ -2,10 +2,14 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <optional>
 #include <fstream>
 #include <sstream>
+
+#include <unistd.h>
+#include <signal.h>
 
 #include "greencode/core/crypto.hpp"
 #include "greencode/core/json.hpp"
@@ -676,6 +680,55 @@ Result<std::vector<ThreadSearchHit>> search_threads(SessionStore& store, const s
         }
     }
     return Result<std::vector<ThreadSearchHit>>::success(std::move(hits));
+}
+
+std::filesystem::path turn_marker_path(const std::string& session_id) {
+    return SessionStore::sessions_dir() / (session_id + ".running");
+}
+
+void write_turn_marker(const std::string& session_id) {
+    if (session_id.empty()) return;
+    const auto path = turn_marker_path(session_id);
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    if (!file) return;
+    file << static_cast<long long>(::getpid()) << " "
+         << static_cast<long long>(unix_time_ms()) << "\n";
+}
+
+void clear_turn_marker(const std::string& session_id) {
+    if (session_id.empty()) return;
+    std::error_code ec;
+    std::filesystem::remove(turn_marker_path(session_id), ec);
+}
+
+bool session_turn_active(const std::string& session_id) {
+    if (session_id.empty()) return false;
+    const auto path = turn_marker_path(session_id);
+    std::ifstream file(path, std::ios::binary);
+    if (!file) return false;
+    long long pid = 0;
+    long long started = 0;
+    file >> pid >> started;
+    auto remove_stale = [&path]() {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    };
+    if (pid <= 0) {
+        remove_stale();
+        return false;
+    }
+    // Age cap: a marker older than a day is stale regardless of pid reuse.
+    const long long now = static_cast<long long>(unix_time_ms());
+    if (started > 0 && now - started > 24LL * 60 * 60 * 1000) {
+        remove_stale();
+        return false;
+    }
+    // kill(pid, 0): 0 = alive, EPERM = alive but not ours, ESRCH = dead.
+    if (::kill(static_cast<pid_t>(pid), 0) == 0 || errno == EPERM) return true;
+    remove_stale();
+    return false;
 }
 
 }  // namespace greencode

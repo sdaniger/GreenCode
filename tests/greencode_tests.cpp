@@ -5188,6 +5188,62 @@ TEST(export_transcript_file_formats_by_extension_and_never_overwrites) {
     ASSERT_TRUE(fs::exists(nested));
 }
 
+TEST(turn_marker_lifecycle_staleness_and_turn_cleanup) {
+    TestHomeGuard home("gc_turn_marker");
+    const std::string id = "aaaaaaaa-0000-4000-8000-0000000000mt";
+
+    // No marker: inactive.
+    ASSERT_FALSE(session_turn_active(id));
+
+    // A live marker (this process) reports active, and clearing removes it.
+    write_turn_marker(id);
+    ASSERT_TRUE(session_turn_active(id));
+    ASSERT_TRUE(fs::exists(turn_marker_path(id)));
+    clear_turn_marker(id);
+    ASSERT_FALSE(session_turn_active(id));
+    ASSERT_FALSE(fs::exists(turn_marker_path(id)));
+
+    // Stale by age: ancient timestamp is inactive and gets cleaned up.
+    {
+        const auto path = turn_marker_path(id);
+        fs::create_directories(path.parent_path());
+        write_file(path, "12345 1000\n");
+        ASSERT_FALSE(session_turn_active(id));
+        ASSERT_FALSE(fs::exists(path));
+    }
+
+    // Dead pid (far beyond any pid_max) with a fresh timestamp: inactive + cleaned.
+    {
+        const auto path = turn_marker_path(id);
+        fs::create_directories(path.parent_path());
+        const long long now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        write_file(path, "99999999 " + std::to_string(now_ms) + "\n");
+        ASSERT_FALSE(session_turn_active(id));
+        ASSERT_FALSE(fs::exists(path));
+    }
+
+    // Unparseable marker: inactive + cleaned.
+    {
+        const auto path = turn_marker_path(id);
+        fs::create_directories(path.parent_path());
+        write_file(path, "garbage\n");
+        ASSERT_FALSE(session_turn_active(id));
+        ASSERT_FALSE(fs::exists(path));
+    }
+
+    // A real turn leaves no marker behind, even when it fails.
+    auto store = std::make_shared<SessionStore>();
+    const fs::path cwd = make_temp_dir("gc_marker_cwd");
+    SessionMeta meta = SessionMeta::create_new(cwd, "zzunknownprovider/model-x");
+    ASSERT_OK(store->save_meta(meta));
+    AgentSession session(Config::defaults(), meta, store);
+    auto evs = run_prompt_events(session, "hello");
+    ASSERT_TRUE(events_have_kind(evs, Event::Kind::Error));  // unknown provider
+    ASSERT_FALSE(session_turn_active(meta.id));
+    ASSERT_FALSE(fs::exists(turn_marker_path(meta.id)));
+}
+
 // ===========================================================================
 // Main
 // ===========================================================================

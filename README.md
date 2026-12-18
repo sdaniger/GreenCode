@@ -112,8 +112,8 @@ on an existing thread),
 `worktree.on_start`; edits preserve comments and unknown keys),
 `workflow run <file.json\|toml>`, `triage [symptom…]` (open a scratch investigation thread:
 read-only until the user confirms a fix), `acp` (ACP JSON-RPC stdio server), `mcp` (MCP JSON-RPC stdio
-server; exposes the workspace tools plus read-only `search_threads` over saved threads), and
-`update` (show current commit and update repo).
+server; exposes the workspace tools plus read-only `search_threads` and `wait_thread` over saved
+threads), and `update` (show current commit and update repo).
 
 The desktop binary accepts `--cwd <dir>` and `greencode://` links
 (`greencode://open?path=…`, `greencode://new?prompt=…`, `greencode://thread/ID`).

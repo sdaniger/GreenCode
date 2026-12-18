@@ -473,6 +473,12 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
         // through AgentSession::is_slash_command / slash_commands().
         if (try_run_slash_command(prompt, meta, store, cfg, permissions)) return;
 
+        // Cross-process turn marker so other processes (MCP wait_thread) can
+        // observe that this session is running a turn. Removed on every exit
+        // path, including errors and cancellation.
+        write_turn_marker(meta.id);
+        ScopeGuard marker_guard([&meta]() { clear_turn_marker(meta.id); });
+
         if (meta.title.empty()) {
             meta.title = make_title(prompt.empty() && !images.empty() ? "Image message" : prompt);
             std::lock_guard<std::mutex> lock(state_mu_);
