@@ -613,7 +613,9 @@ void slash_help(TuiState& st) {
         "/fork - fork the current session",
         "/quit, /exit - leave the TUI",
         "/queue | /queue clear - list or clear follow-ups queued while a turn runs",
-        "keys: Enter send (queues while a turn runs) | Alt+Enter or Ctrl+J newline | Alt+Up recall last queued into draft | Up/Down history | Esc cancel turn | Ctrl+C clear draft (twice to quit)",
+        "/steer <text> - inject text into the running turn (while a turn runs)",
+        "/queue <text> - enqueue text as the next turn (while a turn runs, overrides follow_up = steer)",
+        "keys: Enter send (follow_up setting decides queue vs steer while a turn runs) | Alt+Enter or Ctrl+J newline | Alt+Up recall last queued into draft | Up/Down history | Esc cancel turn | Ctrl+C clear draft (twice to quit)",
     };
     for (const char* line : kLines) push_line(st, LineKind::Info, line);
     // Commands only the core handles (this TUI does not intercept them).
@@ -776,6 +778,8 @@ void handle_slash(TuiState& st, const std::string& text) {
                       std::to_string(i + 1) + ". " + truncate_text(queued[i], 80));
         }
         push_line(st, LineKind::Info, "usage: /queue | /queue clear");
+    } else if (cmd == "steer") {
+        push_line(st, LineKind::Info, "/steer <text> injects into the running turn - only meaningful while a turn runs");
     } else if (AgentSession::is_slash_command(text)) {
         // Core-handled command (e.g. /usage, /export): run it through the session;
         // the event pump renders the Notify/Error output as lines.
@@ -808,8 +812,46 @@ void submit_draft(TuiState& st) {
     if (st.running) {
         // t3code-style follow-up handling: the text runs as the next turn once
         // the current one finishes, or steers the running turn when the
-        // `follow_up` setting is "steer". Commands are rejected (they need an
-        // idle session) rather than silently queued.
+        // `follow_up` setting is "steer". /steer <text> and /queue <text>
+        // override the setting explicitly; other commands are rejected (they
+        // need an idle session) rather than silently queued.
+        if (text.rfind("/steer ", 0) == 0) {
+            const std::string steer_text = trim_copy(text.substr(7));
+            if (steer_text.empty()) {
+                push_line(st, LineKind::Error, "usage: /steer <text>");
+            } else {
+                st.session->steer(steer_text);
+                push_line(st, LineKind::Info, "steered into the running turn");
+            }
+            st.dirty = true;
+            return;
+        }
+        if (text.rfind("/queue ", 0) == 0 || text == "/queue") {
+            // /queue keeps its idle meanings mid-turn (list, clear); any other
+            // argument is treated as text to enqueue, overriding a
+            // follow_up = "steer" setting.
+            const std::string arg = text == "/queue" ? "" : trim_copy(text.substr(7));
+            if (arg.empty()) {
+                const auto queued = st.session->queued_turns();
+                if (queued.empty()) {
+                    push_line(st, LineKind::Info, "queue is empty");
+                } else {
+                    for (size_t i = 0; i < queued.size(); ++i) {
+                        push_line(st, LineKind::Info,
+                                  std::to_string(i + 1) + ". " + truncate_text(queued[i], 80));
+                    }
+                }
+            } else if (arg == "clear") {
+                st.session->clear_queued_turns();
+                push_line(st, LineKind::Info, "queue cleared");
+            } else {
+                st.session->enqueue_turn(arg);
+                push_line(st, LineKind::Info,
+                          "queued (" + std::to_string(st.session->queued_turns().size()) + " waiting)");
+            }
+            st.dirty = true;
+            return;
+        }
         if (text[0] == '/') {
             push_line(st, LineKind::Error, "commands cannot be queued - wait for the turn to finish");
             st.dirty = true;
