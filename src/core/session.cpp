@@ -1,6 +1,7 @@
 #include "greencode/core/session.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <optional>
 #include <fstream>
@@ -581,6 +582,100 @@ void SessionStore::clear_cache() {
 size_t SessionStore::cached_count() const {
     std::lock_guard<std::mutex> lk(mu_);
     return lru_.size();
+}
+
+namespace {
+
+std::string lower_copy(std::string_view text) {
+    std::string out(text);
+    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
+// Flat text of a message (text blocks only; tool payloads are skipped).
+std::string message_text(const Message& m) {
+    std::string out;
+    for (const Block& b : m.content) {
+        if (b.kind != Block::Kind::Text) continue;
+        if (!out.empty()) out += '\n';
+        out += b.text;
+    }
+    return out;
+}
+
+// One-line excerpt around the first case-insensitive match of `needle`.
+std::string make_snippet(const std::string& text, const std::string& lower_needle) {
+    const std::string lower = lower_copy(text);
+    const size_t at = lower.find(lower_needle);
+    if (at == std::string::npos) return {};
+    constexpr size_t kContext = 40;
+    const size_t begin = at > kContext ? at - kContext : 0;
+    size_t end = std::min(text.size(), at + lower_needle.size() + kContext);
+    std::string snippet = text.substr(begin, end - begin);
+    for (char& c : snippet) {
+        if (c == '\n' || c == '\r') c = ' ';
+    }
+    return (begin > 0 ? "..." : "") + snippet + (end < text.size() ? "..." : "");
+}
+
+}  // namespace
+
+Result<std::vector<ThreadSearchHit>> search_threads(SessionStore& store, const std::string& query,
+                                                    size_t limit, size_t content_scan_cap) {
+    const std::string trimmed = [](std::string q) {
+        size_t b = 0;
+        while (b < q.size() && std::isspace(static_cast<unsigned char>(q[b]))) ++b;
+        size_t e = q.size();
+        while (e > b && std::isspace(static_cast<unsigned char>(q[e - 1]))) --e;
+        return q.substr(b, e - b);
+    }(query);
+    if (trimmed.empty()) return Result<std::vector<ThreadSearchHit>>::failure("empty query");
+    if (limit == 0) limit = 20;
+    if (limit > 100) limit = 100;
+    const std::string needle = lower_copy(trimmed);
+
+    auto metas = store.list_metas(true);
+    if (!metas) return Result<std::vector<ThreadSearchHit>>::failure(metas.err);
+    std::vector<SessionMeta> all = std::move(metas.value());
+    std::sort(all.begin(), all.end(), [](const SessionMeta& a, const SessionMeta& b) {
+        return a.updated > b.updated;
+    });
+
+    std::vector<ThreadSearchHit> hits;
+    // Pass 1: titles and working directories of every session (cheap).
+    for (const SessionMeta& m : all) {
+        if (hits.size() >= limit) break;
+        if (lower_copy(m.title).find(needle) != std::string::npos ||
+            lower_copy(m.cwd.string()).find(needle) != std::string::npos) {
+            hits.push_back(ThreadSearchHit{m, ""});
+        }
+    }
+    // Pass 2: message content of the most recently updated sessions.
+    size_t scanned = 0;
+    for (const SessionMeta& m : all) {
+        if (hits.size() >= limit) break;
+        if (scanned >= content_scan_cap) break;
+        bool already = false;
+        for (const ThreadSearchHit& h : hits) {
+            if (h.meta.id == m.id) {
+                already = true;
+                break;
+            }
+        }
+        if (already) continue;
+        ++scanned;
+        auto full = store.load_full(m.id);
+        if (!full) continue;
+        for (const Message& msg : full.value().messages) {
+            const std::string text = message_text(msg);
+            if (text.empty()) continue;
+            std::string snippet = make_snippet(text, needle);
+            if (snippet.empty()) continue;
+            hits.push_back(ThreadSearchHit{m, std::move(snippet)});
+            break;
+        }
+    }
+    return Result<std::vector<ThreadSearchHit>>::success(std::move(hits));
 }
 
 }  // namespace greencode

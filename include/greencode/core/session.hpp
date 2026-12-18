@@ -106,4 +106,17 @@ private:
     void cache_put_locked(const std::string& id, std::vector<Message> msgs);
 };
 
+// One thread matched by search_threads.
+struct ThreadSearchHit {
+    SessionMeta meta;
+    std::string snippet;  // matching excerpt when the hit came from message content
+};
+
+// Case-insensitive substring search over saved threads: titles and working
+// directories of every session, plus the message text of the most recently
+// updated `content_scan_cap` sessions. Results are newest-first and capped at
+// `limit`. Fails on an empty query.
+Result<std::vector<ThreadSearchHit>> search_threads(SessionStore& store, const std::string& query,
+                                                    size_t limit = 20, size_t content_scan_cap = 100);
+
 }  // namespace greencode

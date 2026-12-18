@@ -4948,6 +4948,76 @@ TEST(session_resolve_id_exact_prefix_ambiguous_and_missing) {
     ASSERT_FALSE(store.resolve_id("").ok);
 }
 
+TEST(search_threads_matches_titles_content_and_cwd) {
+    TestHomeGuard home("gc_search_threads");
+    SessionStore store;
+
+    SessionMeta a = SessionMeta::create_new("/tmp/proj-a", "anthropic/claude-x");
+    a.id = "aaaaaaaa-0000-4000-8000-000000000001";
+    a.title = "fix login bug";
+    a.updated = 1000;
+    ASSERT_OK(store.save_meta(a));
+    Message am;
+    am.role = Role::User;
+    am.timestamp_ms = 1;
+    am.content.push_back(Block::make_text("hello world"));
+    ASSERT_OK(store.append_message(a.id, am));
+
+    SessionMeta b = SessionMeta::create_new("/tmp/proj-b", "openai/gpt-y");
+    b.id = "bbbbbbbb-0000-4000-8000-000000000002";
+    b.title = "refactor parser";
+    b.updated = 3000;  // newest
+    ASSERT_OK(store.save_meta(b));
+    Message bm;
+    bm.role = Role::Assistant;
+    bm.timestamp_ms = 2;
+    bm.content.push_back(Block::make_text("goodbye cruel world"));
+    ASSERT_OK(store.append_message(b.id, bm));
+
+    SessionMeta c = SessionMeta::create_new("/tmp/special-project", "anthropic/claude-x");
+    c.id = "cccccccc-0000-4000-8000-000000000003";
+    c.title = "";
+    c.updated = 2000;
+    ASSERT_OK(store.save_meta(c));
+
+    // Title match.
+    auto by_title = search_threads(store, "login");
+    ASSERT_OK(by_title);
+    ASSERT_EQ(by_title.value().size(), 1u);
+    ASSERT_EQ(by_title.value()[0].meta.id, a.id);
+
+    // Content match, case-insensitive, with a snippet.
+    auto by_content = search_threads(store, "HELLO");
+    ASSERT_OK(by_content);
+    ASSERT_EQ(by_content.value().size(), 1u);
+    ASSERT_EQ(by_content.value()[0].meta.id, a.id);
+    ASSERT_TRUE(by_content.value()[0].snippet.find("hello world") != std::string::npos);
+
+    // Working-directory match.
+    auto by_cwd = search_threads(store, "special-project");
+    ASSERT_OK(by_cwd);
+    ASSERT_EQ(by_cwd.value().size(), 1u);
+    ASSERT_EQ(by_cwd.value()[0].meta.id, c.id);
+
+    // Multiple hits come newest-first.
+    auto all = search_threads(store, "world");
+    ASSERT_OK(all);
+    ASSERT_EQ(all.value().size(), 2u);
+    ASSERT_EQ(all.value()[0].meta.id, b.id);  // updated 3000
+    ASSERT_EQ(all.value()[1].meta.id, a.id);  // updated 1000
+
+    // Limit caps the results.
+    auto limited = search_threads(store, "world", 1);
+    ASSERT_OK(limited);
+    ASSERT_EQ(limited.value().size(), 1u);
+
+    // No match and empty query.
+    auto none = search_threads(store, "zzz-no-such-text");
+    ASSERT_OK(none);
+    ASSERT_EQ(none.value().size(), 0u);
+    ASSERT_FALSE(search_threads(store, "   ").ok);
+}
+
 // ===========================================================================
 // Main
 // ===========================================================================

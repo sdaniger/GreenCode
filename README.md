@@ -110,7 +110,8 @@ on an existing thread),
 `config path \| list \| get <key> \| set <key> <value> \| reset <key>` (dotted keys such as
 `worktree.on_start`; edits preserve comments and unknown keys),
 `workflow run <file.json\|toml>`, `acp` (ACP JSON-RPC stdio server), `mcp` (MCP JSON-RPC stdio
-server), and `update` (show current commit and update repo).
+server; exposes the workspace tools plus read-only `search_threads` over saved threads), and
+`update` (show current commit and update repo).
 
 The desktop binary accepts `--cwd <dir>` and `greencode://` links
 (`greencode://open?path=…`, `greencode://new?prompt=…`, `greencode://thread/ID`).

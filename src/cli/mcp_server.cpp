@@ -9,9 +9,11 @@ namespace {
 
 namespace fs = std::filesystem;
 
-// Workspace-scoped tools exposed over MCP. Names not present in the core
-// ToolRegistry fall back to the native implementations below.
-const char* kSafeTools[] = {"read", "write", "edit", "glob", "grep", "ls", "git_status", "git_diff"};
+// Workspace-scoped tools exposed over MCP, plus read-only GreenCode state
+// tools (search_threads). Names not present in the core ToolRegistry fall
+// back to the native implementations below.
+const char* kSafeTools[] = {"read", "write", "edit", "glob", "grep", "ls", "git_status", "git_diff",
+                            "search_threads"};
 
 struct McpToolEntry {
     ToolDef def;
@@ -326,6 +328,26 @@ ToolOutput native_git_diff(const Json& args, const fs::path& cwd) {
     return ToolOutput{d.value(), false};
 }
 
+// Read-only search over GreenCode's own saved threads (~/.greencode/sessions).
+ToolOutput native_search_threads(const Json& args) {
+    const std::string query = args.get_str("query");
+    int64_t limit = args.get_int("limit", 20);
+    if (limit <= 0) limit = 20;
+    if (limit > 100) limit = 100;
+    SessionStore store;
+    auto hits = search_threads(store, query, static_cast<size_t>(limit));
+    if (!hits.ok) return ToolOutput{"search_threads: " + hits.err, true};
+    if (hits.value().empty()) return ToolOutput{"no threads match: " + query, false};
+    std::string out;
+    for (const ThreadSearchHit& h : hits.value()) {
+        std::string id = h.meta.id.size() > 8 ? h.meta.id.substr(0, 8) : h.meta.id;
+        out += id + "  " + format_timestamp_ms(h.meta.updated) + "  " + h.meta.model + "  " +
+               (h.meta.title.empty() ? "(untitled)" : h.meta.title) + "\n";
+        if (!h.snippet.empty()) out += "    " + h.snippet + "\n";
+    }
+    return ToolOutput{out, false};
+}
+
 ToolOutput call_native_tool(const std::string& name, const Json& args, const fs::path& cwd) {
     if (name == "read") return native_read(args, cwd);
     if (name == "write") return native_write(args, cwd);
@@ -335,6 +357,7 @@ ToolOutput call_native_tool(const std::string& name, const Json& args, const fs:
     if (name == "ls") return native_ls(args, cwd);
     if (name == "git_status") return native_git_status(args, cwd);
     if (name == "git_diff") return native_git_diff(args, cwd);
+    if (name == "search_threads") return native_search_threads(args);
     return ToolOutput{"unknown tool: " + name, true};
 }
 
@@ -417,6 +440,16 @@ ToolDef native_definition(const std::string& name) {
                 {"path", prop_schema("string", "Optional file to diff")},
                 {"staged", prop_schema("boolean", "Diff the staged changes instead (default false)")}
             })}
+        });
+    } else if (name == "search_threads") {
+        d.description = "Search GreenCode's saved threads by title, working directory, or message content (case-insensitive substring). Returns newest-first matches with id, time, model, title, and a content snippet.";
+        d.schema = json_obj({
+            {"type", "object"},
+            {"properties", json_obj({
+                {"query", prop_schema("string", "Substring to search for")},
+                {"limit", prop_schema("integer", "Maximum results (default 20, max 100)")}
+            })},
+            {"required", json_arr({"query"})}
         });
     } else {
         d.description = "Workspace tool.";
