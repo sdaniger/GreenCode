@@ -1,0 +1,677 @@
+#include "greencode/core/agent.hpp"
+
+#include "../tools/internal.hpp"
+
+#include <chrono>
+#include <map>
+#include <thread>
+
+namespace greencode {
+namespace {
+
+std::mutex active_backends_mutex;
+std::map<const AgentSession*, std::shared_ptr<IBackend>> active_backends;
+
+class ScopeGuard {
+public:
+    explicit ScopeGuard(std::function<void()> callback) : callback_(std::move(callback)) {}
+    ~ScopeGuard() {
+        if (callback_) {
+            try {
+                callback_();
+            } catch (...) {
+            }
+        }
+    }
+
+private:
+    std::function<void()> callback_;
+};
+
+class TurnFinalizer {
+public:
+    TurnFinalizer(std::atomic<bool>& running, EventQueue& events, const std::atomic<bool>& cancel)
+        : running_(running), events_(events), cancel_(cancel) {}
+    ~TurnFinalizer() {
+        running_.store(false, std::memory_order_release);
+        Event done;
+        done.kind = Event::Kind::Done;
+        if (cancel_.load(std::memory_order_acquire)) done.text = "cancelled";
+        events_.push(std::move(done));
+    }
+
+private:
+    std::atomic<bool>& running_;
+    EventQueue& events_;
+    const std::atomic<bool>& cancel_;
+};
+
+void emit_error(EventQueue& events, const std::string& text) {
+    Event event;
+    event.kind = Event::Kind::Error;
+    event.text = text;
+    event.is_error = true;
+    events.push(std::move(event));
+}
+
+void emit_notify(EventQueue& events, const std::string& text) {
+    Event event;
+    event.kind = Event::Kind::Notify;
+    event.text = text;
+    events.push(std::move(event));
+}
+
+size_t utf8_cut(std::string_view text, size_t maximum) {
+    if (maximum >= text.size()) return text.size();
+    size_t cut = maximum;
+    while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xc0) == 0x80) --cut;
+    return cut;
+}
+
+std::string make_title(std::string_view prompt) {
+    std::string title;
+    title.reserve(prompt.size());
+    bool space = false;
+    for (const unsigned char c : prompt) {
+        if (std::isspace(c)) {
+            space = true;
+        } else {
+            if (space && !title.empty()) title.push_back(' ');
+            space = false;
+            title.push_back(static_cast<char>(c));
+        }
+    }
+    if (title.empty()) return "New thread";
+    constexpr size_t max_bytes = 56;
+    if (title.size() <= max_bytes) return title;
+    size_t cut = utf8_cut(title, max_bytes);
+    const size_t word = title.rfind(' ', cut);
+    if (word != std::string::npos && word > max_bytes / 2) cut = word;
+    title = title.substr(0, cut);
+    while (!title.empty() && std::isspace(static_cast<unsigned char>(title.back()))) title.pop_back();
+    title += "...";
+    return title;
+}
+
+struct DelegateState {
+    Config cfg;
+    SessionMeta parent_meta;
+    std::shared_ptr<SessionStore> store;
+    EventQueue* events = nullptr;
+    const std::atomic<bool>* cancel = nullptr;
+};
+
+void forward_delegate_event(EventQueue* parent, Event event, const std::string& child_id, bool& had_error) {
+    if (event.kind == Event::Kind::Done || event.kind == Event::Kind::UserMessageCommitted) return;
+    if (event.kind == Event::Kind::Error) had_error = true;
+    if (event.id.empty()) event.id = child_id;
+    if (parent != nullptr) {
+        parent->push(std::move(event));
+    } else if (event.kind == Event::Kind::PermissionRequest && event.permission_reply) {
+        event.permission_reply->set_value(Decision::Deny);
+    }
+}
+
+ToolOutput run_delegate(const std::shared_ptr<DelegateState>& state, const Json& input) {
+    const std::string prompt = tools_internal::first_string(input, {"prompt", "task", "text"});
+    if (prompt.empty()) return tools_internal::tool_error("delegate_task requires a non-empty prompt");
+    if (state->cancel != nullptr && state->cancel->load(std::memory_order_acquire))
+        return tools_internal::tool_error("Delegated task cancelled");
+
+    Config child_cfg = state->cfg;
+    const int64_t depth = child_cfg.raw_extra.get_int("_delegate_depth", 0);
+    if (depth > 0) return tools_internal::tool_error("Nested delegate_task calls are not allowed");
+    child_cfg.raw_extra["_delegate_depth"] = Json(static_cast<int64_t>(depth + 1));
+
+    std::string model = tools_internal::first_string(input, {"model"});
+    if (model.empty()) model = child_cfg.subagent_model.value_or(child_cfg.model);
+    if (model.empty()) model = state->parent_meta.model;
+    std::string backend = tools_internal::first_string(input, {"backend"});
+    if (backend.empty()) backend = "native";
+
+    SessionMeta child_meta = SessionMeta::create_new(state->parent_meta.cwd, model, backend);
+    child_meta.parent = state->parent_meta.id;
+    child_meta.title = "Delegated: " + make_title(prompt);
+    child_meta.mode = state->parent_meta.mode;
+    child_cfg.mode = state->parent_meta.mode;
+
+    std::shared_ptr<SessionStore> store = state->store;
+    if (!store) store = std::make_shared<SessionStore>();
+    AgentSession child(child_cfg, child_meta, store);
+    auto started = child.send_prompt(prompt);
+    if (!started) return tools_internal::tool_error("Unable to start delegated task: " + started.err);
+
+    bool had_error = false;
+    while (child.is_running()) {
+        for (Event& event : child.events().drain())
+            forward_delegate_event(state->events, std::move(event), child_meta.id, had_error);
+        if (state->cancel != nullptr && state->cancel->load(std::memory_order_acquire)) child.cancel();
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    }
+    child.wait_idle();
+    for (Event& event : child.events().drain())
+        forward_delegate_event(state->events, std::move(event), child_meta.id, had_error);
+
+    if (state->cancel != nullptr && state->cancel->load(std::memory_order_acquire))
+        return tools_internal::tool_error("Delegated task cancelled");
+
+    const std::vector<Message> messages = child.messages();
+    std::string answer;
+    for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
+        if (it->role != Role::Assistant) continue;
+        for (const auto& block : it->content) {
+            if (block.kind != Block::Kind::Text || block.text.empty()) continue;
+            if (!answer.empty()) answer += "\n";
+            answer += block.text;
+        }
+        if (!answer.empty()) break;
+    }
+    if (answer.empty()) {
+        if (had_error) return tools_internal::tool_error("Delegated task failed without a textual response");
+        answer = "Delegated task completed without a textual response";
+    }
+    return ToolOutput{std::move(answer), had_error};
+}
+
+std::unique_ptr<ITool> make_delegate_tool(const std::shared_ptr<DelegateState>& state) {
+    ToolDef definition{
+        "delegate_task",
+        "Run a synchronous child agent turn with a self-contained prompt; optional model and backend overrides.",
+        tools_internal::make_schema({{"prompt", tools_internal::string_schema()},
+            {"model", tools_internal::string_schema()}, {"backend", tools_internal::string_schema()}}, {"prompt"})};
+    return std::make_unique<tools_internal::BasicTool>(std::move(definition), true,
+        [state](const Json& input, ToolContext&) { return run_delegate(state, input); },
+        [](const Json& input) {
+            const std::string prompt = tools_internal::first_string(input, {"prompt", "task", "text"});
+            return "delegate_task " + (prompt.size() > 120 ? prompt.substr(0, 120) + "..." : prompt);
+        });
+}
+
+}  // namespace
+
+AgentSession::AgentSession(Config cfg, SessionMeta meta, std::shared_ptr<SessionStore> store)
+    : cfg_(std::move(cfg)), meta_(std::move(meta)), store_(std::move(store)) {
+    if (!store_) store_ = std::make_shared<SessionStore>();
+    if (meta_.cwd.empty()) {
+        std::error_code ec;
+        meta_.cwd = std::filesystem::current_path(ec);
+        if (ec) meta_.cwd = ".";
+    }
+    if (meta_.model.empty()) meta_.model = cfg_.model;
+    if (meta_.backend.empty()) meta_.backend = "native";
+    if (meta_.id.empty()) {
+        const SessionMeta generated = SessionMeta::create_new(meta_.cwd, meta_.model, meta_.backend);
+        meta_.id = generated.id;
+        if (meta_.created == 0) meta_.created = generated.created;
+        if (meta_.updated == 0) meta_.updated = generated.updated;
+    }
+    const PermissionMode initial_mode = meta_.mode == PermissionMode::Ask && cfg_.mode != PermissionMode::Ask
+        ? cfg_.mode : meta_.mode;
+    meta_.mode = initial_mode;
+    cfg_.mode = initial_mode;
+    perms_ = std::make_shared<PermissionEngine>(initial_mode);
+    tools_ = ToolRegistry::create_default(cfg_);
+}
+
+AgentSession::~AgentSession() {
+    cancel();
+    join_worker();
+    std::lock_guard<std::mutex> lock(active_backends_mutex);
+    active_backends.erase(this);
+}
+
+const SessionMeta& AgentSession::meta() const {
+    std::lock_guard<std::mutex> lock(state_mu_);
+    return meta_;
+}
+
+std::vector<Message> AgentSession::messages() const {
+    std::shared_ptr<SessionStore> store;
+    std::string id;
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        store = store_;
+        id = meta_.id;
+    }
+    if (!store || id.empty()) return {};
+    auto record = store->load_full(id);
+    return record ? std::move(record.value().messages) : std::vector<Message>{};
+}
+
+bool AgentSession::is_running() const noexcept {
+    return running_.load(std::memory_order_acquire);
+}
+
+void AgentSession::set_model(std::string model) {
+    std::lock_guard<std::mutex> lock(state_mu_);
+    meta_.model = std::move(model);
+    cfg_.model = meta_.model;
+}
+
+void AgentSession::set_backend(std::string backend) {
+    std::lock_guard<std::mutex> lock(state_mu_);
+    meta_.backend = backend.empty() ? "native" : std::move(backend);
+}
+
+void AgentSession::set_mode(PermissionMode mode) {
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        meta_.mode = mode;
+        cfg_.mode = mode;
+    }
+    perms_->set_mode(mode);
+}
+
+void AgentSession::set_effort(std::optional<std::string> effort) {
+    std::lock_guard<std::mutex> lock(state_mu_);
+    cfg_.effort = std::move(effort);
+}
+
+void AgentSession::update_config(Config cfg) {
+    std::lock_guard<std::mutex> lock(state_mu_);
+    cfg_ = std::move(cfg);
+    if (meta_.model.empty()) meta_.model = cfg_.model;
+    cfg_.mode = meta_.mode;
+}
+
+Result<void> AgentSession::send_prompt(std::string text) {
+    std::lock_guard<std::mutex> lock(state_mu_);
+    if (running_.load(std::memory_order_acquire))
+        return Result<void>::failure("Agent session is already running");
+    if (worker_.joinable()) worker_.join();
+    cancel_flag_.store(false, std::memory_order_release);
+    running_.store(true, std::memory_order_release);
+    try {
+        worker_ = std::thread(&AgentSession::run_turn_worker, this, std::move(text));
+    } catch (const std::exception& exception) {
+        running_.store(false, std::memory_order_release);
+        return Result<void>::failure("Unable to start agent worker: " + std::string(exception.what()));
+    }
+    return Result<void>::success();
+}
+
+void AgentSession::steer(std::string text) {
+    if (text.empty()) return;
+    std::shared_ptr<IBackend> backend;
+    {
+        std::lock_guard<std::mutex> lock(active_backends_mutex);
+        const auto it = active_backends.find(this);
+        if (it != active_backends.end()) backend = it->second;
+    }
+    if (backend) {
+        backend->steer(text);
+        return;
+    }
+    std::lock_guard<std::mutex> lock(steer_mu_);
+    steer_queue_.push_back(std::move(text));
+}
+
+void AgentSession::cancel() {
+    cancel_flag_.store(true, std::memory_order_release);
+}
+
+void AgentSession::join_worker() {
+    if (worker_.joinable() && worker_.get_id() != std::this_thread::get_id()) worker_.join();
+}
+
+void AgentSession::wait_idle() {
+    join_worker();
+}
+
+Result<void> AgentSession::rewind_to(size_t message_index) {
+    if (is_running()) return Result<void>::failure("Cannot rewind while the agent is running");
+    std::shared_ptr<SessionStore> store;
+    SessionMeta meta;
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        store = store_;
+        meta = meta_;
+    }
+    auto record = store->load_full(meta.id);
+    if (!record) return Result<void>::failure(record.err);
+    if (message_index > record.value().messages.size())
+        return Result<void>::failure("Rewind index is past the end of the transcript");
+    auto& messages = record.value().messages;
+    messages.erase(messages.begin() + static_cast<std::ptrdiff_t>(message_index), messages.end());
+    auto rewritten = store->rewrite_messages(meta.id, messages);
+    if (!rewritten) return Result<void>::failure(rewritten.err);
+    meta.updated = unix_time_ms();
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        meta_ = meta;
+    }
+    auto saved = store->save_meta(meta);
+    return saved ? Result<void>::success() : Result<void>::failure(saved.err);
+}
+
+void AgentSession::run_turn_worker(std::string prompt) {
+    TurnFinalizer turn_finalizer(running_, events_, cancel_flag_);
+    Config cfg;
+    SessionMeta meta;
+    std::shared_ptr<SessionStore> store;
+    std::shared_ptr<PermissionEngine> permissions;
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        cfg = cfg_;
+        meta = meta_;
+        store = store_;
+        permissions = perms_;
+    }
+
+    ScopeGuard meta_finalizer([this, &meta, &store, &permissions]() {
+        meta.updated = unix_time_ms();
+        std::lock_guard<std::mutex> lock(state_mu_);
+        meta_.title = meta.title;
+        meta_.total_usage = meta.total_usage;
+        meta_.updated = meta.updated;
+        meta_.mode = permissions->mode();
+        (void)store->save_meta(meta_);
+    });
+
+    try {
+        if (meta.id.empty()) {
+            meta = SessionMeta::create_new(meta.cwd, meta.model, meta.backend);
+            std::lock_guard<std::mutex> lock(state_mu_);
+            meta_.id = meta.id;
+        }
+        auto saved = store->save_meta(meta);
+        if (!saved) {
+            emit_error(events_, "Unable to save session metadata: " + saved.err);
+            return;
+        }
+        if (meta.title.empty()) {
+            meta.title = make_title(prompt);
+            std::lock_guard<std::mutex> lock(state_mu_);
+            meta_.title = meta.title;
+            (void)store->save_meta(meta_);
+        }
+
+        Message user = Message::user(prompt);
+        user.timestamp_ms = unix_time_ms();
+        if (meta.backend != "native") {
+            auto appended = store->append_message(meta.id, user);
+            if (!appended) {
+                emit_error(events_, "Unable to persist user message: " + appended.err);
+                return;
+            }
+            Event committed;
+            committed.kind = Event::Kind::UserMessageCommitted;
+            committed.id = meta.id;
+            committed.text = prompt;
+            events_.push(std::move(committed));
+
+            auto backend_result = ProviderRegistry::create_external_backend(cfg, meta.backend);
+            if (!backend_result) {
+                emit_error(events_, backend_result.err);
+                return;
+            }
+            std::shared_ptr<IBackend> backend = std::shared_ptr<IBackend>(std::move(backend_result.value()));
+            {
+                std::lock_guard<std::mutex> lock(active_backends_mutex);
+                active_backends[this] = backend;
+            }
+            ScopeGuard backend_guard([this]() {
+                std::lock_guard<std::mutex> lock(active_backends_mutex);
+                active_backends.erase(this);
+            });
+
+            EventQueue backend_events;
+            std::atomic<bool> finished{false};
+            Result<void> backend_status;
+            std::string text;
+            std::string thinking;
+            auto forward = [this, &meta, &text, &thinking](Event event) {
+                if (event.kind == Event::Kind::Done || event.kind == Event::Kind::UserMessageCommitted) return;
+                if (event.kind == Event::Kind::TextDelta) text += event.text;
+                else if (event.kind == Event::Kind::ThinkingDelta) thinking += event.text;
+                else if (event.kind == Event::Kind::UsageUpdate) meta.total_usage.add(event.usage);
+                events_.push(std::move(event));
+            };
+            std::thread backend_thread([&]() {
+                try {
+                    backend_status = backend->run_prompt(prompt, meta.cwd, meta.model, backend_events, cancel_flag_);
+                } catch (const std::exception& exception) {
+                    backend_status = Result<void>::failure(std::string("External backend failed: ") + exception.what());
+                } catch (...) {
+                    backend_status = Result<void>::failure("External backend failed with an unknown error");
+                }
+                finished.store(true, std::memory_order_release);
+            });
+            while (!finished.load(std::memory_order_acquire)) {
+                for (Event& event : backend_events.drain()) forward(std::move(event));
+                std::this_thread::sleep_for(std::chrono::milliseconds(3));
+            }
+            backend_thread.join();
+            for (Event& event : backend_events.drain()) forward(std::move(event));
+
+            if (!text.empty() || !thinking.empty()) {
+                Message assistant;
+                assistant.role = Role::Assistant;
+                assistant.timestamp_ms = unix_time_ms();
+                if (!thinking.empty()) assistant.content.push_back(Block::make_thinking(std::move(thinking)));
+                if (!text.empty()) assistant.content.push_back(Block::make_text(std::move(text)));
+                (void)store->append_message(meta.id, assistant);
+            }
+            if (!backend_status) emit_error(events_, backend_status.err);
+            return;
+        }
+
+        auto loaded = store->load_full(meta.id);
+        if (!loaded) {
+            emit_error(events_, "Unable to load session history: " + loaded.err);
+            return;
+        }
+        std::vector<Message> history = std::move(loaded.value().messages);
+        auto appended = store->append_message(meta.id, user);
+        if (!appended) {
+            emit_error(events_, "Unable to persist user message: " + appended.err);
+            return;
+        }
+        history.push_back(std::move(user));
+        Event committed;
+        committed.kind = Event::Kind::UserMessageCommitted;
+        committed.id = meta.id;
+        committed.text = prompt;
+        events_.push(std::move(committed));
+
+        const std::string model = meta.model.empty() ? cfg.model : meta.model;
+        auto provider_result = ProviderRegistry::create_provider(cfg, model);
+        if (!provider_result) {
+            emit_error(events_, provider_result.err);
+            return;
+        }
+        std::unique_ptr<IProvider> provider = std::move(provider_result.value());
+        const std::string system = build_system_prompt(cfg, meta.cwd);
+        auto registry = ToolRegistry::create_default(cfg);
+        const int64_t delegate_depth = cfg.raw_extra.get_int("_delegate_depth", 0);
+        if (delegate_depth == 0) {
+            auto delegate_state = std::make_shared<DelegateState>();
+            delegate_state->cfg = cfg;
+            delegate_state->parent_meta = meta;
+            delegate_state->store = store;
+            delegate_state->events = &events_;
+            delegate_state->cancel = &cancel_flag_;
+            registry->register_tool(make_delegate_tool(delegate_state));
+        }
+        const std::vector<ToolDef> tool_definitions = registry->definitions(cfg);
+        ToolContext tool_context{meta.cwd, &cfg, permissions.get(), &events_, meta.id, &cancel_flag_};
+
+        uint32_t completed_tool_rounds = 0;
+        for (;;) {
+            if (cancel_flag_.load(std::memory_order_acquire)) return;
+
+            std::vector<std::string> steering;
+            {
+                std::lock_guard<std::mutex> lock(steer_mu_);
+                steering.swap(steer_queue_);
+            }
+            for (const auto& text : steering) {
+                Message steer_message = Message::user(text);
+                steer_message.timestamp_ms = unix_time_ms();
+                auto steer_saved = store->append_message(meta.id, steer_message);
+                if (!steer_saved) {
+                    emit_error(events_, "Unable to persist steering message: " + steer_saved.err);
+                    return;
+                }
+                history.push_back(std::move(steer_message));
+            }
+
+            if (cfg.compaction_enabled && cfg.compact_at > 0 &&
+                (completed_tool_rounds == 0 || cfg.compaction_mid_turn)) {
+                const uint64_t estimated = ContextCompactor::estimate_tokens(system, history);
+                if (estimated > cfg.compact_at) {
+                    auto compacted = ContextCompactor::compact(provider.get(), model, history, cfg.compaction_method);
+                    if (compacted) {
+                        history = std::move(compacted.value());
+                        auto rewritten = store->rewrite_messages(meta.id, history);
+                        if (!rewritten) emit_notify(events_, "Context compacted in memory; transcript update failed: " + rewritten.err);
+                    } else {
+                        emit_notify(events_, "Context compaction failed: " + compacted.err);
+                    }
+                }
+            }
+
+            CompletionRequest request;
+            request.model = model;
+            request.system = system;
+            request.messages = history;
+            request.tools = tool_definitions;
+            request.max_tokens = cfg.max_tokens;
+            request.effort = cfg.effort;
+
+            std::string streamed_text;
+            std::string streamed_thinking;
+            bool text_callback = false;
+            bool thinking_callback = false;
+            auto completion = provider->complete(
+                request,
+                [this, &streamed_text, &text_callback](std::string_view delta) {
+                    text_callback = true;
+                    streamed_text.append(delta);
+                    Event event;
+                    event.kind = Event::Kind::TextDelta;
+                    event.text = std::string(delta);
+                    events_.push(std::move(event));
+                },
+                [this, &streamed_thinking, &thinking_callback](std::string_view delta) {
+                    thinking_callback = true;
+                    streamed_thinking.append(delta);
+                    Event event;
+                    event.kind = Event::Kind::ThinkingDelta;
+                    event.text = std::string(delta);
+                    events_.push(std::move(event));
+                },
+                &cancel_flag_);
+            if (!completion) {
+                if (!streamed_text.empty() || !streamed_thinking.empty()) {
+                    Message partial;
+                    partial.role = Role::Assistant;
+                    partial.timestamp_ms = unix_time_ms();
+                    if (!streamed_thinking.empty()) partial.content.push_back(Block::make_thinking(std::move(streamed_thinking)));
+                    if (!streamed_text.empty()) partial.content.push_back(Block::make_text(std::move(streamed_text)));
+                    (void)store->append_message(meta.id, partial);
+                }
+                emit_error(events_, completion.err);
+                return;
+            }
+
+            CompletionReply reply = std::move(completion.value());
+            if (reply.blocks.empty()) {
+                if (!streamed_thinking.empty()) reply.blocks.push_back(Block::make_thinking(std::move(streamed_thinking)));
+                if (!streamed_text.empty()) reply.blocks.push_back(Block::make_text(std::move(streamed_text)));
+            } else {
+                if (!text_callback) {
+                    for (const auto& block : reply.blocks) {
+                        if (block.kind != Block::Kind::Text || block.text.empty()) continue;
+                        Event event;
+                        event.kind = Event::Kind::TextDelta;
+                        event.text = block.text;
+                        events_.push(std::move(event));
+                    }
+                }
+                if (!thinking_callback) {
+                    for (const auto& block : reply.blocks) {
+                        if (block.kind != Block::Kind::Thinking || block.text.empty()) continue;
+                        Event event;
+                        event.kind = Event::Kind::ThinkingDelta;
+                        event.text = block.text;
+                        events_.push(std::move(event));
+                    }
+                }
+            }
+
+            Event usage_event;
+            usage_event.kind = Event::Kind::UsageUpdate;
+            usage_event.id = meta.id;
+            usage_event.usage = reply.usage;
+            events_.push(usage_event);
+            meta.total_usage.add(reply.usage);
+            try {
+                WorkspaceDb db;
+                (void)db.record_usage(meta.id, model, reply.usage);
+            } catch (const std::exception&) {
+            }
+
+            Message assistant;
+            assistant.role = Role::Assistant;
+            assistant.timestamp_ms = unix_time_ms();
+            assistant.content = reply.blocks;
+            auto assistant_saved = store->append_message(meta.id, assistant);
+            if (!assistant_saved) {
+                emit_error(events_, "Unable to persist assistant message: " + assistant_saved.err);
+                return;
+            }
+            history.push_back(std::move(assistant));
+
+            std::vector<Block> tool_calls;
+            for (const auto& block : reply.blocks) {
+                if (block.kind == Block::Kind::ToolUse) tool_calls.push_back(block);
+            }
+            if (tool_calls.empty() || cancel_flag_.load(std::memory_order_acquire)) return;
+
+            Message tool_results;
+            tool_results.role = Role::User;
+            tool_results.timestamp_ms = unix_time_ms();
+            for (const auto& call : tool_calls) {
+                if (cancel_flag_.load(std::memory_order_acquire)) break;
+                Event started;
+                started.kind = Event::Kind::ToolStart;
+                started.id = call.id;
+                started.name = call.name;
+                started.input = call.input;
+                events_.push(started);
+
+                ToolOutput output = registry->invoke(call.name, call.input, tool_context);
+                Event finished;
+                finished.kind = Event::Kind::ToolEnd;
+                finished.id = call.id;
+                finished.name = call.name;
+                finished.input = call.input;
+                finished.text = output.content;
+                finished.is_error = output.is_error;
+                events_.push(finished);
+                tool_results.content.push_back(Block::make_tool_result(call.id, std::move(output.content), output.is_error));
+            }
+            if (!tool_results.content.empty()) {
+                auto results_saved = store->append_message(meta.id, tool_results);
+                if (!results_saved) {
+                    emit_error(events_, "Unable to persist tool results: " + results_saved.err);
+                    return;
+                }
+                history.push_back(std::move(tool_results));
+            }
+            ++completed_tool_rounds;
+            if (cancel_flag_.load(std::memory_order_acquire)) return;
+            if (cfg.max_tool_calls > 0 && completed_tool_rounds >= cfg.max_tool_calls) {
+                emit_notify(events_, "Maximum tool-call rounds reached");
+                return;
+            }
+        }
+    } catch (const std::exception& exception) {
+        emit_error(events_, std::string("Agent turn failed: ") + exception.what());
+    } catch (...) {
+        emit_error(events_, "Agent turn failed with an unknown error");
+    }
+}
+
+}  // namespace greencode

@@ -1,0 +1,97 @@
+#pragma once
+
+#include <atomic>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+#include "greencode/core/config.hpp"
+#include "greencode/core/provider.hpp"
+#include "greencode/core/session.hpp"
+#include "greencode/core/tools.hpp"
+#include "greencode/core/types.hpp"
+
+namespace greencode {
+
+// Hierarchical context builder (AGENTS.md, CLAUDE.md, skills, rules, git status hint).
+std::string build_system_prompt(const Config& cfg, const std::filesystem::path& cwd);
+
+// Manages one live conversation thread (native agent loop or external ACP/CLI backend)
+// on an asynchronous worker thread, emitting UI/CLI events via EventQueue.
+class AgentSession {
+public:
+    AgentSession(Config cfg, SessionMeta meta, std::shared_ptr<SessionStore> store);
+    ~AgentSession();
+
+    AgentSession(const AgentSession&) = delete;
+    AgentSession& operator=(const AgentSession&) = delete;
+
+    const SessionMeta& meta() const;
+    std::vector<Message> messages() const;
+    bool is_running() const noexcept;
+
+    void set_model(std::string model);
+    void set_backend(std::string backend);
+    void set_mode(PermissionMode mode);
+    void set_effort(std::optional<std::string> effort);
+    void update_config(Config cfg);
+
+    // Starts a new turn asynchronously; emits Event::Done when finished.
+    Result<void> send_prompt(std::string text);
+    // Queues a steering instruction while a turn is running.
+    void steer(std::string text);
+    // Requests immediate cooperative cancellation of the active turn.
+    void cancel();
+    // Waits until any active turn worker thread has finished.
+    void wait_idle();
+
+    // Checkpoint / rewind exploration to message index `at`.
+    Result<void> rewind_to(size_t message_index);
+
+    EventQueue& events() noexcept { return events_; }
+
+private:
+    mutable std::mutex state_mu_;
+    Config cfg_;
+    SessionMeta meta_;
+    std::shared_ptr<SessionStore> store_;
+    std::shared_ptr<PermissionEngine> perms_;
+    std::unique_ptr<ToolRegistry> tools_;
+    EventQueue events_;
+
+    std::atomic<bool> running_{false};
+    std::atomic<bool> cancel_flag_{false};
+    std::mutex steer_mu_;
+    std::vector<std::string> steer_queue_;
+    std::thread worker_;
+
+    void join_worker();
+    void run_turn_worker(std::string prompt);
+};
+
+// Lightweight multi-step YAML/JSON/TOML workflow executor (serial or parallel steps).
+struct WorkflowStep {
+    std::string id;
+    std::string prompt;
+    std::string model;
+    std::vector<std::string> depends_on;
+};
+
+struct WorkflowDef {
+    std::string name;
+    std::filesystem::path cwd;
+    std::vector<WorkflowStep> steps;
+};
+
+Result<WorkflowDef> load_workflow_file(const std::filesystem::path& path);
+Result<std::map<std::string, std::string>> run_workflow(
+    const WorkflowDef& wf,
+    const Config& cfg,
+    EventQueue* events = nullptr,
+    const std::atomic<bool>* cancel_flag = nullptr);
+
+}  // namespace greencode

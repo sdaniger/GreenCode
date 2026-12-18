@@ -1,0 +1,273 @@
+#pragma once
+
+// Internal declarations shared across inspector widgets (PTY, VT100, terminal view,
+// file explorer, diff viewer, file preview). Keep this header cleanly includable:
+// it must not depend on any other src/ui tree so tests can include it directly.
+
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "greencode/ui/engine.hpp"
+
+namespace greencode::ui {
+class AppState;
+}
+
+namespace greencode::ui::inspector {
+
+// ---------------------------------------------------------------------------
+// PtySession: POSIX pseudo-terminal running the user's shell.
+// ---------------------------------------------------------------------------
+
+class PtySession {
+public:
+    PtySession();
+    ~PtySession();
+
+    PtySession(const PtySession&) = delete;
+    PtySession& operator=(const PtySession&) = delete;
+
+    // Spawns $SHELL (default /bin/zsh) in `cwd` with TERM=xterm-256color.
+    bool spawn(const std::filesystem::path& cwd, int cols, int rows);
+    void close();
+
+    bool is_open() const noexcept { return master_fd_ >= 0; }
+    bool child_exited() const noexcept;
+
+    // Non-blocking read of available bytes. Returns bytes read (0 = nothing).
+    size_t read_available(char* buf, size_t cap);
+    // Queue bytes to the child stdin.
+    bool write_bytes(const char* data, size_t len);
+    bool write_string(std::string_view s) { return write_bytes(s.data(), s.size()); }
+
+    void resize(int cols, int rows);
+
+    int cols() const noexcept { return cols_; }
+    int rows() const noexcept { return rows_; }
+
+private:
+    int master_fd_ = -1;
+    pid_t child_pid_ = -1;
+    int cols_ = 80;
+    int rows_ = 24;
+};
+
+// ---------------------------------------------------------------------------
+// Vt100Screen: VT100/ANSI screen buffer + parser with bounded scrollback.
+// ---------------------------------------------------------------------------
+
+struct Vt100Cell {
+    char32_t ch = U' ';
+    uint8_t fg_mode = 0;  // 0=default, 1=indexed16, 2=indexed256, 3=rgb
+    uint8_t bg_mode = 0;
+    uint8_t fg_idx = 7;
+    uint8_t bg_idx = 0;
+    uint32_t fg_rgb = 0;
+    uint32_t bg_rgb = 0;
+    bool bold = false;
+    bool dim = false;
+    bool italic = false;
+    bool underline = false;
+    bool reverse = false;
+
+    bool operator==(const Vt100Cell& o) const noexcept {
+        return ch == o.ch && fg_mode == o.fg_mode && bg_mode == o.bg_mode &&
+               fg_idx == o.fg_idx && bg_idx == o.bg_idx && fg_rgb == o.fg_rgb &&
+               bg_rgb == o.bg_rgb && bold == o.bold && dim == o.dim &&
+               italic == o.italic && underline == o.underline && reverse == o.reverse;
+    }
+    bool operator!=(const Vt100Cell& o) const noexcept { return !(*this == o); }
+
+    // Resolve foreground to 0xRRGGBB. default_fg used when fg_mode == 0.
+    uint32_t resolved_fg(uint32_t default_fg) const noexcept;
+    uint32_t resolved_bg(uint32_t default_bg) const noexcept;
+};
+
+// Resolve an ANSI-256 palette index to 0xRRGGBB.
+uint32_t vt100_ansi256_color(int idx) noexcept;
+
+class Vt100Screen {
+public:
+    static constexpr size_t kMaxScrollback = 2000;
+
+    Vt100Screen(int cols, int rows);
+
+    void resize(int cols, int rows);
+    void feed(const char* data, size_t len);
+    void feed_string(std::string_view s) { feed(s.data(), s.size()); }
+
+    int cols() const noexcept { return cols_; }
+    int rows() const noexcept { return rows_; }
+    int cursor_x() const noexcept { return cursor_x_; }
+    int cursor_y() const noexcept { return cursor_y_; }
+    bool cursor_visible() const noexcept { return cursor_visible_; }
+    size_t scrollback_size() const noexcept { return scrollback_.size(); }
+    const std::string& title() const noexcept { return title_; }
+    bool dirty() const noexcept { return dirty_; }
+    void clear_dirty() noexcept { dirty_ = false; }
+
+    // Access a cell on the visible screen (0,0 = top-left).
+    const Vt100Cell& cell(int x, int y) const noexcept;
+    // Access a scrollback line (0 = oldest retained).
+    const std::vector<Vt100Cell>& scrollback_line(size_t idx) const noexcept;
+
+    void clear();
+    void reset();
+
+private:
+    enum class ParseState : uint8_t {
+        Ground,
+        Escape,
+        Csi,
+        Osc,
+        OscEscape,
+        Charset,
+    };
+
+    void put_char(char32_t cp);
+    void linefeed();
+    void reverse_linefeed();
+    void carriage_return();
+    void backspace();
+    void tab();
+    void ensure_cursor_visible();
+    void push_scrollback_line();
+    void clear_line(int y, int mode);
+    void clear_display(int mode);
+    void set_cursor(int x, int y);
+    void move_cursor(int dx, int dy);
+    void handle_csi(const std::vector<int>& params, char final,
+                    const std::vector<int>& intermediates, bool private_marker);
+    void handle_sgr(const std::vector<int>& params);
+    void handle_osc(std::string_view payload);
+    void set_alt_screen(bool enabled);
+    void erase_chars(int n);
+    void delete_chars(int n);
+    void insert_chars(int n);
+    void insert_lines(int n);
+    void delete_lines(int n);
+
+    Vt100Cell& at(int x, int y) noexcept;
+    const Vt100Cell& at(int x, int y) const noexcept;
+    void mark_dirty() noexcept { dirty_ = true; }
+
+    int cols_ = 80;
+    int rows_ = 24;
+    int cursor_x_ = 0;
+    int cursor_y_ = 0;
+    int saved_x_ = 0;
+    int saved_y_ = 0;
+    bool cursor_visible_ = true;
+    bool dirty_ = true;
+    bool alt_screen_ = false;
+
+    Vt100Cell pen_;
+    Vt100Cell saved_pen_;
+
+    std::vector<Vt100Cell> screen_;
+    std::vector<Vt100Cell> alt_screen_buf_;
+    std::vector<std::vector<Vt100Cell>> scrollback_;
+    std::string title_;
+
+    ParseState state_ = ParseState::Ground;
+    std::vector<int> csi_params_;
+    std::vector<int> csi_intermediates_;
+    bool csi_private_ = false;
+    std::string osc_buf_;
+    uint8_t utf8_remaining_ = 0;
+    char32_t utf8_codepoint_ = 0;
+};
+
+// ---------------------------------------------------------------------------
+// TerminalView: renders a Vt100Screen + forwards input to a PtySession.
+// ---------------------------------------------------------------------------
+
+class TerminalView {
+public:
+    TerminalView();
+    ~TerminalView();
+
+    void set_cwd(const std::filesystem::path& cwd);
+    void restart();
+    void clear_screen();
+
+    void render(IRenderer& r, Rect bounds);
+    bool handle_event(const InputEvent& ev, Rect bounds);
+    // Poll PTY for new output; returns true if screen changed.
+    bool poll();
+
+    bool focused() const noexcept;
+    void set_focused(bool f) noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// ---------------------------------------------------------------------------
+// FileExplorer: lazy directory tree pane.
+// ---------------------------------------------------------------------------
+
+class FileExplorer {
+public:
+    explicit FileExplorer(greencode::ui::AppState& state);
+    ~FileExplorer();
+
+    void set_cwd(const std::filesystem::path& cwd);
+    void refresh();
+
+    void render(IRenderer& r, Rect bounds);
+    bool handle_event(const InputEvent& ev, Rect bounds);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// ---------------------------------------------------------------------------
+// DiffViewer: git status + diff with commit/push actions.
+// ---------------------------------------------------------------------------
+
+class DiffViewer {
+public:
+    explicit DiffViewer(greencode::ui::AppState& state);
+    ~DiffViewer();
+
+    void set_cwd(const std::filesystem::path& cwd);
+    void refresh();
+
+    void render(IRenderer& r, Rect bounds);
+    bool handle_event(const InputEvent& ev, Rect bounds);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// ---------------------------------------------------------------------------
+// FilePreview: source code previewer with line numbers.
+// ---------------------------------------------------------------------------
+
+class FilePreview {
+public:
+    explicit FilePreview(greencode::ui::AppState& state);
+    ~FilePreview();
+
+    void open_file(const std::filesystem::path& path);
+    void set_cwd(const std::filesystem::path& cwd);
+
+    void render(IRenderer& r, Rect bounds);
+    bool handle_event(const InputEvent& ev, Rect bounds);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace greencode::ui::inspector

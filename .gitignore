@@ -1,3 +1,9 @@
-/target
+build/
+build-*/
+.cache/
+compile_commands.json
+*.o
+*.a
+*.dSYM/
 __pycache__/
 .DS_Store

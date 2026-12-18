@@ -1,0 +1,984 @@
+// AppState implementation: session/tab/runtime lifecycle, agent event pump,
+// navigation history, toasts, deep links, and theme/model/mode mutators.
+//
+// The AppState header is frozen (include/greencode/ui/app.hpp) and carries no
+// private storage, so the small amount of per-instance bookkeeping the
+// eviction policy needs (runtime LRU order, turn start times, optimistic
+// user-turn commit tracking) lives in the file-local registry below, keyed by
+// AppState instance and torn down in ~AppState.
+
+#include "internal.hpp"
+
+#include <cstdlib>
+#include <map>
+#include <mutex>
+#include <set>
+#include <utility>
+
+namespace greencode::ui {
+namespace {
+
+// ---------------------------------------------------------------------------
+// Per-instance runtime bookkeeping (LRU order, turn timing, commit tracking)
+// ---------------------------------------------------------------------------
+
+struct RuntimeBook {
+    std::vector<std::string> lru_oldest_first;
+    std::map<std::string, uint64_t> turn_started_ms;
+    std::map<std::string, size_t> pending_user_commits;
+};
+
+std::mutex g_book_mu;
+std::map<const AppState*, RuntimeBook> g_books;
+
+void book_touch(AppState* st, const std::string& id) {
+    std::lock_guard<std::mutex> lk(g_book_mu);
+    auto& v = g_books[st].lru_oldest_first;
+    v.erase(std::remove(v.begin(), v.end(), id), v.end());
+    v.push_back(id);
+}
+
+void book_forget(AppState* st, const std::string& id) {
+    std::lock_guard<std::mutex> lk(g_book_mu);
+    auto it = g_books.find(st);
+    if (it == g_books.end()) return;
+    auto& b = it->second;
+    auto& v = b.lru_oldest_first;
+    v.erase(std::remove(v.begin(), v.end(), id), v.end());
+    b.turn_started_ms.erase(id);
+    b.pending_user_commits.erase(id);
+}
+
+void book_set_turn_start(AppState* st, const std::string& id, uint64_t ms) {
+    std::lock_guard<std::mutex> lk(g_book_mu);
+    g_books[st].turn_started_ms[id] = ms;
+}
+
+uint64_t book_take_turn_start(AppState* st, const std::string& id) {
+    std::lock_guard<std::mutex> lk(g_book_mu);
+    auto it = g_books.find(st);
+    if (it == g_books.end()) return 0;
+    auto& m = it->second.turn_started_ms;
+    auto fit = m.find(id);
+    if (fit == m.end()) return 0;
+    const uint64_t v = fit->second;
+    m.erase(fit);
+    return v;
+}
+
+void book_note_optimistic_turn(AppState* st, const std::string& id, bool added) {
+    std::lock_guard<std::mutex> lk(g_book_mu);
+    auto& m = g_books[st].pending_user_commits;
+    auto it = m.find(id);
+    const size_t cur = it != m.end() ? it->second : 0;
+    if (added) {
+        m[id] = cur + 1;
+    } else if (cur > 1) {
+        m[id] = cur - 1;
+    } else if (cur == 1) {
+        m.erase(it);
+    }
+}
+
+// Returns true when an optimistic user turn is already on screen for this commit.
+bool book_consume_commit(AppState* st, const std::string& id) {
+    std::lock_guard<std::mutex> lk(g_book_mu);
+    auto it = g_books.find(st);
+    if (it == g_books.end()) return false;
+    auto& m = it->second.pending_user_commits;
+    auto fit = m.find(id);
+    if (fit == m.end() || fit->second == 0) return false;
+    if (fit->second == 1) {
+        m.erase(fit);
+    } else {
+        --fit->second;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Session / tab / runtime helpers
+// ---------------------------------------------------------------------------
+
+const SessionMeta* find_session(const AppState& st, const std::string& id) {
+    for (const auto& m : st.sessions) {
+        if (m.id == id) return &m;
+    }
+    return nullptr;
+}
+
+SessionMeta load_meta(AppState& st, const std::string& id) {
+    if (const SessionMeta* m = find_session(st, id)) return *m;
+    if (st.store) {
+        auto loaded = st.store->load_meta(id);
+        if (loaded) return std::move(loaded).value();
+    }
+    SessionMeta meta = SessionMeta::create_new(st.active_cwd, st.cfg.model, "native");
+    meta.id = id;
+    return meta;
+}
+
+void ensure_tab(AppState& st, const std::string& session_id) {
+    for (const auto& t : st.tabs) {
+        if (t.session_id == session_id) return;
+    }
+    TabItem tab;
+    tab.session_id = session_id;
+    if (const SessionMeta* m = find_session(st, session_id)) {
+        tab.title = m->title.empty() ? "New thread" : m->title;
+        tab.provider_hint = shell::provider_of_model(m->model);
+        tab.unread = m->unread;
+    } else {
+        tab.title = "New thread";
+    }
+    auto rit = st.runtimes.find(session_id);
+    if (rit != st.runtimes.end() && rit->second) tab.running = rit->second->running;
+    st.tabs.push_back(std::move(tab));
+}
+
+void answer_pending_permission(ThreadRuntime& rt, Decision d) {
+    if (!rt.pending_permission) return;
+    if (rt.pending_permission->reply) {
+        try {
+            rt.pending_permission->reply->set_value(d);
+        } catch (const std::future_error&) {
+            // Already answered; nothing to do.
+        }
+    }
+    rt.pending_permission.reset();
+}
+
+void evict_runtime(AppState& st, const std::string& id) {
+    auto it = st.runtimes.find(id);
+    if (it == st.runtimes.end()) return;
+    st.runtimes.erase(it);
+    if (st.store) st.store->evict_from_cache(id);
+    greencode::release_unused_memory();
+    if (st.window) st.window->release_unused_memory();
+    book_forget(&st, id);
+}
+
+TranscriptTurn& active_assistant_turn(ThreadRuntime& rt) {
+    if (!rt.turns.empty() && rt.turns.back().kind == TranscriptTurn::Kind::Assistant) {
+        return rt.turns.back();
+    }
+    TranscriptTurn turn;
+    turn.kind = TranscriptTurn::Kind::Assistant;
+    rt.turns.push_back(std::move(turn));
+    return rt.turns.back();
+}
+
+// Convert a persisted transcript into display turns. Tool-result messages are
+// folded into the originating assistant turn's work logs, and consecutive
+// assistant messages merge into one turn (matching live streaming behavior).
+std::vector<TranscriptTurn> turns_from_messages(const std::vector<Message>& messages) {
+    std::map<std::string, const Block*> tool_results;
+    for (const auto& m : messages) {
+        if (m.role != Role::User) continue;
+        for (const auto& b : m.content) {
+            if (b.kind == Block::Kind::ToolResult) tool_results[b.tool_use_id] = &b;
+        }
+    }
+
+    std::vector<TranscriptTurn> turns;
+    for (const auto& m : messages) {
+        if (m.role == Role::User) {
+            std::string text;
+            for (const auto& b : m.content) {
+                if (b.kind != Block::Kind::Text) continue;
+                if (!text.empty()) text += "\n";
+                text += b.text;
+            }
+            if (text.empty()) continue;  // pure tool-result message
+            TranscriptTurn turn;
+            turn.kind = TranscriptTurn::Kind::User;
+            turn.text = std::move(text);
+            turns.push_back(std::move(turn));
+            continue;
+        }
+
+        TranscriptTurn* target = nullptr;
+        if (!turns.empty() && turns.back().kind == TranscriptTurn::Kind::Assistant) {
+            target = &turns.back();
+        } else {
+            TranscriptTurn turn;
+            turn.kind = TranscriptTurn::Kind::Assistant;
+            turns.push_back(std::move(turn));
+            target = &turns.back();
+        }
+        for (const auto& b : m.content) {
+            switch (b.kind) {
+                case Block::Kind::Text:
+                    if (!target->text.empty()) target->text += "\n";
+                    target->text += b.text;
+                    break;
+                case Block::Kind::Thinking:
+                    if (!target->thinking.empty()) target->thinking += "\n";
+                    target->thinking += b.text;
+                    break;
+                case Block::Kind::ToolUse: {
+                    WorkLogEntry entry;
+                    entry.id = b.id;
+                    entry.tool_name = b.name;
+                    entry.summary = shell::summarize_tool_input(b.input);
+                    entry.running = false;
+                    entry.started_ms = m.timestamp_ms;
+                    entry.finished_ms = m.timestamp_ms;
+                    auto it = tool_results.find(b.id);
+                    if (it != tool_results.end()) {
+                        entry.output = it->second->text;
+                        entry.is_error = it->second->is_error;
+                    }
+                    target->work_logs.push_back(std::move(entry));
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+    }
+    // Drop assistant turns that ended up completely empty.
+    turns.erase(std::remove_if(turns.begin(), turns.end(),
+                               [](const TranscriptTurn& t) {
+                                   return t.kind == TranscriptTurn::Kind::Assistant &&
+                                          t.text.empty() && t.thinking.empty() &&
+                                          t.work_logs.empty();
+                               }),
+                turns.end());
+    return turns;
+}
+
+// ---------------------------------------------------------------------------
+// Navigation helpers
+// ---------------------------------------------------------------------------
+
+std::string nav_key(RouteKind r, const std::string& session_id) {
+    std::string key = std::to_string(static_cast<int>(r));
+    key.push_back(':');
+    if (r == RouteKind::Thread) key += session_id;
+    return key;
+}
+
+bool parse_nav_key(const std::string& key, RouteKind& out_route, std::string& out_session) {
+    const auto colon = key.find(':');
+    if (colon == std::string::npos) return false;
+    const int v = std::atoi(key.substr(0, colon).c_str());
+    if (v < 0 || v > static_cast<int>(RouteKind::Settings)) return false;
+    out_route = static_cast<RouteKind>(v);
+    out_session = key.substr(colon + 1);
+    return true;
+}
+
+void apply_location(AppState& st, RouteKind r, const std::string& session_id) {
+    st.route = r;
+    if (r == RouteKind::Thread && !session_id.empty()) {
+        st.active_session_id = session_id;
+        ensure_tab(st, session_id);
+        (void)st.ensure_runtime(session_id);
+    }
+}
+
+void rebuild_projects(AppState& st) {
+    std::vector<std::filesystem::path> out;
+    std::set<std::string> seen;
+    auto add = [&](const std::filesystem::path& p) {
+        if (p.empty()) return;
+        const std::string key = shell::path_key(p);
+        if (key.empty() || !seen.insert(key).second) return;
+        out.push_back(p);
+    };
+    add(st.active_cwd);  // the current working directory always stays first
+    for (const auto& p : st.cfg.projects) add(p);
+    for (const auto& m : st.sessions) add(m.cwd);
+    st.projects = std::move(out);
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Lifecycle
+// ---------------------------------------------------------------------------
+
+AppState::AppState(Config cfg_, std::shared_ptr<SessionStore> store_, PlatformWindow* window_)
+    : cfg(std::move(cfg_)), store(std::move(store_)), db(nullptr), window(window_) {
+    if (!store) store = std::make_shared<SessionStore>();
+    try {
+        db = std::make_unique<WorkspaceDb>();
+    } catch (const std::exception&) {
+        db.reset();
+    }
+
+    std::error_code ec;
+    std::filesystem::path cwd = std::filesystem::current_path(ec);
+    if (ec || cwd.empty()) cwd = home_dir();
+    active_cwd = std::move(cwd);
+
+    if (cfg.theme == "light") {
+        theme_variant = ThemeVariant::Light;
+    } else if (cfg.theme == "system") {
+        theme_variant =
+            (window && !window->system_is_dark()) ? ThemeVariant::Light : ThemeVariant::Dark;
+    } else {
+        theme_variant = ThemeVariant::Dark;
+    }
+
+    reload_sessions();
+
+    nav_history.push_back(nav_key(route, active_session_id));
+    nav_cursor = 0;
+}
+
+AppState::~AppState() {
+    // Answer outstanding permission requests and cancel live turns so worker
+    // threads never hang; AgentSession destructors then join the workers.
+    for (auto& [id, rt] : runtimes) {
+        if (!rt) continue;
+        if (rt->pending_permission) answer_pending_permission(*rt, Decision::Deny);
+        if (rt->running && rt->agent) rt->agent->cancel();
+    }
+    runtimes.clear();
+    std::lock_guard<std::mutex> lk(g_book_mu);
+    g_books.erase(this);
+}
+
+// ---------------------------------------------------------------------------
+// Sessions & projects
+// ---------------------------------------------------------------------------
+
+void AppState::reload_sessions() {
+    if (store) {
+        auto metas = store->list_metas();
+        if (metas) {
+            sessions = std::move(metas).value();
+            std::sort(sessions.begin(), sessions.end(),
+                      [](const SessionMeta& a, const SessionMeta& b) {
+                          return a.updated > b.updated;
+                      });
+        }
+    }
+    rebuild_projects(*this);
+}
+
+void AppState::add_project(const std::filesystem::path& dir) {
+    if (dir.empty()) return;
+    const std::string key = shell::path_key(dir);
+    for (const auto& p : projects) {
+        if (shell::path_key(p) == key) return;
+    }
+    projects.push_back(dir);
+    bool in_cfg = false;
+    for (const auto& p : cfg.projects) {
+        if (shell::path_key(p) == key) {
+            in_cfg = true;
+            break;
+        }
+    }
+    if (!in_cfg) {
+        cfg.projects.push_back(dir);
+        (void)cfg.save();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Navigation
+// ---------------------------------------------------------------------------
+
+void AppState::navigate(RouteKind r, const std::string& session_id) {
+    const std::string target = nav_key(r, session_id);
+    const std::string current = nav_key(route, active_session_id);
+    if (target == current) {
+        apply_location(*this, r, session_id);
+        return;
+    }
+    if (nav_history.empty()) {
+        nav_history.push_back(current);
+        nav_cursor = 0;
+    }
+    if (nav_cursor + 1 < nav_history.size()) nav_history.resize(nav_cursor + 1);
+    nav_history.push_back(target);
+    nav_cursor = nav_history.size() - 1;
+    apply_location(*this, r, session_id);
+}
+
+bool AppState::can_go_back() const noexcept {
+    return !nav_history.empty() && nav_cursor > 0;
+}
+
+bool AppState::can_go_forward() const noexcept {
+    return !nav_history.empty() && nav_cursor + 1 < nav_history.size();
+}
+
+void AppState::go_back() {
+    if (!can_go_back()) return;
+    --nav_cursor;
+    RouteKind r = RouteKind::Home;
+    std::string sid;
+    if (parse_nav_key(nav_history[nav_cursor], r, sid)) apply_location(*this, r, sid);
+}
+
+void AppState::go_forward() {
+    if (!can_go_forward()) return;
+    ++nav_cursor;
+    RouteKind r = RouteKind::Home;
+    std::string sid;
+    if (parse_nav_key(nav_history[nav_cursor], r, sid)) apply_location(*this, r, sid);
+}
+
+// ---------------------------------------------------------------------------
+// Threads, tabs & runtimes
+// ---------------------------------------------------------------------------
+
+std::string AppState::create_new_thread(const std::filesystem::path& cwd) {
+    std::filesystem::path dir = cwd.empty() ? active_cwd : cwd;
+    if (dir.empty()) {
+        std::error_code ec;
+        dir = std::filesystem::current_path(ec);
+        if (ec) dir = home_dir();
+    }
+
+    SessionMeta meta = SessionMeta::create_new(dir, cfg.model, "native");
+    meta.mode = cfg.mode;
+    if (store) {
+        auto saved = store->save_meta(meta);
+        if (!saved) push_toast("Unable to save thread", saved.err, true);
+    }
+    sessions.insert(sessions.begin(), meta);
+
+    TabItem tab;
+    tab.session_id = meta.id;
+    tab.title = meta.title.empty() ? "New thread" : meta.title;
+    tab.provider_hint = shell::provider_of_model(meta.model);
+    tabs.push_back(std::move(tab));
+
+    add_project(dir);
+    (void)ensure_runtime(meta.id);
+    navigate(RouteKind::Thread, meta.id);
+    return meta.id;
+}
+
+void AppState::open_thread(const std::string& session_id) {
+    if (session_id.empty()) return;
+    ensure_tab(*this, session_id);
+    (void)ensure_runtime(session_id);
+    for (auto& tab : tabs) {
+        if (tab.session_id == session_id) tab.unread = false;
+    }
+    for (auto& m : sessions) {
+        if (m.id == session_id && m.unread) {
+            m.unread = false;
+            if (store) (void)store->save_meta(m);
+        }
+    }
+    navigate(RouteKind::Thread, session_id);
+}
+
+void AppState::close_tab(const std::string& session_id) {
+    auto it = std::find_if(tabs.begin(), tabs.end(), [&](const TabItem& t) {
+        return t.session_id == session_id;
+    });
+    if (it == tabs.end()) return;
+    const size_t index = static_cast<size_t>(std::distance(tabs.begin(), it));
+    const bool was_active = (route == RouteKind::Thread && active_session_id == session_id);
+
+    auto rit = runtimes.find(session_id);
+    if (rit != runtimes.end() && rit->second) {
+        auto& rt = rit->second;
+        if (rt->running && rt->agent) {
+            // Cancel the live turn; the runtime stays until Done arrives and is
+            // then evicted by poll_agent_events (no tab references it anymore).
+            if (rt->pending_permission) answer_pending_permission(*rt, Decision::Deny);
+            rt->agent->cancel();
+        } else {
+            // Idle: detach the runtime and its cached transcript from memory.
+            if (rt->pending_permission) answer_pending_permission(*rt, Decision::Deny);
+            evict_runtime(*this, session_id);
+        }
+    }
+    tabs.erase(it);
+
+    if (was_active) {
+        if (!tabs.empty()) {
+            const size_t next = std::min(index, tabs.size() - 1);
+            open_thread(tabs[next].session_id);
+        } else {
+            active_session_id.clear();
+            navigate(RouteKind::Home);
+        }
+    }
+    if (window) window->release_unused_memory();
+    greencode::release_unused_memory();
+}
+
+std::shared_ptr<ThreadRuntime> AppState::active_runtime() {
+    if (active_session_id.empty()) return nullptr;
+    auto it = runtimes.find(active_session_id);
+    return it != runtimes.end() ? it->second : nullptr;
+}
+
+std::shared_ptr<ThreadRuntime> AppState::ensure_runtime(const std::string& session_id) {
+    if (session_id.empty()) return nullptr;
+    auto it = runtimes.find(session_id);
+    if (it != runtimes.end()) {
+        book_touch(this, session_id);
+        return it->second;
+    }
+
+    // Bound live runtimes: evict the oldest idle one before hydrating another.
+    if (runtimes.size() >= shell::kMaxLiveRuntimes) {
+        std::string victim;
+        {
+            std::lock_guard<std::mutex> lk(g_book_mu);
+            auto bit = g_books.find(this);
+            if (bit != g_books.end()) {
+                for (const auto& id : bit->second.lru_oldest_first) {
+                    if (id == session_id || id == active_session_id) continue;
+                    auto rit = runtimes.find(id);
+                    if (rit == runtimes.end() || !rit->second) continue;
+                    if (rit->second->running) continue;
+                    victim = id;
+                    break;
+                }
+            }
+        }
+        if (victim.empty()) {
+            for (const auto& [id, rt] : runtimes) {
+                if (id == session_id || id == active_session_id) continue;
+                if (rt && !rt->running) {
+                    victim = id;
+                    break;
+                }
+            }
+        }
+        if (!victim.empty()) evict_runtime(*this, victim);
+    }
+
+    auto rt = std::make_shared<ThreadRuntime>();
+    rt->session_id = session_id;
+    const SessionMeta meta = load_meta(*this, session_id);
+    rt->usage = meta.total_usage;
+    rt->agent = std::make_shared<AgentSession>(cfg, meta, store);
+    if (store) {
+        auto full = store->load_full(session_id);
+        if (full) rt->turns = turns_from_messages(full.value().messages);
+    }
+    auto inserted = runtimes.emplace(session_id, std::move(rt));
+    book_touch(this, session_id);
+    return inserted.first->second;
+}
+
+// ---------------------------------------------------------------------------
+// Prompting & permissions
+// ---------------------------------------------------------------------------
+
+void AppState::send_user_prompt(const std::string& text) {
+    const bool blank = std::all_of(text.begin(), text.end(), [](unsigned char c) {
+        return std::isspace(c) != 0;
+    });
+    if (text.empty() || blank) return;
+
+    std::string sid;
+    if (route == RouteKind::Thread && !active_session_id.empty()) {
+        sid = active_session_id;
+    } else {
+        sid = create_new_thread(active_cwd);
+    }
+    if (sid.empty()) return;
+
+    auto rt = ensure_runtime(sid);
+    if (!rt || !rt->agent) return;
+
+    const bool steering = rt->running;
+
+    // Optimistic user turn so the UI feels instant.
+    TranscriptTurn user_turn;
+    user_turn.kind = TranscriptTurn::Kind::User;
+    user_turn.text = text;
+    rt->turns.push_back(std::move(user_turn));
+
+    if (steering) {
+        rt->agent->steer(text);
+    } else {
+        rt->running = true;
+        book_set_turn_start(this, sid, unix_time_ms());
+        book_note_optimistic_turn(this, sid, true);
+        auto res = rt->agent->send_prompt(text);
+        if (!res) {
+            rt->running = false;
+            (void)book_take_turn_start(this, sid);
+            book_note_optimistic_turn(this, sid, false);
+            if (!rt->turns.empty() && rt->turns.back().kind == TranscriptTurn::Kind::User) {
+                rt->turns.pop_back();
+            }
+            push_toast("Unable to send message", res.err, true);
+        }
+    }
+
+    for (auto& tab : tabs) {
+        if (tab.session_id == sid) {
+            tab.running = rt->running;
+            tab.unread = false;
+        }
+    }
+    for (auto& m : sessions) {
+        if (m.id == sid) m.updated = unix_time_ms();
+    }
+    if (window) window->set_animating(true);
+}
+
+void AppState::cancel_active_turn() {
+    auto rt = active_runtime();
+    if (!rt || !rt->agent) return;
+    if (rt->pending_permission) answer_pending_permission(*rt, Decision::Deny);
+    rt->agent->cancel();
+}
+
+void AppState::answer_permission(Decision d) {
+    if (auto rt = active_runtime(); rt && rt->pending_permission) {
+        answer_pending_permission(*rt, d);
+        return;
+    }
+    for (auto& [id, rt] : runtimes) {
+        if (rt && rt->pending_permission) {
+            answer_pending_permission(*rt, d);
+            return;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings mutators
+// ---------------------------------------------------------------------------
+
+void AppState::set_active_model(const std::string& model_spec) {
+    if (model_spec.empty()) return;
+    bool is_backend = (model_spec == "native");
+    if (!is_backend) {
+        for (const auto& b : cfg.backends) {
+            if (b.name == model_spec) {
+                is_backend = true;
+                break;
+            }
+        }
+    }
+    auto rt = active_runtime();
+    if (is_backend) {
+        if (rt && rt->agent) rt->agent->set_backend(model_spec);
+        for (auto& m : sessions) {
+            if (m.id != active_session_id) continue;
+            m.backend = model_spec;
+            if (store) (void)store->save_meta(m);
+            for (auto& tab : tabs) {
+                if (tab.session_id == m.id) tab.provider_hint = model_spec;
+            }
+            break;
+        }
+        return;
+    }
+
+    cfg.model = model_spec;
+    if (rt && rt->agent) {
+        rt->agent->set_backend("native");
+        rt->agent->set_model(model_spec);
+    }
+    for (auto& m : sessions) {
+        if (m.id != active_session_id) continue;
+        m.backend = "native";
+        m.model = model_spec;
+        if (store) (void)store->save_meta(m);
+        for (auto& tab : tabs) {
+            if (tab.session_id == m.id) tab.provider_hint = shell::provider_of_model(model_spec);
+        }
+        break;
+    }
+}
+
+void AppState::set_active_mode(PermissionMode mode) {
+    cfg.mode = mode;
+    if (auto rt = active_runtime(); rt && rt->agent) rt->agent->set_mode(mode);
+    for (auto& m : sessions) {
+        if (m.id != active_session_id) continue;
+        m.mode = mode;
+        if (store) (void)store->save_meta(m);
+        break;
+    }
+}
+
+void AppState::set_active_effort(const std::optional<std::string>& effort) {
+    cfg.effort = effort;
+    if (auto rt = active_runtime(); rt && rt->agent) rt->agent->set_effort(effort);
+}
+
+void AppState::toggle_theme() {
+    theme_variant =
+        theme_variant == ThemeVariant::Dark ? ThemeVariant::Light : ThemeVariant::Dark;
+    cfg.theme = theme_variant == ThemeVariant::Dark ? "dark" : "light";
+    (void)cfg.save();
+    if (window) window->request_redraw();
+}
+
+// ---------------------------------------------------------------------------
+// Toasts, links & previews
+// ---------------------------------------------------------------------------
+
+void AppState::push_toast(std::string title, std::string detail, bool is_error) {
+    ToastItem toast;
+    toast.id = next_toast_id++;
+    toast.title = std::move(title);
+    toast.detail = std::move(detail);
+    toast.is_error = is_error;
+    toast.expires_at_ms = unix_time_ms() + shell::kToastLifetimeMs;
+    toasts.push_back(std::move(toast));
+    constexpr size_t kMaxStoredToasts = 8;
+    if (toasts.size() > kMaxStoredToasts) {
+        toasts.erase(toasts.begin(), toasts.end() - static_cast<std::ptrdiff_t>(kMaxStoredToasts));
+    }
+}
+
+void AppState::open_link(std::string_view url) {
+    const std::string u(url);
+    static const std::string kScheme = "greencode://";
+    if (u.rfind(kScheme, 0) != 0) {
+        if ((u.rfind("http://", 0) == 0 || u.rfind("https://", 0) == 0) && window) {
+            window->open_url_external(u);
+        }
+        return;
+    }
+
+    std::string rest = u.substr(kScheme.size());
+    std::string query;
+    const auto qpos = rest.find('?');
+    if (qpos != std::string::npos) {
+        query = rest.substr(qpos + 1);
+        rest = rest.substr(0, qpos);
+    }
+    std::string host = rest;
+    std::string path;
+    const auto slash = rest.find('/');
+    if (slash != std::string::npos) {
+        host = rest.substr(0, slash);
+        path = rest.substr(slash + 1);
+    }
+
+    auto param = [&](std::string_view key) -> std::string {
+        size_t start = 0;
+        while (start <= query.size()) {
+            const size_t amp = query.find('&', start);
+            const std::string pair =
+                query.substr(start, amp == std::string::npos ? std::string::npos : amp - start);
+            const auto eq = pair.find('=');
+            if (eq != std::string::npos && shell::url_decode(pair.substr(0, eq)) == key) {
+                return shell::url_decode(pair.substr(eq + 1));
+            }
+            if (amp == std::string::npos) break;
+            start = amp + 1;
+        }
+        return {};
+    };
+
+    if (host == "new") {
+        const std::string prompt = param("prompt");
+        (void)create_new_thread(active_cwd);
+        if (!prompt.empty()) send_user_prompt(prompt);
+    } else if (host == "thread") {
+        const std::string id = shell::url_decode(path);
+        if (!id.empty()) open_thread(id);
+    } else if (host == "open") {
+        std::string p = param("path");
+        if (p.empty()) p = shell::url_decode(path);
+        if (p.empty()) return;
+        std::error_code ec;
+        const std::filesystem::path dir(p);
+        if (std::filesystem::is_directory(dir, ec)) {
+            add_project(dir);
+            active_cwd = dir;
+            navigate(RouteKind::Home);
+        }
+    }
+}
+
+void AppState::open_preview_file(const std::filesystem::path& p) {
+    preview_file = p;
+    right_dock_open = true;
+    right_tab = RightTab::Preview;
+}
+
+// ---------------------------------------------------------------------------
+// Agent event pump
+// ---------------------------------------------------------------------------
+
+bool AppState::any_running() const noexcept {
+    for (const auto& [id, rt] : runtimes) {
+        if (rt && rt->running) return true;
+    }
+    return false;
+}
+
+bool AppState::poll_agent_events() {
+    bool changed = false;
+    const uint64_t now = unix_time_ms();
+
+    // Auto-expire toasts.
+    if (!toasts.empty()) {
+        const size_t before = toasts.size();
+        toasts.erase(std::remove_if(toasts.begin(), toasts.end(),
+                                    [now](const ToastItem& t) {
+                                        return t.expires_at_ms != 0 && now >= t.expires_at_ms;
+                                    }),
+                     toasts.end());
+        if (toasts.size() != before) changed = true;
+    }
+
+    std::vector<std::string> evict_after;
+    for (auto& [sid, rt] : runtimes) {
+        if (!rt || !rt->agent) continue;
+        auto events = rt->agent->events().drain();
+        if (events.empty()) continue;
+        changed = true;
+
+        for (auto& ev : events) {
+            switch (ev.kind) {
+                case Event::Kind::TextDelta: {
+                    active_assistant_turn(*rt).text += ev.text;
+                    break;
+                }
+                case Event::Kind::ThinkingDelta: {
+                    active_assistant_turn(*rt).thinking += ev.text;
+                    break;
+                }
+                case Event::Kind::ToolStart: {
+                    auto& turn = active_assistant_turn(*rt);
+                    WorkLogEntry entry;
+                    entry.id = ev.id;
+                    entry.tool_name = ev.name;
+                    entry.summary = shell::summarize_tool_input(ev.input);
+                    if (entry.summary.empty()) entry.summary = shell::one_line(ev.text);
+                    entry.running = true;
+                    entry.started_ms = now;
+                    turn.work_logs.push_back(std::move(entry));
+                    break;
+                }
+                case Event::Kind::ToolEnd: {
+                    bool matched = false;
+                    if (!rt->turns.empty() &&
+                        rt->turns.back().kind == TranscriptTurn::Kind::Assistant) {
+                        auto& logs = rt->turns.back().work_logs;
+                        for (auto w = logs.rbegin(); w != logs.rend(); ++w) {
+                            if (w->id == ev.id && w->running) {
+                                w->running = false;
+                                w->finished_ms = now;
+                                w->output = ev.text;
+                                w->is_error = ev.is_error;
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!matched) {
+                        // Tolerate a missing ToolStart (e.g. hydrated mid-turn).
+                        auto& turn = active_assistant_turn(*rt);
+                        WorkLogEntry entry;
+                        entry.id = ev.id;
+                        entry.tool_name = ev.name;
+                        entry.running = false;
+                        entry.is_error = ev.is_error;
+                        entry.started_ms = now;
+                        entry.finished_ms = now;
+                        entry.output = ev.text;
+                        turn.work_logs.push_back(std::move(entry));
+                    }
+                    break;
+                }
+                case Event::Kind::PermissionRequest: {
+                    PendingPermission pending;
+                    pending.tool = ev.name;
+                    pending.summary = ev.text.empty() ? shell::summarize_tool_input(ev.input)
+                                                      : ev.text;
+                    pending.reply = ev.permission_reply;
+                    rt->pending_permission = std::move(pending);
+                    break;
+                }
+                case Event::Kind::UsageUpdate: {
+                    rt->usage.add(ev.usage);
+                    // Native turns already record usage inside the agent loop;
+                    // external backends do not, so record those here.
+                    const SessionMeta* meta = find_session(*this, sid);
+                    const std::string backend = meta ? meta->backend : "native";
+                    if (db && backend != "native") {
+                        const std::string model = meta ? meta->model : cfg.model;
+                        (void)db->record_usage(sid, model, ev.usage);
+                    }
+                    break;
+                }
+                case Event::Kind::UsageAux:
+                    break;
+                case Event::Kind::Notify:
+                    push_toast("Notice", ev.text, false);
+                    break;
+                case Event::Kind::Error:
+                    push_toast("Error", ev.text, true);
+                    break;
+                case Event::Kind::UserMessageCommitted: {
+                    // send_user_prompt already appended the user turn
+                    // optimistically; only append when no optimistic turn is
+                    // waiting for this commit.
+                    if (!book_consume_commit(this, sid)) {
+                        TranscriptTurn turn;
+                        turn.kind = TranscriptTurn::Kind::User;
+                        turn.text = ev.text;
+                        rt->turns.push_back(std::move(turn));
+                    }
+                    break;
+                }
+                case Event::Kind::Done: {
+                    rt->running = false;
+                    if (rt->pending_permission) answer_pending_permission(*rt, Decision::Deny);
+
+                    const uint64_t started = book_take_turn_start(this, sid);
+                    if (started != 0) {
+                        for (auto t = rt->turns.rbegin(); t != rt->turns.rend(); ++t) {
+                            if (t->kind == TranscriptTurn::Kind::Assistant) {
+                                t->duration_ms = now > started ? now - started : 0;
+                                break;
+                            }
+                        }
+                    }
+
+                    // The worker persists title/usage before emitting Done.
+                    bool tab_open = false;
+                    for (auto& tab : tabs) {
+                        if (tab.session_id == sid) {
+                            tab_open = true;
+                            tab.running = false;
+                        }
+                    }
+                    if (store) {
+                        auto fresh = store->load_meta(sid);
+                        if (fresh) {
+                            const SessionMeta& fm = fresh.value();
+                            for (auto& m : sessions) {
+                                if (m.id != sid) continue;
+                                m.title = fm.title;
+                                m.total_usage = fm.total_usage;
+                                m.updated = fm.updated;
+                                break;
+                            }
+                            for (auto& tab : tabs) {
+                                if (tab.session_id != sid) continue;
+                                if (!fm.title.empty()) tab.title = fm.title;
+                                tab.provider_hint = shell::provider_of_model(fm.model);
+                            }
+                        }
+                    }
+                    if (!any_running() && window) window->set_animating(false);
+                    if (!tab_open) evict_after.push_back(sid);
+                    break;
+                }
+            }
+        }
+    }
+
+    for (const auto& sid : evict_after) evict_runtime(*this, sid);
+    return changed;
+}
+
+}  // namespace greencode::ui

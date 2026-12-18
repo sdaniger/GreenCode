@@ -1,0 +1,424 @@
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace greencode::ui {
+
+struct Point {
+    float x = 0.f;
+    float y = 0.f;
+};
+
+struct Size {
+    float w = 0.f;
+    float h = 0.f;
+};
+
+struct Rect {
+    float x = 0.f;
+    float y = 0.f;
+    float w = 0.f;
+    float h = 0.f;
+
+    float right() const noexcept { return x + w; }
+    float bottom() const noexcept { return y + h; }
+    bool empty() const noexcept { return w <= 0.f || h <= 0.f; }
+
+    bool contains(Point p) const noexcept {
+        return p.x >= x && p.x <= x + w && p.y >= y && p.y <= y + h;
+    }
+
+    Rect inset(float dx, float dy) const noexcept {
+        return {x + dx, y + dy, std::max(0.f, w - 2.f * dx), std::max(0.f, h - 2.f * dy)};
+    }
+
+    Rect inset(float d) const noexcept { return inset(d, d); }
+
+    Rect intersect(Rect o) const noexcept {
+        float nx = std::max(x, o.x);
+        float ny = std::max(y, o.y);
+        float nr = std::min(right(), o.right());
+        float nb = std::min(bottom(), o.bottom());
+        return {nx, ny, std::max(0.f, nr - nx), std::max(0.f, nb - ny)};
+    }
+};
+
+struct Radii {
+    float tl = 0.f;
+    float tr = 0.f;
+    float br = 0.f;
+    float bl = 0.f;
+
+    static constexpr Radii all(float r) noexcept { return {r, r, r, r}; }
+};
+
+struct Color {
+    float r = 0.f;
+    float g = 0.f;
+    float b = 0.f;
+    float a = 0.f;
+
+    static constexpr Color rgba(float r_, float g_, float b_, float a_ = 1.f) noexcept {
+        return {r_, g_, b_, a_};
+    }
+
+    static constexpr Color hex(uint32_t rgb, float a_ = 1.f) noexcept {
+        return {
+            static_cast<float>((rgb >> 16) & 0xff) / 255.f,
+            static_cast<float>((rgb >> 8) & 0xff) / 255.f,
+            static_cast<float>(rgb & 0xff) / 255.f,
+            a_,
+        };
+    }
+
+    static constexpr Color rgba8(uint8_t r_, uint8_t g_, uint8_t b_, float a_ = 1.f) noexcept {
+        return {r_ / 255.f, g_ / 255.f, b_ / 255.f, a_};
+    }
+
+    constexpr Color with_alpha(float a_) const noexcept { return {r, g, b, a_}; }
+
+    constexpr Color mul_alpha(float factor) const noexcept { return {r, g, b, a * factor}; }
+
+    static constexpr Color mix(Color c1, Color c2, float t) noexcept {
+        return {
+            c1.r + (c2.r - c1.r) * t,
+            c1.g + (c2.g - c1.g) * t,
+            c1.b + (c2.b - c1.b) * t,
+            c1.a + (c2.a - c1.a) * t,
+        };
+    }
+};
+
+// GPU instanced command structs (flat, POD, zero heap allocs per element).
+struct alignas(16) QuadCmd {
+    float x, y, w, h;
+    float clip_x, clip_y, clip_w, clip_h;
+    Color fill;
+    Color border;
+    Radii radii;
+    float border_width = 0.f;
+    float shadow_blur = 0.f;
+    float ring_progress = 0.f;  // 0..1 when kind == 1
+    uint32_t kind = 0;          // 0 = SDF rounded rect + border + shadow, 1 = circular progress ring
+};
+
+struct alignas(16) GlyphCmd {
+    float x, y, w, h;
+    float u0, v0, u1, v1;
+    float clip_x, clip_y, clip_w, clip_h;
+    Color color;
+};
+
+struct alignas(16) SpriteCmd {
+    float x, y, w, h;
+    float u0, v0, u1, v1;
+    float clip_x, clip_y, clip_w, clip_h;
+    Color tint;
+    uint32_t texture_id = 0;
+};
+
+class FrameArena {
+public:
+    std::vector<QuadCmd> quads;
+    std::vector<GlyphCmd> glyphs;
+    std::vector<SpriteCmd> sprites;
+    std::vector<Rect> clip_stack;
+
+    void reset_for_frame(Size viewport);
+    void shrink_to_fit_idle();
+    Rect current_clip() const noexcept;
+    void push_clip(Rect r);
+    void pop_clip();
+};
+
+// Exact Synara geometry & typography constants.
+namespace metrics {
+inline constexpr float TOP_BAR_HEIGHT = 44.f;
+inline constexpr float TRAFFIC_LIGHT_GUTTER = 90.f;
+inline constexpr float RAIL_WIDTH = 51.f;
+inline constexpr float SIDEBAR_DEFAULT_WIDTH = 256.f;
+inline constexpr float SIDEBAR_MIN_WIDTH = 208.f;
+inline constexpr float SIDEBAR_MAX_WIDTH = 480.f;
+inline constexpr float INSPECTOR_DEFAULT_WIDTH = 420.f;
+inline constexpr float INSPECTOR_MIN_WIDTH = 260.f;
+inline constexpr float INSPECTOR_MAX_WIDTH = 640.f;
+inline constexpr float MAIN_CONTENT_MIN_WIDTH = 460.f;
+
+inline constexpr float INSET_RADIUS = 13.f;
+inline constexpr float INSET_GAP = 3.f;
+inline constexpr float RADIUS_SM = 6.f;
+inline constexpr float RADIUS_MD = 8.f;
+inline constexpr float RADIUS_LG = 10.f;
+inline constexpr float RADIUS_XL = 14.f;
+inline constexpr float RADIUS_2XL = 18.f;
+inline constexpr float RADIUS_COMPOSER = 19.2f;
+
+inline constexpr float TEXT_UI = 13.f;
+inline constexpr float TEXT_UI_LG = 14.f;
+inline constexpr float TEXT_UI_XL = 18.2f;
+inline constexpr float TEXT_UI_SM = 12.f;
+inline constexpr float TEXT_UI_XS = 11.f;
+inline constexpr float TEXT_UI_2XS = 10.f;
+inline constexpr float TEXT_CHAT = 13.f;
+inline constexpr float TEXT_CHAT_CODE = 12.f;
+inline constexpr float TEXT_CHAT_SM = 11.2f;
+inline constexpr float TEXT_CHAT_DISPLAY = 20.8f;
+}  // namespace metrics
+
+enum class ThemeVariant : uint8_t {
+    Dark,
+    Light,
+};
+
+struct Theme {
+    ThemeVariant variant = ThemeVariant::Dark;
+
+    Color window_bg;
+    Color shell_bg;
+    Color sidebar_bg;
+    Color content_bg;
+    Color card_bg;
+    Color composer_bg;
+    Color editor_bg;
+    Color code_block_bg;
+    Color user_msg_bg;
+    Color popover_bg;
+    Color popover_border;
+
+    Color foreground;
+    Color muted_foreground;
+    Color text_secondary;
+    Color text_tertiary;
+
+    Color border;
+    Color border_light;
+    Color border_heavy;
+    Color border_focus;
+    Color rail_seam;
+    Color rail_inset_border;
+
+    Color accent;            // Synara warm orange #f2612d / #c74614
+    Color full_access;       // #fe8549
+    Color success;           // #00a240
+    Color destructive;       // #e02e2a
+    Color purple;            // #b06dff
+    Color warning;           // #f5b44a
+    Color blue;              // #3b82f6
+    Color claude_accent;     // #d97757
+
+    Color list_hover;
+    Color list_active;
+    Color btn_primary_bg;
+    Color btn_primary_fg;
+    Color btn_secondary_bg;
+    Color btn_secondary_hover;
+    Color diff_added_bg;
+    Color diff_deleted_bg;
+
+    static Theme dark();
+    static Theme light();
+    static Theme for_variant(ThemeVariant v) { return v == ThemeVariant::Dark ? dark() : light(); }
+};
+
+enum class FontStyle : uint8_t {
+    Ui,
+    UiMedium,
+    UiSemiBold,
+    UiBold,
+    Mono,
+    MonoBold,
+};
+
+enum class IconId : uint16_t {
+    Home,
+    Inbox,
+    Palette,
+    Projects,
+    Tasks,
+    Workflows,
+    Clock,
+    Grid,
+    MoreDots,
+    GitBranch,
+    Plugins,
+    Settings,
+    Search,
+    NewThread,
+    SidebarToggle,
+    ChevronLeft,
+    ChevronRight,
+    ChevronDown,
+    ChevronRightSm,
+    Close,
+    Plus,
+    SendUp,
+    StopSquare,
+    Mic,
+    Attach,
+    Folder,
+    FolderOpen,
+    File,
+    Terminal,
+    Diff,
+    Eye,
+    Check,
+    Spinner,
+    Sun,
+    Moon,
+    Help,
+    Account,
+    Shield,
+    Sparkles,
+    Copy,
+    ArrowDown,
+    Commit,
+    Refresh,
+    ExternalOpen,
+    Command,
+};
+
+enum class CursorStyle : uint8_t {
+    Arrow,
+    IBeam,
+    PointingHand,
+    ResizeLeftRight,
+};
+
+enum class KeyCode : uint16_t {
+    Unknown = 0,
+    Enter,
+    Tab,
+    Backspace,
+    Delete,
+    Escape,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Space,
+    Char,
+};
+
+struct Modifiers {
+    bool shift = false;
+    bool ctrl = false;
+    bool alt = false;
+    bool cmd = false;  // Super / Command on macOS
+};
+
+struct InputEvent {
+    enum class Type : uint8_t {
+        MouseMove,
+        MouseDown,
+        MouseUp,
+        Scroll,
+        KeyDown,
+        TextInput,
+        ImeMarkedText,
+        ImeUnmark,
+        Resize,
+        AppearanceChanged,
+        OpenUrl,
+    };
+
+    Type type = Type::MouseMove;
+    Point pos;
+    Point delta;
+    int button = 0;       // 0=left, 1=right, 2=middle
+    int click_count = 1;
+    KeyCode key = KeyCode::Unknown;
+    uint32_t codepoint = 0;  // lowercase ASCII or Unicode scalar when key == Char
+    Modifiers mods;
+    std::string text;        // UTF-8 for TextInput / ImeMarkedText / OpenUrl
+    Size size;               // for Resize
+    bool dark_appearance = true;
+};
+
+struct ByteSpan {
+    size_t start = 0;
+    size_t end = 0;
+};
+
+class IRenderer {
+public:
+    virtual ~IRenderer() = default;
+
+    virtual const Theme& theme() const noexcept = 0;
+    virtual void set_theme(ThemeVariant variant) = 0;
+    virtual Size viewport() const noexcept = 0;
+    virtual float scale_factor() const noexcept = 0;
+    virtual float animation_time() const noexcept = 0;
+
+    virtual void push_clip(Rect r) = 0;
+    virtual void pop_clip() = 0;
+    virtual Rect current_clip() const noexcept = 0;
+
+    virtual void push_quad(Rect bounds, Color fill, float radius = 0.f, float border_width = 0.f, Color border = {}, float shadow_blur = 0.f) = 0;
+    virtual void push_quad_radii(Rect bounds, Color fill, Radii radii, float border_width = 0.f, Color border = {}, float shadow_blur = 0.f) = 0;
+    virtual void push_ring(Rect bounds, float stroke_width, Color track_color, Color arc_color, float progress_01) = 0;
+    virtual void push_line(Point a, Point b, float thickness, Color color) = 0;
+
+    virtual void push_text(std::string_view utf8, Point pos, float size_px, Color color, FontStyle style = FontStyle::Ui) = 0;
+    virtual void push_clipped_text(std::string_view utf8, Rect box, float size_px, Color color, FontStyle style = FontStyle::Ui, bool center_v = true) = 0;
+
+    virtual Size measure_text(std::string_view utf8, float size_px, FontStyle style = FontStyle::Ui) = 0;
+    virtual float line_height(float size_px, FontStyle style = FontStyle::Ui) = 0;
+    virtual size_t char_offset_at_x(std::string_view utf8, float size_px, FontStyle style, float x) = 0;
+    virtual std::vector<ByteSpan> wrap_text(std::string_view utf8, float max_width, float size_px, FontStyle style = FontStyle::Ui) = 0;
+
+    virtual void draw_icon(IconId id, Rect bounds, Color color, float phase = 0.f) = 0;
+    virtual void draw_provider_badge(std::string_view provider_id, Rect bounds, Color fallback_accent) = 0;
+};
+
+struct WindowConfig {
+    std::string title = "GreenCode";
+    float width = 1280.f;
+    float height = 800.f;
+    float min_width = 860.f;
+    float min_height = 560.f;
+    bool dark = true;
+};
+
+class PlatformWindow {
+public:
+    virtual ~PlatformWindow() = default;
+
+    static std::unique_ptr<PlatformWindow> create(const WindowConfig& cfg);
+
+    virtual void run(
+        std::function<void(IRenderer&, Size)> on_render,
+        std::function<bool(const InputEvent&)> on_event,
+        std::function<void()> on_tick) = 0;
+
+    virtual void request_redraw() = 0;
+    virtual void set_animating(bool active) = 0;
+    virtual void set_cursor(CursorStyle style) = 0;
+    virtual void set_ime_rect(Rect r) = 0;
+    virtual void begin_window_drag() = 0;
+    virtual void set_window_title(std::string_view title) = 0;
+    virtual bool system_is_dark() const = 0;
+
+    virtual std::string clipboard_get() const = 0;
+    virtual void clipboard_set(std::string_view utf8) = 0;
+
+    virtual std::optional<std::string> open_folder_dialog() = 0;
+    virtual std::optional<std::string> open_file_dialog() = 0;
+    virtual void open_url_external(std::string_view url) = 0;
+
+    virtual void release_unused_memory() = 0;
+    virtual void quit() = 0;
+};
+
+}  // namespace greencode::ui

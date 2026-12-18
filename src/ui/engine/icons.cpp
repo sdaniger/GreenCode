@@ -1,0 +1,349 @@
+#include "internal.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <initializer_list>
+#include <utility>
+
+namespace greencode::ui::detail {
+namespace {
+
+class IconPen {
+public:
+    IconPen(IRenderer& renderer, Rect bounds, Color color)
+        : renderer_(renderer),
+          color_(color),
+          side_(std::min(bounds.w, bounds.h)),
+          origin_x_(bounds.x + (bounds.w - side_) * 0.5f),
+          origin_y_(bounds.y + (bounds.h - side_) * 0.5f),
+          stroke_(std::max(1.f, side_ * 0.075f)) {}
+
+    bool empty() const noexcept { return side_ <= 1.f; }
+    float stroke() const noexcept { return stroke_; }
+
+    Point p(float x, float y) const noexcept {
+        return {origin_x_ + x * side_, origin_y_ + y * side_};
+    }
+
+    Rect rect(float x, float y, float w, float h) const noexcept {
+        const Point top_left = p(x, y);
+        return {top_left.x, top_left.y, w * side_, h * side_};
+    }
+
+    void line(float x1, float y1, float x2, float y2, float width = 1.f) {
+        renderer_.push_line(p(x1, y1), p(x2, y2), stroke_ * width, color_);
+    }
+
+    void polyline(std::initializer_list<std::pair<float, float>> points, float width = 1.f) {
+        if (points.size() < 2) return;
+        auto it = points.begin();
+        Point previous = p(it->first, it->second);
+        ++it;
+        for (; it != points.end(); ++it) {
+            const Point next = p(it->first, it->second);
+            renderer_.push_line(previous, next, stroke_ * width, color_);
+            previous = next;
+        }
+    }
+
+    void fill_rect(float x, float y, float w, float h, float radius = 0.f) {
+        renderer_.push_quad(rect(x, y, w, h), color_, radius * side_);
+    }
+
+    void outline_rect(float x, float y, float w, float h, float radius = 0.f, float width = 1.f) {
+        renderer_.push_quad(
+            rect(x, y, w, h),
+            Color{},
+            radius * side_,
+            stroke_ * width,
+            color_);
+    }
+
+    void circle(float cx, float cy, float radius) {
+        const Point center = p(cx, cy);
+        const float r = radius * side_;
+        renderer_.push_quad({center.x - r, center.y - r, 2.f * r, 2.f * r}, color_, r);
+    }
+
+    void circle_outline(float cx, float cy, float radius, float width = 1.f) {
+        const Point center = p(cx, cy);
+        const float r = radius * side_;
+        renderer_.push_ring(
+            {center.x - r, center.y - r, 2.f * r, 2.f * r},
+            stroke_ * width,
+            color_,
+            Color{},
+            0.f);
+    }
+
+    void arc(float cx, float cy, float radius, float progress, float width = 1.f) {
+        const Point center = p(cx, cy);
+        const float r = radius * side_;
+        renderer_.push_ring(
+            {center.x - r, center.y - r, 2.f * r, 2.f * r},
+            stroke_ * width,
+            color_.with_alpha(color_.a * 0.18f),
+            color_,
+            progress);
+    }
+
+private:
+    IRenderer& renderer_;
+    Color color_;
+    float side_;
+    float origin_x_;
+    float origin_y_;
+    float stroke_;
+};
+
+void draw_chevron(IconPen& pen, float direction, float y = 0.5f, float size = 0.22f) {
+    pen.polyline({
+        {0.5f - direction * size, y - size},
+        {0.5f + direction * size, y},
+        {0.5f - direction * size, y + size},
+    });
+}
+
+}  // namespace
+
+void draw_icon(IRenderer& renderer, IconId id, Rect bounds, Color color, float phase) {
+    IconPen pen(renderer, bounds, color);
+    if (pen.empty() || color.a <= 0.f) return;
+
+    switch (id) {
+        case IconId::Home:
+            pen.polyline({{0.14f, 0.47f}, {0.50f, 0.16f}, {0.86f, 0.47f}});
+            pen.polyline({{0.23f, 0.42f}, {0.23f, 0.84f}, {0.77f, 0.84f}, {0.77f, 0.42f}});
+            pen.outline_rect(0.43f, 0.59f, 0.16f, 0.25f, 0.02f, 0.75f);
+            break;
+        case IconId::Inbox:
+            pen.polyline({{0.18f, 0.55f}, {0.18f, 0.82f}, {0.82f, 0.82f}, {0.82f, 0.55f}});
+            pen.polyline({{0.18f, 0.55f}, {0.34f, 0.55f}, {0.40f, 0.66f}, {0.60f, 0.66f}, {0.66f, 0.55f}, {0.82f, 0.55f}});
+            pen.line(0.50f, 0.18f, 0.50f, 0.47f);
+            pen.polyline({{0.37f, 0.35f}, {0.50f, 0.48f}, {0.63f, 0.35f}});
+            break;
+        case IconId::Palette:
+            pen.circle_outline(0.50f, 0.50f, 0.34f);
+            pen.circle(0.34f, 0.36f, 0.045f);
+            pen.circle(0.55f, 0.29f, 0.045f);
+            pen.circle(0.69f, 0.45f, 0.045f);
+            pen.circle(0.39f, 0.65f, 0.055f);
+            break;
+        case IconId::Projects:
+        case IconId::Folder:
+            pen.polyline({{0.14f, 0.30f}, {0.40f, 0.30f}, {0.47f, 0.40f}, {0.86f, 0.40f}, {0.86f, 0.80f}, {0.14f, 0.80f}, {0.14f, 0.30f}});
+            pen.line(0.15f, 0.48f, 0.85f, 0.48f, 0.75f);
+            break;
+        case IconId::FolderOpen:
+            pen.polyline({{0.14f, 0.30f}, {0.40f, 0.30f}, {0.47f, 0.40f}, {0.82f, 0.40f}, {0.82f, 0.52f}, {0.14f, 0.52f}, {0.14f, 0.30f}});
+            pen.polyline({{0.14f, 0.52f}, {0.86f, 0.52f}, {0.74f, 0.82f}, {0.08f, 0.82f}, {0.14f, 0.52f}});
+            break;
+        case IconId::Tasks:
+            pen.outline_rect(0.17f, 0.18f, 0.25f, 0.25f, 0.04f, 0.75f);
+            pen.polyline({{0.22f, 0.30f}, {0.28f, 0.36f}, {0.38f, 0.23f}}, 0.75f);
+            pen.outline_rect(0.17f, 0.57f, 0.25f, 0.25f, 0.04f, 0.75f);
+            pen.polyline({{0.22f, 0.69f}, {0.28f, 0.75f}, {0.38f, 0.62f}}, 0.75f);
+            pen.line(0.52f, 0.30f, 0.84f, 0.30f);
+            pen.line(0.52f, 0.69f, 0.84f, 0.69f);
+            break;
+        case IconId::Workflows:
+            pen.line(0.30f, 0.30f, 0.70f, 0.30f);
+            pen.line(0.30f, 0.34f, 0.30f, 0.70f);
+            pen.line(0.34f, 0.74f, 0.66f, 0.74f);
+            pen.line(0.70f, 0.34f, 0.70f, 0.66f);
+            pen.circle_outline(0.26f, 0.25f, 0.11f);
+            pen.circle_outline(0.74f, 0.25f, 0.11f);
+            pen.circle_outline(0.26f, 0.75f, 0.11f);
+            pen.circle_outline(0.74f, 0.75f, 0.11f);
+            break;
+        case IconId::Clock:
+            pen.circle_outline(0.50f, 0.50f, 0.35f);
+            pen.line(0.50f, 0.50f, 0.50f, 0.27f);
+            pen.line(0.50f, 0.50f, 0.68f, 0.60f);
+            pen.circle(0.50f, 0.50f, 0.035f);
+            break;
+        case IconId::Grid:
+            pen.fill_rect(0.16f, 0.16f, 0.28f, 0.28f, 0.05f);
+            pen.fill_rect(0.56f, 0.16f, 0.28f, 0.28f, 0.05f);
+            pen.fill_rect(0.16f, 0.56f, 0.28f, 0.28f, 0.05f);
+            pen.fill_rect(0.56f, 0.56f, 0.28f, 0.28f, 0.05f);
+            break;
+        case IconId::MoreDots:
+            pen.circle(0.22f, 0.50f, 0.055f);
+            pen.circle(0.50f, 0.50f, 0.055f);
+            pen.circle(0.78f, 0.50f, 0.055f);
+            break;
+        case IconId::GitBranch:
+            pen.circle_outline(0.30f, 0.22f, 0.09f);
+            pen.circle_outline(0.30f, 0.78f, 0.09f);
+            pen.circle_outline(0.72f, 0.34f, 0.09f);
+            pen.line(0.30f, 0.31f, 0.30f, 0.69f);
+            pen.polyline({{0.30f, 0.52f}, {0.72f, 0.52f}, {0.72f, 0.43f}});
+            break;
+        case IconId::Plugins:
+            pen.outline_rect(0.32f, 0.38f, 0.36f, 0.38f, 0.07f);
+            pen.line(0.40f, 0.16f, 0.40f, 0.38f);
+            pen.line(0.60f, 0.16f, 0.60f, 0.38f);
+            pen.line(0.50f, 0.76f, 0.50f, 0.88f);
+            break;
+        case IconId::Settings:
+            pen.circle_outline(0.50f, 0.50f, 0.25f);
+            pen.circle_outline(0.50f, 0.50f, 0.08f, 0.75f);
+            for (int i = 0; i < 8; ++i) {
+                const float angle = static_cast<float>(i) * 0.78539816f;
+                const float c = std::cos(angle);
+                const float s = std::sin(angle);
+                pen.line(0.50f + c * 0.31f, 0.50f + s * 0.31f,
+                         0.50f + c * 0.43f, 0.50f + s * 0.43f, 1.25f);
+            }
+            break;
+        case IconId::Search:
+            pen.circle_outline(0.43f, 0.43f, 0.25f);
+            pen.line(0.62f, 0.62f, 0.84f, 0.84f, 1.20f);
+            break;
+        case IconId::NewThread:
+            pen.outline_rect(0.16f, 0.18f, 0.55f, 0.64f, 0.05f);
+            pen.polyline({{0.42f, 0.72f}, {0.76f, 0.38f}, {0.86f, 0.48f}, {0.52f, 0.82f}, {0.40f, 0.84f}, {0.42f, 0.72f}}, 0.85f);
+            pen.line(0.70f, 0.44f, 0.80f, 0.54f, 0.75f);
+            break;
+        case IconId::SidebarToggle:
+            pen.outline_rect(0.14f, 0.20f, 0.72f, 0.60f, 0.06f);
+            pen.line(0.40f, 0.21f, 0.40f, 0.79f);
+            pen.fill_rect(0.19f, 0.27f, 0.15f, 0.46f, 0.02f);
+            break;
+        case IconId::ChevronLeft:
+            draw_chevron(pen, -1.f);
+            break;
+        case IconId::ChevronRight:
+            draw_chevron(pen, 1.f);
+            break;
+        case IconId::ChevronRightSm:
+            draw_chevron(pen, 1.f, 0.5f, 0.15f);
+            break;
+        case IconId::ChevronDown:
+            pen.polyline({{0.28f, 0.38f}, {0.50f, 0.62f}, {0.72f, 0.38f}});
+            break;
+        case IconId::Close:
+            pen.line(0.25f, 0.25f, 0.75f, 0.75f);
+            pen.line(0.75f, 0.25f, 0.25f, 0.75f);
+            break;
+        case IconId::Plus:
+            pen.line(0.50f, 0.20f, 0.50f, 0.80f);
+            pen.line(0.20f, 0.50f, 0.80f, 0.50f);
+            break;
+        case IconId::SendUp:
+            pen.line(0.50f, 0.80f, 0.50f, 0.20f);
+            pen.polyline({{0.28f, 0.42f}, {0.50f, 0.18f}, {0.72f, 0.42f}});
+            break;
+        case IconId::StopSquare:
+            pen.fill_rect(0.24f, 0.24f, 0.52f, 0.52f, 0.08f);
+            break;
+        case IconId::Mic:
+            pen.outline_rect(0.38f, 0.14f, 0.24f, 0.48f, 0.12f);
+            pen.arc(0.50f, 0.48f, 0.32f, 0.50f, 0.85f);
+            pen.line(0.50f, 0.80f, 0.50f, 0.90f);
+            pen.line(0.36f, 0.90f, 0.64f, 0.90f);
+            break;
+        case IconId::Attach:
+            pen.polyline({{0.62f, 0.20f}, {0.30f, 0.52f}, {0.24f, 0.46f}, {0.56f, 0.14f}, {0.76f, 0.34f}, {0.42f, 0.68f}, {0.36f, 0.62f}, {0.64f, 0.34f}}, 0.85f);
+            pen.polyline({{0.30f, 0.52f}, {0.42f, 0.76f}, {0.62f, 0.86f}, {0.82f, 0.66f}}, 0.85f);
+            break;
+        case IconId::File:
+            pen.polyline({{0.24f, 0.12f}, {0.62f, 0.12f}, {0.80f, 0.30f}, {0.80f, 0.88f}, {0.24f, 0.88f}, {0.24f, 0.12f}});
+            pen.polyline({{0.62f, 0.12f}, {0.62f, 0.30f}, {0.80f, 0.30f}}, 0.75f);
+            break;
+        case IconId::Terminal:
+            pen.polyline({{0.18f, 0.28f}, {0.40f, 0.50f}, {0.18f, 0.72f}});
+            pen.line(0.48f, 0.72f, 0.82f, 0.72f);
+            break;
+        case IconId::Diff:
+            pen.line(0.14f, 0.32f, 0.46f, 0.32f);
+            pen.line(0.30f, 0.16f, 0.30f, 0.48f);
+            pen.line(0.56f, 0.68f, 0.88f, 0.68f);
+            break;
+        case IconId::Eye:
+            pen.polyline({{0.10f, 0.50f}, {0.28f, 0.32f}, {0.50f, 0.27f}, {0.72f, 0.32f}, {0.90f, 0.50f}, {0.72f, 0.68f}, {0.50f, 0.73f}, {0.28f, 0.68f}, {0.10f, 0.50f}}, 0.8f);
+            pen.circle_outline(0.50f, 0.50f, 0.13f, 0.85f);
+            pen.circle(0.50f, 0.50f, 0.045f);
+            break;
+        case IconId::Check:
+            pen.polyline({{0.18f, 0.52f}, {0.40f, 0.74f}, {0.82f, 0.26f}}, 1.15f);
+            break;
+        case IconId::Spinner: {
+            float progress = phase - std::floor(phase);
+            progress = 0.12f + 0.80f * progress;
+            pen.arc(0.50f, 0.50f, 0.34f, progress, 1.10f);
+            break;
+        }
+        case IconId::Sun:
+            pen.circle_outline(0.50f, 0.50f, 0.20f);
+            for (int i = 0; i < 8; ++i) {
+                const float angle = static_cast<float>(i) * 0.78539816f;
+                const float c = std::cos(angle);
+                const float s = std::sin(angle);
+                pen.line(0.50f + c * 0.30f, 0.50f + s * 0.30f,
+                         0.50f + c * 0.43f, 0.50f + s * 0.43f, 0.9f);
+            }
+            break;
+        case IconId::Moon:
+            pen.arc(0.46f, 0.50f, 0.34f, 0.76f, 1.10f);
+            pen.polyline({{0.60f, 0.20f}, {0.72f, 0.34f}, {0.62f, 0.52f}, {0.46f, 0.68f}, {0.30f, 0.78f}}, 0.85f);
+            break;
+        case IconId::Help:
+            pen.arc(0.50f, 0.35f, 0.22f, 0.58f, 0.95f);
+            pen.polyline({{0.70f, 0.40f}, {0.62f, 0.52f}, {0.50f, 0.58f}, {0.50f, 0.68f}}, 0.95f);
+            pen.circle(0.50f, 0.83f, 0.045f);
+            break;
+        case IconId::Account:
+            pen.circle_outline(0.50f, 0.34f, 0.16f);
+            pen.arc(0.50f, 0.72f, 0.30f, 0.50f, 1.0f);
+            pen.line(0.20f, 0.72f, 0.20f, 0.84f);
+            pen.line(0.80f, 0.72f, 0.80f, 0.84f);
+            break;
+        case IconId::Shield:
+            pen.polyline({{0.50f, 0.12f}, {0.82f, 0.24f}, {0.76f, 0.62f}, {0.50f, 0.88f}, {0.24f, 0.62f}, {0.18f, 0.24f}, {0.50f, 0.12f}});
+            pen.polyline({{0.32f, 0.50f}, {0.45f, 0.63f}, {0.69f, 0.36f}}, 0.85f);
+            break;
+        case IconId::Sparkles:
+            pen.polyline({{0.46f, 0.12f}, {0.54f, 0.38f}, {0.80f, 0.46f}, {0.54f, 0.54f}, {0.46f, 0.80f}, {0.38f, 0.54f}, {0.12f, 0.46f}, {0.38f, 0.38f}, {0.46f, 0.12f}}, 0.8f);
+            pen.polyline({{0.76f, 0.68f}, {0.80f, 0.80f}, {0.92f, 0.84f}, {0.80f, 0.88f}, {0.76f, 1.00f}, {0.72f, 0.88f}, {0.60f, 0.84f}, {0.72f, 0.80f}, {0.76f, 0.68f}}, 0.65f);
+            break;
+        case IconId::Copy:
+            pen.outline_rect(0.28f, 0.14f, 0.54f, 0.60f, 0.06f, 0.85f);
+            pen.outline_rect(0.16f, 0.28f, 0.54f, 0.60f, 0.06f, 0.85f);
+            break;
+        case IconId::ArrowDown:
+            pen.line(0.50f, 0.16f, 0.50f, 0.80f);
+            pen.polyline({{0.28f, 0.58f}, {0.50f, 0.82f}, {0.72f, 0.58f}});
+            break;
+        case IconId::Commit:
+            pen.line(0.12f, 0.50f, 0.36f, 0.50f);
+            pen.line(0.64f, 0.50f, 0.88f, 0.50f);
+            pen.circle_outline(0.50f, 0.50f, 0.14f);
+            pen.circle(0.50f, 0.50f, 0.045f);
+            break;
+        case IconId::Refresh:
+            pen.arc(0.50f, 0.50f, 0.32f, 0.78f, 1.0f);
+            pen.polyline({{0.18f, 0.26f}, {0.16f, 0.52f}, {0.40f, 0.48f}}, 0.9f);
+            break;
+        case IconId::ExternalOpen:
+            pen.polyline({{0.56f, 0.16f}, {0.84f, 0.16f}, {0.84f, 0.44f}}, 0.9f);
+            pen.line(0.82f, 0.18f, 0.48f, 0.52f, 0.9f);
+            pen.polyline({{0.70f, 0.58f}, {0.70f, 0.84f}, {0.16f, 0.84f}, {0.16f, 0.30f}, {0.42f, 0.30f}}, 0.9f);
+            break;
+        case IconId::Command:
+            pen.circle_outline(0.28f, 0.28f, 0.13f, 0.8f);
+            pen.circle_outline(0.72f, 0.28f, 0.13f, 0.8f);
+            pen.circle_outline(0.28f, 0.72f, 0.13f, 0.8f);
+            pen.circle_outline(0.72f, 0.72f, 0.13f, 0.8f);
+            pen.line(0.28f, 0.41f, 0.28f, 0.59f, 0.8f);
+            pen.line(0.72f, 0.41f, 0.72f, 0.59f, 0.8f);
+            pen.line(0.41f, 0.28f, 0.59f, 0.28f, 0.8f);
+            pen.line(0.41f, 0.72f, 0.59f, 0.72f, 0.8f);
+            pen.line(0.41f, 0.41f, 0.59f, 0.59f, 0.8f);
+            pen.line(0.59f, 0.41f, 0.41f, 0.59f, 0.8f);
+            break;
+    }
+}
+
+}  // namespace greencode::ui::detail

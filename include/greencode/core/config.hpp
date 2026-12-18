@@ -1,0 +1,104 @@
+#pragma once
+
+#include <filesystem>
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "greencode/core/json.hpp"
+#include "greencode/core/types.hpp"
+
+namespace greencode {
+
+enum class WireKind : uint8_t {
+    Anthropic,
+    OpenAI,
+    Responses,
+    Mistral,
+    Gemini,
+    Bedrock,
+};
+
+struct ProviderCfg {
+    std::string name;
+    WireKind wire = WireKind::OpenAI;
+    std::string base_url;
+    std::string api_key_env;
+    std::string api_key;
+    std::map<std::string, std::string> headers;
+    std::vector<std::string> models;
+    bool enabled = true;
+};
+
+enum class ExternalProtocol : uint8_t {
+    Native,
+    Acp,
+    Pi,
+    CliStream,
+};
+
+struct BackendCfg {
+    std::string name;
+    std::vector<std::string> command;
+    std::map<std::string, std::string> env;
+    ExternalProtocol protocol = ExternalProtocol::Acp;
+    std::vector<std::string> extra_models;
+    bool available = false;
+    bool enabled = true;
+};
+
+struct WorktreeCfg {
+    std::string on_start = "off";  // off, create, ask
+    std::string on_exit = "keep";  // keep, remove, ask
+    std::string base_dir;
+};
+
+struct Config {
+    std::string model = "anthropic/claude-sonnet-5-5";
+    std::optional<std::string> subagent_model;
+    std::map<std::string, std::string> model_roles;
+    std::vector<std::string> models;
+
+    PermissionMode mode = PermissionMode::Ask;
+    std::optional<std::string> effort;  // low, medium, high, max
+    uint32_t max_tokens = 16384;
+    uint32_t max_tool_calls = 0;  // 0 = unlimited
+    uint64_t compact_at = 250000;
+    bool compaction_enabled = true;
+    bool compaction_mid_turn = true;
+    std::string compaction_method = "summary";  // summary | snap
+    bool old_read_previews = true;
+
+    std::vector<std::string> tools;
+    bool no_tools = false;
+    bool context_files = true;
+    bool skills_enabled = true;
+    bool rules_enabled = true;
+    bool sandbox = false;
+
+    std::optional<std::string> system_prompt;
+    std::optional<std::string> append_system_prompt;
+    std::optional<std::string> advisor_model;
+    std::optional<std::string> update_repo = "sdaniger/GreenCode";
+    std::string theme = "dark";  // dark | light | system
+
+    std::map<std::string, ProviderCfg> providers;
+    std::vector<BackendCfg> backends;
+    WorktreeCfg worktree;
+    std::vector<std::filesystem::path> projects;
+    Json raw_extra = Json::object();
+
+    static Config defaults();
+    static Result<Config> load();
+    static Result<Config> load_from(const std::filesystem::path& path);
+    Result<void> save() const;
+    Result<void> save_to(const std::filesystem::path& path) const;
+
+    static std::filesystem::path config_path();
+    static std::optional<std::filesystem::path> find_executable(std::string_view name);
+    std::vector<std::string> all_picker_models() const;
+    void detect_installed_backends();
+};
+
+}  // namespace greencode

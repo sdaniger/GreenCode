@@ -1,0 +1,342 @@
+#include "internal.hpp"
+
+namespace greencode::ui::chat {
+namespace {
+
+constexpr float kColumnMax = 760.f;
+constexpr float kTurnGap = 22.f;
+constexpr float kContentPadTop = 20.f;
+constexpr float kContentPadBottom = 28.f;
+constexpr float kUserPadX = 12.f;
+constexpr float kUserPadY = 9.f;
+constexpr float kUserMaxWidthRatio = 0.78f;
+constexpr float kThinkingStripH = 24.f;
+
+// Hash of everything that affects a turn's layout, so cached layouts are
+// rebuilt only when the underlying content actually changed.
+uint64_t turn_content_hash(ChatCtx& ctx, const TranscriptTurn& t, size_t idx, bool running, bool last) {
+    uint64_t h = fnv1a(t.text);
+    fnv1a_mix(h, t.thinking);
+    h ^= static_cast<uint64_t>(t.kind) * 0x9E3779B97F4A7C15ull;
+    h ^= t.duration_ms * 0x100000001B3ull;
+    h ^= static_cast<uint64_t>(t.work_logs_expanded) << 8;
+    h ^= static_cast<uint64_t>(running && last) << 9;
+    h ^= static_cast<uint64_t>(ctx.expanded_thinking.count(idx) != 0) << 10;
+    h ^= static_cast<uint64_t>(running && last && t.text.empty()) << 11;
+    if (turn_any_running(t)) h ^= unix_time_ms() / 1000;  // live duration ticks once a second
+    for (const WorkLogEntry& e : t.work_logs) {
+        fnv1a_mix(h, e.id);
+        fnv1a_mix(h, e.tool_name);
+        fnv1a_mix(h, e.summary);
+        fnv1a_mix(h, e.output);
+        h ^= static_cast<uint64_t>(e.running) << 16;
+        h ^= static_cast<uint64_t>(e.is_error) << 17;
+        h ^= static_cast<uint64_t>(ctx.expanded_outputs.count(e.id) != 0) << 18;
+        h ^= e.started_ms;
+        h ^= e.finished_ms * 0x100000001B3ull;
+    }
+    return h;
+}
+
+void ensure_turn_layout(IRenderer& r, ChatCtx& ctx, size_t idx, float col_w) {
+    auto rt = ctx.state.active_runtime();
+    if (!rt || idx >= rt->turns.size()) return;
+    if (ctx.turn_layouts.size() <= idx) ctx.turn_layouts.resize(idx + 1);
+    TurnLayout& L = ctx.turn_layouts[idx];
+    const TranscriptTurn& t = rt->turns[idx];
+    const bool running = rt->running;
+    const bool last = (idx + 1 == rt->turns.size());
+    uint64_t h = turn_content_hash(ctx, t, idx, running, last);
+    if (L.valid && L.hash == h && L.width == col_w) return;
+
+    L = TurnLayout{};
+    L.hash = h;
+    L.width = col_w;
+    L.valid = true;
+
+    if (t.kind == TranscriptTurn::Kind::User) {
+        L.user_plain = t.text;
+        L.user_line_h = nat_line_h(r, metrics::TEXT_CHAT, FontStyle::Ui) + 3.f;
+        float card_max = col_w * kUserMaxWidthRatio;
+        float text_w = card_max - 2.f * kUserPadX;
+        if (text_w < 60.f) text_w = 60.f;
+        wrap_text_block(r, L.user_plain, text_w, metrics::TEXT_CHAT, FontStyle::Ui, L.user_line_h, 0.f,
+                        L.user_lines);
+        // Bubble hugs its content up to the 78% cap.
+        float max_line_w = 0.f;
+        for (const LineGeom& ln : L.user_lines) {
+            std::string_view piece(L.user_plain.data() + ln.start, ln.end - ln.start);
+            max_line_w = std::max(max_line_w, text_width(r, piece, metrics::TEXT_CHAT, FontStyle::Ui));
+        }
+        L.user_card_w = std::min(card_max, max_line_w + 2.f * kUserPadX);
+        if (L.user_card_w < 40.f) L.user_card_w = 40.f;
+        float lines_h = L.user_lines.empty() ? L.user_line_h
+                                             : L.user_lines.back().y + L.user_line_h;
+        L.height = lines_h + 2.f * kUserPadY;
+        return;
+    }
+
+    // Assistant turn: thinking strip -> work log -> markdown blocks.
+    float y = 0.f;
+    if (!t.thinking.empty()) {
+        L.thinking_y = y;
+        L.thinking_h = kThinkingStripH;
+        if (ctx.expanded_thinking.count(idx) != 0) {
+            L.thinking_plain = t.thinking;
+            L.thinking_line_h = nat_line_h(r, metrics::TEXT_CHAT_SM, FontStyle::Ui) + 3.f;
+            float w = col_w - 22.f;
+            if (w < 60.f) w = 60.f;
+            wrap_text_block(r, L.thinking_plain, w, metrics::TEXT_CHAT_SM, FontStyle::Ui,
+                            L.thinking_line_h, 0.f, L.thinking_lines);
+            float lines_h = L.thinking_lines.empty()
+                                ? L.thinking_line_h
+                                : L.thinking_lines.back().y + L.thinking_line_h;
+            L.thinking_h += 4.f + lines_h + 6.f;
+        }
+        y += L.thinking_h + 8.f;
+    }
+
+    L.worklog_y = y;
+    L.worklog_h = measure_work_log(r, ctx, t, col_w);
+    if (L.worklog_h > 0.f) y += L.worklog_h + 8.f;
+
+    const std::vector<MdBlock>& blocks = parse_markdown_cached(L.text_cache, t.text);
+    L.geoms.clear();
+    L.geoms.reserve(blocks.size());
+    for (const MdBlock& b : blocks) {
+        BlockGeom g = layout_block(r, b, col_w);
+        g.y = y;
+        y += g.h + block_gap_after(b.kind);
+        L.geoms.push_back(std::move(g));
+    }
+    if (!blocks.empty()) y -= block_gap_after(blocks.back().kind);  // no trailing gap
+    L.height = y;
+}
+
+void render_thinking(IRenderer& r, ChatCtx& ctx, TranscriptTurn& t, size_t idx, Point origin,
+                     float col_w, Rect view, const TurnLayout& L) {
+    const Theme& tk = r.theme();
+    const bool expanded = ctx.expanded_thinking.count(idx) != 0;
+    auto rt = ctx.state.active_runtime();
+    const bool live = rt && rt->running && idx + 1 == rt->turns.size() && t.text.empty();
+    (void)col_w;
+
+    const bool strip_visible = !(origin.y + kThinkingStripH < view.y || origin.y > view.y + view.h);
+    if (strip_visible) {
+        float cy = origin.y + kThinkingStripH * 0.5f;
+        float x = origin.x + 2.f;
+        const float icon = 13.f;
+        if (live) {
+            r.draw_icon(IconId::Spinner, Rect{x, cy - icon * 0.5f, icon, icon}, tk.purple, ctx.anim_t * 7.f);
+        } else {
+            r.draw_icon(IconId::Sparkles, Rect{x, cy - icon * 0.5f, icon, icon}, tk.purple);
+        }
+        x += icon + 6.f;
+        std::string label = live ? "Thinking..." : "Thinking";
+        draw_text(r, label, x, cy - nat_line_h(r, metrics::TEXT_CHAT_SM, FontStyle::UiMedium) * 0.5f,
+                  metrics::TEXT_CHAT_SM, tk.text_secondary, FontStyle::UiMedium);
+        x += text_width(r, label, metrics::TEXT_CHAT_SM, FontStyle::UiMedium) + 5.f;
+        const float chev = 11.f;
+        r.draw_icon(expanded ? IconId::ChevronDown : IconId::ChevronRightSm,
+                    Rect{x, cy - chev * 0.5f, chev, chev}, tk.text_tertiary);
+        x += chev + 2.f;
+        ctx.add_hit_clipped(Rect{origin.x - 4.f, origin.y, x - origin.x + 8.f, kThinkingStripH}, view,
+                            HitKind::ToggleThinking, static_cast<uint32_t>(idx));
+    }
+
+    if (!expanded) return;
+    const float nat = nat_line_h(r, metrics::TEXT_CHAT_SM, FontStyle::Ui);
+    const float base_y = origin.y + kThinkingStripH + 4.f;
+    for (const LineGeom& ln : L.thinking_lines) {
+        float sy = base_y + ln.y;
+        if (sy + ln.h < view.y || sy > view.y + view.h) continue;
+        std::string_view piece(L.thinking_plain.data() + ln.start, ln.end - ln.start);
+        draw_text(r, piece, origin.x + 20.f, sy + (ln.h - nat) * 0.5f, metrics::TEXT_CHAT_SM,
+                  tk.text_tertiary, FontStyle::Ui);
+    }
+}
+
+void render_turn(IRenderer& r, ChatCtx& ctx, size_t idx, Point origin, float col_w, Rect view) {
+    auto rt = ctx.state.active_runtime();
+    if (!rt || idx >= rt->turns.size() || idx >= ctx.turn_layouts.size()) return;
+    TranscriptTurn& t = rt->turns[idx];
+    const TurnLayout& L = ctx.turn_layouts[idx];
+    const Theme& tk = r.theme();
+
+    if (t.kind == TranscriptTurn::Kind::User) {
+        Rect card{origin.x + col_w - L.user_card_w, origin.y, L.user_card_w, L.height};
+        r.push_quad(card, tk.user_msg_bg, metrics::RADIUS_XL, 1.f, tk.border);
+        const float nat = nat_line_h(r, metrics::TEXT_CHAT, FontStyle::Ui);
+        const float base_y = origin.y + kUserPadY;
+        for (const LineGeom& ln : L.user_lines) {
+            float sy = base_y + ln.y;
+            if (sy + ln.h < view.y || sy > view.y + view.h) continue;
+            std::string_view piece(L.user_plain.data() + ln.start, ln.end - ln.start);
+            draw_text(r, piece, card.x + kUserPadX, sy + (ln.h - nat) * 0.5f, metrics::TEXT_CHAT,
+                      tk.foreground, FontStyle::Ui);
+        }
+        return;
+    }
+
+    if (!t.thinking.empty() && L.thinking_h > 0.f) {
+        render_thinking(r, ctx, t, idx, Point{origin.x, origin.y + L.thinking_y}, col_w, view, L);
+    }
+    if (L.worklog_h > 0.f) {
+        render_work_log(r, ctx, t, idx, Point{origin.x, origin.y + L.worklog_y}, col_w, view);
+    }
+    const std::vector<MdBlock>& blocks = L.text_cache.blocks;
+    const size_t count = std::min(blocks.size(), L.geoms.size());
+    for (size_t bi = 0; bi < count; ++bi) {
+        render_block(r, ctx, blocks[bi], L.geoms[bi], Point{origin.x, origin.y + L.geoms[bi].y}, view);
+    }
+}
+
+void render_hero(IRenderer& r, ChatCtx& ctx, Rect area) {
+    const Theme& tk = r.theme();
+    const float cx = area.x + area.w * 0.5f;
+    const float col_w = std::min(560.f, area.w - 48.f);
+
+    static const char* kChips[] = {
+        "Explain this codebase",
+        "What changed in git?",
+        "Find and fix a bug",
+        "Write tests for this project",
+    };
+
+    // Emblem + title + directory pill + suggestion chips, centered as a group.
+    const float emblem = 54.f;
+    const float title_size = metrics::TEXT_CHAT_DISPLAY;
+    const char* kTitle = "What are we building?";
+    const float title_w = text_width(r, kTitle, title_size, FontStyle::UiSemiBold);
+    const float title_h = nat_line_h(r, title_size, FontStyle::UiSemiBold);
+
+    std::string dir = ctx.state.active_cwd.filename().string();
+    if (dir.empty()) dir = ctx.state.active_cwd.string();
+    if (dir.empty()) dir = "workspace";
+    const float pill_h = 26.f;
+    const float dir_w = text_width(r, dir, metrics::TEXT_UI_SM, FontStyle::Ui) + 38.f;
+
+    // Chip rows (greedy wrap, centered).
+    struct ChipRow {
+        size_t first = 0;
+        size_t count = 0;
+        float width = 0.f;
+    };
+    std::vector<float> chip_w;
+    for (const char* c : kChips) {
+        chip_w.push_back(text_width(r, c, metrics::TEXT_UI_SM, FontStyle::UiMedium) + 28.f);
+    }
+    std::vector<ChipRow> rows;
+    {
+        float row_w = 0.f;
+        size_t row_first = 0;
+        for (size_t i = 0; i < chip_w.size(); ++i) {
+            float w = chip_w[i];
+            if (row_w > 0.f && row_w + 8.f + w > col_w) {
+                rows.push_back(ChipRow{row_first, i - row_first, row_w});
+                row_first = i;
+                row_w = w;
+            } else {
+                row_w += (row_w > 0.f ? 8.f : 0.f) + w;
+            }
+        }
+        if (row_w > 0.f) rows.push_back(ChipRow{row_first, chip_w.size() - row_first, row_w});
+    }
+    const float chip_h = 30.f;
+    const float chips_h = rows.empty() ? 0.f
+                                       : static_cast<float>(rows.size()) * chip_h +
+                                             (static_cast<float>(rows.size()) - 1.f) * 8.f;
+
+    const float total_h = emblem + 20.f + title_h + 14.f + pill_h + 26.f + chips_h;
+    float y = area.y + std::max(20.f, (area.h - total_h) * 0.5f - 36.f);
+
+    // Emblem: warm accent rounded square with a sparkles glyph.
+    Rect em{cx - emblem * 0.5f, y, emblem, emblem};
+    r.push_quad(em, tk.accent, 16.f, 0.f, Color{}, 20.f);
+    r.draw_icon(IconId::Sparkles, em.inset(15.f), Color::rgba(1.f, 1.f, 1.f, 0.95f));
+    y += emblem + 20.f;
+
+    draw_text(r, kTitle, cx - title_w * 0.5f, y, title_size, tk.foreground, FontStyle::UiSemiBold);
+    y += title_h + 14.f;
+
+    Rect pill{cx - dir_w * 0.5f, y, dir_w, pill_h};
+    r.push_quad(pill, tk.card_bg, pill_h * 0.5f, 1.f, tk.border);
+    r.draw_icon(IconId::Folder, Rect{pill.x + 11.f, y + (pill_h - 12.f) * 0.5f, 12.f, 12.f},
+                tk.text_tertiary);
+    draw_text(r, dir, pill.x + 28.f, y + (pill_h - nat_line_h(r, metrics::TEXT_UI_SM, FontStyle::Ui)) * 0.5f,
+              metrics::TEXT_UI_SM, tk.text_secondary, FontStyle::Ui);
+    y += pill_h + 26.f;
+
+    for (const ChipRow& row : rows) {
+        float x = cx - row.width * 0.5f;
+        for (size_t i = row.first; i < row.first + row.count; ++i) {
+            Rect chip{x, y, chip_w[i], chip_h};
+            r.push_quad(chip, tk.card_bg, chip_h * 0.5f, 1.f, tk.border);
+            draw_text(r, kChips[i], x + 14.f,
+                      y + (chip_h - nat_line_h(r, metrics::TEXT_UI_SM, FontStyle::UiMedium)) * 0.5f,
+                      metrics::TEXT_UI_SM, tk.text_secondary, FontStyle::UiMedium);
+            ctx.add_hit(chip, HitKind::HeroChip, 0, kChips[i]);
+            x += chip_w[i] + 8.f;
+        }
+        y += chip_h + 8.f;
+    }
+}
+
+}  // namespace
+
+void render_transcript(IRenderer& r, ChatCtx& ctx, Rect area) {
+    ctx.transcript_rect = area;
+    auto rt = ctx.state.active_runtime();
+    const size_t n = rt ? rt->turns.size() : 0;
+    if (n == 0) {
+        ctx.content_h = 0.f;
+        ctx.scroll_y = 0.f;
+        render_hero(r, ctx, area);
+        return;
+    }
+
+    float col_w = std::min(kColumnMax, area.w - 48.f);
+    if (col_w < 240.f) col_w = std::max(120.f, area.w - 24.f);
+    const float col_x = area.x + (area.w - col_w) * 0.5f;
+
+    if (ctx.turn_layouts.size() < n) ctx.turn_layouts.resize(n);
+    for (size_t i = 0; i < n; ++i) ensure_turn_layout(r, ctx, i, col_w);
+    if (ctx.turn_layouts.size() > n) ctx.turn_layouts.resize(n);
+
+    float total = kContentPadTop + kContentPadBottom;
+    for (size_t i = 0; i < n; ++i) {
+        total += ctx.turn_layouts[i].height;
+        if (i + 1 < n) total += kTurnGap;
+    }
+    ctx.content_h = total;
+
+    const float max_scroll = std::max(0.f, total - area.h);
+    if (ctx.stick_bottom) ctx.scroll_y = max_scroll;
+    ctx.scroll_y = clampf(ctx.scroll_y, 0.f, max_scroll);
+
+    // Viewport-culled emission: only turns intersecting the visible scroll
+    // viewport produce renderer commands (blocks/lines cull further inside).
+    r.push_clip(area);
+    float y = area.y + kContentPadTop - ctx.scroll_y;
+    for (size_t i = 0; i < n; ++i) {
+        const TurnLayout& L = ctx.turn_layouts[i];
+        if (y + L.height >= area.y && y <= area.y + area.h) {
+            render_turn(r, ctx, i, Point{col_x, y}, col_w, area);
+        }
+        y += L.height + kTurnGap;
+        if (y > area.y + area.h + kTurnGap) break;
+    }
+    r.pop_clip();
+
+    // Floating scroll-to-bottom pill, right above the composer.
+    if (!ctx.stick_bottom && max_scroll > 8.f) {
+        const Theme& tk = r.theme();
+        const float d = 34.f;
+        Rect pill{area.x + area.w * 0.5f - d * 0.5f, area.y + area.h - d - 14.f, d, d};
+        r.push_quad(pill, tk.popover_bg, d * 0.5f, 1.f, tk.popover_border, 10.f);
+        r.draw_icon(IconId::ArrowDown, pill.inset(9.f), tk.foreground);
+        ctx.add_hit(pill, HitKind::ScrollToBottom);
+    }
+}
+
+}  // namespace greencode::ui::chat

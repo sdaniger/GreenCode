@@ -1,0 +1,67 @@
+#pragma once
+
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "greencode/core/types.hpp"
+
+namespace greencode::git {
+
+struct GitFileChange {
+    std::string path;
+    char index_status = ' ';
+    char worktree_status = ' ';
+    int additions = 0;
+    int deletions = 0;
+    bool untracked = false;
+};
+
+struct GitStatus {
+    bool is_repo = false;
+    std::filesystem::path root;
+    std::string branch;
+    std::string upstream;
+    int ahead = 0;
+    int behind = 0;
+    std::vector<GitFileChange> files;
+};
+
+struct GitCommitInfo {
+    std::string hash;
+    std::string short_hash;
+    std::string author;
+    std::string relative_time;
+    std::string subject;
+};
+
+struct WorktreeInfo {
+    std::filesystem::path path;
+    std::string branch;
+    std::string head;
+    bool bare = false;
+    bool detached = false;
+};
+
+bool is_repo(const std::filesystem::path& dir);
+std::optional<std::filesystem::path> repo_root(const std::filesystem::path& dir);
+std::string current_branch(const std::filesystem::path& dir);
+
+Result<GitStatus> status(const std::filesystem::path& dir);
+Result<std::string> diff(const std::filesystem::path& dir, std::optional<std::string_view> file_path = std::nullopt, bool staged = false);
+Result<std::vector<GitCommitInfo>> log(const std::filesystem::path& dir, size_t limit = 30);
+Result<std::vector<std::string>> branches(const std::filesystem::path& dir);
+
+Result<void> stage_all(const std::filesystem::path& dir);
+Result<void> stage_file(const std::filesystem::path& dir, std::string_view file_path);
+Result<std::string> commit(const std::filesystem::path& dir, std::string_view message);
+Result<std::string> push(const std::filesystem::path& dir);
+Result<void> checkout(const std::filesystem::path& dir, std::string_view branch, bool create = false);
+
+Result<std::vector<WorktreeInfo>> list_worktrees(const std::filesystem::path& repo);
+Result<WorktreeInfo> create_worktree(const std::filesystem::path& repo, const std::string& name, const std::filesystem::path& base_dir = {});
+Result<void> remove_worktree(const std::filesystem::path& repo, const std::filesystem::path& worktree_path, bool force = false);
+
+}  // namespace greencode::git

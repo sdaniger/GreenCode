@@ -1,0 +1,477 @@
+#pragma once
+
+// Shared internals for the Synara-style ChatView (markdown, work log,
+// transcript, composer, model picker). Only used inside src/ui/chat/.
+//
+// Rendering convention: immediate-mode. Every frame render() rebuilds
+// `ChatCtx::hits`; handle_event() dispatches mouse clicks against the regions
+// recorded by the most recent frame (reverse order = topmost first).
+//
+// Text convention: IRenderer::push_text pos is treated as the TOP-LEFT of the
+// line box (y = top). All vertical centering goes through the helpers below so
+// the assumption lives in exactly one place.
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "greencode/ui/app.hpp"
+
+namespace greencode::ui::chat {
+
+// ---------------------------------------------------------------------------
+// Small numeric / text helpers (inline so every TU shares them warning-free)
+// ---------------------------------------------------------------------------
+
+inline float clampf(float v, float lo, float hi) noexcept {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+inline uint64_t fnv1a(std::string_view s) noexcept {
+    uint64_t h = 1469598103934665603ull;
+    for (unsigned char c : s) {
+        h ^= c;
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+inline void fnv1a_mix(uint64_t& h, std::string_view s) noexcept {
+    h ^= fnv1a(s);
+    h *= 1099511628211ull;
+}
+
+// UTF-8 codepoint boundary navigation. Byte offsets always land on boundaries.
+inline size_t utf8_cp_size(unsigned char c) noexcept {
+    if (c < 0x80) return 1;
+    if ((c & 0xE0) == 0xC0) return 2;
+    if ((c & 0xF0) == 0xE0) return 3;
+    if ((c & 0xF8) == 0xF0) return 4;
+    return 1;  // invalid byte: treat as single
+}
+
+inline size_t utf8_next(const std::string& s, size_t pos) noexcept {
+    if (pos >= s.size()) return s.size();
+    size_t n = pos + utf8_cp_size(static_cast<unsigned char>(s[pos]));
+    return n > s.size() ? s.size() : n;
+}
+
+inline size_t utf8_prev(const std::string& s, size_t pos) noexcept {
+    if (pos == 0) return 0;
+    size_t p = pos - 1;
+    while (p > 0 && (static_cast<unsigned char>(s[p]) & 0xC0) == 0x80) --p;
+    return p;
+}
+
+inline size_t utf8_count(std::string_view s) noexcept {
+    size_t n = 0;
+    for (unsigned char c : s) {
+        if ((c & 0xC0) != 0x80) ++n;
+    }
+    return n;
+}
+
+// Text drawing wrappers (top-left convention, see file header).
+inline void draw_text(IRenderer& r, std::string_view s, float x, float y, float size, Color c,
+                      FontStyle st = FontStyle::Ui) {
+    if (!s.empty()) r.push_text(s, Point{x, y}, size, c, st);
+}
+
+inline float text_width(IRenderer& r, std::string_view s, float size, FontStyle st = FontStyle::Ui) {
+    if (s.empty()) return 0.f;
+    return r.measure_text(s, size, st).w;
+}
+
+inline float nat_line_h(IRenderer& r, float size, FontStyle st = FontStyle::Ui) {
+    return r.line_height(size, st);
+}
+
+// ---------------------------------------------------------------------------
+// Formatting helpers (defined in markdown.cpp)
+// ---------------------------------------------------------------------------
+
+std::string format_duration_ms(uint64_t ms);         // "1m 24s", "51s", "2h 3m"
+std::string format_count(uint64_t n);                // "999", "12.4K", "250K", "1.2M"
+std::string humanize_model(std::string_view spec);   // "anthropic/claude-sonnet-5-5" -> "Claude Sonnet 5.5"
+std::string model_provider(std::string_view spec);   // -> "anthropic"
+std::string effort_label(const std::optional<std::string>& effort);  // "high" -> "High"
+std::string trim_copy(std::string_view s);
+
+// Truncates to fit max_w pixels (codepoint-safe, adds "..." when cut).
+std::string truncate_to_width(IRenderer& r, std::string_view s, float size, FontStyle st, float max_w);
+
+// ---------------------------------------------------------------------------
+// Markdown model (defined in markdown.cpp)
+// ---------------------------------------------------------------------------
+
+enum class MdBlockKind : uint8_t {
+    Paragraph,
+    Heading,
+    BulletItem,
+    NumberedItem,
+    CodeBlock,
+    BlockQuote,
+    HorizontalRule,
+};
+
+enum class MdSpanKind : uint8_t {
+    Plain,
+    Bold,
+    Italic,
+    InlineCode,
+    Link,
+};
+
+struct MdSpan {
+    MdSpanKind kind = MdSpanKind::Plain;
+    std::string text;
+    std::string url;  // Link only
+};
+
+struct MdBlock {
+    MdBlockKind kind = MdBlockKind::Paragraph;
+    int level = 0;    // Heading: 1..4; Bullet/Numbered: indent level (2 spaces each)
+    int number = 0;   // NumberedItem
+    std::string lang;        // CodeBlock (lowercased)
+    std::string code;        // CodeBlock raw source
+    bool is_diff = false;    // CodeBlock with lang == "diff"
+    bool fence_unclosed = false;  // live stream: closing fence has not arrived yet
+    std::vector<MdSpan> spans;    // text-ish blocks (Paragraph/Heading/Bullet/Numbered/Quote)
+};
+
+std::vector<MdBlock> parse_markdown(std::string_view text);
+
+struct MdParseCache {
+    uint64_t hash = 0;
+    std::vector<MdBlock> blocks;
+};
+
+// Re-parses only when the source hash changed (incremental streaming friendly).
+const std::vector<MdBlock>& parse_markdown_cached(MdParseCache& cache, const std::string& text);
+
+// ---------------------------------------------------------------------------
+// Block geometry: layout cache enabling line-level viewport culling
+// ---------------------------------------------------------------------------
+
+struct LineGeom {
+    float y = 0.f;    // relative to block top
+    float h = 0.f;
+    size_t start = 0;  // byte range within the block's plain text (or code)
+    size_t end = 0;
+};
+
+enum class SynKind : uint8_t {
+    Keyword,
+    String,
+    Comment,
+    Number,
+    Type,
+};
+
+struct SynSpan {
+    size_t start = 0;
+    size_t end = 0;
+    SynKind kind = SynKind::Keyword;
+};
+
+struct BlockGeom {
+    float y = 0.f;       // relative to turn content top
+    float h = 0.f;
+    float text_x = 0.f;  // text origin x relative to block left (indent + gutter)
+    float card_w = 0.f;  // code blocks: card width
+    // text-ish blocks:
+    std::string plain;                       // concatenation of span texts
+    std::vector<std::pair<size_t, size_t>> span_ranges;  // aligned with MdBlock::spans
+    std::vector<LineGeom> lines;             // wrapped visual lines (ranges into `plain`)
+    float line_h = 0.f;
+    float font_size = 0.f;
+    // code blocks:
+    float header_h = 0.f;
+    float pad = 0.f;
+    std::vector<LineGeom> code_lines;        // ranges into MdBlock::code
+    std::vector<std::vector<SynSpan>> code_syn;  // per code line
+};
+
+// Layouts one block for the given column width. Height/width measurement only;
+// no draw commands are emitted here.
+BlockGeom layout_block(IRenderer& r, const MdBlock& b, float col_w);
+
+// Draws a block with line-level culling against `view` (screen coords).
+// `origin` is the screen position of the block's top-left corner.
+// Registers hit regions (code copy button, links) into ctx.
+struct ChatCtx;
+void render_block(IRenderer& r, ChatCtx& ctx, const MdBlock& b, const BlockGeom& g, Point origin,
+                  Rect view);
+
+// ---------------------------------------------------------------------------
+// Hit regions (immediate-mode input)
+// ---------------------------------------------------------------------------
+
+enum class HitKind : uint8_t {
+    None,
+    ToggleWorkLog,     // a = turn index
+    ToggleThinking,    // a = turn index
+    ToggleToolOutput,  // payload = WorkLogEntry.id
+    CopyCode,          // payload = code text
+    OpenLink,          // payload = url
+    ScrollToBottom,
+    HeroChip,          // payload = suggestion text
+    ComposerArea,      // focus composer / position caret from click
+    ComposerSend,
+    ComposerStop,
+    ComposerAttach,
+    ComposerMic,
+    PermAllow,
+    PermAlways,
+    PermDeny,
+    ModeButton,
+    ModeSelect,        // a = 0 Full, 1 Ask, 2 Plan, 3 ReadOnly
+    ModelButton,
+    ModelSelect,       // payload = model spec ("provider/model")
+    BackendSelect,     // payload = backend name
+    EffortSelect,      // payload = "low" | "medium" | "high" | "max"
+    AtSelect,          // payload = relative file path
+    SlashSelect,       // payload = command name (no leading '/')
+};
+
+struct HitRegion {
+    Rect rect;
+    HitKind kind = HitKind::None;
+    uint32_t a = 0;
+    std::string payload;
+};
+
+// ---------------------------------------------------------------------------
+// Composer state
+// ---------------------------------------------------------------------------
+
+struct ComposerState {
+    std::string text;
+    size_t cursor = 0;        // byte offset, always on a codepoint boundary
+    size_t sel_anchor = 0;    // selection anchor byte offset
+    bool has_selection = false;
+    bool focused = false;
+
+    // IME composition (marked text lives outside `text` until committed)
+    std::string marked;
+    bool ime_active = false;
+
+    // Prompt history
+    std::vector<std::string> history;
+    size_t hist_pos = std::string::npos;  // npos = editing live text
+    std::string live_saved;
+
+    // "@file" autocomplete popup
+    bool at_open = false;
+    size_t at_token_start = 0;  // byte offset of the '@'
+    std::string at_query;
+    std::vector<std::string> at_candidates;  // paths relative to active_cwd
+    size_t at_index = 0;
+    uint64_t at_scan_ms = 0;
+    std::string at_scan_dir;
+    std::string at_scan_query;
+
+    // "/slash" command popup
+    bool slash_open = false;
+    size_t slash_token_start = 0;
+    std::string slash_query;
+    std::vector<size_t> slash_matches;  // indices into the static command table
+    size_t slash_index = 0;
+
+    // Cached visual layout, rebuilt every frame by layout_composer(). Byte
+    // ranges reference `text`. Used by handle_event (which has no IRenderer).
+    std::vector<LineGeom> visual_lines;
+    std::vector<std::vector<size_t>> line_cp_off;  // per line: codepoint boundary offsets
+    std::vector<std::vector<float>> line_cp_x;     // per line: x of each boundary (rel. text_x)
+    float line_h = 0.f;
+    float text_x = 0.f;
+    float text_y = 0.f;
+    float text_w = 0.f;
+    float view_h = 0.f;
+    float content_h = 0.f;
+    float scroll = 0.f;
+
+    std::pair<size_t, size_t> selection() const {
+        if (!has_selection) return {cursor, cursor};
+        return {std::min(sel_anchor, cursor), std::max(sel_anchor, cursor)};
+    }
+    void clear_selection() { has_selection = false; sel_anchor = cursor; }
+};
+
+// ---------------------------------------------------------------------------
+// Model picker state
+// ---------------------------------------------------------------------------
+
+struct ModelPickerState {
+    float scroll = 0.f;
+};
+
+// ---------------------------------------------------------------------------
+// Per-turn layout cache (virtualization)
+// ---------------------------------------------------------------------------
+
+struct TurnLayout {
+    uint64_t hash = 0;
+    float width = 0.f;
+    bool valid = false;
+    float height = 0.f;
+
+    // user turn
+    std::string user_plain;
+    std::vector<LineGeom> user_lines;
+    float user_line_h = 0.f;
+    float user_card_w = 0.f;
+
+    // assistant turn
+    MdParseCache text_cache;
+    std::vector<BlockGeom> geoms;      // aligned with text_cache.blocks
+    float thinking_y = 0.f;
+    float thinking_h = 0.f;
+    std::string thinking_plain;
+    std::vector<LineGeom> thinking_lines;
+    float thinking_line_h = 0.f;
+    float worklog_y = 0.f;
+    float worklog_h = 0.f;
+};
+
+// ---------------------------------------------------------------------------
+// Shared layout helpers (need the types above)
+// ---------------------------------------------------------------------------
+
+// Vertical gap inserted after a markdown block (defined in markdown.cpp).
+float block_gap_after(MdBlockKind kind);
+
+// Wraps text into visual lines, splitting on explicit newlines first (never
+// passes '\n' to IRenderer::wrap_text). Ranges reference `text`.
+inline void wrap_text_block(IRenderer& r, std::string_view text, float max_w, float size, FontStyle style,
+                            float line_h, float y0, std::vector<LineGeom>& out) {
+    float y = y0;
+    size_t i = 0;
+    const size_t n = text.size();
+    while (true) {
+        size_t j = text.find('\n', i);
+        if (j == std::string_view::npos) j = n;
+        std::string_view seg = text.substr(i, j - i);
+        if (seg.empty()) {
+            out.push_back(LineGeom{y, line_h, i, i});
+            y += line_h;
+        } else {
+            std::vector<ByteSpan> spans = r.wrap_text(seg, max_w, size, style);
+            if (spans.empty()) {
+                out.push_back(LineGeom{y, line_h, i, j});
+                y += line_h;
+            } else {
+                for (const ByteSpan& sp : spans) {
+                    out.push_back(LineGeom{y, line_h, i + sp.start, i + sp.end});
+                    y += line_h;
+                }
+            }
+        }
+        if (j >= n) break;
+        i = j + 1;
+    }
+}
+
+inline bool turn_any_running(const TranscriptTurn& t) {
+    for (const WorkLogEntry& e : t.work_logs) {
+        if (e.running) return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Shared chat context
+// ---------------------------------------------------------------------------
+
+struct ChatCtx {
+    explicit ChatCtx(AppState& s) : state(s) {}
+
+    AppState& state;
+
+    // Hit regions, rebuilt every frame (render + render_overlays append).
+    std::vector<HitRegion> hits;
+    void add_hit(Rect rect, HitKind kind, uint32_t a = 0, std::string payload = {}) {
+        if (rect.empty()) return;
+        hits.push_back(HitRegion{rect, kind, a, std::move(payload)});
+    }
+    // For content rendered inside a scrolled/clipped viewport: clamps the hit
+    // rect to the visible area so scrolled-out elements cannot intercept clicks.
+    void add_hit_clipped(Rect rect, Rect clip, HitKind kind, uint32_t a = 0, std::string payload = {}) {
+        Rect r = rect.intersect(clip);
+        if (r.empty()) return;
+        hits.push_back(HitRegion{r, kind, a, std::move(payload)});
+    }
+
+    // Transcript scroll & virtualization
+    std::string layout_session;
+    std::vector<TurnLayout> turn_layouts;
+    float scroll_y = 0.f;      // pixels from content top
+    bool stick_bottom = true;  // auto-scroll while streaming
+    float content_h = 0.f;
+
+    // Frame geometry (filled by layout_composer / render_transcript)
+    Rect transcript_rect;
+    Rect composer_rect;
+    Rect control_rect;
+    Rect banner_rect;
+    Rect model_button_rect;
+    Rect mode_button_rect;
+    Rect model_picker_rect;
+    Rect mode_menu_rect;
+    float composer_block_top = 0.f;
+
+    // Expansion state (stable keys)
+    std::set<std::string> expanded_outputs;  // WorkLogEntry.id
+    std::set<size_t> expanded_thinking;      // turn index
+
+    ComposerState composer;
+    ModelPickerState model_picker;
+
+    float anim_t = 0.f;  // seconds, from IRenderer::animation_time()
+};
+
+// ---------------------------------------------------------------------------
+// Module entry points
+// ---------------------------------------------------------------------------
+
+// work_log.cpp
+float measure_work_log(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& t, float col_w);
+void render_work_log(IRenderer& r, ChatCtx& ctx, TranscriptTurn& t, size_t turn_idx, Point origin,
+                     float col_w, Rect view);
+
+// transcript.cpp
+void render_transcript(IRenderer& r, ChatCtx& ctx, Rect area);
+
+// composer.cpp
+// Measures the bottom block (permission banner + composer card + control
+// strip), fills ctx.*_rect and the composer layout cache.
+void layout_composer(IRenderer& r, ChatCtx& ctx, Rect bounds);
+void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds);
+void render_composer_overlays(IRenderer& r, ChatCtx& ctx, Rect bounds);  // @ and / popups
+bool composer_handle_key(ChatCtx& ctx, const InputEvent& ev);
+bool composer_handle_text(ChatCtx& ctx, const InputEvent& ev);
+void composer_insert_text(ChatCtx& ctx, std::string_view text);
+void composer_send(ChatCtx& ctx);
+void run_slash_command(ChatCtx& ctx, const std::string& cmd);
+// Click inside the composer: focuses and positions the caret from `pos`.
+void composer_focus_click(ChatCtx& ctx, Point pos);
+// Popup acceptance (dispatched from hit regions).
+void composer_accept_at(ChatCtx& ctx, const std::string& path);
+void composer_accept_slash(ChatCtx& ctx, size_t match_pos);
+
+// model_picker.cpp
+void render_model_picker(IRenderer& r, ChatCtx& ctx, Rect bounds);
+void render_mode_menu(IRenderer& r, ChatCtx& ctx, Rect bounds);
+
+// Shared session-state accessors (defined in composer.cpp).
+PermissionMode current_mode(const ChatCtx& ctx);
+std::string current_model_spec(const ChatCtx& ctx);
+std::string current_backend(const ChatCtx& ctx);
+std::optional<std::string> current_effort(const ChatCtx& ctx);
+
+}  // namespace greencode::ui::chat

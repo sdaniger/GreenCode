@@ -1,0 +1,1380 @@
+#include "internal.hpp"
+
+#import <AppKit/AppKit.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <malloc/malloc.h>
+#include <string>
+#include <utility>
+
+@class GCMetalView;
+@class GCWindowDelegate;
+
+namespace greencode::ui {
+namespace {
+
+const char* kMetalSource = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+
+struct QuadCmd {
+    float4 bounds;
+    float4 clip;
+    float4 fill;
+    float4 border;
+    float4 radii;
+    float border_width;
+    float shadow_blur;
+    float ring_progress;
+    uint kind;
+};
+
+struct GlyphCmd {
+    float4 bounds;
+    float4 uv;
+    float4 clip;
+    float4 color;
+};
+
+struct Uniforms {
+    float4 viewport_scale;
+};
+
+struct QuadOut {
+    float4 position [[position]];
+    float2 point;
+    float2 center;
+    float2 half_size;
+    float4 fill;
+    float4 border;
+    float4 radii;
+    float4 clip;
+    float border_width;
+    float shadow_blur;
+    float ring_progress;
+    float kind;
+    float2 segment_a;
+    float2 segment_b;
+};
+
+struct GlyphOut {
+    float4 position [[position]];
+    float2 point;
+    float2 uv;
+    float4 clip;
+    float4 color;
+};
+
+float2 unit_corner(uint vertex_index) {
+    switch (vertex_index) {
+        case 0: return float2(0.0, 0.0);
+        case 1: return float2(1.0, 0.0);
+        case 2: return float2(0.0, 1.0);
+        case 3: return float2(0.0, 1.0);
+        case 4: return float2(1.0, 0.0);
+        default: return float2(1.0, 1.0);
+    }
+}
+
+float4 logical_to_clip(float2 point, constant Uniforms& uniforms) {
+    float2 pixel = point * uniforms.viewport_scale.z;
+    float2 ndc = pixel / max(uniforms.viewport_scale.xy, float2(1.0)) * 2.0 - 1.0;
+    ndc.y = -ndc.y;
+    return float4(ndc, 0.0, 1.0);
+}
+
+vertex QuadOut quad_vertex(
+    uint vertex_id [[vertex_id]],
+    uint instance_id [[instance_id]],
+    const device QuadCmd* commands [[buffer(0)]],
+    constant Uniforms& uniforms [[buffer(1)]]) {
+    const device QuadCmd& command = commands[instance_id];
+    const float2 corner = unit_corner(vertex_id);
+    QuadOut out;
+    out.fill = command.fill;
+    out.border = command.border;
+    out.radii = command.radii;
+    out.clip = command.clip;
+    out.border_width = command.border_width;
+    out.shadow_blur = command.shadow_blur;
+    out.ring_progress = command.ring_progress;
+    out.kind = float(command.kind);
+    out.segment_a = float2(0.0);
+    out.segment_b = float2(0.0);
+
+    if (command.kind == 2) {
+        const float2 a = command.bounds.xy;
+        const float2 b = command.bounds.zw;
+        const float expand = command.border_width * 0.5 + 2.0;
+        const float2 low = min(a, b) - expand;
+        const float2 high = max(a, b) + expand;
+        out.point = mix(low, high, corner);
+        out.center = (low + high) * 0.5;
+        out.half_size = (high - low) * 0.5;
+        out.segment_a = a;
+        out.segment_b = b;
+    } else {
+        const float expand = command.kind == 1
+            ? command.border_width * 0.5 + 2.0
+            : command.shadow_blur * 2.0 + max(2.0, command.border_width + 2.0);
+        const float2 low = command.bounds.xy - expand;
+        const float2 high = command.bounds.xy + command.bounds.zw + expand;
+        out.point = mix(low, high, corner);
+        out.center = command.bounds.xy + command.bounds.zw * 0.5;
+        out.half_size = command.bounds.zw * 0.5;
+    }
+    out.position = logical_to_clip(out.point, uniforms);
+    return out;
+}
+
+float rounded_box_distance(float2 point, float2 half_size, float4 radii) {
+    const float2 b = max(half_size, float2(0.0));
+    float radius = point.x < 0.0
+        ? (point.y < 0.0 ? radii.x : radii.w)
+        : (point.y < 0.0 ? radii.y : radii.z);
+    radius = clamp(radius, 0.0, min(b.x, b.y));
+    const float2 q = abs(point) - b + radius;
+    return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+}
+
+float segment_distance(float2 point, float2 a, float2 b) {
+    const float2 pa = point - a;
+    const float2 ba = b - a;
+    const float h = clamp(dot(pa, ba) / max(dot(ba, ba), 0.00001), 0.0, 1.0);
+    return length(pa - ba * h);
+}
+
+float4 premultiplied(float4 color, float mask) {
+    const float alpha = color.a * mask;
+    return float4(color.rgb * alpha, alpha);
+}
+
+float4 over(float4 top, float4 bottom) {
+    return top + bottom * (1.0 - top.a);
+}
+
+bool outside_clip(float2 point, float4 clip) {
+    return clip.z <= 0.0 || clip.w <= 0.0 ||
+           point.x < clip.x || point.y < clip.y ||
+           point.x > clip.x + clip.z || point.y > clip.y + clip.w;
+}
+
+fragment float4 quad_fragment(QuadOut in [[stage_in]]) {
+    if (outside_clip(in.point, in.clip)) discard_fragment();
+    const float aa = max(0.0001, max(fwidth(in.point.x), fwidth(in.point.y)));
+    const float2 p = in.point - in.center;
+
+    if (in.kind > 1.5) {
+        const float distance = segment_distance(in.point, in.segment_a, in.segment_b);
+        const float half_stroke = in.border_width * 0.5;
+        const float mask = 1.0 - smoothstep(half_stroke - aa, half_stroke + aa, distance);
+        return premultiplied(in.fill, mask);
+    }
+
+    if (in.kind > 0.5) {
+        const float radius = max(0.0, min(in.half_size.x, in.half_size.y) -
+                                      in.border_width * 0.5 - 1.0);
+        const float distance = abs(length(p) - radius) - in.border_width * 0.5;
+        const float ring_mask = 1.0 - smoothstep(-aa, aa, distance);
+        float angle = atan2(p.x, -p.y);
+        if (angle < 0.0) angle += 2.0 * M_PI_F;
+        const float progress = clamp(in.ring_progress, 0.0, 1.0);
+        const float arc_angle = progress * 2.0 * M_PI_F;
+        const float angular_aa = aa / max(radius, 1.0);
+        float arc_mask = smoothstep(-angular_aa, angular_aa, arc_angle - angle);
+        if (progress <= 0.0) arc_mask = 0.0;
+        if (progress >= 1.0) arc_mask = 1.0;
+        float4 result = premultiplied(in.fill, ring_mask);
+        result = over(premultiplied(in.border, ring_mask * arc_mask), result);
+        return result;
+    }
+
+    const float distance = rounded_box_distance(p, in.half_size, in.radii);
+    const float outer_mask = 1.0 - smoothstep(-aa, aa, distance);
+    float4 result = float4(0.0);
+    if (in.shadow_blur > 0.0) {
+        const float shadow_distance = rounded_box_distance(
+            p - float2(0.0, in.shadow_blur * 0.25), in.half_size, in.radii);
+        const float shadow_mask = 1.0 - smoothstep(
+            -in.shadow_blur, in.shadow_blur, shadow_distance);
+        result = premultiplied(float4(0.0, 0.0, 0.0, 0.24), shadow_mask);
+    }
+    result = over(premultiplied(in.fill, outer_mask), result);
+    if (in.border_width > 0.0 && in.border.a > 0.0) {
+        const float inner_mask = 1.0 - smoothstep(-aa, aa, distance + in.border_width);
+        const float border_mask = outer_mask * (1.0 - inner_mask);
+        result = over(premultiplied(in.border, border_mask), result);
+    }
+    return result;
+}
+
+vertex GlyphOut glyph_vertex(
+    uint vertex_id [[vertex_id]],
+    uint instance_id [[instance_id]],
+    const device GlyphCmd* commands [[buffer(0)]],
+    constant Uniforms& uniforms [[buffer(1)]]) {
+    const device GlyphCmd& command = commands[instance_id];
+    const float2 corner = unit_corner(vertex_id);
+    GlyphOut out;
+    out.point = command.bounds.xy + corner * command.bounds.zw;
+    out.uv = mix(command.uv.xy, command.uv.zw, corner);
+    out.clip = command.clip;
+    out.color = command.color;
+    out.position = logical_to_clip(out.point, uniforms);
+    return out;
+}
+
+fragment float4 glyph_fragment(
+    GlyphOut in [[stage_in]],
+    texture2d<float> atlas [[texture(0)]],
+    sampler atlas_sampler [[sampler(0)]]) {
+    if (outside_clip(in.point, in.clip)) discard_fragment();
+    const float alpha = atlas.sample(atlas_sampler, in.uv).r * in.color.a;
+    return float4(in.color.rgb * alpha, alpha);
+}
+)MSL";
+
+struct alignas(16) MetalUniforms {
+    float viewport_w;
+    float viewport_h;
+    float scale;
+    float padding;
+};
+
+id<MTLRenderPipelineState> make_pipeline(
+    id<MTLDevice> device,
+    id<MTLLibrary> library,
+    NSString* vertex_name,
+    NSString* fragment_name) {
+    id<MTLFunction> vertex = [library newFunctionWithName:vertex_name];
+    id<MTLFunction> fragment = [library newFunctionWithName:fragment_name];
+    if (!vertex || !fragment) return nil;
+
+    MTLRenderPipelineDescriptor* descriptor = [MTLRenderPipelineDescriptor new];
+    descriptor.vertexFunction = vertex;
+    descriptor.fragmentFunction = fragment;
+    descriptor.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    descriptor.colorAttachments[0].blendingEnabled = YES;
+    descriptor.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
+    descriptor.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
+    descriptor.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
+    descriptor.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    descriptor.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+    descriptor.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+
+    NSError* error = nil;
+    id<MTLRenderPipelineState> pipeline =
+        [device newRenderPipelineStateWithDescriptor:descriptor error:&error];
+    if (!pipeline) NSLog(@"GreenCode Metal pipeline error: %@", error);
+    return pipeline;
+}
+
+class MacMetalRenderer final : public MetalRenderer {
+public:
+    MacMetalRenderer(id<MTLDevice> device, CAMetalLayer* layer)
+        : device_(device), layer_(layer) {
+        command_queue_ = [device_ newCommandQueue];
+        NSString* source = [NSString stringWithUTF8String:kMetalSource];
+        NSError* error = nil;
+        id<MTLLibrary> library =
+            [device_ newLibraryWithSource:source options:nil error:&error];
+        if (!library) {
+            NSLog(@"GreenCode Metal shader error: %@", error);
+            return;
+        }
+        quad_pipeline_ = make_pipeline(device_, library, @"quad_vertex", @"quad_fragment");
+        glyph_pipeline_ = make_pipeline(device_, library, @"glyph_vertex", @"glyph_fragment");
+
+        MTLSamplerDescriptor* sampler_descriptor = [MTLSamplerDescriptor new];
+        sampler_descriptor.minFilter = MTLSamplerMinMagFilterLinear;
+        sampler_descriptor.magFilter = MTLSamplerMinMagFilterLinear;
+        sampler_descriptor.mipFilter = MTLSamplerMipFilterNotMipmapped;
+        sampler_descriptor.sAddressMode = MTLSamplerAddressModeClampToEdge;
+        sampler_descriptor.tAddressMode = MTLSamplerAddressModeClampToEdge;
+        sampler_ = [device_ newSamplerStateWithDescriptor:sampler_descriptor];
+
+        uniform_buffer_ = [device_ newBufferWithLength:sizeof(MetalUniforms)
+                                               options:MTLResourceStorageModeShared];
+        for (int i = 0; i < 2; ++i) {
+            quad_capacities_[i] = 256 * 1024;
+            glyph_capacities_[i] = 512 * 1024;
+            quad_buffers_[i] = [device_ newBufferWithLength:quad_capacities_[i]
+                                                    options:MTLResourceStorageModeShared];
+            glyph_buffers_[i] = [device_ newBufferWithLength:glyph_capacities_[i]
+                                                     options:MTLResourceStorageModeShared];
+        }
+    }
+
+    ~MacMetalRenderer() override {
+        quad_pipeline_ = nil;
+        glyph_pipeline_ = nil;
+        sampler_ = nil;
+        uniform_buffer_ = nil;
+        atlas_texture_ = nil;
+        for (int i = 0; i < 2; ++i) {
+            quad_buffers_[i] = nil;
+            glyph_buffers_[i] = nil;
+        }
+        command_queue_ = nil;
+        layer_ = nil;
+        device_ = nil;
+    }
+
+    bool valid() const noexcept override {
+        return quad_pipeline_ != nil && glyph_pipeline_ != nil && command_queue_ != nil;
+    }
+
+    bool render(
+        const FrameArena& arena,
+        const std::vector<DrawBatch>& batches,
+        const FontAtlas& atlas,
+        Size viewport,
+        float scale_factor) override {
+        if (!valid() || viewport.w <= 0.f || viewport.h <= 0.f) return false;
+        @autoreleasepool {
+            id<CAMetalDrawable> drawable = [layer_ nextDrawable];
+            if (!drawable) return false;
+
+            const uint32_t index = buffer_index_;
+            buffer_index_ = 1 - buffer_index_;
+            const size_t quad_bytes = arena.quads.size() * sizeof(QuadCmd);
+            const size_t glyph_bytes = arena.glyphs.size() * sizeof(GlyphCmd);
+            if (quad_bytes > quad_capacities_[index]) {
+                    size_t capacity = quad_capacities_[index];
+                    while (capacity < quad_bytes) capacity *= 2;
+                    quad_buffers_[index] = [device_ newBufferWithLength:capacity
+                                                                options:MTLResourceStorageModeShared];
+                    quad_capacities_[index] = capacity;
+            }
+            if (glyph_bytes > glyph_capacities_[index]) {
+                    size_t capacity = glyph_capacities_[index];
+                    while (capacity < glyph_bytes) capacity *= 2;
+                    glyph_buffers_[index] = [device_ newBufferWithLength:capacity
+                                                                 options:MTLResourceStorageModeShared];
+                    glyph_capacities_[index] = capacity;
+            }
+            if (quad_bytes > 0) {
+                std::memcpy(quad_buffers_[index].contents, arena.quads.data(), quad_bytes);
+            }
+            if (glyph_bytes > 0) {
+                std::memcpy(glyph_buffers_[index].contents, arena.glyphs.data(), glyph_bytes);
+            }
+
+            const MetalUniforms uniforms = {
+                viewport.w * scale_factor,
+                viewport.h * scale_factor,
+                scale_factor,
+                0.f,
+            };
+            std::memcpy(uniform_buffer_.contents, &uniforms, sizeof(uniforms));
+            update_atlas(atlas);
+
+            MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            pass.colorAttachments[0].texture = drawable.texture;
+            pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+            pass.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+            id<MTLCommandBuffer> command_buffer = [command_queue_ commandBuffer];
+            id<MTLRenderCommandEncoder> encoder =
+                [command_buffer renderCommandEncoderWithDescriptor:pass];
+
+            bool bound_quads = false;
+            bool bound_glyphs = false;
+            for (const DrawBatch& batch : batches) {
+                if (batch.count == 0) continue;
+                if (!batch.is_glyph) {
+                    if (!bound_quads) {
+                        [encoder setRenderPipelineState:quad_pipeline_];
+                        [encoder setVertexBuffer:quad_buffers_[index] offset:0 atIndex:0];
+                        [encoder setVertexBuffer:uniform_buffer_ offset:0 atIndex:1];
+                        bound_quads = true;
+                        bound_glyphs = false;
+                    }
+                    [encoder drawPrimitives:MTLPrimitiveTypeTriangle
+                                vertexStart:0
+                                vertexCount:6
+                              instanceCount:batch.count
+                               baseInstance:batch.start];
+                } else if (atlas_texture_) {
+                    if (!bound_glyphs) {
+                        [encoder setRenderPipelineState:glyph_pipeline_];
+                        [encoder setVertexBuffer:glyph_buffers_[index] offset:0 atIndex:0];
+                        [encoder setVertexBuffer:uniform_buffer_ offset:0 atIndex:1];
+                        [encoder setFragmentTexture:atlas_texture_ atIndex:0];
+                        [encoder setFragmentSamplerState:sampler_ atIndex:0];
+                        bound_glyphs = true;
+                        bound_quads = false;
+                    }
+                    [encoder drawPrimitives:MTLPrimitiveTypeTriangle
+                                vertexStart:0
+                                vertexCount:6
+                              instanceCount:batch.count
+                               baseInstance:batch.start];
+                }
+            }
+            [encoder endEncoding];
+            const char* dump_path = std::getenv("GREENCODE_DUMP_FRAME");
+            id<MTLTexture> readback_texture = nil;
+            const NSUInteger pixel_w = drawable.texture.width;
+            const NSUInteger pixel_h = drawable.texture.height;
+            if (dump_path && *dump_path && !dumped_frame_ && pixel_w > 0 && pixel_h > 0) {
+                MTLTextureDescriptor* desc = [MTLTextureDescriptor
+                    texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                               width:pixel_w
+                                              height:pixel_h
+                                           mipmapped:NO];
+                desc.usage = MTLTextureUsageRenderTarget;
+                desc.storageMode = MTLStorageModeShared;
+                readback_texture = [device_ newTextureWithDescriptor:desc];
+                if (readback_texture) {
+                    MTLRenderPassDescriptor* off_pass = [MTLRenderPassDescriptor renderPassDescriptor];
+                    off_pass.colorAttachments[0].texture = readback_texture;
+                    off_pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    off_pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    off_pass.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+                    id<MTLRenderCommandEncoder> off_enc =
+                        [command_buffer renderCommandEncoderWithDescriptor:off_pass];
+                    bool obq = false;
+                    bool obg = false;
+                    for (const DrawBatch& batch : batches) {
+                        if (batch.count == 0) continue;
+                        if (!batch.is_glyph) {
+                            if (!obq) {
+                                [off_enc setRenderPipelineState:quad_pipeline_];
+                                [off_enc setVertexBuffer:quad_buffers_[index] offset:0 atIndex:0];
+                                [off_enc setVertexBuffer:uniform_buffer_ offset:0 atIndex:1];
+                                obq = true;
+                                obg = false;
+                            }
+                            [off_enc drawPrimitives:MTLPrimitiveTypeTriangle
+                                        vertexStart:0
+                                        vertexCount:6
+                                      instanceCount:batch.count
+                                       baseInstance:batch.start];
+                        } else if (atlas_texture_) {
+                            if (!obg) {
+                                [off_enc setRenderPipelineState:glyph_pipeline_];
+                                [off_enc setVertexBuffer:glyph_buffers_[index] offset:0 atIndex:0];
+                                [off_enc setVertexBuffer:uniform_buffer_ offset:0 atIndex:1];
+                                [off_enc setFragmentTexture:atlas_texture_ atIndex:0];
+                                [off_enc setFragmentSamplerState:sampler_ atIndex:0];
+                                obg = true;
+                                obq = false;
+                            }
+                            [off_enc drawPrimitives:MTLPrimitiveTypeTriangle
+                                        vertexStart:0
+                                        vertexCount:6
+                                      instanceCount:batch.count
+                                       baseInstance:batch.start];
+                        }
+                    }
+                    [off_enc endEncoding];
+                }
+            }
+            [command_buffer presentDrawable:drawable];
+            [command_buffer commit];
+            if (readback_texture) {
+                [command_buffer waitUntilCompleted];
+                std::vector<uint8_t> pixels(pixel_w * pixel_h * 4);
+                [readback_texture getBytes:pixels.data()
+                               bytesPerRow:pixel_w * 4
+                                fromRegion:MTLRegionMake2D(0, 0, pixel_w, pixel_h)
+                               mipmapLevel:0];
+                // Convert BGRA8 -> RGBA8
+                for (size_t i = 0; i < pixels.size(); i += 4) {
+                    std::swap(pixels[i], pixels[i + 2]);
+                    pixels[i + 3] = 255;
+                }
+                CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+                CGContextRef cg = CGBitmapContextCreate(
+                    pixels.data(), pixel_w, pixel_h, 8, pixel_w * 4, cs,
+                    static_cast<uint32_t>(kCGImageAlphaPremultipliedLast) |
+                        static_cast<uint32_t>(kCGBitmapByteOrder32Big));
+                if (cg) {
+                    CGImageRef img = CGBitmapContextCreateImage(cg);
+                    if (img) {
+                        NSBitmapImageRep* rep = [[NSBitmapImageRep alloc] initWithCGImage:img];
+                        NSData* png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+                        if (png) {
+                            [png writeToFile:[NSString stringWithUTF8String:dump_path] atomically:YES];
+                        }
+                        CGImageRelease(img);
+                    }
+                    CGContextRelease(cg);
+                }
+                CGColorSpaceRelease(cs);
+                dumped_frame_ = true;
+            }
+            return true;
+        }
+    }
+
+    void release_unused_memory() override {}
+
+private:
+    void update_atlas(const FontAtlas& atlas) {
+        const bool dimensions_changed = atlas_texture_ == nil ||
+                                        atlas_width_ != atlas.width() ||
+                                        atlas_height_ != atlas.height();
+        if (dimensions_changed) {
+            MTLTextureDescriptor* descriptor =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+                                                                   width:atlas.width()
+                                                                  height:atlas.height()
+                                                               mipmapped:NO];
+            descriptor.usage = MTLTextureUsageShaderRead;
+            descriptor.storageMode = MTLStorageModeShared;
+            atlas_texture_ = [device_ newTextureWithDescriptor:descriptor];
+            atlas_width_ = atlas.width();
+            atlas_height_ = atlas.height();
+            uploaded_version_ = 0;
+        }
+        if (atlas_texture_ && uploaded_version_ != atlas.version()) {
+            [atlas_texture_ replaceRegion:MTLRegionMake2D(0, 0, atlas.width(), atlas.height())
+                              mipmapLevel:0
+                                withBytes:atlas.data()
+                              bytesPerRow:atlas.width()];
+            uploaded_version_ = atlas.version();
+        }
+    }
+
+    id<MTLDevice> device_ = nil;
+    CAMetalLayer* layer_ = nil;
+    id<MTLCommandQueue> command_queue_ = nil;
+    id<MTLRenderPipelineState> quad_pipeline_ = nil;
+    id<MTLRenderPipelineState> glyph_pipeline_ = nil;
+    id<MTLSamplerState> sampler_ = nil;
+    id<MTLBuffer> uniform_buffer_ = nil;
+    id<MTLBuffer> quad_buffers_[2] = {nil, nil};
+    id<MTLBuffer> glyph_buffers_[2] = {nil, nil};
+    size_t quad_capacities_[2] = {0, 0};
+    size_t glyph_capacities_[2] = {0, 0};
+    uint32_t buffer_index_ = 0;
+    id<MTLTexture> atlas_texture_ = nil;
+    uint64_t uploaded_version_ = 0;
+    uint32_t atlas_width_ = 0;
+    uint32_t atlas_height_ = 0;
+    bool dumped_frame_ = false;
+};
+
+}  // namespace
+
+class MacPlatformWindow final : public PlatformWindow {
+public:
+    explicit MacPlatformWindow(const WindowConfig& cfg);
+    ~MacPlatformWindow() override;
+
+    bool valid() const noexcept { return valid_; }
+
+    void run(
+        std::function<void(IRenderer&, Size)> on_render,
+        std::function<bool(const InputEvent&)> on_event,
+        std::function<void()> on_tick) override;
+    void request_redraw() override;
+    void set_animating(bool active) override;
+    void set_cursor(CursorStyle style) override;
+    void set_ime_rect(Rect r) override;
+    void begin_window_drag() override;
+    void set_window_title(std::string_view title) override;
+    bool system_is_dark() const override;
+    std::string clipboard_get() const override;
+    void clipboard_set(std::string_view utf8) override;
+    std::optional<std::string> open_folder_dialog() override;
+    std::optional<std::string> open_file_dialog() override;
+    void open_url_external(std::string_view url) override;
+    void release_unused_memory() override;
+    void quit() override;
+
+    bool handle_event(const InputEvent& event);
+    void render_frame();
+    void handle_resize(Size size);
+    void layout_traffic_lights();
+
+private:
+    NSWindow* window_ = nil;
+    GCMetalView* view_ = nil;
+    GCWindowDelegate* window_delegate_ = nil;
+    id<MTLDevice> device_ = nil;
+    std::unique_ptr<MacMetalRenderer> metal_renderer_;
+    std::unique_ptr<ArenaRenderer> renderer_;
+    std::function<void(IRenderer&, Size)> on_render_;
+    std::function<bool(const InputEvent&)> on_event_;
+    std::function<void()> on_tick_;
+    std::atomic<bool> running_{false};
+    bool valid_ = false;
+    double animation_start_ = 0.0;
+    Point last_mouse_position_{};
+};
+
+}  // namespace greencode::ui
+
+@interface GCMetalView : NSView <NSTextInputClient> {
+@private
+    void* _owner_context;
+    NSTimer* _animation_timer;
+    NSMutableAttributedString* _marked_text;
+    NSRange _marked_range;
+    NSRange _selected_range;
+    NSRect _ime_rect;
+    NSEvent* _last_mouse_down;
+    NSTrackingArea* _tracking_area;
+    BOOL _animating;
+}
+
+@property(nonatomic, assign) void* ownerContext;
+@property(nonatomic, strong) NSEvent* lastMouseDownEvent;
+- (void)setAnimating:(BOOL)active;
+- (void)setImeRect:(NSRect)rect;
+- (BOOL)systemIsDark;
+- (void)layoutTrafficLights;
+@end
+
+@interface GCWindowDelegate : NSObject <NSWindowDelegate> {
+@private
+    void* _owner_context;
+}
+@property(nonatomic, assign) void* ownerContext;
+@end
+
+namespace greencode::ui {
+namespace {
+
+NSString* string_from_view(std::string_view text) {
+    if (text.empty()) return @"";
+    NSString* result = [[NSString alloc] initWithBytes:text.data()
+                                                length:text.size()
+                                              encoding:NSUTF8StringEncoding];
+    return result ? result : @"";
+}
+
+std::string string_from_ns(NSString* string) {
+    const char* utf8 = string ? string.UTF8String : nullptr;
+    return utf8 ? std::string(utf8) : std::string();
+}
+
+uint32_t first_codepoint(NSString* string) {
+    if (!string || string.length == 0) return 0;
+    const unichar first = [string characterAtIndex:0];
+    uint32_t codepoint = first;
+    if (first >= 0xd800 && first <= 0xdbff && string.length > 1) {
+        const unichar second = [string characterAtIndex:1];
+        if (second >= 0xdc00 && second <= 0xdfff) {
+            codepoint = 0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00);
+        }
+    }
+    if (codepoint >= 'A' && codepoint <= 'Z') codepoint += 'a' - 'A';
+    return codepoint;
+}
+
+Modifiers modifiers_from_flags(NSEventModifierFlags flags) {
+    Modifiers modifiers;
+    modifiers.shift = (flags & NSEventModifierFlagShift) != 0;
+    modifiers.ctrl = (flags & NSEventModifierFlagControl) != 0;
+    modifiers.alt = (flags & NSEventModifierFlagOption) != 0;
+    modifiers.cmd = (flags & NSEventModifierFlagCommand) != 0;
+    return modifiers;
+}
+
+KeyCode key_code_for_event(NSEvent* event) {
+    switch (event.keyCode) {
+        case 36:
+        case 76: return KeyCode::Enter;
+        case 48: return KeyCode::Tab;
+        case 51: return KeyCode::Backspace;
+        case 117: return KeyCode::Delete;
+        case 53: return KeyCode::Escape;
+        case 123: return KeyCode::Left;
+        case 124: return KeyCode::Right;
+        case 125: return KeyCode::Down;
+        case 126: return KeyCode::Up;
+        case 115: return KeyCode::Home;
+        case 119: return KeyCode::End;
+        case 116: return KeyCode::PageUp;
+        case 121: return KeyCode::PageDown;
+        case 49: return KeyCode::Space;
+        default: return KeyCode::Char;
+    }
+}
+
+}  // namespace
+}  // namespace greencode::ui
+
+@implementation GCMetalView
+
+- (CALayer*)makeBackingLayer {
+    return [CAMetalLayer layer];
+}
+
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.wantsLayer = YES;
+        self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
+        _marked_range = NSMakeRange(NSNotFound, 0);
+        _selected_range = NSMakeRange(0, 0);
+        _ime_rect = NSZeroRect;
+        [self updateTrackingAreas];
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [_animation_timer invalidate];
+}
+
+- (BOOL)acceptsFirstResponder {
+    return YES;
+}
+
+- (BOOL)acceptsFirstMouse:(NSEvent*)event {
+    return YES;
+}
+
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (_tracking_area) {
+        [self removeTrackingArea:_tracking_area];
+        _tracking_area = nil;
+    }
+    _tracking_area = [[NSTrackingArea alloc]
+        initWithRect:self.bounds
+             options:NSTrackingMouseMoved | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect
+               owner:self
+            userInfo:nil];
+    [self addTrackingArea:_tracking_area];
+}
+
+- (void)layout {
+    [super layout];
+    [self layoutTrafficLights];
+}
+
+- (void)resizeSubviewsWithOldSize:(NSSize)oldSize {
+    [super resizeSubviewsWithOldSize:oldSize];
+    [self layoutTrafficLights];
+}
+
+- (void)layoutTrafficLights {
+    NSWindow* window = self.window;
+    if (!window) return;
+    const NSWindowButton buttons[] = {
+        NSWindowCloseButton,
+        NSWindowMiniaturizeButton,
+        NSWindowZoomButton,
+    };
+    for (NSUInteger i = 0; i < 3; ++i) {
+        NSButton* button = [window standardWindowButton:buttons[i]];
+        NSView* superview = button.superview;
+        if (!button || !superview) continue;
+        const CGFloat x = 20.0 + static_cast<CGFloat>(i) * 20.0;
+        const NSPoint center_in_view = NSMakePoint(
+            x, self.bounds.size.height - greencode::ui::metrics::TOP_BAR_HEIGHT * 0.5);
+        const NSPoint center = [superview convertPoint:center_in_view fromView:self];
+        NSRect frame = button.frame;
+        frame.origin.x = center.x - frame.size.width * 0.5;
+        frame.origin.y = center.y - frame.size.height * 0.5;
+        button.frame = frame;
+    }
+}
+
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    [self layoutTrafficLights];
+    [self requestOwnerRedraw];
+}
+
+- (void)viewDidChangeBackingProperties {
+    [super viewDidChangeBackingProperties];
+    CAMetalLayer* layer = (CAMetalLayer*)self.layer;
+    layer.contentsScale = self.window.backingScaleFactor;
+    layer.drawableSize = CGSizeMake(
+        self.bounds.size.width * layer.contentsScale,
+        self.bounds.size.height * layer.contentsScale);
+    [self requestOwnerRedraw];
+}
+
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    greencode::ui::MacPlatformWindow* owner = [self owner];
+    if (owner) {
+        greencode::ui::InputEvent event{};
+        event.type = greencode::ui::InputEvent::Type::AppearanceChanged;
+        event.dark_appearance = [self systemIsDark];
+        owner->handle_event(event);
+    }
+}
+
+- (BOOL)wantsUpdateLayer {
+    return YES;
+}
+
+- (void)updateLayer {
+    greencode::ui::MacPlatformWindow* owner = [self owner];
+    if (owner) owner->render_frame();
+}
+
+- (void)requestOwnerRedraw {
+    greencode::ui::MacPlatformWindow* owner = [self owner];
+    if (owner) owner->request_redraw();
+}
+
+- (greencode::ui::MacPlatformWindow*)owner {
+    return static_cast<greencode::ui::MacPlatformWindow*>(_owner_context);
+}
+
+- (void)setAnimating:(BOOL)active {
+    if (_animating == active) return;
+    _animating = active;
+    if (active) {
+        _animation_timer = [NSTimer timerWithTimeInterval:1.0 / 60.0
+                                                  repeats:YES
+                                                    block:^(NSTimer* timer) {
+            [self setNeedsDisplay:YES];
+        }];
+        [[NSRunLoop mainRunLoop] addTimer:_animation_timer forMode:NSRunLoopCommonModes];
+    } else {
+        [_animation_timer invalidate];
+        _animation_timer = nil;
+    }
+}
+
+- (void)setImeRect:(NSRect)rect {
+    _ime_rect = rect;
+    [self.inputContext invalidateCharacterCoordinates];
+}
+
+- (BOOL)systemIsDark {
+    NSAppearance* appearance = self.effectiveAppearance;
+    NSAppearanceName name = [appearance bestMatchFromAppearancesWithNames:@[
+        NSAppearanceNameAqua,
+        NSAppearanceNameDarkAqua,
+    ]];
+    return [name isEqualToString:NSAppearanceNameDarkAqua];
+}
+
+- (greencode::ui::Point)eventPosition:(NSEvent*)event {
+    const NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+    return {static_cast<float>(point.x),
+            static_cast<float>(self.bounds.size.height - point.y)};
+}
+
+- (void)sendMouseEvent:(greencode::ui::InputEvent::Type)type
+                event:(NSEvent*)event
+               button:(int)button {
+    greencode::ui::MacPlatformWindow* owner = [self owner];
+    if (!owner) return;
+    greencode::ui::InputEvent input{};
+    input.type = type;
+    input.pos = [self eventPosition:event];
+    input.button = button;
+    input.click_count = static_cast<int>(event.clickCount);
+    input.mods = greencode::ui::modifiers_from_flags(event.modifierFlags);
+    owner->handle_event(input);
+}
+
+- (void)mouseDown:(NSEvent*)event {
+    self.lastMouseDownEvent = event;
+    [self.window makeFirstResponder:self];
+    [self sendMouseEvent:greencode::ui::InputEvent::Type::MouseDown event:event button:0];
+}
+
+- (void)rightMouseDown:(NSEvent*)event {
+    self.lastMouseDownEvent = event;
+    [self sendMouseEvent:greencode::ui::InputEvent::Type::MouseDown event:event button:1];
+}
+
+- (void)otherMouseDown:(NSEvent*)event {
+    [self sendMouseEvent:greencode::ui::InputEvent::Type::MouseDown event:event button:2];
+}
+
+- (void)mouseUp:(NSEvent*)event {
+    [self sendMouseEvent:greencode::ui::InputEvent::Type::MouseUp event:event button:0];
+}
+
+- (void)rightMouseUp:(NSEvent*)event {
+    [self sendMouseEvent:greencode::ui::InputEvent::Type::MouseUp event:event button:1];
+}
+
+- (void)otherMouseUp:(NSEvent*)event {
+    [self sendMouseEvent:greencode::ui::InputEvent::Type::MouseUp event:event button:2];
+}
+
+- (void)sendMouseMoved:(NSEvent*)event {
+    greencode::ui::MacPlatformWindow* owner = [self owner];
+    if (!owner) return;
+    greencode::ui::InputEvent input{};
+    input.type = greencode::ui::InputEvent::Type::MouseMove;
+    input.pos = [self eventPosition:event];
+    input.delta = {static_cast<float>(event.deltaX), static_cast<float>(-event.deltaY)};
+    input.mods = greencode::ui::modifiers_from_flags(event.modifierFlags);
+    owner->handle_event(input);
+}
+
+- (void)mouseMoved:(NSEvent*)event {
+    [self sendMouseMoved:event];
+}
+
+- (void)mouseDragged:(NSEvent*)event {
+    [self sendMouseMoved:event];
+}
+
+- (void)rightMouseDragged:(NSEvent*)event {
+    [self sendMouseMoved:event];
+}
+
+- (void)otherMouseDragged:(NSEvent*)event {
+    [self sendMouseMoved:event];
+}
+
+- (void)scrollWheel:(NSEvent*)event {
+    greencode::ui::MacPlatformWindow* owner = [self owner];
+    if (!owner) return;
+    const CGFloat scale = event.hasPreciseScrollingDeltas ? 1.0 : 12.0;
+    greencode::ui::InputEvent input{};
+    input.type = greencode::ui::InputEvent::Type::Scroll;
+    input.pos = [self eventPosition:event];
+    input.delta = {
+        static_cast<float>(event.scrollingDeltaX * scale),
+        static_cast<float>(event.scrollingDeltaY * scale),
+    };
+    input.mods = greencode::ui::modifiers_from_flags(event.modifierFlags);
+    owner->handle_event(input);
+}
+
+- (void)keyDown:(NSEvent*)event {
+    greencode::ui::MacPlatformWindow* owner = [self owner];
+    if (!owner) return;
+    greencode::ui::InputEvent input{};
+    input.type = greencode::ui::InputEvent::Type::KeyDown;
+    input.pos = [self eventPosition:event];
+    input.key = greencode::ui::key_code_for_event(event);
+    input.codepoint = greencode::ui::first_codepoint(event.charactersIgnoringModifiers);
+    input.mods = greencode::ui::modifiers_from_flags(event.modifierFlags);
+    input.text = greencode::ui::string_from_ns(event.characters);
+    const bool handled = owner->handle_event(input);
+    const bool printable = input.key == greencode::ui::KeyCode::Char ||
+                           input.key == greencode::ui::KeyCode::Space;
+    if (!handled && printable && !input.mods.cmd && !input.mods.ctrl) {
+        [self interpretKeyEvents:@[event]];
+    }
+}
+
+- (void)insertText:(id)string replacementRange:(NSRange)replacementRange {
+    NSString* text = [string isKindOfClass:[NSAttributedString class]]
+                         ? [string string]
+                         : string;
+    if (!text) return;
+    greencode::ui::MacPlatformWindow* owner = [self owner];
+    if (owner) {
+        greencode::ui::InputEvent input{};
+        input.type = greencode::ui::InputEvent::Type::TextInput;
+        input.text = greencode::ui::string_from_ns(text);
+        input.codepoint = greencode::ui::first_codepoint(text);
+        owner->handle_event(input);
+    }
+
+    NSUInteger location = replacementRange.location;
+    if (location == NSNotFound) location = _selected_range.location;
+    if (location == NSNotFound) location = _marked_range.location;
+    if (location == NSNotFound) location = 0;
+    _selected_range = NSMakeRange(location + text.length, 0);
+    _marked_text = nil;
+    _marked_range = NSMakeRange(NSNotFound, 0);
+}
+
+- (void)insertText:(id)string {
+    [self insertText:string replacementRange:NSMakeRange(NSNotFound, 0)];
+}
+
+- (void)setMarkedText:(id)string
+        selectedRange:(NSRange)selectedRange
+     replacementRange:(NSRange)replacementRange {
+    if ([string isKindOfClass:[NSAttributedString class]]) {
+        _marked_text = [string mutableCopy];
+    } else {
+        _marked_text = [[NSMutableAttributedString alloc] initWithString:string ?: @""];
+    }
+    _marked_range = replacementRange.location == NSNotFound ? _selected_range : replacementRange;
+    _selected_range = NSMakeRange(
+        _marked_range.location == NSNotFound ? NSNotFound : _marked_range.location + selectedRange.location,
+        selectedRange.length);
+
+    greencode::ui::MacPlatformWindow* owner = [self owner];
+    if (owner) {
+        greencode::ui::InputEvent input{};
+        input.type = greencode::ui::InputEvent::Type::ImeMarkedText;
+        input.text = greencode::ui::string_from_ns(_marked_text.string);
+        owner->handle_event(input);
+    }
+}
+
+- (void)unmarkText {
+    _marked_text = nil;
+    _marked_range = NSMakeRange(NSNotFound, 0);
+    greencode::ui::MacPlatformWindow* owner = [self owner];
+    if (owner) {
+        greencode::ui::InputEvent input{};
+        input.type = greencode::ui::InputEvent::Type::ImeUnmark;
+        owner->handle_event(input);
+    }
+}
+
+- (NSRange)selectedRange {
+    return _selected_range;
+}
+
+- (NSRange)markedRange {
+    return _marked_text ? _marked_range : NSMakeRange(NSNotFound, 0);
+}
+
+- (BOOL)hasMarkedText {
+    return _marked_text.length > 0;
+}
+
+- (NSAttributedString*)attributedSubstringForProposedRange:(NSRange)range
+                                               actualRange:(NSRangePointer)actualRange {
+    if (actualRange) *actualRange = NSMakeRange(0, 0);
+    if (!_marked_text) return [[NSAttributedString alloc] initWithString:@""];
+    const NSRange intersection = NSIntersectionRange(range, NSMakeRange(0, _marked_text.length));
+    if (intersection.length == 0) return [[NSAttributedString alloc] initWithString:@""];
+    if (actualRange) *actualRange = intersection;
+    return [_marked_text attributedSubstringFromRange:intersection];
+}
+
+- (NSArray<NSAttributedStringKey>*)validAttributesForMarkedText {
+    return @[NSFontAttributeName, NSForegroundColorAttributeName];
+}
+
+- (NSRect)firstRectForCharacterRange:(NSRange)range actualRange:(NSRangePointer)actualRange {
+    if (actualRange) *actualRange = range;
+    NSRect rect = _ime_rect;
+    if (rect.size.width <= 0.0 || rect.size.height <= 0.0) rect = self.bounds;
+    rect.origin.y = self.bounds.size.height - rect.origin.y - rect.size.height;
+    const NSRect in_window = [self convertRect:rect toView:nil];
+    return [self.window convertRectToScreen:in_window];
+}
+
+- (NSUInteger)characterIndexForPoint:(NSPoint)point {
+    return _selected_range.location == NSNotFound ? 0 : _selected_range.location;
+}
+
+@end
+
+@implementation GCWindowDelegate
+
+- (greencode::ui::MacPlatformWindow*)owner {
+    return static_cast<greencode::ui::MacPlatformWindow*>(_owner_context);
+}
+
+- (BOOL)windowShouldClose:(NSWindow*)sender {
+    greencode::ui::MacPlatformWindow* owner = [self owner];
+    if (owner) owner->quit();
+    return NO;
+}
+
+- (void)windowDidResize:(NSNotification*)notification {
+    greencode::ui::MacPlatformWindow* owner = [self owner];
+    if (!owner) return;
+    NSWindow* window = static_cast<NSWindow*>(notification.object);
+    const NSSize size = window.contentView.bounds.size;
+    owner->handle_resize({static_cast<float>(size.width), static_cast<float>(size.height)});
+    owner->layout_traffic_lights();
+}
+
+- (void)windowDidChangeBackingProperties:(NSNotification*)notification {
+    greencode::ui::MacPlatformWindow* owner = [self owner];
+    if (owner) owner->request_redraw();
+}
+
+@end
+
+namespace greencode::ui {
+
+MacPlatformWindow::MacPlatformWindow(const WindowConfig& cfg) {
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    device_ = MTLCreateSystemDefaultDevice();
+    if (!device_) return;
+
+    const NSRect screen_frame = NSScreen.mainScreen.visibleFrame;
+    NSRect frame = NSMakeRect(0, 0, cfg.width, cfg.height);
+    frame.origin.x = screen_frame.origin.x + (screen_frame.size.width - frame.size.width) * 0.5;
+    frame.origin.y = screen_frame.origin.y + (screen_frame.size.height - frame.size.height) * 0.5;
+    const NSWindowStyleMask style = NSWindowStyleMaskTitled |
+                                    NSWindowStyleMaskClosable |
+                                    NSWindowStyleMaskMiniaturizable |
+                                    NSWindowStyleMaskResizable |
+                                    NSWindowStyleMaskFullSizeContentView;
+    window_ = [[NSWindow alloc] initWithContentRect:frame
+                                         styleMask:style
+                                           backing:NSBackingStoreBuffered
+                                             defer:NO];
+    window_.title = string_from_view(cfg.title);
+    window_.titlebarAppearsTransparent = YES;
+    window_.titleVisibility = NSWindowTitleHidden;
+    window_.minSize = NSMakeSize(cfg.min_width, cfg.min_height);
+    window_.releasedWhenClosed = NO;
+
+    view_ = [[GCMetalView alloc] initWithFrame:NSMakeRect(0, 0, cfg.width, cfg.height)];
+    view_.ownerContext = this;
+    view_.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    window_.contentView = view_;
+    window_delegate_ = [GCWindowDelegate new];
+    window_delegate_.ownerContext = this;
+    window_.delegate = window_delegate_;
+    [window_ makeFirstResponder:view_];
+
+    CAMetalLayer* layer = (CAMetalLayer*)view_.layer;
+    layer.device = device_;
+    layer.maximumDrawableCount = 2;
+    layer.framebufferOnly = YES;
+    layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    layer.presentsWithTransaction = NO;
+    layer.contentsScale = window_.backingScaleFactor;
+    layer.drawableSize = CGSizeMake(cfg.width * layer.contentsScale, cfg.height * layer.contentsScale);
+
+    const float scale = static_cast<float>(layer.contentsScale);
+    renderer_ = std::make_unique<ArenaRenderer>(
+        Size{cfg.width, cfg.height},
+        scale,
+        cfg.dark ? ThemeVariant::Dark : ThemeVariant::Light);
+    metal_renderer_ = std::make_unique<MacMetalRenderer>(device_, layer);
+    valid_ = metal_renderer_->valid();
+    [view_ layoutTrafficLights];
+}
+
+MacPlatformWindow::~MacPlatformWindow() {
+    running_ = false;
+    [view_ setAnimating:NO];
+    view_.ownerContext = nullptr;
+    window_delegate_.ownerContext = nullptr;
+    window_.delegate = nil;
+    [window_ close];
+    metal_renderer_.reset();
+    renderer_.reset();
+    view_ = nil;
+    window_delegate_ = nil;
+    window_ = nil;
+    device_ = nil;
+}
+
+void MacPlatformWindow::run(
+    std::function<void(IRenderer&, Size)> on_render,
+    std::function<bool(const InputEvent&)> on_event,
+    std::function<void()> on_tick) {
+    on_render_ = std::move(on_render);
+    on_event_ = std::move(on_event);
+    on_tick_ = std::move(on_tick);
+    running_ = true;
+    animation_start_ = CACurrentMediaTime();
+    [NSApp finishLaunching];
+    [NSApp activateIgnoringOtherApps:YES];
+    [window_ makeKeyAndOrderFront:nil];
+    [window_ makeFirstResponder:view_];
+
+    InputEvent appearance{};
+    appearance.type = InputEvent::Type::AppearanceChanged;
+    appearance.dark_appearance = system_is_dark();
+    handle_event(appearance);
+    render_frame();
+
+    while (running_) {
+        @autoreleasepool {
+            NSEvent* event = [NSApp nextEventMatchingMask:NSEventMaskAny
+                                                untilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]
+                                                   inMode:NSDefaultRunLoopMode
+                                                  dequeue:YES];
+            while (event && running_) {
+                [NSApp sendEvent:event];
+                event = [NSApp nextEventMatchingMask:NSEventMaskAny
+                                           untilDate:[NSDate distantPast]
+                                              inMode:NSDefaultRunLoopMode
+                                             dequeue:YES];
+            }
+            [NSApp updateWindows];
+            if (on_tick_) on_tick_();
+        }
+    }
+}
+
+bool MacPlatformWindow::handle_event(const InputEvent& event) {
+    if (event.type == InputEvent::Type::MouseMove ||
+        event.type == InputEvent::Type::MouseDown ||
+        event.type == InputEvent::Type::MouseUp ||
+        event.type == InputEvent::Type::Scroll) {
+        last_mouse_position_ = event.pos;
+    }
+    const bool handled = on_event_ ? on_event_(event) : false;
+    request_redraw();
+    return handled;
+}
+
+void MacPlatformWindow::handle_resize(Size size) {
+    InputEvent event{};
+    event.type = InputEvent::Type::Resize;
+    event.size = size;
+    handle_event(event);
+}
+
+void MacPlatformWindow::render_frame() {
+    if (!renderer_ || !metal_renderer_) return;
+    const NSSize size = view_.bounds.size;
+    const Size viewport = {static_cast<float>(size.width), static_cast<float>(size.height)};
+    if (viewport.w <= 0.f || viewport.h <= 0.f) return;
+    CAMetalLayer* layer = (CAMetalLayer*)view_.layer;
+    const float scale = static_cast<float>(window_.backingScaleFactor);
+    layer.contentsScale = scale;
+    const CGSize drawable_size = CGSizeMake(viewport.w * scale, viewport.h * scale);
+    if (!CGSizeEqualToSize(layer.drawableSize, drawable_size)) {
+        layer.drawableSize = drawable_size;
+    }
+
+    renderer_->set_scale_factor(scale);
+    renderer_->set_animation_time(static_cast<float>(CACurrentMediaTime() - animation_start_));
+    renderer_->begin_frame(viewport);
+    if (on_render_) on_render_(*renderer_, viewport);
+    metal_renderer_->render(renderer_->arena(), renderer_->batches(), renderer_->atlas(), viewport, scale);
+}
+
+void MacPlatformWindow::request_redraw() {
+    GCMetalView* view = view_;
+    if (!view) return;
+    if ([NSThread isMainThread]) {
+        [view setNeedsDisplay:YES];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [view setNeedsDisplay:YES];
+        });
+    }
+}
+
+void MacPlatformWindow::set_animating(bool active) {
+    GCMetalView* view = view_;
+    if (!view) return;
+    if ([NSThread isMainThread]) {
+        [view setAnimating:active];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [view setAnimating:active];
+        });
+    }
+}
+
+void MacPlatformWindow::set_cursor(CursorStyle style) {
+    void (^apply_cursor)(void) = ^{
+        NSCursor* cursor = [NSCursor arrowCursor];
+        switch (style) {
+            case CursorStyle::Arrow: cursor = [NSCursor arrowCursor]; break;
+            case CursorStyle::IBeam: cursor = [NSCursor IBeamCursor]; break;
+            case CursorStyle::PointingHand: cursor = [NSCursor pointingHandCursor]; break;
+            case CursorStyle::ResizeLeftRight: cursor = [NSCursor resizeLeftRightCursor]; break;
+        }
+        [cursor set];
+    };
+    if ([NSThread isMainThread]) {
+        apply_cursor();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), apply_cursor);
+    }
+}
+
+void MacPlatformWindow::set_ime_rect(Rect r) {
+    GCMetalView* view = view_;
+    if (!view) return;
+    const NSRect rect = NSMakeRect(r.x, r.y, r.w, r.h);
+    if ([NSThread isMainThread]) {
+        [view setImeRect:rect];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [view setImeRect:rect];
+        });
+    }
+}
+
+void MacPlatformWindow::begin_window_drag() {
+    NSEvent* event = view_.lastMouseDownEvent;
+    if (event) [window_ performWindowDragWithEvent:event];
+}
+
+void MacPlatformWindow::set_window_title(std::string_view title) {
+    window_.title = string_from_view(title);
+}
+
+bool MacPlatformWindow::system_is_dark() const {
+    return [view_ systemIsDark];
+}
+
+std::string MacPlatformWindow::clipboard_get() const {
+    return string_from_ns([NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString]);
+}
+
+void MacPlatformWindow::clipboard_set(std::string_view utf8) {
+    [NSPasteboard.generalPasteboard declareTypes:@[NSPasteboardTypeString] owner:nil];
+    [NSPasteboard.generalPasteboard setString:string_from_view(utf8)
+                                     forType:NSPasteboardTypeString];
+}
+
+std::optional<std::string> MacPlatformWindow::open_folder_dialog() {
+    NSOpenPanel* panel = [NSOpenPanel openPanel];
+    panel.canChooseDirectories = YES;
+    panel.canChooseFiles = NO;
+    panel.allowsMultipleSelection = NO;
+    panel.canCreateDirectories = YES;
+    if ([panel runModal] != NSModalResponseOK) return std::nullopt;
+    return string_from_ns(panel.URL.path);
+}
+
+std::optional<std::string> MacPlatformWindow::open_file_dialog() {
+    NSOpenPanel* panel = [NSOpenPanel openPanel];
+    panel.canChooseDirectories = NO;
+    panel.canChooseFiles = YES;
+    panel.allowsMultipleSelection = NO;
+    if ([panel runModal] != NSModalResponseOK) return std::nullopt;
+    return string_from_ns(panel.URL.path);
+}
+
+void MacPlatformWindow::open_url_external(std::string_view url) {
+    NSURL* native_url = [NSURL URLWithString:string_from_view(url)];
+    if (native_url) [[NSWorkspace sharedWorkspace] openURL:native_url];
+}
+
+void MacPlatformWindow::release_unused_memory() {
+    if (renderer_) renderer_->release_unused_memory();
+    if (metal_renderer_) metal_renderer_->release_unused_memory();
+    malloc_zone_pressure_relief(malloc_default_zone(), 0);
+}
+
+void MacPlatformWindow::quit() {
+    running_ = false;
+    GCMetalView* view = view_;
+    NSApplication* application = NSApp;
+    if ([NSThread isMainThread]) {
+        [view setAnimating:NO];
+        [application stop:nil];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [view setAnimating:NO];
+            [application stop:nil];
+        });
+    }
+}
+
+void MacPlatformWindow::layout_traffic_lights() {
+    [view_ layoutTrafficLights];
+}
+
+std::unique_ptr<PlatformWindow> PlatformWindow::create(const WindowConfig& cfg) {
+    @autoreleasepool {
+        auto window = std::make_unique<MacPlatformWindow>(cfg);
+        if (!window->valid()) return nullptr;
+        return std::unique_ptr<PlatformWindow>(window.release());
+    }
+}
+
+}  // namespace greencode::ui

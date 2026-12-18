@@ -1,0 +1,94 @@
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <list>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include "greencode/core/types.hpp"
+
+namespace greencode {
+
+struct LinkedPr {
+    uint64_t number = 0;
+    std::string state;  // "open", "merged", "closed"
+    uint64_t changed_at = 0;
+};
+
+struct SessionMeta {
+    std::string id;
+    std::filesystem::path cwd;
+    std::string title;
+    std::string model;
+    std::optional<std::string> subagent_model;
+    std::string backend = "native";
+    uint64_t created = 0;
+    uint64_t updated = 0;
+    std::optional<std::filesystem::path> repo;
+    std::optional<std::string> parent;
+
+    // UI metadata
+    std::string draft;
+    std::vector<std::string> queue;
+    bool pinned = false;
+    bool archived = false;
+    bool unread = false;
+    std::optional<uint32_t> sidebar_color;
+    std::optional<std::filesystem::path> sidebar_project;
+    PermissionMode mode = PermissionMode::Ask;
+    uint64_t snoozed_until = 0;
+    Usage total_usage;
+    std::optional<LinkedPr> linked_pr;
+
+    static SessionMeta create_new(std::filesystem::path cwd, std::string model, std::string backend = "native");
+    Json to_json() const;
+    static SessionMeta from_json(const Json& j);
+};
+
+struct SessionRecord {
+    SessionMeta meta;
+    std::vector<Message> messages;
+};
+
+// Thread-safe session repository with metadata-only directory scans and
+// an LRU-bounded message hydration cache (default max 6 full transcripts in RAM).
+class SessionStore {
+public:
+    explicit SessionStore(size_t max_cached_transcripts = 6);
+
+    static std::filesystem::path sessions_dir();
+
+    // Fast metadata-only scan (never loads message bodies into memory).
+    Result<std::vector<SessionMeta>> list_metas(bool include_archived = false) const;
+    Result<std::optional<SessionMeta>> latest_for_cwd(const std::filesystem::path& cwd) const;
+
+    Result<SessionMeta> load_meta(std::string_view id) const;
+    Result<void> save_meta(const SessionMeta& meta);
+
+    // Lazy transcript loading backed by bounded LRU cache.
+    Result<SessionRecord> load_full(std::string_view id);
+    Result<void> append_message(std::string_view id, const Message& msg);
+    Result<void> rewrite_messages(std::string_view id, const std::vector<Message>& messages);
+
+    Result<SessionMeta> fork_session(std::string_view source_id, std::optional<size_t> up_to_message = std::nullopt);
+    Result<void> delete_session(std::string_view id);
+
+    void evict_from_cache(std::string_view id);
+    void clear_cache();
+    size_t cached_count() const;
+
+private:
+    size_t max_cached_;
+    mutable std::mutex mu_;
+    std::list<std::pair<std::string, std::vector<Message>>> lru_;
+    std::unordered_map<std::string, std::list<std::pair<std::string, std::vector<Message>>>::iterator> index_;
+
+    void cache_put_locked(const std::string& id, std::vector<Message> msgs);
+};
+
+}  // namespace greencode

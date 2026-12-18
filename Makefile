@@ -1,49 +1,52 @@
-# make        list the targets
-# make run    build and start the GUI (debug build, backtraces on)
-# make bundle assemble target/GreenCode.app (registers greencode:// links) from target/release
+# make         list targets
+# make run     build and launch the Metal GUI (debug)
+# make cli     build and launch the CLI/TUI (ARGS='-p "hello"')
+# make app     assemble build/GreenCode.app from release build (macOS)
 .DEFAULT_GOAL := help
-export RUST_BACKTRACE ?= 1
 ARGS ?=
+VERSION := 0.2.0
 
 help: ## list the targets
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | sed -E 's/:.*## /\t/' | expand -t 12
 
-run: ## build and start the GUI (debug)
-	cargo run -p greencode-app
+configure-debug:
+	@cmake -S . -B build/debug -G Ninja -DCMAKE_BUILD_TYPE=Debug
 
-cli: ## run the native TUI, or headless with ARGS='-p "hello"'
-	cargo run -p greencode-core --bin greencode-cli -- $(ARGS)
+configure-release:
+	@cmake -S . -B build/release -G Ninja -DCMAKE_BUILD_TYPE=Release
 
-debug: ## start the GUI under lldb (type `run`; `bt` after a crash)
-	cargo build -p greencode-app
-	rust-lldb target/debug/greencode
+check: configure-debug ## fast compile check for all C++20 targets
+	cmake --build build/debug
 
-test: ## run every test; one test: make test ARGS=name
-	cargo test $(ARGS)
+run: configure-debug ## build and start the Synara-style Metal GUI (debug)
+	cmake --build build/debug --target greencode
+	./build/debug/greencode $(ARGS)
 
-test-input: ## test desktop and TUI composer behavior without external APIs
-	cargo test --locked -p greencode-core --bin greencode-cli -- composer_regression
-	cargo test --locked -p greencode-core --test core -- composer_regression
-	cargo test --locked -p greencode-app --bin greencode -- composer_regression
+cli: configure-debug ## build and run the native CLI/TUI
+	cmake --build build/debug --target greencode-cli
+	./build/debug/greencode-cli $(ARGS)
 
-check: ## fast compile check without building binaries
-	cargo check --workspace --all-targets
+test: configure-debug ## build and run all C++20 tests
+	cmake --build build/debug --target greencode_tests
+	ctest --test-dir build/debug --output-on-failure
 
-release: ## optimized binaries in target/release (greencode, greencode-cli)
-	cargo build --release
-	@ls -lh target/release/greencode target/release/greencode-cli
+release: configure-release ## build optimized release binaries (greencode, greencode-cli)
+	cmake --build build/release --target greencode greencode-cli
+	@ls -lh build/release/greencode build/release/greencode-cli
 
-app: release ## assemble target/GreenCode.app from target/release (macOS)
-	rm -rf target/GreenCode.app
-	mkdir -p target/GreenCode.app/Contents/MacOS target/GreenCode.app/Contents/Resources
-	cp target/release/greencode target/release/greencode-cli target/GreenCode.app/Contents/MacOS/
-	cp packaging/macos/AppIcon.icns target/GreenCode.app/Contents/Resources/
-	sed "s/@VERSION@/$$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)/" packaging/macos/Info.plist > target/GreenCode.app/Contents/Info.plist
+app: release ## assemble build/GreenCode.app from release binaries (macOS)
+	rm -rf build/GreenCode.app
+	mkdir -p build/GreenCode.app/Contents/MacOS build/GreenCode.app/Contents/Resources/harness
+	cp build/release/greencode build/release/greencode-cli build/GreenCode.app/Contents/MacOS/
+	cp packaging/macos/AppIcon.icns build/GreenCode.app/Contents/Resources/
+	cp -R assets/harness/. build/GreenCode.app/Contents/Resources/harness/
+	strip -x build/GreenCode.app/Contents/MacOS/greencode build/GreenCode.app/Contents/MacOS/greencode-cli
+	sed "s/@VERSION@/$(VERSION)/g" packaging/macos/Info.plist > build/GreenCode.app/Contents/Info.plist
 
-bundle: app ## assemble target/GreenCode.app so greencode:// links and `greencode-cli app` reach the GUI (macOS)
-	/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f target/GreenCode.app
+bundle: app ## assemble build/GreenCode.app and register greencode:// URL scheme (macOS)
+	/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f build/GreenCode.app
 
-clean: ## delete build output
-	cargo clean
+clean: ## delete build directory
+	rm -rf build
 
-.PHONY: help run cli debug test test-input check release app bundle clean
+.PHONY: help configure-debug configure-release check run cli test release app bundle clean

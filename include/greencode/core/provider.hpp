@@ -1,0 +1,112 @@
+#pragma once
+
+#include <atomic>
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "greencode/core/config.hpp"
+#include "greencode/core/types.hpp"
+
+namespace greencode {
+
+struct HttpResponse {
+    long status = 0;
+    std::map<std::string, std::string> headers;
+    std::string body;
+    std::string error;
+};
+
+class HttpClient {
+public:
+    static HttpResponse post_json(
+        std::string_view url,
+        const std::map<std::string, std::string>& headers,
+        std::string_view json_body,
+        uint32_t timeout_ms = 120000);
+
+    static HttpResponse get(
+        std::string_view url,
+        const std::map<std::string, std::string>& headers = {},
+        uint32_t timeout_ms = 30000);
+
+    // Streams HTTP POST response line-by-line (for SSE `data: ...` streams).
+    // Returns HTTP status or error; aborts immediately if `cancel_flag` turns true.
+    static HttpResponse post_sse(
+        std::string_view url,
+        const std::map<std::string, std::string>& headers,
+        std::string_view json_body,
+        const std::function<bool(std::string_view line)>& on_line,
+        const std::atomic<bool>* cancel_flag = nullptr,
+        uint32_t timeout_ms = 300000);
+};
+
+struct CompletionRequest {
+    std::string model;
+    std::string system;
+    std::vector<Message> messages;
+    std::vector<ToolDef> tools;
+    uint32_t max_tokens = 16384;
+    std::optional<std::string> effort;
+};
+
+struct CompletionReply {
+    std::vector<Block> blocks;
+    Usage usage;
+    std::string stop_reason = "end_turn";  // end_turn | tool_use | max_tokens | cancelled
+};
+
+class IProvider {
+public:
+    virtual ~IProvider() = default;
+    virtual std::string name() const = 0;
+    virtual Result<CompletionReply> complete(
+        const CompletionRequest& req,
+        const std::function<void(std::string_view)>& on_text,
+        const std::function<void(std::string_view)>& on_thinking,
+        const std::atomic<bool>* cancel_flag = nullptr) = 0;
+};
+
+class IBackend {
+public:
+    virtual ~IBackend() = default;
+    virtual std::string name() const = 0;
+    virtual Result<void> run_prompt(
+        std::string_view prompt,
+        const std::filesystem::path& cwd,
+        std::string_view model,
+        EventQueue& events,
+        const std::atomic<bool>& cancel_flag) = 0;
+    virtual void steer(std::string_view text) { (void)text; }
+};
+
+class ProviderRegistry {
+public:
+    // Splits "provider/model" or infers provider from model prefix (e.g. claude-*, gpt-*, mistral-*, gemini-*).
+    static std::pair<std::string, std::string> split_model_spec(std::string_view spec);
+
+    static Result<std::unique_ptr<IProvider>> create_provider(
+        const Config& cfg,
+        std::string_view model_spec);
+
+    static Result<std::unique_ptr<IBackend>> create_external_backend(
+        const Config& cfg,
+        std::string_view backend_name);
+};
+
+class ContextCompactor {
+public:
+    static uint64_t estimate_tokens(const std::string& system, const std::vector<Message>& messages);
+    static Result<std::vector<Message>> compact(
+        IProvider* provider,
+        std::string_view model,
+        const std::vector<Message>& messages,
+        std::string_view method = "summary");
+};
+
+}  // namespace greencode

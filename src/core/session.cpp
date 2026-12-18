@@ -1,0 +1,482 @@
+#include "greencode/core/session.hpp"
+
+#include <algorithm>
+#include <fstream>
+#include <sstream>
+
+#include "greencode/core/crypto.hpp"
+#include "greencode/core/json.hpp"
+
+namespace greencode {
+
+// ---------------------------------------------------------------------------
+// SessionMeta
+// ---------------------------------------------------------------------------
+
+SessionMeta SessionMeta::create_new(std::filesystem::path cwd, std::string model, std::string backend) {
+    SessionMeta meta;
+    meta.id = crypto::generate_uuid_v4();
+    meta.cwd = std::move(cwd);
+    meta.model = std::move(model);
+    meta.backend = std::move(backend);
+    meta.created = unix_time_ms();
+    meta.updated = meta.created;
+    return meta;
+}
+
+Json SessionMeta::to_json() const {
+    Json j = Json::object();
+    j["id"] = id;
+    j["cwd"] = cwd.string();
+    j["title"] = title;
+    j["model"] = model;
+    if (subagent_model) j["subagent_model"] = *subagent_model;
+    j["backend"] = backend;
+    j["created"] = static_cast<int64_t>(created);
+    j["updated"] = static_cast<int64_t>(updated);
+    if (repo) j["repo"] = repo->string();
+    if (parent) j["parent"] = *parent;
+    j["draft"] = draft;
+    if (!queue.empty()) {
+        Json arr = Json::array();
+        for (const auto& q : queue) arr.push_back(q);
+        j["queue"] = std::move(arr);
+    }
+    j["pinned"] = pinned;
+    j["archived"] = archived;
+    j["unread"] = unread;
+    if (sidebar_color) j["sidebar_color"] = static_cast<int64_t>(*sidebar_color);
+    if (sidebar_project) j["sidebar_project"] = sidebar_project->string();
+    j["mode"] = permission_mode_to_str(mode);
+    j["snoozed_until"] = static_cast<int64_t>(snoozed_until);
+    // Usage
+    Json usage = Json::object();
+    usage["input"] = static_cast<int64_t>(total_usage.input);
+    usage["output"] = static_cast<int64_t>(total_usage.output);
+    usage["cache_read"] = static_cast<int64_t>(total_usage.cache_read);
+    usage["cache_write"] = static_cast<int64_t>(total_usage.cache_write);
+    j["total_usage"] = std::move(usage);
+    if (linked_pr) {
+        Json pr = Json::object();
+        pr["number"] = static_cast<int64_t>(linked_pr->number);
+        pr["state"] = linked_pr->state;
+        pr["changed_at"] = static_cast<int64_t>(linked_pr->changed_at);
+        j["linked_pr"] = std::move(pr);
+    }
+    return j;
+}
+
+SessionMeta SessionMeta::from_json(const Json& j) {
+    SessionMeta meta;
+    meta.id = j.get_str("id");
+    meta.cwd = j.get_str("cwd");
+    meta.title = j.get_str("title");
+    meta.model = j.get_str("model");
+    if (j.contains("subagent_model")) meta.subagent_model = j.get_str("subagent_model");
+    meta.backend = j.get_str("backend", "native");
+    meta.created = static_cast<uint64_t>(j.get_int("created", 0));
+    meta.updated = static_cast<uint64_t>(j.get_int("updated", 0));
+    if (j.contains("repo")) {
+        std::string r = j.get_str("repo");
+        if (!r.empty()) meta.repo = std::filesystem::path(r);
+    }
+    if (j.contains("parent")) meta.parent = j.get_str("parent");
+    meta.draft = j.get_str("draft");
+    if (j.contains("queue")) {
+        const Json& q = j["queue"];
+        if (q.is_array()) {
+            for (const auto& item : q.as_array()) {
+                if (item.is_string()) meta.queue.push_back(item.as_string());
+            }
+        }
+    }
+    meta.pinned = j.get_bool("pinned", false);
+    meta.archived = j.get_bool("archived", false);
+    meta.unread = j.get_bool("unread", false);
+    if (j.contains("sidebar_color")) {
+        meta.sidebar_color = static_cast<uint32_t>(j.get_int("sidebar_color", 0));
+    }
+    if (j.contains("sidebar_project")) {
+        std::string sp = j.get_str("sidebar_project");
+        if (!sp.empty()) meta.sidebar_project = std::filesystem::path(sp);
+    }
+    meta.mode = permission_mode_from_str(j.get_str("mode", "ask"));
+    meta.snoozed_until = static_cast<uint64_t>(j.get_int("snoozed_until", 0));
+    const Json& usage = j["total_usage"];
+    if (usage.is_object()) {
+        meta.total_usage.input = static_cast<uint64_t>(usage.get_int("input", 0));
+        meta.total_usage.output = static_cast<uint64_t>(usage.get_int("output", 0));
+        meta.total_usage.cache_read = static_cast<uint64_t>(usage.get_int("cache_read", 0));
+        meta.total_usage.cache_write = static_cast<uint64_t>(usage.get_int("cache_write", 0));
+    }
+    if (j.contains("linked_pr")) {
+        const Json& pr = j["linked_pr"];
+        if (pr.is_object()) {
+            LinkedPr lp;
+            lp.number = static_cast<uint64_t>(pr.get_int("number", 0));
+            lp.state = pr.get_str("state");
+            lp.changed_at = static_cast<uint64_t>(pr.get_int("changed_at", 0));
+            meta.linked_pr = std::move(lp);
+        }
+    }
+    return meta;
+}
+
+// ---------------------------------------------------------------------------
+// SessionStore
+// ---------------------------------------------------------------------------
+
+SessionStore::SessionStore(size_t max_cached_transcripts)
+    : max_cached_(max_cached_transcripts) {}
+
+std::filesystem::path SessionStore::sessions_dir() {
+    return home_dir() / "sessions";
+}
+
+namespace {
+
+std::filesystem::path meta_path_for(const std::string& id) {
+    return SessionStore::sessions_dir() / (id + ".meta.json");
+}
+
+std::filesystem::path jsonl_path_for(const std::string& id) {
+    return SessionStore::sessions_dir() / (id + ".jsonl");
+}
+
+std::filesystem::path legacy_path_for(const std::string& id) {
+    return SessionStore::sessions_dir() / (id + ".json");
+}
+
+bool read_file_to_string(const std::filesystem::path& path, std::string& out) {
+    std::ifstream file(path);
+    if (!file) return false;
+    std::stringstream ss;
+    ss << file.rdbuf();
+    out = ss.str();
+    return true;
+}
+
+bool write_string_to_file(const std::filesystem::path& path, std::string_view content) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream file(path, std::ios::trunc);
+    if (!file) return false;
+    file << content;
+    return file.good();
+}
+
+}  // namespace
+
+Result<std::vector<SessionMeta>> SessionStore::list_metas(bool include_archived) const {
+    std::vector<SessionMeta> metas;
+    auto dir = sessions_dir();
+    std::error_code ec;
+    if (!std::filesystem::exists(dir, ec)) {
+        return Result<std::vector<SessionMeta>>::success(std::move(metas));
+    }
+
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (ec) break;
+        const auto& path = entry.path();
+        std::string filename = path.filename().string();
+        // Only read *.meta.json files
+        if (filename.size() < 10) continue;
+        if (filename.compare(filename.size() - 10, 10, ".meta.json") != 0) continue;
+
+        std::string content;
+        if (!read_file_to_string(path, content)) continue;
+        auto j = Json::parse(content);
+        if (!j) continue;
+
+        SessionMeta meta = SessionMeta::from_json(*j);
+        if (meta.id.empty()) {
+            // Derive id from filename
+            meta.id = filename.substr(0, filename.size() - 10);
+        }
+        if (!include_archived && meta.archived) continue;
+        metas.push_back(std::move(meta));
+    }
+
+    // Sort newest first (by updated, then created)
+    std::sort(metas.begin(), metas.end(), [](const SessionMeta& a, const SessionMeta& b) {
+        if (a.updated != b.updated) return a.updated > b.updated;
+        return a.created > b.created;
+    });
+
+    return Result<std::vector<SessionMeta>>::success(std::move(metas));
+}
+
+Result<std::optional<SessionMeta>> SessionStore::latest_for_cwd(const std::filesystem::path& cwd) const {
+    auto metas_result = list_metas(false);
+    if (!metas_result) {
+        return Result<std::optional<SessionMeta>>::failure(metas_result.err);
+    }
+    std::string cwd_str = cwd.string();
+    for (const auto& meta : metas_result.value()) {
+        if (meta.cwd.string() == cwd_str) {
+            return Result<std::optional<SessionMeta>>::success(meta);
+        }
+    }
+    return Result<std::optional<SessionMeta>>::success(std::nullopt);
+}
+
+Result<SessionMeta> SessionStore::load_meta(std::string_view id) const {
+    std::string id_str(id);
+    auto path = meta_path_for(id_str);
+
+    std::string content;
+    if (!read_file_to_string(path, content)) {
+        // Fall back to legacy .json
+        auto legacy = legacy_path_for(id_str);
+        if (!read_file_to_string(legacy, content)) {
+            return Result<SessionMeta>::failure("session not found: " + id_str);
+        }
+    }
+
+    auto j = Json::parse(content);
+    if (!j) {
+        return Result<SessionMeta>::failure("failed to parse session meta: " + id_str);
+    }
+    SessionMeta meta = SessionMeta::from_json(*j);
+    if (meta.id.empty()) meta.id = id_str;
+    return Result<SessionMeta>::success(std::move(meta));
+}
+
+Result<void> SessionStore::save_meta(const SessionMeta& meta) {
+    auto path = meta_path_for(meta.id);
+    std::string content = meta.to_json().dump(2);
+    if (!write_string_to_file(path, content)) {
+        return Result<void>::failure("failed to write session meta: " + meta.id);
+    }
+    return Result<void>::success();
+}
+
+void SessionStore::cache_put_locked(const std::string& id, std::vector<Message> msgs) {
+    // Remove existing entry if present
+    auto it = index_.find(id);
+    if (it != index_.end()) {
+        lru_.erase(it->second);
+        index_.erase(it);
+    }
+
+    // Evict LRU if at capacity
+    while (lru_.size() >= max_cached_ && !lru_.empty()) {
+        const auto& lru_id = lru_.back().first;
+        index_.erase(lru_id);
+        lru_.pop_back();
+        // Release memory pressure after eviction
+        release_unused_memory();
+    }
+
+    lru_.emplace_front(id, std::move(msgs));
+    index_[id] = lru_.begin();
+}
+
+Result<SessionRecord> SessionStore::load_full(std::string_view id) {
+    std::string id_str(id);
+
+    // Load meta first
+    auto meta_result = load_meta(id_str);
+    if (!meta_result) {
+        return Result<SessionRecord>::failure(meta_result.err);
+    }
+
+    SessionRecord record;
+    record.meta = std::move(meta_result.value());
+
+    // Check LRU cache
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = index_.find(id_str);
+        if (it != index_.end()) {
+            // Move to front (most recently used)
+            lru_.splice(lru_.begin(), lru_, it->second);
+            it->second = lru_.begin();
+            record.messages = it->second->second;
+            return Result<SessionRecord>::success(std::move(record));
+        }
+    }
+
+    // Cache miss: parse JSONL file
+    std::vector<Message> messages;
+    auto jsonl_path = jsonl_path_for(id_str);
+    std::error_code ec;
+
+    if (std::filesystem::exists(jsonl_path, ec)) {
+        std::ifstream file(jsonl_path);
+        if (file) {
+            std::string line;
+            while (std::getline(file, line)) {
+                if (line.empty()) continue;
+                auto j = Json::parse(line);
+                if (j) {
+                    messages.push_back(Message::from_json(*j));
+                }
+            }
+        }
+    } else {
+        // Fall back to legacy .json (single JSON object with messages array)
+        auto legacy = legacy_path_for(id_str);
+        std::string content;
+        if (read_file_to_string(legacy, content)) {
+            auto j = Json::parse(content);
+            if (j && j->is_object()) {
+                const Json& msgs = (*j)["messages"];
+                if (msgs.is_array()) {
+                    for (const auto& m : msgs.as_array()) {
+                        messages.push_back(Message::from_json(m));
+                    }
+                }
+            }
+        }
+    }
+
+    // Cache the result
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        cache_put_locked(id_str, messages);
+    }
+
+    record.messages = std::move(messages);
+    return Result<SessionRecord>::success(std::move(record));
+}
+
+Result<void> SessionStore::append_message(std::string_view id, const Message& msg) {
+    std::string id_str(id);
+    auto path = jsonl_path_for(id_str);
+
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+
+    std::ofstream file(path, std::ios::app);
+    if (!file) {
+        return Result<void>::failure("failed to open session jsonl: " + id_str);
+    }
+    file << msg.to_json().dump() << '\n';
+    if (!file.good()) {
+        return Result<void>::failure("failed to write session jsonl: " + id_str);
+    }
+    file.close();
+
+    // Update cache if present
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = index_.find(id_str);
+        if (it != index_.end()) {
+            it->second->second.push_back(msg);
+        }
+    }
+
+    // Update meta's updated timestamp
+    auto meta_result = load_meta(id_str);
+    if (meta_result) {
+        SessionMeta meta = std::move(meta_result.value());
+        meta.updated = unix_time_ms();
+        save_meta(meta);
+    }
+
+    return Result<void>::success();
+}
+
+Result<void> SessionStore::rewrite_messages(std::string_view id, const std::vector<Message>& messages) {
+    std::string id_str(id);
+    auto path = jsonl_path_for(id_str);
+
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+
+    std::ofstream file(path, std::ios::trunc);
+    if (!file) {
+        return Result<void>::failure("failed to open session jsonl: " + id_str);
+    }
+    for (const auto& msg : messages) {
+        file << msg.to_json().dump() << '\n';
+    }
+    if (!file.good()) {
+        return Result<void>::failure("failed to write session jsonl: " + id_str);
+    }
+    file.close();
+
+    // Update cache
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        cache_put_locked(id_str, messages);
+    }
+
+    return Result<void>::success();
+}
+
+Result<SessionMeta> SessionStore::fork_session(std::string_view source_id, std::optional<size_t> up_to_message) {
+    std::string src_id(source_id);
+
+    auto full_result = load_full(src_id);
+    if (!full_result) {
+        return Result<SessionMeta>::failure(full_result.err);
+    }
+
+    SessionRecord& src = full_result.value();
+
+    // Create new meta
+    SessionMeta new_meta = src.meta;
+    new_meta.id = crypto::generate_uuid_v4();
+    new_meta.created = unix_time_ms();
+    new_meta.updated = new_meta.created;
+    new_meta.parent = src_id;
+    new_meta.title = src.meta.title.empty() ? "Fork" : src.meta.title + " (fork)";
+
+    // Copy messages up to the specified index
+    std::vector<Message> msgs;
+    size_t count = up_to_message.value_or(src.messages.size());
+    count = std::min(count, src.messages.size());
+    msgs.assign(src.messages.begin(), src.messages.begin() + static_cast<std::ptrdiff_t>(count));
+
+    // Save new session
+    auto save_result = save_meta(new_meta);
+    if (!save_result) {
+        return Result<SessionMeta>::failure(save_result.err);
+    }
+    auto rewrite_result = rewrite_messages(new_meta.id, msgs);
+    if (!rewrite_result) {
+        return Result<SessionMeta>::failure(rewrite_result.err);
+    }
+
+    return Result<SessionMeta>::success(std::move(new_meta));
+}
+
+Result<void> SessionStore::delete_session(std::string_view id) {
+    std::string id_str(id);
+    std::error_code ec;
+
+    // Remove from cache
+    evict_from_cache(id_str);
+
+    // Delete files
+    std::filesystem::remove(meta_path_for(id_str), ec);
+    std::filesystem::remove(jsonl_path_for(id_str), ec);
+    std::filesystem::remove(legacy_path_for(id_str), ec);
+
+    return Result<void>::success();
+}
+
+void SessionStore::evict_from_cache(std::string_view id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = index_.find(std::string(id));
+    if (it != index_.end()) {
+        lru_.erase(it->second);
+        index_.erase(it);
+    }
+}
+
+void SessionStore::clear_cache() {
+    std::lock_guard<std::mutex> lk(mu_);
+    lru_.clear();
+    index_.clear();
+    release_unused_memory();
+}
+
+size_t SessionStore::cached_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return lru_.size();
+}
+
+}  // namespace greencode

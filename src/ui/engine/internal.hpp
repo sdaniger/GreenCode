@@ -1,0 +1,188 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+#include "greencode/ui/engine.hpp"
+
+namespace greencode::ui {
+
+// Internal command kinds. Kinds 0 and 1 are part of the public command layout;
+// kind 2 is used by push_line for crisp, arbitrarily angled segment SDFs.
+inline constexpr uint32_t QUAD_KIND_ROUNDED_RECT = 0;
+inline constexpr uint32_t QUAD_KIND_RING = 1;
+inline constexpr uint32_t QUAD_KIND_SEGMENT = 2;
+
+class FontAtlas {
+public:
+    FontAtlas();
+    ~FontAtlas();
+
+    FontAtlas(const FontAtlas&) = delete;
+    FontAtlas& operator=(const FontAtlas&) = delete;
+    FontAtlas(FontAtlas&&) = delete;
+    FontAtlas& operator=(FontAtlas&&) = delete;
+
+    void set_raster_scale(float scale) noexcept;
+    float raster_scale() const noexcept;
+
+    // pos is the logical top-left of the line's typographic bounds. Glyph
+    // commands use the same top-left logical coordinate system as quads.
+    void shape_and_emit(
+        std::string_view utf8,
+        Point pos,
+        float size_px,
+        Color color,
+        FontStyle style,
+        Rect clip,
+        std::vector<GlyphCmd>& out);
+
+    Size measure_text(std::string_view utf8, float size_px, FontStyle style);
+    float line_height(float size_px, FontStyle style);
+    size_t char_offset_at_x(std::string_view utf8, float size_px, FontStyle style, float x);
+    std::vector<ByteSpan> wrap_text(
+        std::string_view utf8,
+        float max_width,
+        float size_px,
+        FontStyle style);
+
+    // The Metal renderer uploads only when this version changes. Pixel
+    // coordinates in the cache are converted to UVs using the current width.
+    uint64_t version() const noexcept;
+    const uint8_t* data() const noexcept;
+    uint32_t width() const noexcept;
+    uint32_t height() const noexcept;
+
+    void release_unused_memory();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+struct DrawBatch {
+    bool is_glyph = false;
+    uint32_t start = 0;
+    uint32_t count = 0;
+};
+
+class MetalRenderer {
+public:
+    virtual ~MetalRenderer() = default;
+
+    virtual bool valid() const noexcept = 0;
+    virtual bool render(
+        const FrameArena& arena,
+        const std::vector<DrawBatch>& batches,
+        const FontAtlas& atlas,
+        Size viewport,
+        float scale_factor) = 0;
+    virtual void release_unused_memory() = 0;
+};
+
+class ArenaRenderer final : public IRenderer {
+public:
+    explicit ArenaRenderer(
+        Size viewport = {},
+        float scale_factor = 1.f,
+        ThemeVariant variant = ThemeVariant::Dark);
+    ~ArenaRenderer() override = default;
+
+    void begin_frame(Size viewport);
+    void set_scale_factor(float scale) noexcept;
+    void set_animation_time(float seconds) noexcept;
+    void release_unused_memory();
+
+    FrameArena& arena() noexcept { return arena_; }
+    const FrameArena& arena() const noexcept { return arena_; }
+    const std::vector<DrawBatch>& batches() const noexcept { return batches_; }
+    FontAtlas& atlas() noexcept { return atlas_; }
+    const FontAtlas& atlas() const noexcept { return atlas_; }
+
+    const Theme& theme() const noexcept override { return theme_; }
+    void set_theme(ThemeVariant variant) override;
+    Size viewport() const noexcept override { return viewport_; }
+    float scale_factor() const noexcept override { return scale_factor_; }
+    float animation_time() const noexcept override { return animation_time_; }
+
+    void push_clip(Rect r) override;
+    void pop_clip() override;
+    Rect current_clip() const noexcept override;
+
+    void push_quad(
+        Rect bounds,
+        Color fill,
+        float radius = 0.f,
+        float border_width = 0.f,
+        Color border = {},
+        float shadow_blur = 0.f) override;
+    void push_quad_radii(
+        Rect bounds,
+        Color fill,
+        Radii radii,
+        float border_width = 0.f,
+        Color border = {},
+        float shadow_blur = 0.f) override;
+    void push_ring(
+        Rect bounds,
+        float stroke_width,
+        Color track_color,
+        Color arc_color,
+        float progress_01) override;
+    void push_line(Point a, Point b, float thickness, Color color) override;
+
+    void push_text(
+        std::string_view utf8,
+        Point pos,
+        float size_px,
+        Color color,
+        FontStyle style = FontStyle::Ui) override;
+    void push_clipped_text(
+        std::string_view utf8,
+        Rect box,
+        float size_px,
+        Color color,
+        FontStyle style = FontStyle::Ui,
+        bool center_v = true) override;
+
+    Size measure_text(
+        std::string_view utf8,
+        float size_px,
+        FontStyle style = FontStyle::Ui) override;
+    float line_height(float size_px, FontStyle style = FontStyle::Ui) override;
+    size_t char_offset_at_x(
+        std::string_view utf8,
+        float size_px,
+        FontStyle style,
+        float x) override;
+    std::vector<ByteSpan> wrap_text(
+        std::string_view utf8,
+        float max_width,
+        float size_px,
+        FontStyle style = FontStyle::Ui) override;
+
+    void draw_icon(IconId id, Rect bounds, Color color, float phase = 0.f) override;
+    void draw_provider_badge(
+        std::string_view provider_id,
+        Rect bounds,
+        Color fallback_accent) override;
+
+private:
+    FrameArena arena_;
+    std::vector<DrawBatch> batches_;
+    FontAtlas atlas_;
+    Theme theme_;
+    Size viewport_;
+    float scale_factor_ = 1.f;
+    float animation_time_ = 0.f;
+
+    void record_batch(bool is_glyph, uint32_t start, uint32_t count) noexcept;
+};
+
+namespace detail {
+void draw_icon(IRenderer& renderer, IconId id, Rect bounds, Color color, float phase);
+}  // namespace detail
+
+}  // namespace greencode::ui

@@ -1,0 +1,211 @@
+#include "internal.hpp"
+
+namespace greencode::ui::chat {
+namespace {
+
+constexpr float kStripH = 26.f;
+constexpr float kCardH = 30.f;
+constexpr float kCardGap = 3.f;
+constexpr size_t kOutputMaxChars = 1600;
+constexpr size_t kOutputMaxLines = 12;
+
+uint64_t turn_duration_ms(const TranscriptTurn& t) {
+    if (t.duration_ms > 0) return t.duration_ms;
+    uint64_t started = 0;
+    uint64_t finished = 0;
+    for (const WorkLogEntry& e : t.work_logs) {
+        if (e.started_ms > 0 && (started == 0 || e.started_ms < started)) started = e.started_ms;
+        if (e.finished_ms > finished) finished = e.finished_ms;
+    }
+    if (started == 0) return 0;
+    if (turn_any_running(t)) {
+        uint64_t now = unix_time_ms();
+        return now > started ? now - started : 0;
+    }
+    return finished > started ? finished - started : 0;
+}
+
+// Truncated, line-capped output preview shared by measure + render so both
+// always agree on height.
+std::string output_preview(const WorkLogEntry& e) {
+    std::string out = e.output;
+    if (out.size() > kOutputMaxChars) {
+        out.resize(kOutputMaxChars);
+        out += "\n...";
+    }
+    size_t lines = 1;
+    for (char c : out) {
+        if (c == '\n') ++lines;
+    }
+    if (lines > kOutputMaxLines) {
+        // Keep the first kOutputMaxLines lines.
+        size_t pos = 0;
+        for (size_t i = 0; i < kOutputMaxLines; ++i) {
+            size_t nl = out.find('\n', pos);
+            if (nl == std::string::npos) break;
+            pos = nl + 1;
+        }
+        out.resize(pos);
+        out += "...";
+    }
+    return out;
+}
+
+float output_preview_height(IRenderer& r, const std::string& preview) {
+    float line_h = nat_line_h(r, metrics::TEXT_CHAT_SM, FontStyle::Mono) + 2.f;
+    size_t lines = 1;
+    for (char c : preview) {
+        if (c == '\n') ++lines;
+    }
+    return static_cast<float>(lines) * line_h + 12.f;  // 6px padding top + bottom
+}
+
+void draw_status_icon(IRenderer& r, const WorkLogEntry& e, Rect box, float anim_t) {
+    const Theme& tk = r.theme();
+    if (e.running) {
+        r.draw_icon(IconId::Spinner, box, tk.accent, anim_t * 7.f);
+    } else if (e.is_error) {
+        r.draw_icon(IconId::Close, box, tk.destructive);
+    } else {
+        r.draw_icon(IconId::Check, box, tk.success);
+    }
+}
+
+}  // namespace
+
+float measure_work_log(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& t, float col_w) {
+    if (t.work_logs.empty()) return 0.f;
+    float h = kStripH;
+    if (!t.work_logs_expanded) return h;
+    h += 4.f;
+    for (const WorkLogEntry& e : t.work_logs) {
+        h += kCardH + kCardGap;
+        if (ctx.expanded_outputs.count(e.id) != 0 && !e.output.empty()) {
+            h += output_preview_height(r, output_preview(e)) + kCardGap;
+        }
+    }
+    (void)col_w;
+    return h;
+}
+
+void render_work_log(IRenderer& r, ChatCtx& ctx, TranscriptTurn& t, size_t turn_idx, Point origin,
+                     float col_w, Rect view) {
+    if (t.work_logs.empty()) return;
+    const Theme& tk = r.theme();
+    const bool running = turn_any_running(t);
+    const float strip_y = origin.y;
+
+    // --- Summary strip -----------------------------------------------------
+    const bool strip_visible = !(strip_y + kStripH < view.y || strip_y > view.y + view.h);
+    if (strip_visible) {
+        const float icon = 13.f;
+        float x = origin.x + 2.f;
+        float cy = strip_y + kStripH * 0.5f;
+        std::string label;
+        Color label_color = tk.text_secondary;
+        if (running) {
+            r.draw_icon(IconId::Spinner, Rect{x, cy - icon * 0.5f, icon, icon}, tk.accent, ctx.anim_t * 7.f);
+            x += icon + 6.f;
+            label = "Working...";
+            label_color = tk.foreground;
+            size_t n = t.work_logs.size();
+            std::string count = " (" + std::to_string(n) + (n == 1 ? " tool)" : " tools)");
+            float lw = text_width(r, label, metrics::TEXT_CHAT_SM, FontStyle::UiMedium);
+            draw_text(r, label, x, cy - nat_line_h(r, metrics::TEXT_CHAT_SM, FontStyle::UiMedium) * 0.5f,
+                      metrics::TEXT_CHAT_SM, label_color, FontStyle::UiMedium);
+            x += lw;
+            draw_text(r, count, x, cy - nat_line_h(r, metrics::TEXT_CHAT_SM, FontStyle::Ui) * 0.5f,
+                      metrics::TEXT_CHAT_SM, tk.text_tertiary, FontStyle::Ui);
+            x += text_width(r, count, metrics::TEXT_CHAT_SM, FontStyle::Ui);
+        } else {
+            r.draw_icon(IconId::Check, Rect{x, cy - icon * 0.5f, icon, icon}, tk.success);
+            x += icon + 6.f;
+            label = "Worked for " + format_duration_ms(turn_duration_ms(t));
+            draw_text(r, label, x, cy - nat_line_h(r, metrics::TEXT_CHAT_SM, FontStyle::UiMedium) * 0.5f,
+                      metrics::TEXT_CHAT_SM, label_color, FontStyle::UiMedium);
+            x += text_width(r, label, metrics::TEXT_CHAT_SM, FontStyle::UiMedium);
+        }
+        // Chevron affordance.
+        const float chev = 11.f;
+        x += 5.f;
+        r.draw_icon(t.work_logs_expanded ? IconId::ChevronDown : IconId::ChevronRightSm,
+                    Rect{x, cy - chev * 0.5f, chev, chev}, tk.text_tertiary);
+        x += chev + 2.f;
+
+        ctx.add_hit_clipped(Rect{origin.x - 4.f, strip_y, x - origin.x + 8.f, kStripH}, view,
+                            HitKind::ToggleWorkLog, static_cast<uint32_t>(turn_idx));
+    }
+
+    if (!t.work_logs_expanded) return;
+
+    // --- Expanded tool cards ------------------------------------------------
+    float y = strip_y + kStripH + 4.f;
+    for (const WorkLogEntry& e : t.work_logs) {
+        bool out_expanded = ctx.expanded_outputs.count(e.id) != 0 && !e.output.empty();
+        float card_block_h = kCardH + (out_expanded ? output_preview_height(r, output_preview(e)) + kCardGap : 0.f);
+        if (y + card_block_h >= view.y && y <= view.y + view.h) {
+            Rect card{origin.x, y, col_w, kCardH};
+            r.push_quad(card, tk.card_bg, metrics::RADIUS_MD, 1.f, tk.border);
+
+            const float sicon = 13.f;
+            draw_status_icon(r, e, Rect{card.x + 9.f, y + (kCardH - sicon) * 0.5f, sicon, sicon}, ctx.anim_t);
+
+            float tx = card.x + 9.f + sicon + 8.f;
+            float name_size = metrics::TEXT_CHAT_SM;
+            draw_text(r, e.tool_name, tx, y + (kCardH - nat_line_h(r, name_size, FontStyle::Mono)) * 0.5f,
+                      name_size, tk.foreground, FontStyle::Mono);
+            tx += text_width(r, e.tool_name, name_size, FontStyle::Mono) + 10.f;
+
+            // Right-side expand affordance when there is output to show.
+            float right_reserve = 20.f;
+            if (out_expanded || !e.output.empty()) {
+                const float ch = 10.f;
+                r.draw_icon(out_expanded ? IconId::ChevronDown : IconId::ChevronRightSm,
+                            Rect{card.x + col_w - 8.f - ch, y + (kCardH - ch) * 0.5f, ch, ch},
+                            tk.text_tertiary);
+            }
+            if (!e.summary.empty()) {
+                float avail = card.x + col_w - right_reserve - tx;
+                if (avail > 30.f) {
+                    std::string summ = truncate_to_width(r, e.summary, name_size, FontStyle::Ui, avail);
+                    draw_text(r, summ, tx, y + (kCardH - nat_line_h(r, name_size, FontStyle::Ui)) * 0.5f,
+                              name_size, tk.text_tertiary, FontStyle::Ui);
+                }
+            }
+            if (!e.output.empty()) {
+                ctx.add_hit_clipped(card, view, HitKind::ToggleToolOutput, 0, e.id);
+            }
+        }
+        y += kCardH + kCardGap;
+
+        if (out_expanded) {
+            std::string preview = output_preview(e);
+            float ph = output_preview_height(r, preview);
+            if (y + ph >= view.y && y <= view.y + view.h) {
+                Rect box{origin.x, y, col_w, ph};
+                r.push_quad(box, tk.code_block_bg, metrics::RADIUS_MD, 1.f, tk.border);
+                r.push_clip(box.inset(1.f));
+                float line_h = nat_line_h(r, metrics::TEXT_CHAT_SM, FontStyle::Mono) + 2.f;
+                float ly = y + 6.f;
+                size_t i = 0;
+                Color out_col = e.is_error ? Color::mix(tk.destructive, tk.foreground, 0.35f)
+                                           : tk.text_secondary;
+                while (i <= preview.size()) {
+                    size_t j = preview.find('\n', i);
+                    if (j == std::string::npos) j = preview.size();
+                    if (ly + line_h >= view.y && ly <= view.y + view.h) {
+                        std::string_view line(preview.data() + i, j - i);
+                        draw_text(r, line, box.x + 8.f, ly, metrics::TEXT_CHAT_SM, out_col, FontStyle::Mono);
+                    }
+                    ly += line_h;
+                    if (j >= preview.size()) break;
+                    i = j + 1;
+                }
+                r.pop_clip();
+            }
+            y += ph + kCardGap;
+        }
+    }
+}
+
+}  // namespace greencode::ui::chat

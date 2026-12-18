@@ -1,0 +1,279 @@
+#include "internal.hpp"
+
+#include <filesystem>
+
+namespace greencode::ui {
+namespace {
+
+// Dispatches one hit region. Returns true when the click was consumed.
+// Regions belonging to closed popovers are ignored (stale-frame safety).
+bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEvent& ev) {
+    using chat::HitKind;
+    AppState& st = ctx.state;
+    auto rt = st.active_runtime();
+
+    switch (hit.kind) {
+        case HitKind::ToggleWorkLog: {
+            if (!rt || static_cast<size_t>(hit.a) >= rt->turns.size()) return false;
+            TranscriptTurn& t = rt->turns[hit.a];
+            t.work_logs_expanded = !t.work_logs_expanded;
+            return true;
+        }
+        case HitKind::ToggleThinking: {
+            if (ctx.expanded_thinking.count(hit.a) != 0)
+                ctx.expanded_thinking.erase(hit.a);
+            else
+                ctx.expanded_thinking.insert(hit.a);
+            return true;
+        }
+        case HitKind::ToggleToolOutput: {
+            if (ctx.expanded_outputs.count(hit.payload) != 0)
+                ctx.expanded_outputs.erase(hit.payload);
+            else
+                ctx.expanded_outputs.insert(hit.payload);
+            return true;
+        }
+        case HitKind::CopyCode: {
+            if (st.window) st.window->clipboard_set(hit.payload);
+            st.push_toast("Copied to clipboard");
+            return true;
+        }
+        case HitKind::OpenLink:
+            st.open_link(hit.payload);
+            return true;
+        case HitKind::ScrollToBottom:
+            ctx.stick_bottom = true;
+            return true;
+        case HitKind::HeroChip:
+            ctx.composer.focused = true;
+            chat::composer_insert_text(ctx, hit.payload);
+            return true;
+        case HitKind::ComposerArea:
+            chat::composer_focus_click(ctx, ev.pos);
+            return true;
+        case HitKind::ComposerSend:
+            chat::composer_send(ctx);
+            return true;
+        case HitKind::ComposerStop:
+            st.cancel_active_turn();
+            return true;
+        case HitKind::ComposerAttach: {
+            ctx.composer.focused = true;
+            if (st.window) {
+                std::optional<std::string> picked = st.window->open_file_dialog();
+                if (picked && !picked->empty()) {
+                    // Prefer a cwd-relative path for the @ mention.
+                    std::string path = *picked;
+                    std::error_code ec;
+                    std::filesystem::path rel =
+                        std::filesystem::path(*picked).lexically_relative(st.active_cwd);
+                    if (!rel.empty()) {
+                        std::string rs = rel.string();
+                        if (rs.rfind("..", 0) != 0) path = rs;
+                    }
+                    chat::composer_insert_text(ctx, "@" + path + " ");
+                }
+            }
+            return true;
+        }
+        case HitKind::ComposerMic:
+            st.push_toast("Microphone", "Voice input is not wired up in this build");
+            return true;
+        case HitKind::PermAllow:
+            st.answer_permission(Decision::Allow);
+            return true;
+        case HitKind::PermAlways:
+            st.answer_permission(Decision::Always);
+            return true;
+        case HitKind::PermDeny:
+            st.answer_permission(Decision::Deny);
+            return true;
+        case HitKind::ModeButton:
+            st.access_picker_open = !st.access_picker_open;
+            if (st.access_picker_open) st.model_picker_open = false;
+            return true;
+        case HitKind::ModeSelect: {
+            if (!st.access_picker_open) return false;
+            static const PermissionMode kModes[] = {
+                PermissionMode::Full,
+                PermissionMode::Ask,
+                PermissionMode::Plan,
+                PermissionMode::ReadOnly,
+            };
+            if (hit.a < 4) st.set_active_mode(kModes[hit.a]);
+            st.access_picker_open = false;
+            return true;
+        }
+        case HitKind::ModelButton:
+            st.model_picker_open = !st.model_picker_open;
+            if (st.model_picker_open) st.access_picker_open = false;
+            return true;
+        case HitKind::ModelSelect:
+            if (!st.model_picker_open) return false;
+            st.set_active_model(hit.payload);
+            st.model_picker_open = false;
+            return true;
+        case HitKind::BackendSelect:
+            if (!st.model_picker_open) return false;
+            // Contract: AppState::set_active_model routes a spec equal to a
+            // configured backend name to AgentSession::set_backend.
+            st.set_active_model(hit.payload);
+            st.model_picker_open = false;
+            return true;
+        case HitKind::EffortSelect:
+            if (!st.model_picker_open) return false;
+            st.set_active_effort(hit.payload);
+            return true;  // popover stays open so the pill update is visible
+        case HitKind::AtSelect:
+            if (!ctx.composer.at_open) return false;
+            chat::composer_accept_at(ctx, hit.payload);
+            return true;
+        case HitKind::SlashSelect:
+            if (!ctx.composer.slash_open) return false;
+            chat::composer_accept_slash(ctx, hit.a);
+            return true;
+        case HitKind::None:
+            return false;
+    }
+    return false;
+}
+
+}  // namespace
+
+struct ChatView::Impl {
+    explicit Impl(AppState& s) : ctx(s) {}
+    chat::ChatCtx ctx;
+};
+
+ChatView::ChatView(AppState& state) : impl_(std::make_unique<Impl>(state)) {}
+ChatView::~ChatView() = default;
+
+void ChatView::render(IRenderer& r, Rect bounds) {
+    chat::ChatCtx& ctx = impl_->ctx;
+    ctx.hits.clear();
+    ctx.anim_t = r.animation_time();
+
+    // Session switch: drop transient view state tied to the previous thread.
+    if (ctx.layout_session != ctx.state.active_session_id) {
+        ctx.layout_session = ctx.state.active_session_id;
+        ctx.turn_layouts.clear();
+        ctx.scroll_y = 0.f;
+        ctx.stick_bottom = true;
+        ctx.expanded_outputs.clear();
+        ctx.expanded_thinking.clear();
+        ctx.model_picker.scroll = 0.f;
+    }
+
+    // Bottom block first: the transcript viewport is whatever remains above it.
+    chat::layout_composer(r, ctx, bounds);
+    Rect area{bounds.x, bounds.y, bounds.w,
+              std::max(0.f, ctx.composer_block_top - bounds.y - 8.f)};
+    chat::render_transcript(r, ctx, area);
+    chat::render_composer(r, ctx, bounds);
+}
+
+void ChatView::render_overlays(IRenderer& r, Rect bounds) {
+    chat::ChatCtx& ctx = impl_->ctx;
+    ctx.anim_t = r.animation_time();
+    chat::render_composer_overlays(r, ctx, bounds);
+    if (ctx.state.model_picker_open) chat::render_model_picker(r, ctx, bounds);
+    if (ctx.state.access_picker_open) chat::render_mode_menu(r, ctx, bounds);
+}
+
+bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
+    chat::ChatCtx& ctx = impl_->ctx;
+
+    switch (ev.type) {
+        case InputEvent::Type::MouseMove: {
+            if (ctx.state.window && bounds.contains(ev.pos)) {
+                CursorStyle cur = CursorStyle::Arrow;
+                for (auto it = ctx.hits.rbegin(); it != ctx.hits.rend(); ++it) {
+                    if (it->rect.contains(ev.pos)) {
+                        cur = (it->kind == chat::HitKind::ComposerArea) ? CursorStyle::IBeam
+                                                                       : CursorStyle::PointingHand;
+                        break;
+                    }
+                }
+                ctx.state.window->set_cursor(cur);
+            }
+            return false;
+        }
+        case InputEvent::Type::MouseDown: {
+            if (ev.button != 0) return false;
+            for (auto it = ctx.hits.rbegin(); it != ctx.hits.rend(); ++it) {
+                if (!it->rect.contains(ev.pos)) continue;
+                if (dispatch_hit(ctx, *it, ev)) return true;
+            }
+            // Clicking outside an open popover dismisses it.
+            if (ctx.state.model_picker_open && !ctx.model_picker_rect.contains(ev.pos)) {
+                ctx.state.model_picker_open = false;
+                return true;
+            }
+            if (ctx.state.access_picker_open && !ctx.mode_menu_rect.contains(ev.pos)) {
+                ctx.state.access_picker_open = false;
+                return true;
+            }
+            if (ctx.composer.at_open || ctx.composer.slash_open) {
+                ctx.composer.at_open = false;
+                ctx.composer.slash_open = false;
+                return true;
+            }
+            if (ctx.transcript_rect.contains(ev.pos)) ctx.composer.focused = false;
+            return false;
+        }
+        case InputEvent::Type::Scroll: {
+            // Convention: delta.y > 0 scrolls toward the top (macOS natural).
+            if (ctx.state.model_picker_open && ctx.model_picker_rect.contains(ev.pos)) {
+                ctx.model_picker.scroll -= ev.delta.y;
+                return true;
+            }
+            if (ctx.transcript_rect.contains(ev.pos)) {
+                const float max_scroll = std::max(0.f, ctx.content_h - ctx.transcript_rect.h);
+                ctx.scroll_y = chat::clampf(ctx.scroll_y - ev.delta.y, 0.f, max_scroll);
+                ctx.stick_bottom = ctx.scroll_y >= max_scroll - 2.f;
+                return true;
+            }
+            if (ctx.composer_rect.contains(ev.pos)) {
+                chat::ComposerState& c = ctx.composer;
+                const float max_scroll = std::max(0.f, c.content_h - c.view_h);
+                if (max_scroll > 0.f) {
+                    c.scroll = chat::clampf(c.scroll - ev.delta.y, 0.f, max_scroll);
+                    return true;
+                }
+            }
+            return false;
+        }
+        case InputEvent::Type::KeyDown: {
+            if (ev.key == KeyCode::Escape) {
+                if (ctx.state.model_picker_open) {
+                    ctx.state.model_picker_open = false;
+                    return true;
+                }
+                if (ctx.state.access_picker_open) {
+                    ctx.state.access_picker_open = false;
+                    return true;
+                }
+            }
+            if (!ctx.composer.focused) return false;
+            return chat::composer_handle_key(ctx, ev);
+        }
+        case InputEvent::Type::TextInput:
+        case InputEvent::Type::ImeMarkedText:
+        case InputEvent::Type::ImeUnmark:
+            return chat::composer_handle_text(ctx, ev);
+        default:
+            return false;
+    }
+}
+
+void ChatView::focus_composer() {
+    impl_->ctx.composer.focused = true;
+}
+
+void ChatView::insert_text_into_composer(std::string_view text) {
+    chat::ChatCtx& ctx = impl_->ctx;
+    ctx.composer.focused = true;
+    chat::composer_insert_text(ctx, text);
+}
+
+}  // namespace greencode::ui

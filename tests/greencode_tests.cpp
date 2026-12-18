@@ -1,0 +1,2605 @@
+/**
+ * GreenCode native C++20 unit & integration test suite.
+ *
+ * Zero-dependency, fast, no live external network calls.
+ * All filesystem state is isolated via set_test_home_override() pointing
+ * at a fresh temporary directory, so no real user files or Keychain
+ * entries are touched.
+ */
+
+#include <sys/types.h>  // pid_t for inspector/internal.hpp
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+// Public API headers
+#include "greencode/core/agent.hpp"
+#include "greencode/core/auth.hpp"
+#include "greencode/core/config.hpp"
+#include "greencode/core/crypto.hpp"
+#include "greencode/core/json.hpp"
+#include "greencode/core/provider.hpp"
+#include "greencode/core/session.hpp"
+#include "greencode/core/tools.hpp"
+#include "greencode/core/toml.hpp"
+#include "greencode/core/types.hpp"
+#include "greencode/core/workspace_meta.hpp"
+#include "greencode/ui/engine.hpp"
+
+// Internal headers explicitly designed for test inclusion.
+#include "../src/ui/inspector/internal.hpp"
+
+// vt100.cpp is compiled into the `greencode` executable target, not into
+// any library. Including the .cpp here compiles it directly into the test
+// binary so Vt100Screen can be exercised.
+#include "../src/ui/inspector/vt100.cpp"
+
+namespace fs = std::filesystem;
+using namespace greencode;
+
+// ===========================================================================
+// Test framework
+// ===========================================================================
+
+namespace {
+
+using TestFunc = void (*)();
+
+struct TestCase {
+    std::string name;
+    TestFunc func;
+};
+
+std::vector<TestCase>& registry() {
+    static std::vector<TestCase> r;
+    return r;
+}
+
+bool g_current_failed = false;
+int g_assertions_run = 0;
+
+struct Registrar {
+    Registrar(const char* name, TestFunc fn) {
+        registry().push_back({name, fn});
+    }
+};
+
+void fail(const char* file, int line, const std::string& msg) {
+    std::cerr << "  FAIL " << file << ":" << line << ": " << msg << "\n";
+    g_current_failed = true;
+}
+
+}  // namespace
+
+#define TEST(name)                                                       \
+    static void test_fn_##name();                                        \
+    static ::Registrar test_reg_##name(#name, test_fn_##name);           \
+    static void test_fn_##name()
+
+#define ASSERT_TRUE(cond)                                                \
+    do {                                                                 \
+        ++g_assertions_run;                                              \
+        if (!(cond)) {                                                   \
+            fail(__FILE__, __LINE__, "ASSERT_TRUE(" #cond ")");         \
+            return;                                                      \
+        }                                                                \
+    } while (0)
+
+#define ASSERT_FALSE(cond) ASSERT_TRUE(!(cond))
+
+#define ASSERT_EQ(a, b)                                                  \
+    do {                                                                 \
+        ++g_assertions_run;                                              \
+        if (!((a) == (b))) {                                             \
+            fail(__FILE__, __LINE__,                                     \
+                 "ASSERT_EQ(" #a ", " #b ")");                          \
+            return;                                                      \
+        }                                                                \
+    } while (0)
+
+#define ASSERT_NE(a, b)                                                  \
+    do {                                                                 \
+        ++g_assertions_run;                                              \
+        if ((a) == (b)) {                                                \
+            fail(__FILE__, __LINE__,                                     \
+                 "ASSERT_NE(" #a ", " #b ")");                          \
+            return;                                                      \
+        }                                                                \
+    } while (0)
+
+#define ASSERT_OK(result)                                                \
+    do {                                                                 \
+        ++g_assertions_run;                                              \
+        if (!(result)) {                                                 \
+            fail(__FILE__, __LINE__,                                     \
+                 "ASSERT_OK(" #result ") failed: " + (result).err);     \
+            return;                                                      \
+        }                                                                \
+    } while (0)
+
+// ===========================================================================
+// Helpers
+// ===========================================================================
+
+namespace {
+
+fs::path make_temp_dir(const std::string& prefix) {
+    static std::atomic<int> counter{0};
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    fs::path dir = fs::temp_directory_path() /
+        (prefix + "_" + std::to_string(++counter) + "_" + std::to_string(ms));
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    return dir;
+}
+
+void write_file(const fs::path& path, std::string_view content) {
+    std::error_code ec;
+    if (!path.parent_path().empty()) fs::create_directories(path.parent_path(), ec);
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    f << content;
+}
+
+std::string read_file(const fs::path& path) {
+    std::ifstream f(path, std::ios::binary);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+// RAII guard for set_test_home_override.
+struct TestHomeGuard {
+    fs::path dir;
+    explicit TestHomeGuard(const std::string& prefix) : dir(make_temp_dir(prefix)) {
+        set_test_home_override(dir);
+    }
+    ~TestHomeGuard() {
+        set_test_home_override(std::nullopt);
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+    }
+    TestHomeGuard(const TestHomeGuard&) = delete;
+    TestHomeGuard& operator=(const TestHomeGuard&) = delete;
+};
+
+// RAII guard for environment variables.
+struct EnvGuard {
+    std::string name;
+    std::optional<std::string> saved;
+    explicit EnvGuard(std::string n) : name(std::move(n)) {
+        if (const char* v = std::getenv(name.c_str())) saved = std::string(v);
+    }
+    ~EnvGuard() {
+        if (saved) {
+            setenv(name.c_str(), saved->c_str(), 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+    void set(const std::string& value) { setenv(name.c_str(), value.c_str(), 1); }
+    void clear() { unsetenv(name.c_str()); }
+    EnvGuard(const EnvGuard&) = delete;
+    EnvGuard& operator=(const EnvGuard&) = delete;
+};
+
+}  // namespace
+
+// ===========================================================================
+// JSON tests
+// ===========================================================================
+
+TEST(json_roundtrip_primitives) {
+    {
+        auto j = Json::parse("null");
+        ASSERT_TRUE(j.has_value());
+        ASSERT_TRUE(j->is_null());
+        ASSERT_EQ(j->dump(), "null");
+    }
+    {
+        auto j = Json::parse("true");
+        ASSERT_TRUE(j.has_value());
+        ASSERT_TRUE(j->is_bool());
+        ASSERT_TRUE(j->as_bool());
+        ASSERT_EQ(j->dump(), "true");
+
+        auto f = Json::parse("false");
+        ASSERT_TRUE(f.has_value());
+        ASSERT_FALSE(f->as_bool());
+    }
+    {
+        auto j = Json::parse("42");
+        ASSERT_TRUE(j.has_value());
+        ASSERT_TRUE(j->is_int());
+        ASSERT_EQ(j->as_int(), 42);
+        ASSERT_EQ(j->dump(), "42");
+
+        auto neg = Json::parse("-17");
+        ASSERT_TRUE(neg.has_value());
+        ASSERT_EQ(neg->as_int(), -17);
+
+        auto big = Json::parse("9223372036854775807");
+        ASSERT_TRUE(big.has_value());
+        ASSERT_EQ(big->as_int(), INT64_MAX);
+    }
+    {
+        auto j = Json::parse("3.14");
+        ASSERT_TRUE(j.has_value());
+        ASSERT_TRUE(j->is_double());
+        ASSERT_TRUE(std::abs(j->as_double() - 3.14) < 1e-9);
+
+        auto exp = Json::parse("1.5e3");
+        ASSERT_TRUE(exp.has_value());
+        ASSERT_TRUE(std::abs(exp->as_double() - 1500.0) < 1e-9);
+    }
+    {
+        auto j = Json::parse("\"hello\\nworld\\t\\\"quoted\\\"\"");
+        ASSERT_TRUE(j.has_value());
+        ASSERT_TRUE(j->is_string());
+        ASSERT_EQ(j->as_string(), "hello\nworld\t\"quoted\"");
+    }
+}
+
+TEST(json_roundtrip_nested) {
+    const char* input = R"({
+        "name": "GreenCode",
+        "version": 2,
+        "stable": true,
+        "tags": ["cpp", "native", "fast"],
+        "nested": {
+            "deep": {
+                "value": 123,
+                "items": [1, 2, 3]
+            }
+        },
+        "empty_obj": {},
+        "empty_arr": []
+    })";
+
+    std::string err;
+    auto j = Json::parse(input, &err);
+    ASSERT_TRUE(j.has_value());
+    ASSERT_TRUE(j->is_object());
+    ASSERT_EQ(j->get_str("name"), "GreenCode");
+    ASSERT_EQ(j->get_int("version"), 2);
+    ASSERT_TRUE(j->get_bool("stable"));
+
+    const Json& tags = (*j)["tags"];
+    ASSERT_TRUE(tags.is_array());
+    ASSERT_EQ(tags.size(), 3u);
+    ASSERT_EQ(tags.at(0).as_string(), "cpp");
+
+    const Json& nested = (*j)["nested"]["deep"];
+    ASSERT_EQ(nested.get_int("value"), 123);
+    ASSERT_EQ(nested["items"].size(), 3u);
+
+    ASSERT_TRUE((*j)["empty_obj"].is_object());
+    ASSERT_TRUE((*j)["empty_arr"].is_array());
+
+    std::string dumped = j->dump();
+    auto j2 = Json::parse(dumped, &err);
+    ASSERT_TRUE(j2.has_value());
+    ASSERT_TRUE(*j == *j2);
+
+    std::string pretty = j->dump(2);
+    auto j3 = Json::parse(pretty, &err);
+    ASSERT_TRUE(j3.has_value());
+    ASSERT_TRUE(*j == *j3);
+}
+
+TEST(json_utf8_japanese) {
+    const std::string japanese = "こんにちは世界";
+    Json j = Json::object();
+    j["greeting"] = japanese;
+    j["numbers"] = Json::Array{Json(1), Json(2), Json(3)};
+
+    std::string dumped = j.dump();
+    ASSERT_TRUE(dumped.find(japanese) != std::string::npos);
+
+    auto parsed = Json::parse(dumped);
+    ASSERT_TRUE(parsed.has_value());
+    ASSERT_EQ(parsed->get_str("greeting"), japanese);
+}
+
+TEST(json_unicode_escapes) {
+    {
+        auto j = Json::parse("\"\\u3042\"");
+        ASSERT_TRUE(j.has_value());
+        ASSERT_EQ(j->as_string(), "\xE3\x81\x82");
+    }
+    {
+        auto j = Json::parse("\"\\uD83D\\uDE80\"");
+        ASSERT_TRUE(j.has_value());
+        ASSERT_EQ(j->as_string(), "\xF0\x9F\x9A\x80");
+        ASSERT_EQ(j->as_string(), "🚀");
+    }
+    {
+        std::string err;
+        auto j = Json::parse("\"\\uD83D\"", &err);
+        ASSERT_FALSE(j.has_value());
+        ASSERT_FALSE(err.empty());
+    }
+    {
+        std::string err;
+        auto j = Json::parse("\"\\uDE80\"", &err);
+        ASSERT_FALSE(j.has_value());
+        ASSERT_FALSE(err.empty());
+    }
+}
+
+TEST(json_malformed_errors) {
+    struct Case { const char* input; };
+    const Case cases[] = {
+        {""},
+        {"{"},
+        {"[1, 2"},
+        {"{\"a\":}"},
+        {"{\"a\" 1}"},
+        {"[1 2]"},
+        {"{\"a\":1,}"},
+        {"\"unterminated"},
+        {"\"bad\\xescape\""},
+        {"nul"},
+        {"true false"},
+        {"01"},
+        {"+1"},
+        {"{\"a\":1} garbage"},
+    };
+    for (const auto& c : cases) {
+        std::string err;
+        auto j = Json::parse(c.input, &err);
+        ASSERT_FALSE(j.has_value());
+        ASSERT_FALSE(err.empty());
+    }
+
+    std::string err;
+    Json::parse("{\"a\": ?}", &err);
+    ASSERT_TRUE(err.find("offset") != std::string::npos ||
+                err.find("unexpected") != std::string::npos);
+}
+
+TEST(json_builder_api) {
+    Json root = Json::object();
+    root["name"] = "test";
+    root["count"] = 42;
+    root["enabled"] = true;
+
+    Json arr = Json::array();
+    arr.push_back("a");
+    arr.push_back("b");
+    root["items"] = std::move(arr);
+
+    Json nested = Json::object();
+    nested["key"] = "value";
+    root["nested"] = std::move(nested);
+
+    ASSERT_EQ(root.get_str("name"), "test");
+    ASSERT_EQ(root.get_int("count"), 42);
+    ASSERT_TRUE(root.get_bool("enabled"));
+    ASSERT_EQ(root["items"].size(), 2u);
+    ASSERT_EQ(root["nested"].get_str("key"), "value");
+    ASSERT_TRUE(root.contains("name"));
+    ASSERT_FALSE(root.contains("missing"));
+    ASSERT_TRUE(root["missing"].is_null());
+    ASSERT_EQ(root.get_str("missing", "fallback"), "fallback");
+    ASSERT_EQ(root.get_int("missing", 99), 99);
+}
+
+// ===========================================================================
+// TOML tests
+// ===========================================================================
+
+TEST(toml_tables_and_dotted_keys) {
+    const char* input = R"(
+# A comment
+title = "GreenCode Config"
+a.b.c = 42
+
+[providers.anthropic]
+base_url = "https://api.anthropic.com/v1"
+api_key_env = "ANTHROPIC_API_KEY"
+
+[providers.openai]
+base_url = "https://api.openai.com/v1"
+)";
+
+    std::string err;
+    auto j = toml::parse(input, &err);
+    ASSERT_TRUE(j.has_value());
+    ASSERT_TRUE(j->is_object());
+
+    ASSERT_EQ(j->get_str("title"), "GreenCode Config");
+
+    const Json& providers = (*j)["providers"];
+    ASSERT_TRUE(providers.is_object());
+    ASSERT_EQ(providers["anthropic"].get_str("base_url"),
+              "https://api.anthropic.com/v1");
+    ASSERT_EQ(providers["anthropic"].get_str("api_key_env"), "ANTHROPIC_API_KEY");
+    ASSERT_EQ(providers["openai"].get_str("base_url"),
+              "https://api.openai.com/v1");
+
+    ASSERT_EQ((*j)["a"]["b"].get_int("c"), 42);
+}
+
+TEST(toml_array_of_tables) {
+    const char* input = R"(
+[[backends]]
+name = "claude"
+command = ["claude", "--flag"]
+protocol = "cli-stream"
+
+[[backends]]
+name = "vibe"
+command = ["vibe"]
+protocol = "acp"
+available = true
+)";
+
+    std::string err;
+    auto j = toml::parse(input, &err);
+    ASSERT_TRUE(j.has_value());
+
+    const Json& backends = (*j)["backends"];
+    ASSERT_TRUE(backends.is_array());
+    ASSERT_EQ(backends.size(), 2u);
+
+    ASSERT_EQ(backends.at(0).get_str("name"), "claude");
+    ASSERT_EQ(backends.at(0).get_str("protocol"), "cli-stream");
+    const Json& cmd0 = backends.at(0)["command"];
+    ASSERT_TRUE(cmd0.is_array());
+    ASSERT_EQ(cmd0.size(), 2u);
+    ASSERT_EQ(cmd0.at(0).as_string(), "claude");
+
+    ASSERT_EQ(backends.at(1).get_str("name"), "vibe");
+    ASSERT_TRUE(backends.at(1).get_bool("available"));
+}
+
+TEST(toml_multiline_strings_and_arrays) {
+    const char* input = R"(
+multi = """
+line one
+line two
+line three
+"""
+
+literal = '''no \n escape here'''
+
+numbers = [1, 2, 3, 100]
+mixed = ["a", "b", "c"]
+floats = [1.5, 2.75]
+bools = [true, false]
+
+hex_val = 0xDEADBEEF
+underscored = 1_000_000
+neg = -42
+)";
+
+    std::string err;
+    auto j = toml::parse(input, &err);
+    ASSERT_TRUE(j.has_value());
+
+    const std::string& multi = (*j)["multi"].as_string();
+    ASSERT_TRUE(multi.find("line one") != std::string::npos);
+    ASSERT_TRUE(multi.find("line two") != std::string::npos);
+    ASSERT_TRUE(multi.find("line three") != std::string::npos);
+
+    ASSERT_EQ(j->get_str("literal"), "no \\n escape here");
+
+    const Json& numbers = (*j)["numbers"];
+    ASSERT_TRUE(numbers.is_array());
+    ASSERT_EQ(numbers.size(), 4u);
+    ASSERT_EQ(numbers.at(0).as_int(), 1);
+    ASSERT_EQ(numbers.at(3).as_int(), 100);
+
+    const Json& floats = (*j)["floats"];
+    ASSERT_TRUE(std::abs(floats.at(0).as_double() - 1.5) < 1e-9);
+    ASSERT_TRUE(std::abs(floats.at(1).as_double() - 2.75) < 1e-9);
+
+    const Json& bools = (*j)["bools"];
+    ASSERT_TRUE(bools.at(0).as_bool());
+    ASSERT_FALSE(bools.at(1).as_bool());
+
+    ASSERT_EQ(j->get_int("hex_val"), 0xDEADBEEF);
+    ASSERT_EQ(j->get_int("underscored"), 1000000);
+    ASSERT_EQ(j->get_int("neg"), -42);
+}
+
+TEST(toml_inline_tables) {
+    const char* input = R"(
+point = {x = 1, y = 2}
+config = {name = "test", nested = {deep = true}}
+)";
+
+    std::string err;
+    auto j = toml::parse(input, &err);
+    ASSERT_TRUE(j.has_value());
+
+    ASSERT_EQ((*j)["point"].get_int("x"), 1);
+    ASSERT_EQ((*j)["point"].get_int("y"), 2);
+    ASSERT_EQ((*j)["config"].get_str("name"), "test");
+    ASSERT_TRUE((*j)["config"]["nested"].get_bool("deep"));
+}
+
+TEST(toml_roundtrip_dump_parse) {
+    Json root = Json::object();
+    root["title"] = "RoundTrip";
+    root["version"] = 3;
+    root["enabled"] = true;
+    root["pi"] = 3.14;
+
+    Json tags = Json::array();
+    tags.push_back("cpp");
+    tags.push_back("native");
+    root["tags"] = std::move(tags);
+
+    Json provider = Json::object();
+    provider["base_url"] = "https://example.com/v1";
+    provider["api_key_env"] = "TEST_KEY";
+    provider["priority"] = 1;
+    Json providers = Json::object();
+    providers["myprovider"] = std::move(provider);
+    root["providers"] = std::move(providers);
+
+    Json backend1 = Json::object();
+    backend1["name"] = "alpha";
+    backend1["available"] = true;
+    Json backend2 = Json::object();
+    backend2["name"] = "beta";
+    backend2["available"] = false;
+    Json backends = Json::array();
+    backends.push_back(std::move(backend1));
+    backends.push_back(std::move(backend2));
+    root["backends"] = std::move(backends);
+
+    std::string toml_str = toml::dump(root);
+    ASSERT_FALSE(toml_str.empty());
+
+    std::string err;
+    auto parsed = toml::parse(toml_str, &err);
+    ASSERT_TRUE(parsed.has_value());
+
+    ASSERT_EQ(parsed->get_str("title"), "RoundTrip");
+    ASSERT_EQ(parsed->get_int("version"), 3);
+    ASSERT_TRUE(parsed->get_bool("enabled"));
+    ASSERT_TRUE(std::abs((*parsed)["pi"].as_double() - 3.14) < 1e-9);
+
+    ASSERT_EQ((*parsed)["tags"].size(), 2u);
+    ASSERT_EQ((*parsed)["tags"].at(0).as_string(), "cpp");
+
+    ASSERT_EQ((*parsed)["providers"]["myprovider"].get_str("base_url"),
+              "https://example.com/v1");
+    ASSERT_EQ((*parsed)["providers"]["myprovider"].get_int("priority"), 1);
+
+    const Json& bt = (*parsed)["backends"];
+    ASSERT_TRUE(bt.is_array());
+    ASSERT_EQ(bt.size(), 2u);
+    ASSERT_EQ(bt.at(0).get_str("name"), "alpha");
+    ASSERT_TRUE(bt.at(0).get_bool("available"));
+    ASSERT_EQ(bt.at(1).get_str("name"), "beta");
+    ASSERT_FALSE(bt.at(1).get_bool("available", true));
+}
+
+TEST(toml_malformed_errors) {
+    std::string err;
+
+    auto j1 = toml::parse("[table\nkey = 1", &err);
+    ASSERT_FALSE(j1.has_value());
+    ASSERT_FALSE(err.empty());
+
+    err.clear();
+    auto j2 = toml::parse("key 42", &err);
+    ASSERT_FALSE(j2.has_value());
+
+    err.clear();
+    auto j3 = toml::parse("key = \"unterminated", &err);
+    ASSERT_FALSE(j3.has_value());
+
+    err.clear();
+    auto j4 = toml::parse("key = @invalid", &err);
+    ASSERT_FALSE(j4.has_value());
+}
+
+// ===========================================================================
+// Crypto tests
+// ===========================================================================
+
+TEST(crypto_sha256_known_vectors) {
+    ASSERT_EQ(crypto::sha256_hex("abc"),
+              "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    ASSERT_EQ(crypto::sha256_hex(""),
+              "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    ASSERT_EQ(crypto::sha256_hex("hello world"),
+              "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9");
+}
+
+TEST(crypto_hex_encode_decode) {
+    const std::string data = "Hello, World!";
+    std::vector<uint8_t> bytes(data.begin(), data.end());
+
+    std::string encoded = crypto::hex_encode(bytes);
+    ASSERT_EQ(encoded, "48656c6c6f2c20576f726c6421");
+
+    auto decoded = crypto::hex_decode(encoded);
+    ASSERT_TRUE(decoded.has_value());
+    ASSERT_EQ(decoded->size(), bytes.size());
+    ASSERT_TRUE(std::equal(decoded->begin(), decoded->end(), bytes.begin()));
+
+    ASSERT_FALSE(crypto::hex_decode("abc").has_value());
+    ASSERT_FALSE(crypto::hex_decode("zz").has_value());
+}
+
+TEST(crypto_base64_encode_decode) {
+    struct Case { std::string raw; std::string encoded; };
+    const Case cases[] = {
+        {"", ""},
+        {"f", "Zg=="},
+        {"fo", "Zm8="},
+        {"foo", "Zm9v"},
+        {"foob", "Zm9vYg=="},
+        {"fooba", "Zm9vYmE="},
+        {"foobar", "Zm9vYmFy"},
+        {"hello", "aGVsbG8="},
+    };
+    for (const auto& c : cases) {
+        std::vector<uint8_t> bytes(c.raw.begin(), c.raw.end());
+        ASSERT_EQ(crypto::base64_encode(bytes), c.encoded);
+
+        auto decoded = crypto::base64_decode(c.encoded);
+        ASSERT_TRUE(decoded.has_value());
+        std::string roundtrip(decoded->begin(), decoded->end());
+        ASSERT_EQ(roundtrip, c.raw);
+    }
+
+    ASSERT_FALSE(crypto::base64_decode("!!!").has_value());
+    ASSERT_FALSE(crypto::base64_decode("A").has_value());
+}
+
+TEST(crypto_base64url) {
+    std::vector<uint8_t> bytes = {0xfb, 0xff, 0xfe};
+    std::string standard = crypto::base64_encode(bytes);
+    std::string url = crypto::base64url_encode(bytes);
+
+    ASSERT_TRUE(standard.find('+') != std::string::npos ||
+                standard.find('/') != std::string::npos);
+    ASSERT_TRUE(url.find('+') == std::string::npos);
+    ASSERT_TRUE(url.find('/') == std::string::npos);
+    ASSERT_TRUE(url.find('=') == std::string::npos);
+    ASSERT_TRUE(url.size() <= standard.size());
+}
+
+TEST(crypto_uuid_v4_format) {
+    for (int i = 0; i < 100; ++i) {
+        std::string uuid = crypto::generate_uuid_v4();
+        ASSERT_EQ(uuid.size(), 36u);
+
+        ASSERT_EQ(uuid[8], '-');
+        ASSERT_EQ(uuid[13], '-');
+        ASSERT_EQ(uuid[18], '-');
+        ASSERT_EQ(uuid[23], '-');
+
+        ASSERT_EQ(uuid[14], '4');
+
+        char variant = uuid[19];
+        ASSERT_TRUE(variant == '8' || variant == '9' ||
+                    variant == 'a' || variant == 'b');
+
+        for (size_t j = 0; j < uuid.size(); ++j) {
+            if (j == 8 || j == 13 || j == 18 || j == 23) continue;
+            char c = uuid[j];
+            ASSERT_TRUE((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
+        }
+    }
+
+    ASSERT_NE(crypto::generate_uuid_v4(), crypto::generate_uuid_v4());
+}
+
+TEST(crypto_random_bytes_and_hex) {
+    auto bytes = crypto::random_bytes(32);
+    ASSERT_EQ(bytes.size(), 32u);
+
+    auto bytes2 = crypto::random_bytes(32);
+    ASSERT_TRUE(bytes != bytes2);
+
+    std::string hex = crypto::random_hex(16);
+    ASSERT_EQ(hex.size(), 32u);
+    for (char c : hex) {
+        ASSERT_TRUE((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
+    }
+}
+
+TEST(crypto_aes256_gcm_roundtrip) {
+    auto key_vec = crypto::random_bytes(32);
+    std::span<const uint8_t> key(key_vec.data(), key_vec.size());
+
+    const std::string plaintext = "The quick brown fox jumps over the lazy dog";
+    std::vector<uint8_t> pt(plaintext.begin(), plaintext.end());
+
+    const std::string aad_str = "additional-authenticated-data";
+    std::vector<uint8_t> aad(aad_str.begin(), aad_str.end());
+
+    auto sealed = crypto::aes256_gcm_encrypt(key, pt, aad);
+    ASSERT_TRUE(sealed.has_value());
+    ASSERT_EQ(sealed->size(), 12 + plaintext.size() + 16);
+
+    auto decrypted = crypto::aes256_gcm_decrypt(key, *sealed, aad);
+    ASSERT_TRUE(decrypted.has_value());
+    std::string result(decrypted->begin(), decrypted->end());
+    ASSERT_EQ(result, plaintext);
+
+    auto no_aad = crypto::aes256_gcm_decrypt(key, *sealed, {});
+    ASSERT_FALSE(no_aad.has_value());
+
+    std::vector<uint8_t> wrong_aad = {'w', 'r', 'o', 'n', 'g'};
+    auto bad_aad = crypto::aes256_gcm_decrypt(key, *sealed, wrong_aad);
+    ASSERT_FALSE(bad_aad.has_value());
+}
+
+TEST(crypto_aes256_gcm_tamper_detection) {
+    auto key_vec = crypto::random_bytes(32);
+    std::span<const uint8_t> key(key_vec.data(), key_vec.size());
+
+    const std::string plaintext = "secret message";
+    std::vector<uint8_t> pt(plaintext.begin(), plaintext.end());
+
+    auto sealed = crypto::aes256_gcm_encrypt(key, pt, {});
+    ASSERT_TRUE(sealed.has_value());
+
+    {
+        auto tampered = *sealed;
+        tampered[12] ^= 0x01;
+        auto result = crypto::aes256_gcm_decrypt(key, tampered, {});
+        ASSERT_FALSE(result.has_value());
+    }
+    {
+        auto tampered = *sealed;
+        tampered[tampered.size() - 1] ^= 0xFF;
+        auto result = crypto::aes256_gcm_decrypt(key, tampered, {});
+        ASSERT_FALSE(result.has_value());
+    }
+    {
+        auto tampered = *sealed;
+        tampered[0] ^= 0x01;
+        auto result = crypto::aes256_gcm_decrypt(key, tampered, {});
+        ASSERT_FALSE(result.has_value());
+    }
+    {
+        auto wrong_key_vec = crypto::random_bytes(32);
+        std::span<const uint8_t> wrong_key(wrong_key_vec.data(), wrong_key_vec.size());
+        auto result = crypto::aes256_gcm_decrypt(wrong_key, *sealed, {});
+        ASSERT_FALSE(result.has_value());
+    }
+    {
+        std::vector<uint8_t> truncated(sealed->begin(), sealed->begin() + 20);
+        auto result = crypto::aes256_gcm_decrypt(key, truncated, {});
+        ASSERT_FALSE(result.has_value());
+    }
+    {
+        auto short_key = crypto::random_bytes(16);
+        std::span<const uint8_t> sk(short_key.data(), short_key.size());
+        auto enc = crypto::aes256_gcm_encrypt(sk, pt, {});
+        ASSERT_FALSE(enc.has_value());
+    }
+}
+
+TEST(crypto_aes256_gcm_empty_plaintext) {
+    auto key_vec = crypto::random_bytes(32);
+    std::span<const uint8_t> key(key_vec.data(), key_vec.size());
+
+    auto sealed = crypto::aes256_gcm_encrypt(key, {}, {});
+    ASSERT_TRUE(sealed.has_value());
+    ASSERT_EQ(sealed->size(), 28u);
+
+    auto decrypted = crypto::aes256_gcm_decrypt(key, *sealed, {});
+    ASSERT_TRUE(decrypted.has_value());
+    ASSERT_TRUE(decrypted->empty());
+}
+
+// ===========================================================================
+// Config tests
+// ===========================================================================
+
+TEST(config_defaults_and_presets) {
+    Config cfg = Config::defaults();
+
+    ASSERT_EQ(cfg.model, "anthropic/claude-sonnet-5-5");
+    ASSERT_EQ(cfg.mode, PermissionMode::Ask);
+    ASSERT_EQ(cfg.max_tokens, 16384u);
+    ASSERT_EQ(cfg.theme, "dark");
+    ASSERT_TRUE(cfg.compaction_enabled);
+
+    ASSERT_TRUE(cfg.providers.count("anthropic") > 0);
+    ASSERT_TRUE(cfg.providers.count("openai") > 0);
+    ASSERT_TRUE(cfg.providers.count("mistral") > 0);
+    ASSERT_TRUE(cfg.providers.count("google") > 0);
+
+    const auto& anthropic = cfg.providers.at("anthropic");
+    ASSERT_EQ(anthropic.wire, WireKind::Anthropic);
+    ASSERT_EQ(anthropic.base_url, "https://api.anthropic.com/v1");
+    ASSERT_EQ(anthropic.api_key_env, "ANTHROPIC_API_KEY");
+    ASSERT_FALSE(anthropic.models.empty());
+
+    ASSERT_FALSE(cfg.tools.empty());
+}
+
+TEST(config_save_load_roundtrip) {
+    TestHomeGuard home("gc_config_test");
+
+    Config cfg = Config::defaults();
+    cfg.model = "mistral/mistral-5-0-flash";
+    cfg.theme = "light";
+    cfg.mode = PermissionMode::Full;
+    cfg.max_tokens = 32768;
+    cfg.effort = "high";
+    cfg.compaction_method = "snap";
+    cfg.models = {"model-a", "model-b"};
+    cfg.model_roles["reviewer"] = "anthropic/claude-opus-5-5";
+
+    ProviderCfg custom;
+    custom.name = "myprovider";
+    custom.wire = WireKind::OpenAI;
+    custom.base_url = "https://my.example.com/v1";
+    custom.api_key_env = "MYPROVIDER_API_KEY";
+    custom.models = {"my-model-1", "my-model-2"};
+    cfg.providers["myprovider"] = custom;
+
+    BackendCfg backend;
+    backend.name = "mybackend";
+    backend.command = {"mybackend", "--serve"};
+    backend.protocol = ExternalProtocol::Acp;
+    backend.available = true;
+    cfg.backends.push_back(backend);
+
+    auto save_result = cfg.save();
+    ASSERT_OK(save_result);
+
+    fs::path config_file = home.dir / "config.toml";
+    ASSERT_TRUE(fs::exists(config_file));
+
+    auto load_result = Config::load();
+    ASSERT_OK(load_result);
+    const Config& loaded = load_result.value();
+
+    ASSERT_EQ(loaded.model, "mistral/mistral-5-0-flash");
+    ASSERT_EQ(loaded.theme, "light");
+    ASSERT_EQ(loaded.mode, PermissionMode::Full);
+    ASSERT_EQ(loaded.max_tokens, 32768u);
+    ASSERT_TRUE(loaded.effort.has_value());
+    ASSERT_EQ(*loaded.effort, "high");
+    ASSERT_EQ(loaded.compaction_method, "snap");
+
+    ASSERT_EQ(loaded.models.size(), 2u);
+    ASSERT_EQ(loaded.models[0], "model-a");
+
+    ASSERT_TRUE(loaded.model_roles.count("reviewer") > 0);
+    ASSERT_EQ(loaded.model_roles.at("reviewer"), "anthropic/claude-opus-5-5");
+
+    ASSERT_TRUE(loaded.providers.count("myprovider") > 0);
+    const auto& lp = loaded.providers.at("myprovider");
+    ASSERT_EQ(lp.base_url, "https://my.example.com/v1");
+    ASSERT_EQ(lp.api_key_env, "MYPROVIDER_API_KEY");
+    ASSERT_EQ(lp.models.size(), 2u);
+
+    ASSERT_TRUE(loaded.providers.count("anthropic") > 0);
+
+    ASSERT_EQ(loaded.backends.size(), 1u);
+    ASSERT_EQ(loaded.backends[0].name, "mybackend");
+    ASSERT_EQ(loaded.backends[0].protocol, ExternalProtocol::Acp);
+    ASSERT_TRUE(loaded.backends[0].available);
+}
+
+TEST(config_load_missing_file_returns_defaults) {
+    TestHomeGuard home("gc_config_missing");
+
+    auto result = Config::load();
+    ASSERT_OK(result);
+    ASSERT_EQ(result.value().model, "anthropic/claude-sonnet-5-5");
+    ASSERT_TRUE(result.value().providers.count("anthropic") > 0);
+}
+
+TEST(config_all_picker_models) {
+    Config cfg = Config::defaults();
+    auto models = cfg.all_picker_models();
+    ASSERT_FALSE(models.empty());
+
+    bool found_anthropic = false;
+    for (const auto& m : models) {
+        if (m.find("anthropic/") == 0) { found_anthropic = true; break; }
+    }
+    ASSERT_TRUE(found_anthropic);
+}
+
+// ===========================================================================
+// Auth tests (isolated via set_test_home_override, no real Keychain)
+// ===========================================================================
+
+TEST(auth_resolve_secret_from_env) {
+    TestHomeGuard home("gc_auth_env");
+    EnvGuard env("ZZTEST_PROVIDER_API_KEY");
+    env.set("env-secret-key-123");
+
+    Config cfg = Config::defaults();
+    auto secret = AuthStore::resolve_secret("zztest-provider", cfg);
+    ASSERT_TRUE(secret.has_value());
+    ASSERT_EQ(*secret, "env-secret-key-123");
+
+    auto status = AuthStore::status("zztest-provider", cfg);
+    ASSERT_TRUE(status.signed_in);
+    ASSERT_EQ(status.source, "env");
+}
+
+TEST(auth_resolve_secret_from_auth_json) {
+    TestHomeGuard home("gc_auth_json");
+    EnvGuard env("ZZTEST_PROVIDER_API_KEY");
+    env.clear();
+
+    Json auth = Json::object();
+    auth["zztest-provider"] = "json-secret-key-456";
+    write_file(home.dir / "auth.json", auth.dump(2));
+
+    Config cfg = Config::defaults();
+    auto secret = AuthStore::resolve_secret("zztest-provider", cfg);
+    ASSERT_TRUE(secret.has_value());
+    ASSERT_EQ(*secret, "json-secret-key-456");
+
+    auto status = AuthStore::status("zztest-provider", cfg);
+    ASSERT_TRUE(status.signed_in);
+    ASSERT_EQ(status.source, "auth.json");
+}
+
+TEST(auth_resolve_secret_from_config_inline) {
+    TestHomeGuard home("gc_auth_inline");
+    EnvGuard env("ZZTEST_PROVIDER_API_KEY");
+    env.clear();
+
+    Config cfg = Config::defaults();
+    ProviderCfg p;
+    p.name = "zztest-provider";
+    p.api_key = "inline-config-key-789";
+    cfg.providers["zztest-provider"] = p;
+
+    auto secret = AuthStore::resolve_secret("zztest-provider", cfg);
+    ASSERT_TRUE(secret.has_value());
+    ASSERT_EQ(*secret, "inline-config-key-789");
+}
+
+TEST(auth_resolve_secret_none) {
+    TestHomeGuard home("gc_auth_none");
+    EnvGuard env("ZZTEST_PROVIDER_API_KEY");
+    env.clear();
+
+    Config cfg = Config::defaults();
+    auto secret = AuthStore::resolve_secret("zztest-provider", cfg);
+    ASSERT_FALSE(secret.has_value());
+
+    auto status = AuthStore::status("zztest-provider", cfg);
+    ASSERT_FALSE(status.signed_in);
+    ASSERT_EQ(status.source, "none");
+}
+
+TEST(auth_set_and_clear_secret) {
+    TestHomeGuard home("gc_auth_setclear");
+    EnvGuard env("ZZTEST_PROVIDER_API_KEY");
+    env.clear();
+
+    Config cfg = Config::defaults();
+
+    auto before = AuthStore::resolve_secret("zztest-provider", cfg);
+    ASSERT_FALSE(before.has_value());
+
+    auto set_result = AuthStore::set_secret("zztest-provider", "my-secret-value");
+    ASSERT_OK(set_result);
+
+    auto after_set = AuthStore::resolve_secret("zztest-provider", cfg);
+    ASSERT_TRUE(after_set.has_value());
+    ASSERT_EQ(*after_set, "my-secret-value");
+
+    auto clear_result = AuthStore::clear_secret("zztest-provider");
+    ASSERT_OK(clear_result);
+
+    auto after_clear = AuthStore::resolve_secret("zztest-provider", cfg);
+    if (after_clear.has_value()) {
+        ASSERT_NE(*after_clear, "my-secret-value");
+    }
+}
+
+TEST(auth_list_all) {
+    TestHomeGuard home("gc_auth_list");
+    Config cfg = Config::defaults();
+    auto statuses = AuthStore::list_all(cfg);
+    ASSERT_FALSE(statuses.empty());
+    for (const auto& s : statuses) {
+        ASSERT_FALSE(s.provider.empty());
+    }
+}
+
+// ===========================================================================
+// SessionStore tests
+// ===========================================================================
+
+TEST(session_meta_json_roundtrip) {
+    SessionMeta meta = SessionMeta::create_new("/tmp/test", "anthropic/claude-sonnet-5-5");
+    meta.title = "Test Session";
+    meta.pinned = true;
+    meta.draft = "draft text";
+    meta.queue = {"msg1", "msg2"};
+    meta.total_usage.input = 100;
+    meta.total_usage.output = 50;
+    meta.mode = PermissionMode::Full;
+
+    Json j = meta.to_json();
+    SessionMeta restored = SessionMeta::from_json(j);
+
+    ASSERT_EQ(restored.id, meta.id);
+    ASSERT_EQ(restored.title, "Test Session");
+    ASSERT_EQ(restored.model, "anthropic/claude-sonnet-5-5");
+    ASSERT_TRUE(restored.pinned);
+    ASSERT_EQ(restored.draft, "draft text");
+    ASSERT_EQ(restored.queue.size(), 2u);
+    ASSERT_EQ(restored.total_usage.input, 100u);
+    ASSERT_EQ(restored.total_usage.output, 50u);
+    ASSERT_EQ(restored.mode, PermissionMode::Full);
+    ASSERT_FALSE(restored.id.empty());
+}
+
+TEST(session_store_create_append_list_load) {
+    TestHomeGuard home("gc_session_basic");
+
+    SessionStore store;
+
+    SessionMeta meta = SessionMeta::create_new("/tmp/project", "test-model");
+    meta.title = "My Session";
+    ASSERT_OK(store.save_meta(meta));
+
+    for (int i = 0; i < 10; ++i) {
+        Message msg = (i % 2 == 0)
+            ? Message::user("user message " + std::to_string(i))
+            : Message::assistant_text("assistant reply " + std::to_string(i));
+        ASSERT_OK(store.append_message(meta.id, msg));
+    }
+
+    auto metas_result = store.list_metas();
+    ASSERT_OK(metas_result);
+    ASSERT_EQ(metas_result.value().size(), 1u);
+    ASSERT_EQ(metas_result.value()[0].id, meta.id);
+    ASSERT_EQ(metas_result.value()[0].title, "My Session");
+
+    auto full_result = store.load_full(meta.id);
+    ASSERT_OK(full_result);
+    ASSERT_EQ(full_result.value().messages.size(), 10u);
+    ASSERT_EQ(full_result.value().meta.id, meta.id);
+
+    const auto& msgs = full_result.value().messages;
+    ASSERT_EQ(msgs[0].role, Role::User);
+    ASSERT_EQ(msgs[1].role, Role::Assistant);
+    ASSERT_EQ(msgs[0].content[0].text, "user message 0");
+    ASSERT_EQ(msgs[9].content[0].text, "assistant reply 9");
+
+    ASSERT_EQ(store.cached_count(), 1u);
+}
+
+TEST(session_store_lru_bounded_cache) {
+    TestHomeGuard home("gc_session_lru");
+
+    constexpr size_t kMaxCached = 4;
+    constexpr int kNumSessions = 8;
+    SessionStore store(kMaxCached);
+
+    std::vector<std::string> ids;
+    for (int i = 0; i < kNumSessions; ++i) {
+        SessionMeta meta = SessionMeta::create_new(
+            "/tmp/project" + std::to_string(i), "test-model");
+        meta.title = "Session " + std::to_string(i);
+        ASSERT_OK(store.save_meta(meta));
+        ASSERT_OK(store.append_message(meta.id, Message::user("hello " + std::to_string(i))));
+        ASSERT_OK(store.append_message(meta.id, Message::assistant_text("world " + std::to_string(i))));
+        ids.push_back(meta.id);
+    }
+
+    for (const auto& id : ids) {
+        auto result = store.load_full(id);
+        ASSERT_OK(result);
+        ASSERT_EQ(result.value().messages.size(), 2u);
+    }
+
+    ASSERT_TRUE(store.cached_count() <= kMaxCached);
+    ASSERT_EQ(store.cached_count(), kMaxCached);
+
+    auto metas = store.list_metas();
+    ASSERT_OK(metas);
+    ASSERT_EQ(metas.value().size(), static_cast<size_t>(kNumSessions));
+
+    store.clear_cache();
+    ASSERT_EQ(store.cached_count(), 0u);
+
+    auto reload = store.load_full(ids[0]);
+    ASSERT_OK(reload);
+    ASSERT_EQ(reload.value().messages.size(), 2u);
+    ASSERT_EQ(store.cached_count(), 1u);
+}
+
+TEST(session_store_fork_session) {
+    TestHomeGuard home("gc_session_fork");
+
+    SessionStore store;
+
+    SessionMeta meta = SessionMeta::create_new("/tmp/project", "test-model");
+    meta.title = "Original";
+    ASSERT_OK(store.save_meta(meta));
+
+    for (int i = 0; i < 6; ++i) {
+        ASSERT_OK(store.append_message(meta.id, Message::user("msg " + std::to_string(i))));
+    }
+
+    auto fork_result = store.fork_session(meta.id);
+    ASSERT_OK(fork_result);
+    const SessionMeta& fork_meta = fork_result.value();
+
+    ASSERT_NE(fork_meta.id, meta.id);
+    ASSERT_TRUE(fork_meta.parent.has_value());
+    ASSERT_EQ(*fork_meta.parent, meta.id);
+    ASSERT_EQ(fork_meta.title, "Original (fork)");
+
+    auto fork_full = store.load_full(fork_meta.id);
+    ASSERT_OK(fork_full);
+    ASSERT_EQ(fork_full.value().messages.size(), 6u);
+
+    auto partial_fork = store.fork_session(meta.id, 3);
+    ASSERT_OK(partial_fork);
+    auto partial_full = store.load_full(partial_fork.value().id);
+    ASSERT_OK(partial_full);
+    ASSERT_EQ(partial_full.value().messages.size(), 3u);
+
+    auto metas = store.list_metas();
+    ASSERT_OK(metas);
+    ASSERT_EQ(metas.value().size(), 3u);
+}
+
+TEST(session_store_delete_session) {
+    TestHomeGuard home("gc_session_delete");
+
+    SessionStore store;
+    SessionMeta meta = SessionMeta::create_new("/tmp/project", "test-model");
+    ASSERT_OK(store.save_meta(meta));
+    ASSERT_OK(store.append_message(meta.id, Message::user("hello")));
+
+    auto full = store.load_full(meta.id);
+    ASSERT_OK(full);
+    ASSERT_EQ(store.cached_count(), 1u);
+
+    ASSERT_OK(store.delete_session(meta.id));
+    ASSERT_EQ(store.cached_count(), 0u);
+
+    auto metas = store.list_metas();
+    ASSERT_OK(metas);
+    ASSERT_EQ(metas.value().size(), 0u);
+
+    auto gone = store.load_full(meta.id);
+    ASSERT_FALSE(gone.ok);
+}
+
+TEST(session_store_latest_for_cwd) {
+    TestHomeGuard home("gc_session_cwd");
+
+    SessionStore store;
+
+    SessionMeta m1 = SessionMeta::create_new("/tmp/alpha", "model-a");
+    ASSERT_OK(store.save_meta(m1));
+
+    SessionMeta m2 = SessionMeta::create_new("/tmp/beta", "model-b");
+    ASSERT_OK(store.save_meta(m2));
+
+    auto latest_alpha = store.latest_for_cwd("/tmp/alpha");
+    ASSERT_OK(latest_alpha);
+    ASSERT_TRUE(latest_alpha.value().has_value());
+    ASSERT_EQ(latest_alpha.value()->id, m1.id);
+
+    auto latest_gamma = store.latest_for_cwd("/tmp/nonexistent");
+    ASSERT_OK(latest_gamma);
+    ASSERT_FALSE(latest_gamma.value().has_value());
+}
+
+
+// ===========================================================================
+// WorkspaceDb tests
+// ===========================================================================
+
+TEST(workspace_db_usage_tracking) {
+    TestHomeGuard home("gc_db_usage");
+    fs::path db_path = home.dir / "test_state.db";
+
+    {
+        WorkspaceDb db(db_path);
+
+        Usage u1;
+        u1.input = 1000;
+        u1.output = 500;
+        u1.cache_read = 200;
+        u1.cache_write = 100;
+        ASSERT_OK(db.record_usage("session-1", "model-a", u1));
+
+        Usage u2;
+        u2.input = 2000;
+        u2.output = 800;
+        ASSERT_OK(db.record_usage("session-1", "model-a", u2));
+
+        Usage u3;
+        u3.input = 500;
+        u3.output = 200;
+        ASSERT_OK(db.record_usage("session-2", "model-b", u3));
+
+        auto summary_result = db.summarize_usage();
+        ASSERT_OK(summary_result);
+        const auto& summary = summary_result.value();
+
+        ASSERT_EQ(summary.total.input, 3500u);
+        ASSERT_EQ(summary.total.output, 1500u);
+        ASSERT_EQ(summary.total.cache_read, 200u);
+        ASSERT_EQ(summary.total.cache_write, 100u);
+
+        ASSERT_EQ(summary.by_model.size(), 2u);
+        for (const auto& [model, usage] : summary.by_model) {
+            if (model == "model-a") {
+                ASSERT_EQ(usage.input, 3000u);
+                ASSERT_EQ(usage.output, 1300u);
+            } else if (model == "model-b") {
+                ASSERT_EQ(usage.input, 500u);
+                ASSERT_EQ(usage.output, 200u);
+            }
+        }
+    }
+
+    ASSERT_TRUE(fs::exists(db_path));
+}
+
+TEST(workspace_db_todos) {
+    TestHomeGuard home("gc_db_todos");
+    fs::path db_path = home.dir / "test_todos.db";
+
+    WorkspaceDb db(db_path);
+
+    std::vector<TodoItem> items = {
+        {"todo-1", "Write tests", "completed", "high"},
+        {"todo-2", "Fix bugs", "in_progress", "medium"},
+        {"todo-3", "Ship it", "pending", "low"},
+    };
+
+    ASSERT_OK(db.save_todos("session-1", items));
+
+    auto loaded_result = db.load_todos("session-1");
+    ASSERT_OK(loaded_result);
+    const auto& loaded = loaded_result.value();
+
+    ASSERT_EQ(loaded.size(), 3u);
+    ASSERT_EQ(loaded[0].id, "todo-1");
+    ASSERT_EQ(loaded[0].content, "Write tests");
+    ASSERT_EQ(loaded[0].status, "completed");
+    ASSERT_EQ(loaded[0].priority, "high");
+    ASSERT_EQ(loaded[1].id, "todo-2");
+    ASSERT_EQ(loaded[2].id, "todo-3");
+
+    auto empty_result = db.load_todos("session-2");
+    ASSERT_OK(empty_result);
+    ASSERT_TRUE(empty_result.value().empty());
+
+    std::vector<TodoItem> fewer = {
+        {"todo-1", "Updated content", "pending", "medium"},
+    };
+    ASSERT_OK(db.save_todos("session-1", fewer));
+    auto reloaded = db.load_todos("session-1");
+    ASSERT_OK(reloaded);
+    ASSERT_EQ(reloaded.value().size(), 1u);
+    ASSERT_EQ(reloaded.value()[0].content, "Updated content");
+}
+
+TEST(workspace_db_memories) {
+    TestHomeGuard home("gc_db_memories");
+    fs::path db_path = home.dir / "test_memories.db";
+
+    WorkspaceDb db(db_path);
+
+    ASSERT_OK(db.upsert_memory("project_name", "GreenCode", "global"));
+    ASSERT_OK(db.upsert_memory("favorite_language", "C++", "global"));
+    ASSERT_OK(db.upsert_memory("project_name", "GreenCode NG", "global"));
+
+    auto search_result = db.search_memories("project");
+    ASSERT_OK(search_result);
+    ASSERT_EQ(search_result.value().size(), 1u);
+    ASSERT_EQ(search_result.value()[0].key, "project_name");
+    ASSERT_EQ(search_result.value()[0].value, "GreenCode NG");
+
+    auto lang_result = db.search_memories("C++");
+    ASSERT_OK(lang_result);
+    ASSERT_EQ(lang_result.value().size(), 1u);
+    ASSERT_EQ(lang_result.value()[0].key, "favorite_language");
+
+    auto none_result = db.search_memories("nonexistent-xyz");
+    ASSERT_OK(none_result);
+    ASSERT_TRUE(none_result.value().empty());
+
+    ASSERT_OK(db.delete_memory("project_name"));
+    auto after_delete = db.search_memories("project");
+    ASSERT_OK(after_delete);
+    ASSERT_TRUE(after_delete.value().empty());
+
+    auto still_there = db.search_memories("favorite");
+    ASSERT_OK(still_there);
+    ASSERT_EQ(still_there.value().size(), 1u);
+}
+
+TEST(workspace_db_wal_mode) {
+    TestHomeGuard home("gc_db_wal");
+    fs::path db_path = home.dir / "test_wal.db";
+
+    {
+        WorkspaceDb db(db_path);
+        Usage u;
+        u.input = 100;
+        ASSERT_OK(db.record_usage("s1", "m1", u));
+    }
+
+    ASSERT_TRUE(fs::exists(db_path));
+
+    {
+        WorkspaceDb db(db_path);
+        auto summary = db.summarize_usage();
+        ASSERT_OK(summary);
+        ASSERT_EQ(summary.value().total.input, 100u);
+    }
+}
+
+// ===========================================================================
+// SecretRedactor tests
+// ===========================================================================
+
+TEST(secret_redactor_anthropic_keys) {
+    std::string input = "Using key sk-ant-api03-abcdefghijklmnop1234567890 for auth";
+    std::string result = SecretRedactor::redact(input);
+    ASSERT_TRUE(result.find("sk-ant-") == std::string::npos);
+    ASSERT_TRUE(result.find("[REDACTED_ANTHROPIC]") != std::string::npos);
+}
+
+TEST(secret_redactor_openai_keys) {
+    std::string input = "key = sk-abcdefghijklmnop1234567890";
+    std::string result = SecretRedactor::redact(input);
+    ASSERT_TRUE(result.find("sk-abcdefghijklmnop") == std::string::npos);
+    ASSERT_TRUE(result.find("[REDACTED_OPENAI]") != std::string::npos);
+
+    std::string proj_input = "key = sk-proj-abcdefghijklmnop";
+    std::string proj_result = SecretRedactor::redact(proj_input);
+    ASSERT_TRUE(proj_result.find("sk-proj-") == std::string::npos);
+    ASSERT_TRUE(proj_result.find("[REDACTED_OPENAI]") != std::string::npos);
+}
+
+TEST(secret_redactor_github_tokens) {
+    std::string input = "token = ghp_abcdefghijklmnopqrstuvwxyz1234";
+    std::string result = SecretRedactor::redact(input);
+    ASSERT_TRUE(result.find("ghp_") == std::string::npos);
+    ASSERT_TRUE(result.find("[REDACTED_GITHUB]") != std::string::npos);
+}
+
+TEST(secret_redactor_bearer_and_clean_text) {
+    std::string input = "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.token";
+    std::string result = SecretRedactor::redact(input);
+    ASSERT_TRUE(result.find("eyJhbGciOiJIUzI1NiJ9") == std::string::npos);
+    ASSERT_TRUE(result.find("Bearer [REDACTED]") != std::string::npos);
+
+    std::string clean = "Hello world, this is a normal sentence.";
+    ASSERT_EQ(SecretRedactor::redact(clean), clean);
+
+    std::string short_key = "sk-short";
+    ASSERT_EQ(SecretRedactor::redact(short_key), short_key);
+}
+
+// ===========================================================================
+// PermissionEngine tests
+// ===========================================================================
+
+TEST(permission_engine_full_mode) {
+    PermissionEngine engine(PermissionMode::Full);
+    EventQueue events;
+    std::atomic<bool> cancel{false};
+
+    ASSERT_EQ(engine.authorize("bash", "run command", true, events, cancel),
+              Decision::Allow);
+    ASSERT_EQ(engine.authorize("read", "read file", false, events, cancel),
+              Decision::Allow);
+    ASSERT_EQ(engine.mode(), PermissionMode::Full);
+}
+
+TEST(permission_engine_readonly_mode) {
+    PermissionEngine engine(PermissionMode::ReadOnly);
+    EventQueue events;
+    std::atomic<bool> cancel{false};
+
+    ASSERT_EQ(engine.authorize("read", "read file", false, events, cancel),
+              Decision::Allow);
+    ASSERT_EQ(engine.authorize("glob", "find files", false, events, cancel),
+              Decision::Allow);
+    ASSERT_EQ(engine.authorize("write", "write file", true, events, cancel),
+              Decision::Deny);
+    ASSERT_EQ(engine.authorize("bash", "run command", true, events, cancel),
+              Decision::Deny);
+}
+
+TEST(permission_engine_plan_mode) {
+    PermissionEngine engine(PermissionMode::Plan);
+    EventQueue events;
+    std::atomic<bool> cancel{false};
+
+    ASSERT_EQ(engine.authorize("read", "read file", false, events, cancel),
+              Decision::Allow);
+    ASSERT_EQ(engine.authorize("edit", "edit file", true, events, cancel),
+              Decision::Deny);
+}
+
+TEST(permission_engine_ask_mode_non_mutating) {
+    PermissionEngine engine(PermissionMode::Ask);
+    EventQueue events;
+    std::atomic<bool> cancel{false};
+
+    ASSERT_EQ(engine.authorize("read", "read file", false, events, cancel),
+              Decision::Allow);
+    ASSERT_EQ(engine.authorize("grep", "search", false, events, cancel),
+              Decision::Allow);
+}
+
+TEST(permission_engine_ask_mode_allow_always) {
+    PermissionEngine engine(PermissionMode::Ask);
+    EventQueue events;
+    std::atomic<bool> cancel{false};
+
+    ASSERT_FALSE(engine.is_always_allowed("bash"));
+    engine.allow_always("bash");
+    ASSERT_TRUE(engine.is_always_allowed("bash"));
+
+    ASSERT_EQ(engine.authorize("bash", "run command", true, events, cancel),
+              Decision::Allow);
+}
+
+TEST(permission_engine_cancel_flag_denies) {
+    PermissionEngine engine(PermissionMode::Full);
+    EventQueue events;
+    std::atomic<bool> cancel{true};
+
+    ASSERT_EQ(engine.authorize("bash", "run command", true, events, cancel),
+              Decision::Deny);
+}
+
+TEST(permission_engine_mode_switching) {
+    PermissionEngine engine(PermissionMode::Ask);
+    ASSERT_EQ(engine.mode(), PermissionMode::Ask);
+
+    engine.set_mode(PermissionMode::Full);
+    ASSERT_EQ(engine.mode(), PermissionMode::Full);
+
+    engine.set_mode(PermissionMode::ReadOnly);
+    ASSERT_EQ(engine.mode(), PermissionMode::ReadOnly);
+
+    engine.set_mode(PermissionMode::Plan);
+    ASSERT_EQ(engine.mode(), PermissionMode::Plan);
+}
+
+TEST(permission_mode_string_roundtrip) {
+    ASSERT_EQ(std::string(permission_mode_to_str(PermissionMode::Full)), "full");
+    ASSERT_EQ(std::string(permission_mode_to_str(PermissionMode::Ask)), "ask");
+    ASSERT_EQ(std::string(permission_mode_to_str(PermissionMode::Plan)), "plan");
+    ASSERT_EQ(std::string(permission_mode_to_str(PermissionMode::ReadOnly)), "readonly");
+
+    ASSERT_EQ(permission_mode_from_str("full"), PermissionMode::Full);
+    ASSERT_EQ(permission_mode_from_str("ask"), PermissionMode::Ask);
+    ASSERT_EQ(permission_mode_from_str("plan"), PermissionMode::Plan);
+    ASSERT_EQ(permission_mode_from_str("readonly"), PermissionMode::ReadOnly);
+    ASSERT_EQ(permission_mode_from_str("read-only"), PermissionMode::ReadOnly);
+    ASSERT_EQ(permission_mode_from_str("yolo"), PermissionMode::Full);
+    ASSERT_EQ(permission_mode_from_str("unknown"), PermissionMode::Ask);
+}
+
+// ===========================================================================
+// ToolRegistry tests
+// ===========================================================================
+
+namespace {
+
+struct ToolTestEnv {
+    fs::path cwd;
+    Config config;
+    PermissionEngine permissions;
+    EventQueue events;
+    std::atomic<bool> cancel{false};
+    ToolContext ctx;
+
+    explicit ToolTestEnv(const std::string& prefix)
+        : cwd(make_temp_dir(prefix)),
+          config(Config::defaults()),
+          permissions(PermissionMode::Full) {
+        config.mode = PermissionMode::Full;
+        config.tools.clear();  // Empty tools list = all tools enabled.
+        ctx.cwd = cwd;
+        ctx.config = &config;
+        ctx.permissions = &permissions;
+        ctx.events = &events;
+        ctx.cancel_flag = &cancel;
+        ctx.session_id = "test-session";
+    }
+
+    ~ToolTestEnv() {
+        std::error_code ec;
+        fs::remove_all(cwd, ec);
+    }
+
+    ToolTestEnv(const ToolTestEnv&) = delete;
+    ToolTestEnv& operator=(const ToolTestEnv&) = delete;
+};
+
+Json make_input(std::initializer_list<std::pair<std::string, Json>> fields) {
+    Json j = Json::object();
+    for (const auto& [k, v] : fields) j[k] = v;
+    return j;
+}
+
+}  // namespace
+
+TEST(tools_registry_create_default) {
+    Config cfg = Config::defaults();
+    auto registry = ToolRegistry::create_default(cfg);
+    ASSERT_TRUE(registry != nullptr);
+
+    const char* expected[] = {
+        "read", "write", "edit", "multi_edit", "ls",
+        "bash", "glob", "grep", "git_status", "git_diff",
+        "todo_write", "web_fetch",
+    };
+    for (const char* name : expected) {
+        ASSERT_TRUE(registry->find(name) != nullptr);
+    }
+
+    auto defs = registry->definitions(cfg);
+    ASSERT_FALSE(defs.empty());
+}
+
+TEST(tools_write_and_read) {
+    ToolTestEnv env("gc_tools_wr");
+    Config cfg = Config::defaults();
+    auto registry = ToolRegistry::create_default(cfg);
+
+    auto write_input = make_input({
+        {"path", "hello.txt"},
+        {"content", "Hello, GreenCode!\nLine 2\nLine 3\n"},
+    });
+    auto write_result = registry->invoke("write", write_input, env.ctx);
+    ASSERT_FALSE(write_result.is_error);
+    ASSERT_TRUE(write_result.content.find("Wrote") != std::string::npos);
+
+    ASSERT_TRUE(fs::exists(env.cwd / "hello.txt"));
+
+    auto read_input = make_input({{"path", "hello.txt"}});
+    auto read_result = registry->invoke("read", read_input, env.ctx);
+    ASSERT_FALSE(read_result.is_error);
+    ASSERT_TRUE(read_result.content.find("Hello, GreenCode!") != std::string::npos);
+    ASSERT_TRUE(read_result.content.find("1: ") != std::string::npos);
+
+    auto read_partial = make_input({
+        {"path", "hello.txt"},
+        {"offset", 2},
+        {"limit", 1},
+    });
+    auto partial_result = registry->invoke("read", read_partial, env.ctx);
+    ASSERT_FALSE(partial_result.is_error);
+    ASSERT_TRUE(partial_result.content.find("Line 2") != std::string::npos);
+    ASSERT_TRUE(partial_result.content.find("Line 3") == std::string::npos);
+}
+
+TEST(tools_edit_file) {
+    ToolTestEnv env("gc_tools_edit");
+    Config cfg = Config::defaults();
+    auto registry = ToolRegistry::create_default(cfg);
+
+    write_file(env.cwd / "edit_me.txt", "foo bar baz\n");
+
+    auto edit_input = make_input({
+        {"path", "edit_me.txt"},
+        {"old_string", "bar"},
+        {"new_string", "qux"},
+    });
+    auto result = registry->invoke("edit", edit_input, env.ctx);
+    ASSERT_FALSE(result.is_error);
+
+    std::string content = read_file(env.cwd / "edit_me.txt");
+    ASSERT_EQ(content, "foo qux baz\n");
+
+    auto bad_edit = make_input({
+        {"path", "edit_me.txt"},
+        {"old_string", "nonexistent"},
+        {"new_string", "x"},
+    });
+    auto bad_result = registry->invoke("edit", bad_edit, env.ctx);
+    ASSERT_TRUE(bad_result.is_error);
+
+    write_file(env.cwd / "multi.txt", "aaa bbb aaa\n");
+    auto ambiguous = make_input({
+        {"path", "multi.txt"},
+        {"old_string", "aaa"},
+        {"new_string", "ccc"},
+    });
+    auto amb_result = registry->invoke("edit", ambiguous, env.ctx);
+    ASSERT_TRUE(amb_result.is_error);
+
+    auto replace_all = make_input({
+        {"path", "multi.txt"},
+        {"old_string", "aaa"},
+        {"new_string", "ccc"},
+        {"replace_all", true},
+    });
+    auto ra_result = registry->invoke("edit", replace_all, env.ctx);
+    ASSERT_FALSE(ra_result.is_error);
+    ASSERT_EQ(read_file(env.cwd / "multi.txt"), "ccc bbb ccc\n");
+}
+
+TEST(tools_multi_edit) {
+    ToolTestEnv env("gc_tools_multiedit");
+    Config cfg = Config::defaults();
+    auto registry = ToolRegistry::create_default(cfg);
+
+    write_file(env.cwd / "a.txt", "one two three\n");
+    write_file(env.cwd / "b.txt", "alpha beta gamma\n");
+
+    Json edits = Json::array();
+    Json e1 = Json::object();
+    e1["path"] = "a.txt";
+    e1["old_string"] = "one";
+    e1["new_string"] = "1";
+    edits.push_back(std::move(e1));
+
+    Json e2 = Json::object();
+    e2["path"] = "b.txt";
+    e2["old_string"] = "beta";
+    e2["new_string"] = "B";
+    edits.push_back(std::move(e2));
+
+    auto input = make_input({{"edits", std::move(edits)}});
+    auto result = registry->invoke("multi_edit", input, env.ctx);
+    ASSERT_FALSE(result.is_error);
+
+    ASSERT_EQ(read_file(env.cwd / "a.txt"), "1 two three\n");
+    ASSERT_EQ(read_file(env.cwd / "b.txt"), "alpha B gamma\n");
+
+    // Atomicity: if one edit fails, no file should be modified.
+    write_file(env.cwd / "c.txt", "original\n");
+    Json bad_edits = Json::array();
+    Json be1 = Json::object();
+    be1["path"] = "c.txt";
+    be1["old_string"] = "original";
+    be1["new_string"] = "changed";
+    bad_edits.push_back(std::move(be1));
+    Json be2 = Json::object();
+    be2["path"] = "c.txt";
+    be2["old_string"] = "nonexistent-string";
+    be2["new_string"] = "x";
+    bad_edits.push_back(std::move(be2));
+
+    auto bad_input = make_input({{"edits", std::move(bad_edits)}});
+    auto bad_result = registry->invoke("multi_edit", bad_input, env.ctx);
+    ASSERT_TRUE(bad_result.is_error);
+    ASSERT_EQ(read_file(env.cwd / "c.txt"), "original\n");
+}
+
+TEST(tools_ls_directory) {
+    ToolTestEnv env("gc_tools_ls");
+    Config cfg = Config::defaults();
+    auto registry = ToolRegistry::create_default(cfg);
+
+    write_file(env.cwd / "file1.txt", "content");
+    write_file(env.cwd / "file2.txt", "more content");
+    fs::create_directories(env.cwd / "subdir");
+
+    auto input = make_input({{"path", "."}});
+    auto result = registry->invoke("ls", input, env.ctx);
+    ASSERT_FALSE(result.is_error);
+    ASSERT_TRUE(result.content.find("file1.txt") != std::string::npos);
+    ASSERT_TRUE(result.content.find("file2.txt") != std::string::npos);
+    ASSERT_TRUE(result.content.find("subdir/") != std::string::npos);
+}
+
+TEST(tools_glob_pattern) {
+    ToolTestEnv env("gc_tools_glob");
+    Config cfg = Config::defaults();
+    auto registry = ToolRegistry::create_default(cfg);
+
+    write_file(env.cwd / "main.cpp", "int main() {}");
+    write_file(env.cwd / "utils.cpp", "void help() {}");
+    write_file(env.cwd / "README.md", "# Readme");
+    fs::create_directories(env.cwd / "src");
+    write_file(env.cwd / "src" / "inner.cpp", "// inner");
+
+    auto input = make_input({{"pattern", "*.cpp"}});
+    auto result = registry->invoke("glob", input, env.ctx);
+    ASSERT_FALSE(result.is_error);
+    ASSERT_TRUE(result.content.find("main.cpp") != std::string::npos);
+    ASSERT_TRUE(result.content.find("utils.cpp") != std::string::npos);
+    ASSERT_TRUE(result.content.find("README.md") == std::string::npos);
+
+    auto recursive = make_input({{"pattern", "**/*.cpp"}});
+    auto rec_result = registry->invoke("glob", recursive, env.ctx);
+    ASSERT_FALSE(rec_result.is_error);
+    ASSERT_TRUE(rec_result.content.find("inner.cpp") != std::string::npos);
+}
+
+TEST(tools_grep_search) {
+    ToolTestEnv env("gc_tools_grep");
+    Config cfg = Config::defaults();
+    auto registry = ToolRegistry::create_default(cfg);
+
+    write_file(env.cwd / "search1.txt", "apple banana cherry\napple pie\n");
+    write_file(env.cwd / "search2.txt", "no match here\n");
+    write_file(env.cwd / "search3.txt", "apple sauce\n");
+
+    auto input = make_input({
+        {"pattern", "apple"},
+        {"literal", true},
+    });
+    auto result = registry->invoke("grep", input, env.ctx);
+    ASSERT_FALSE(result.is_error);
+    ASSERT_TRUE(result.content.find("search1.txt") != std::string::npos);
+    ASSERT_TRUE(result.content.find("search3.txt") != std::string::npos);
+    ASSERT_TRUE(result.content.find("search2.txt") == std::string::npos);
+
+    auto regex_input = make_input({
+        {"pattern", "a.+e"},
+    });
+    auto regex_result = registry->invoke("grep", regex_input, env.ctx);
+    ASSERT_FALSE(regex_result.is_error);
+    ASSERT_TRUE(regex_result.content.find("apple") != std::string::npos);
+
+    auto none_input = make_input({
+        {"pattern", "zzzznonexistent"},
+        {"literal", true},
+    });
+    auto none_result = registry->invoke("grep", none_input, env.ctx);
+    ASSERT_FALSE(none_result.is_error);
+    ASSERT_TRUE(none_result.content.empty());
+}
+
+TEST(tools_bash_command) {
+    ToolTestEnv env("gc_tools_bash");
+    Config cfg = Config::defaults();
+    auto registry = ToolRegistry::create_default(cfg);
+
+    auto input = make_input({
+        {"command", "echo 'hello from bash'"},
+        {"timeout", 10},
+    });
+    auto result = registry->invoke("bash", input, env.ctx);
+    ASSERT_FALSE(result.is_error);
+    ASSERT_TRUE(result.content.find("hello from bash") != std::string::npos);
+
+    auto write_cmd = make_input({
+        {"command", "echo 'bash was here' > bash_output.txt"},
+        {"timeout", 10},
+    });
+    auto write_result = registry->invoke("bash", write_cmd, env.ctx);
+    ASSERT_FALSE(write_result.is_error);
+    ASSERT_TRUE(fs::exists(env.cwd / "bash_output.txt"));
+    ASSERT_TRUE(read_file(env.cwd / "bash_output.txt").find("bash was here") != std::string::npos);
+
+    auto fail_cmd = make_input({
+        {"command", "exit 42"},
+        {"timeout", 10},
+    });
+    auto fail_result = registry->invoke("bash", fail_cmd, env.ctx);
+    ASSERT_TRUE(fail_result.is_error);
+    ASSERT_TRUE(fail_result.content.find("42") != std::string::npos);
+}
+
+TEST(tools_unknown_tool_error) {
+    ToolTestEnv env("gc_tools_unknown");
+    Config cfg = Config::defaults();
+    auto registry = ToolRegistry::create_default(cfg);
+
+    auto input = make_input({{"path", "x"}});
+    auto result = registry->invoke("nonexistent_tool", input, env.ctx);
+    ASSERT_TRUE(result.is_error);
+    ASSERT_TRUE(result.content.find("Unknown tool") != std::string::npos);
+}
+
+TEST(tools_permission_denied_in_readonly) {
+    ToolTestEnv env("gc_tools_perm");
+    Config cfg = Config::defaults();
+    auto registry = ToolRegistry::create_default(cfg);
+
+    env.permissions.set_mode(PermissionMode::ReadOnly);
+
+    auto write_input = make_input({
+        {"path", "denied.txt"},
+        {"content", "should not be written"},
+    });
+    auto result = registry->invoke("write", write_input, env.ctx);
+    ASSERT_TRUE(result.is_error);
+    ASSERT_TRUE(result.content.find("Permission denied") != std::string::npos);
+    ASSERT_FALSE(fs::exists(env.cwd / "denied.txt"));
+
+    write_file(env.cwd / "existing.txt", "data");
+    auto read_input = make_input({{"path", "existing.txt"}});
+    auto read_result = registry->invoke("read", read_input, env.ctx);
+    ASSERT_FALSE(read_result.is_error);
+}
+
+TEST(tools_secret_redaction_in_output) {
+    ToolTestEnv env("gc_tools_redact");
+    Config cfg = Config::defaults();
+    auto registry = ToolRegistry::create_default(cfg);
+
+    write_file(env.cwd / "secret.txt",
+               "api_key = sk-ant-api03-supersecretkey1234567890\n");
+
+    auto read_input = make_input({{"path", "secret.txt"}});
+    auto result = registry->invoke("read", read_input, env.ctx);
+    ASSERT_FALSE(result.is_error);
+    ASSERT_TRUE(result.content.find("sk-ant-api03") == std::string::npos);
+    ASSERT_TRUE(result.content.find("[REDACTED_ANTHROPIC]") != std::string::npos);
+}
+
+// ===========================================================================
+// Context & Compaction tests
+// ===========================================================================
+
+TEST(context_build_system_prompt_with_agents_md) {
+    TestHomeGuard home("gc_context_agents");
+
+    fs::path project = home.dir / "project";
+    fs::create_directories(project);
+    write_file(project / "AGENTS.md",
+               "# Project Rules\n\nAlways write tests. Use C++20.\n");
+
+    Config cfg = Config::defaults();
+    cfg.context_files = true;
+    cfg.skills_enabled = false;
+    cfg.rules_enabled = false;
+
+    std::string prompt = build_system_prompt(cfg, project);
+
+    ASSERT_TRUE(prompt.find("GreenCode") != std::string::npos);
+    ASSERT_TRUE(prompt.find("Project Rules") != std::string::npos);
+    ASSERT_TRUE(prompt.find("Always write tests") != std::string::npos);
+    ASSERT_TRUE(prompt.find("AGENTS.md") != std::string::npos);
+}
+
+TEST(context_build_system_prompt_custom_system_prompt) {
+    TestHomeGuard home("gc_context_custom");
+
+    fs::path project = home.dir / "project";
+    fs::create_directories(project);
+
+    Config cfg = Config::defaults();
+    cfg.system_prompt = "You are a custom assistant.";
+    cfg.context_files = false;
+    cfg.skills_enabled = false;
+    cfg.rules_enabled = false;
+    cfg.append_system_prompt = "Always be helpful.";
+
+    std::string prompt = build_system_prompt(cfg, project);
+    ASSERT_TRUE(prompt.find("You are a custom assistant.") != std::string::npos);
+    ASSERT_TRUE(prompt.find("Always be helpful.") != std::string::npos);
+}
+
+TEST(context_estimate_tokens) {
+    std::string system = "You are a helpful assistant.";
+    std::vector<Message> messages;
+
+    uint64_t tokens_empty = ContextCompactor::estimate_tokens(system, messages);
+    ASSERT_TRUE(tokens_empty > 0);
+    ASSERT_TRUE(tokens_empty < 20);
+
+    messages.push_back(Message::user("Hello world"));
+    uint64_t tokens_one = ContextCompactor::estimate_tokens(system, messages);
+    ASSERT_TRUE(tokens_one > tokens_empty);
+
+    messages.push_back(Message::assistant_text(
+        "This is a much longer response with many more characters to count."));
+    uint64_t tokens_two = ContextCompactor::estimate_tokens(system, messages);
+    ASSERT_TRUE(tokens_two > tokens_one);
+}
+
+TEST(context_compact_snap_truncates_tool_outputs) {
+    std::vector<Message> messages;
+
+    // Old messages (indices 0-7, subject to truncation).
+    for (int i = 0; i < 4; ++i) {
+        Message user_msg = Message::user("user question " + std::to_string(i));
+        messages.push_back(std::move(user_msg));
+
+        Message assistant_msg;
+        assistant_msg.role = Role::Assistant;
+        std::string long_output(2000, 'x');
+        long_output += "SECRET_TAIL_MARKER";
+        assistant_msg.content.push_back(
+            Block::make_tool_result("tool-" + std::to_string(i), long_output));
+        messages.push_back(std::move(assistant_msg));
+    }
+
+    // Recent messages (last 6, indices 8-13, preserved verbatim).
+    for (int i = 0; i < 3; ++i) {
+        messages.push_back(Message::user("recent user " + std::to_string(i)));
+        Message assistant_msg;
+        assistant_msg.role = Role::Assistant;
+        std::string recent_output(2000, 'y');
+        recent_output += "RECENT_TAIL_MARKER";
+        assistant_msg.content.push_back(
+            Block::make_tool_result("recent-tool-" + std::to_string(i), recent_output));
+        messages.push_back(std::move(assistant_msg));
+    }
+
+    const size_t original_count = messages.size();
+    ASSERT_EQ(original_count, 14u);
+
+    auto result = ContextCompactor::compact(nullptr, "test-model", messages, "snap");
+    ASSERT_OK(result);
+    const auto& compacted = result.value();
+
+    ASSERT_EQ(compacted.size(), original_count);
+
+    // Old tool outputs (indices 0-7) should be truncated.
+    for (size_t i = 0; i < 8; ++i) {
+        for (const auto& blk : compacted[i].content) {
+            if (blk.kind == Block::Kind::ToolResult) {
+                ASSERT_TRUE(blk.text.size() < 2000u);
+                ASSERT_TRUE(blk.text.find("truncated") != std::string::npos);
+            }
+        }
+    }
+
+    // Recent tool outputs (indices 8-13) should be preserved verbatim.
+    for (size_t i = 8; i < compacted.size(); ++i) {
+        for (const auto& blk : compacted[i].content) {
+            if (blk.kind == Block::Kind::ToolResult) {
+                ASSERT_TRUE(blk.text.find("RECENT_TAIL_MARKER") != std::string::npos);
+            }
+        }
+    }
+
+    // User turns must be preserved.
+    for (size_t i = 0; i < compacted.size(); ++i) {
+        if (compacted[i].role == Role::User) {
+            ASSERT_FALSE(compacted[i].content.empty());
+            ASSERT_EQ(compacted[i].content[0].kind, Block::Kind::Text);
+        }
+    }
+}
+
+TEST(context_compact_snap_short_conversation_unchanged) {
+    std::vector<Message> messages;
+    messages.push_back(Message::user("hi"));
+    messages.push_back(Message::assistant_text("hello"));
+
+    auto result = ContextCompactor::compact(nullptr, "model", messages, "snap");
+    ASSERT_OK(result);
+    ASSERT_EQ(result.value().size(), 2u);
+    ASSERT_EQ(result.value()[0].content[0].text, "hi");
+    ASSERT_EQ(result.value()[1].content[0].text, "hello");
+}
+
+TEST(context_compact_empty_messages) {
+    std::vector<Message> empty;
+    auto result = ContextCompactor::compact(nullptr, "model", empty, "snap");
+    ASSERT_OK(result);
+    ASSERT_TRUE(result.value().empty());
+}
+
+// ===========================================================================
+// Theme tests
+// ===========================================================================
+
+namespace {
+
+uint32_t color_to_hex(const ui::Color& c) {
+    auto to_byte = [](float v) -> uint32_t {
+        return static_cast<uint32_t>(std::lround(v * 255.0f)) & 0xFF;
+    };
+    return (to_byte(c.r) << 16) | (to_byte(c.g) << 8) | to_byte(c.b);
+}
+
+}  // namespace
+
+TEST(theme_dark_synara_tokens) {
+    ui::Theme dark = ui::Theme::dark();
+
+    ASSERT_EQ(dark.variant, ui::ThemeVariant::Dark);
+
+    ASSERT_EQ(color_to_hex(dark.window_bg), 0x101010u);
+    ASSERT_EQ(color_to_hex(dark.accent), 0xf2612du);
+    ASSERT_EQ(color_to_hex(dark.shell_bg), 0x101010u);
+    ASSERT_EQ(color_to_hex(dark.sidebar_bg), 0x111111u);
+    ASSERT_EQ(color_to_hex(dark.content_bg), 0x111111u);
+    ASSERT_EQ(color_to_hex(dark.card_bg), 0x131313u);
+    ASSERT_EQ(color_to_hex(dark.composer_bg), 0x171717u);
+    ASSERT_EQ(color_to_hex(dark.editor_bg), 0x212121u);
+    ASSERT_EQ(color_to_hex(dark.foreground), 0xfcfcfcu);
+    ASSERT_EQ(color_to_hex(dark.success), 0x00a240u);
+    ASSERT_EQ(color_to_hex(dark.destructive), 0xe02e2au);
+    ASSERT_EQ(color_to_hex(dark.warning), 0xf5b44au);
+    ASSERT_EQ(color_to_hex(dark.blue), 0x3b82f6u);
+    ASSERT_EQ(color_to_hex(dark.purple), 0xb06dffu);
+    ASSERT_EQ(color_to_hex(dark.full_access), 0xfe8549u);
+    ASSERT_EQ(color_to_hex(dark.claude_accent), 0xd97757u);
+    ASSERT_EQ(color_to_hex(dark.border_focus), 0xf58056u);
+
+    ASSERT_TRUE(std::abs(dark.window_bg.a - 1.0f) < 1e-6f);
+    ASSERT_TRUE(std::abs(dark.accent.a - 1.0f) < 1e-6f);
+}
+
+TEST(theme_light_synara_tokens) {
+    ui::Theme light = ui::Theme::light();
+
+    ASSERT_EQ(light.variant, ui::ThemeVariant::Light);
+
+    ASSERT_EQ(color_to_hex(light.window_bg), 0xffffffu);
+    ASSERT_EQ(color_to_hex(light.accent), 0xc74614u);
+    ASSERT_EQ(color_to_hex(light.shell_bg), 0xffffffu);
+    ASSERT_EQ(color_to_hex(light.sidebar_bg), 0xffffffu);
+    ASSERT_EQ(color_to_hex(light.composer_bg), 0xf7f7f8u);
+    ASSERT_EQ(color_to_hex(light.editor_bg), 0xf3f3f4u);
+    ASSERT_EQ(color_to_hex(light.foreground), 0x0d0d0du);
+    ASSERT_EQ(color_to_hex(light.success), 0x00a240u);
+    ASSERT_EQ(color_to_hex(light.destructive), 0xe02e2au);
+    ASSERT_EQ(color_to_hex(light.border_focus), 0xc74614u);
+    ASSERT_EQ(color_to_hex(light.full_access), 0xd9531eu);
+}
+
+TEST(theme_for_variant) {
+    auto dark = ui::Theme::for_variant(ui::ThemeVariant::Dark);
+    auto light = ui::Theme::for_variant(ui::ThemeVariant::Light);
+
+    ASSERT_EQ(dark.variant, ui::ThemeVariant::Dark);
+    ASSERT_EQ(light.variant, ui::ThemeVariant::Light);
+    ASSERT_EQ(color_to_hex(dark.window_bg), 0x101010u);
+    ASSERT_EQ(color_to_hex(light.window_bg), 0xffffffu);
+}
+
+TEST(theme_color_helpers) {
+    ui::Color c = ui::Color::hex(0xff8000);
+    ASSERT_TRUE(std::abs(c.r - 1.0f) < 1e-6f);
+    ASSERT_TRUE(std::abs(c.g - 128.0f / 255.0f) < 1e-6f);
+    ASSERT_TRUE(std::abs(c.b - 0.0f) < 1e-6f);
+    ASSERT_TRUE(std::abs(c.a - 1.0f) < 1e-6f);
+
+    ui::Color c2 = c.with_alpha(0.5f);
+    ASSERT_TRUE(std::abs(c2.a - 0.5f) < 1e-6f);
+    ASSERT_TRUE(std::abs(c2.r - c.r) < 1e-6f);
+
+    ui::Color black = ui::Color::hex(0x000000);
+    ui::Color white = ui::Color::hex(0xffffff);
+    ui::Color mid = ui::Color::mix(black, white, 0.5f);
+    ASSERT_TRUE(std::abs(mid.r - 0.5f) < 1e-6f);
+    ASSERT_TRUE(std::abs(mid.g - 0.5f) < 1e-6f);
+    ASSERT_TRUE(std::abs(mid.b - 0.5f) < 1e-6f);
+}
+
+// ===========================================================================
+// FrameArena tests
+// ===========================================================================
+
+TEST(arena_reset_for_frame_preserves_capacity) {
+    ui::FrameArena arena;
+
+    arena.reset_for_frame({800.f, 600.f});
+    ASSERT_EQ(arena.clip_stack.size(), 1u);
+
+    for (int i = 0; i < 2000; ++i) {
+        ui::QuadCmd q{};
+        q.x = static_cast<float>(i);
+        arena.quads.push_back(q);
+    }
+    for (int i = 0; i < 5000; ++i) {
+        ui::GlyphCmd g{};
+        arena.glyphs.push_back(g);
+    }
+
+    const size_t quad_capacity = arena.quads.capacity();
+    const size_t glyph_capacity = arena.glyphs.capacity();
+    ASSERT_TRUE(quad_capacity >= 2000u);
+    ASSERT_TRUE(glyph_capacity >= 5000u);
+
+    arena.reset_for_frame({800.f, 600.f});
+    ASSERT_EQ(arena.quads.size(), 0u);
+    ASSERT_EQ(arena.glyphs.size(), 0u);
+    ASSERT_EQ(arena.sprites.size(), 0u);
+    ASSERT_EQ(arena.clip_stack.size(), 1u);
+
+    ASSERT_EQ(arena.quads.capacity(), quad_capacity);
+    ASSERT_EQ(arena.glyphs.capacity(), glyph_capacity);
+
+    ui::Rect clip = arena.current_clip();
+    ASSERT_TRUE(std::abs(clip.w - 800.f) < 1e-6f);
+    ASSERT_TRUE(std::abs(clip.h - 600.f) < 1e-6f);
+}
+
+TEST(arena_clip_stack_intersection) {
+    ui::FrameArena arena;
+    arena.reset_for_frame({1000.f, 1000.f});
+
+    ui::Rect initial = arena.current_clip();
+    ASSERT_TRUE(std::abs(initial.x - 0.f) < 1e-6f);
+    ASSERT_TRUE(std::abs(initial.y - 0.f) < 1e-6f);
+    ASSERT_TRUE(std::abs(initial.w - 1000.f) < 1e-6f);
+    ASSERT_TRUE(std::abs(initial.h - 1000.f) < 1e-6f);
+
+    arena.push_clip({100.f, 100.f, 500.f, 500.f});
+    ui::Rect clip1 = arena.current_clip();
+    ASSERT_TRUE(std::abs(clip1.x - 100.f) < 1e-6f);
+    ASSERT_TRUE(std::abs(clip1.y - 100.f) < 1e-6f);
+    ASSERT_TRUE(std::abs(clip1.w - 500.f) < 1e-6f);
+    ASSERT_TRUE(std::abs(clip1.h - 500.f) < 1e-6f);
+
+    arena.push_clip({300.f, 300.f, 500.f, 500.f});
+    ui::Rect clip2 = arena.current_clip();
+    ASSERT_TRUE(std::abs(clip2.x - 300.f) < 1e-6f);
+    ASSERT_TRUE(std::abs(clip2.y - 300.f) < 1e-6f);
+    ASSERT_TRUE(std::abs(clip2.w - 300.f) < 1e-6f);
+    ASSERT_TRUE(std::abs(clip2.h - 300.f) < 1e-6f);
+
+    arena.push_clip({2000.f, 2000.f, 100.f, 100.f});
+    ui::Rect clip3 = arena.current_clip();
+    ASSERT_TRUE(clip3.empty());
+
+    arena.pop_clip();
+    ui::Rect clip4 = arena.current_clip();
+    ASSERT_TRUE(std::abs(clip4.x - 300.f) < 1e-6f);
+    ASSERT_TRUE(std::abs(clip4.w - 300.f) < 1e-6f);
+
+    arena.pop_clip();
+    ui::Rect clip5 = arena.current_clip();
+    ASSERT_TRUE(std::abs(clip5.x - 100.f) < 1e-6f);
+    ASSERT_TRUE(std::abs(clip5.w - 500.f) < 1e-6f);
+
+    arena.pop_clip();
+    ASSERT_EQ(arena.clip_stack.size(), 1u);
+    ui::Rect clip6 = arena.current_clip();
+    ASSERT_TRUE(std::abs(clip6.w - 1000.f) < 1e-6f);
+}
+
+TEST(arena_rect_geometry) {
+    ui::Rect a{0.f, 0.f, 100.f, 100.f};
+    ui::Rect b{50.f, 50.f, 100.f, 100.f};
+
+    ui::Rect inter = a.intersect(b);
+    ASSERT_TRUE(std::abs(inter.x - 50.f) < 1e-6f);
+    ASSERT_TRUE(std::abs(inter.y - 50.f) < 1e-6f);
+    ASSERT_TRUE(std::abs(inter.w - 50.f) < 1e-6f);
+    ASSERT_TRUE(std::abs(inter.h - 50.f) < 1e-6f);
+
+    ui::Rect c{200.f, 200.f, 50.f, 50.f};
+    ui::Rect empty = a.intersect(c);
+    ASSERT_TRUE(empty.empty());
+
+    ASSERT_TRUE(a.contains({50.f, 50.f}));
+    ASSERT_FALSE(a.contains({150.f, 50.f}));
+
+    ui::Rect inset = a.inset(10.f);
+    ASSERT_TRUE(std::abs(inset.x - 10.f) < 1e-6f);
+    ASSERT_TRUE(std::abs(inset.y - 10.f) < 1e-6f);
+    ASSERT_TRUE(std::abs(inset.w - 80.f) < 1e-6f);
+    ASSERT_TRUE(std::abs(inset.h - 80.f) < 1e-6f);
+}
+
+// ===========================================================================
+// VT100 Terminal Buffer tests
+// ===========================================================================
+
+using ui::inspector::Vt100Screen;
+using ui::inspector::Vt100Cell;
+
+namespace {
+
+std::string row_text(const Vt100Screen& screen, int y) {
+    std::string result;
+    for (int x = 0; x < screen.cols(); ++x) {
+        char32_t ch = screen.cell(x, y).ch;
+        if (ch < 0x80) {
+            result += static_cast<char>(ch);
+        } else if (ch < 0x800) {
+            result += static_cast<char>(0xC0 | (ch >> 6));
+            result += static_cast<char>(0x80 | (ch & 0x3F));
+        } else if (ch < 0x10000) {
+            result += static_cast<char>(0xE0 | (ch >> 12));
+            result += static_cast<char>(0x80 | ((ch >> 6) & 0x3F));
+            result += static_cast<char>(0x80 | (ch & 0x3F));
+        } else {
+            result += static_cast<char>(0xF0 | (ch >> 18));
+            result += static_cast<char>(0x80 | ((ch >> 12) & 0x3F));
+            result += static_cast<char>(0x80 | ((ch >> 6) & 0x3F));
+            result += static_cast<char>(0x80 | (ch & 0x3F));
+        }
+    }
+    // Trim trailing spaces only.
+    while (!result.empty() && result.back() == ' ') result.pop_back();
+    return result;
+}
+
+}  // namespace
+
+TEST(vt100_printable_ascii) {
+    Vt100Screen screen(80, 24);
+    screen.feed_string("Hello, World!");
+
+    ASSERT_EQ(screen.cursor_x(), 13);
+    ASSERT_EQ(screen.cursor_y(), 0);
+    ASSERT_EQ(row_text(screen, 0), "Hello, World!");
+    ASSERT_EQ(screen.cell(0, 0).ch, U'H');
+    ASSERT_EQ(screen.cell(4, 0).ch, U'o');
+    ASSERT_EQ(screen.cell(7, 0).ch, U'W');
+}
+
+TEST(vt100_utf8_multibyte) {
+    Vt100Screen screen(80, 24);
+    screen.feed_string("こんにちは");
+    ASSERT_EQ(screen.cursor_x(), 5);
+    ASSERT_EQ(screen.cell(0, 0).ch, U'こ');
+    ASSERT_EQ(screen.cell(1, 0).ch, U'ん');
+    ASSERT_EQ(screen.cell(2, 0).ch, U'に');
+    ASSERT_EQ(screen.cell(3, 0).ch, U'ち');
+    ASSERT_EQ(screen.cell(4, 0).ch, U'は');
+
+    Vt100Screen screen2(80, 24);
+    screen2.feed_string("🚀");
+    ASSERT_EQ(screen2.cursor_x(), 1);
+    ASSERT_EQ(screen2.cell(0, 0).ch, U'🚀');
+}
+
+TEST(vt100_newline_and_carriage_return) {
+    Vt100Screen screen(80, 24);
+    screen.feed_string("abc\ndef");
+    ASSERT_EQ(row_text(screen, 0), "abc");
+    // \n moves down without resetting column; 'def' continues at column 3.
+    ASSERT_EQ(screen.cursor_x(), 6);
+    ASSERT_EQ(screen.cursor_y(), 1);
+    ASSERT_EQ(screen.cell(3, 1).ch, U'd');
+    ASSERT_EQ(screen.cell(4, 1).ch, U'e');
+    ASSERT_EQ(screen.cell(5, 1).ch, U'f');
+
+    Vt100Screen screen2(80, 24);
+    screen2.feed_string("hello\rX");
+    ASSERT_EQ(screen2.cell(0, 0).ch, U'X');
+    ASSERT_EQ(screen2.cell(1, 0).ch, U'e');
+    ASSERT_EQ(screen2.cursor_x(), 1);
+
+    Vt100Screen screen3(80, 24);
+    screen3.feed_string("line1\r\nline2");
+    ASSERT_EQ(row_text(screen3, 0), "line1");
+    ASSERT_EQ(row_text(screen3, 1), "line2");
+    ASSERT_EQ(screen3.cursor_y(), 1);
+}
+
+TEST(vt100_csi_cursor_movement) {
+    Vt100Screen screen(80, 24);
+
+    screen.feed_string("ABCD");
+    ASSERT_EQ(screen.cursor_x(), 4);
+    ASSERT_EQ(screen.cursor_y(), 0);
+
+    screen.feed_string("\x1b[2D");
+    ASSERT_EQ(screen.cursor_x(), 2);
+
+    screen.feed_string("\x1b[C");
+    ASSERT_EQ(screen.cursor_x(), 3);
+
+    screen.feed_string("\x1b[5C");
+    ASSERT_EQ(screen.cursor_x(), 8);
+
+    screen.feed_string("\x1b[H");
+    ASSERT_EQ(screen.cursor_x(), 0);
+    ASSERT_EQ(screen.cursor_y(), 0);
+
+    screen.feed_string("\x1b[10;5H");
+    ASSERT_EQ(screen.cursor_x(), 4);
+    ASSERT_EQ(screen.cursor_y(), 9);
+
+    screen.feed_string("\x1b[2A");
+    ASSERT_EQ(screen.cursor_y(), 7);
+    screen.feed_string("\x1b[3B");
+    ASSERT_EQ(screen.cursor_y(), 10);
+
+    screen.feed_string("\x1b[1G");
+    ASSERT_EQ(screen.cursor_x(), 0);
+}
+
+TEST(vt100_sgr_colors) {
+    Vt100Screen screen(80, 24);
+
+    screen.feed_string("A");
+    const Vt100Cell& default_cell = screen.cell(0, 0);
+    ASSERT_EQ(default_cell.fg_mode, 0);
+    ASSERT_EQ(default_cell.bg_mode, 0);
+    ASSERT_FALSE(default_cell.bold);
+
+    screen.feed_string("\x1b[31mB");
+    const Vt100Cell& red_cell = screen.cell(1, 0);
+    ASSERT_EQ(red_cell.ch, U'B');
+    ASSERT_EQ(red_cell.fg_mode, 1);
+    ASSERT_EQ(red_cell.fg_idx, 1);
+
+    screen.feed_string("\x1b[42mC");
+    const Vt100Cell& green_bg_cell = screen.cell(2, 0);
+    ASSERT_EQ(green_bg_cell.bg_mode, 1);
+    ASSERT_EQ(green_bg_cell.bg_idx, 2);
+
+    screen.feed_string("\x1b[1mD");
+    const Vt100Cell& bold_cell = screen.cell(3, 0);
+    ASSERT_TRUE(bold_cell.bold);
+
+    screen.feed_string("\x1b[0mE");
+    const Vt100Cell& reset_cell = screen.cell(4, 0);
+    ASSERT_EQ(reset_cell.fg_mode, 0);
+    ASSERT_EQ(reset_cell.bg_mode, 0);
+    ASSERT_FALSE(reset_cell.bold);
+
+    screen.feed_string("\x1b[38;5;196mF");
+    const Vt100Cell& c256_cell = screen.cell(5, 0);
+    ASSERT_EQ(c256_cell.fg_mode, 2);
+    ASSERT_EQ(c256_cell.fg_idx, 196);
+
+    screen.feed_string("\x1b[38;2;255;128;0mG");
+    const Vt100Cell& rgb_cell = screen.cell(6, 0);
+    ASSERT_EQ(rgb_cell.fg_mode, 3);
+    ASSERT_EQ(rgb_cell.fg_rgb, 0xFF8000u);
+
+    screen.feed_string("\x1b[0m\x1b[91mH");
+    const Vt100Cell& bright_cell = screen.cell(7, 0);
+    ASSERT_EQ(bright_cell.fg_mode, 1);
+    ASSERT_EQ(bright_cell.fg_idx, 9);
+}
+
+TEST(vt100_resolved_colors) {
+    Vt100Cell cell;
+
+    ASSERT_EQ(cell.resolved_fg(0xAABBCC), 0xAABBCCu);
+
+    cell.fg_mode = 1;
+    cell.fg_idx = 1;
+    ASSERT_EQ(cell.resolved_fg(0), 0xcd3131u);
+
+    cell.fg_mode = 2;
+    cell.fg_idx = 196;
+    uint32_t resolved = cell.resolved_fg(0);
+    ASSERT_EQ(resolved, 0xff0000u);
+
+    cell.fg_mode = 3;
+    cell.fg_rgb = 0x123456;
+    ASSERT_EQ(cell.resolved_fg(0), 0x123456u);
+
+    uint32_t gray = ui::inspector::vt100_ansi256_color(232);
+    ASSERT_EQ(gray, 0x080808u);
+    uint32_t white = ui::inspector::vt100_ansi256_color(255);
+    ASSERT_EQ(white, 0xeeeeeeu);
+}
+
+TEST(vt100_scrollback_cap) {
+    Vt100Screen screen(80, 5);
+
+    for (int i = 0; i < 3000; ++i) {
+        screen.feed_string("line " + std::to_string(i) + "\r\n");
+    }
+
+    ASSERT_TRUE(screen.scrollback_size() <= Vt100Screen::kMaxScrollback);
+    ASSERT_EQ(screen.scrollback_size(), Vt100Screen::kMaxScrollback);
+
+    const auto& oldest = screen.scrollback_line(0);
+    ASSERT_FALSE(oldest.empty());
+
+    const auto& newest = screen.scrollback_line(screen.scrollback_size() - 1);
+    ASSERT_FALSE(newest.empty());
+}
+
+TEST(vt100_scrollback_content) {
+    Vt100Screen screen(80, 3);
+
+    for (int i = 0; i < 10; ++i) {
+        screen.feed_string("row" + std::to_string(i) + "\r\n");
+    }
+
+    // 3 visible rows; first scroll happens at line 2 (0-indexed), then every
+    // subsequent line. 10 lines written -> 8 scrollback pushes (rows 0-7).
+    ASSERT_EQ(screen.scrollback_size(), 8u);
+
+    const auto& first_sb = screen.scrollback_line(0);
+    ASSERT_EQ(first_sb[0].ch, U'r');
+    ASSERT_EQ(first_sb[1].ch, U'o');
+    ASSERT_EQ(first_sb[2].ch, U'w');
+    ASSERT_EQ(first_sb[3].ch, U'0');
+}
+
+TEST(vt100_clear_and_reset) {
+    Vt100Screen screen(80, 24);
+    screen.feed_string("Hello");
+    screen.feed_string("\x1b[31m");  // Set red.
+
+    // CSI 2 J = clear entire display (cursor stays at its position).
+    screen.feed_string("\x1b[2J");
+    ASSERT_EQ(screen.cell(0, 0).ch, U' ');
+    ASSERT_EQ(screen.cell(4, 0).ch, U' ');
+
+    // Move to home, then write — should land at (0,0).
+    screen.feed_string("\x1b[H");
+    screen.feed_string("World");
+    ASSERT_EQ(screen.cell(0, 0).ch, U'W');
+
+    screen.reset();
+    ASSERT_EQ(screen.cell(0, 0).ch, U' ');
+    ASSERT_EQ(screen.cursor_x(), 0);
+    ASSERT_EQ(screen.cursor_y(), 0);
+    ASSERT_EQ(screen.scrollback_size(), 0u);
+}
+
+TEST(vt100_osc_title) {
+    Vt100Screen screen(80, 24);
+
+    screen.feed_string("\x1b]0;My Title\x07");
+    ASSERT_EQ(screen.title(), "My Title");
+
+    screen.feed_string("\x1b]2;Second Title\x1b\\");
+    ASSERT_EQ(screen.title(), "Second Title");
+}
+
+TEST(vt100_alt_screen) {
+    Vt100Screen screen(80, 24);
+    screen.feed_string("main screen");
+
+    screen.feed_string("\x1b[?1049h");
+    screen.feed_string("alt screen");
+    ASSERT_EQ(row_text(screen, 0), "alt screen");
+
+    screen.feed_string("\x1b[?1049l");
+    ASSERT_EQ(row_text(screen, 0), "main screen");
+}
+
+TEST(vt100_cursor_visibility) {
+    Vt100Screen screen(80, 24);
+    ASSERT_TRUE(screen.cursor_visible());
+
+    screen.feed_string("\x1b[?25l");
+    ASSERT_FALSE(screen.cursor_visible());
+
+    screen.feed_string("\x1b[?25h");
+    ASSERT_TRUE(screen.cursor_visible());
+}
+
+TEST(vt100_resize) {
+    Vt100Screen screen(80, 24);
+    screen.feed_string("Hello");
+
+    screen.resize(40, 10);
+    ASSERT_EQ(screen.cols(), 40);
+    ASSERT_EQ(screen.rows(), 10);
+    ASSERT_EQ(screen.cell(0, 0).ch, U'H');
+
+    screen.resize(120, 40);
+    ASSERT_EQ(screen.cols(), 120);
+    ASSERT_EQ(screen.rows(), 40);
+    ASSERT_EQ(screen.cell(0, 0).ch, U'H');
+}
+
+TEST(vt100_dirty_flag) {
+    Vt100Screen screen(80, 24);
+    ASSERT_TRUE(screen.dirty());
+
+    screen.clear_dirty();
+    ASSERT_FALSE(screen.dirty());
+
+    screen.feed_string("x");
+    ASSERT_TRUE(screen.dirty());
+}
+
+// ===========================================================================
+// Types & message serialization tests
+// ===========================================================================
+
+TEST(types_message_json_roundtrip) {
+    Message user_msg = Message::user("Hello, agent!");
+    Json user_json = user_msg.to_json();
+    Message user_restored = Message::from_json(user_json);
+    ASSERT_EQ(user_restored.role, Role::User);
+    ASSERT_EQ(user_restored.content.size(), 1u);
+    ASSERT_EQ(user_restored.content[0].kind, Block::Kind::Text);
+    ASSERT_EQ(user_restored.content[0].text, "Hello, agent!");
+
+    Message assistant_msg;
+    assistant_msg.role = Role::Assistant;
+    assistant_msg.content.push_back(Block::make_text("Let me help you."));
+    assistant_msg.content.push_back(Block::make_thinking("Hmm, let me think..."));
+
+    Json tool_input = Json::object();
+    tool_input["path"] = "file.txt";
+    assistant_msg.content.push_back(
+        Block::make_tool_use("tool-1", "read", tool_input));
+    assistant_msg.content.push_back(
+        Block::make_tool_result("tool-1", "file contents here", false));
+
+    Json assistant_json = assistant_msg.to_json();
+    Message assistant_restored = Message::from_json(assistant_json);
+    ASSERT_EQ(assistant_restored.role, Role::Assistant);
+    ASSERT_EQ(assistant_restored.content.size(), 4u);
+    ASSERT_EQ(assistant_restored.content[0].kind, Block::Kind::Text);
+    ASSERT_EQ(assistant_restored.content[1].kind, Block::Kind::Thinking);
+    ASSERT_EQ(assistant_restored.content[2].kind, Block::Kind::ToolUse);
+    ASSERT_EQ(assistant_restored.content[2].name, "read");
+    ASSERT_EQ(assistant_restored.content[3].kind, Block::Kind::ToolResult);
+    ASSERT_EQ(assistant_restored.content[3].tool_use_id, "tool-1");
+}
+
+TEST(types_usage_accumulation) {
+    Usage u1;
+    u1.input = 100;
+    u1.output = 50;
+    u1.cache_read = 30;
+    u1.cache_write = 10;
+
+    Usage u2;
+    u2.input = 200;
+    u2.output = 75;
+
+    u1.add(u2);
+    ASSERT_EQ(u1.input, 300u);
+    ASSERT_EQ(u1.output, 125u);
+    ASSERT_EQ(u1.cache_read, 30u);
+    ASSERT_EQ(u1.cache_write, 10u);
+
+    ASSERT_EQ(u1.context(), 340u);
+}
+
+TEST(types_role_string_roundtrip) {
+    ASSERT_EQ(std::string(role_to_str(Role::User)), "user");
+    ASSERT_EQ(std::string(role_to_str(Role::Assistant)), "assistant");
+    ASSERT_EQ(role_from_str("user"), Role::User);
+    ASSERT_EQ(role_from_str("assistant"), Role::Assistant);
+    ASSERT_EQ(role_from_str("unknown"), Role::User);
+}
+
+// ===========================================================================
+// Main
+// ===========================================================================
+
+int main() {
+    std::cout << "GreenCode test suite: " << registry().size() << " tests\n\n";
+
+    int passed = 0;
+    int failed = 0;
+    std::vector<std::string> failure_names;
+
+    for (const auto& tc : registry()) {
+        g_current_failed = false;
+        const int assertions_before = g_assertions_run;
+        tc.func();
+        const int assertions_run = g_assertions_run - assertions_before;
+
+        if (g_current_failed) {
+            ++failed;
+            failure_names.push_back(tc.name);
+            std::cout << "  FAIL " << tc.name << " (" << assertions_run << " assertions)\n";
+        } else {
+            ++passed;
+            std::cout << "  ok   " << tc.name << " (" << assertions_run << " assertions)\n";
+        }
+    }
+
+    std::cout << "\n" << passed << " passed, " << failed << " failed, "
+              << g_assertions_run << " total assertions\n";
+
+    if (failed > 0) {
+        std::cout << "\nFailed tests:\n";
+        for (const auto& name : failure_names) {
+            std::cout << "  - " << name << "\n";
+        }
+    }
+
+    return failed > 0 ? 1 : 0;
+}

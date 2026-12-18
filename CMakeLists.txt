@@ -1,0 +1,199 @@
+cmake_minimum_required(VERSION 3.24)
+project(GreenCode VERSION 0.2.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+if(APPLE)
+    enable_language(OBJCXX)
+    set(CMAKE_OBJCXX_STANDARD 20)
+    set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+endif()
+
+execute_process(
+    COMMAND git rev-parse HEAD
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    OUTPUT_VARIABLE GREENCODE_GIT_COMMIT
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+)
+if(NOT GREENCODE_GIT_COMMIT)
+    set(GREENCODE_GIT_COMMIT "unknown")
+endif()
+
+find_package(Threads REQUIRED)
+find_package(CURL REQUIRED)
+find_package(SQLite3 REQUIRED)
+if(NOT APPLE)
+    find_package(OpenSSL REQUIRED)
+endif()
+
+# ---------------------------------------------------------------------------
+# Compiler flags & LTO / dead-stripping for minimal binary & memory footprint
+# ---------------------------------------------------------------------------
+add_library(greencode_build_opts INTERFACE)
+target_include_directories(greencode_build_opts INTERFACE "${CMAKE_SOURCE_DIR}/include")
+target_compile_definitions(greencode_build_opts INTERFACE
+    GREENCODE_VERSION="${PROJECT_VERSION}"
+    GREENCODE_BUILD_COMMIT="${GREENCODE_GIT_COMMIT}"
+    GREENCODE_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+target_compile_options(greencode_build_opts INTERFACE
+    -Wall
+    -Wextra
+    -Wno-unused-parameter
+    $<$<CONFIG:Release>:-O3>
+)
+
+if(CMAKE_BUILD_TYPE STREQUAL "Release" OR DEFINED CMAKE_CONFIGURATION_TYPES)
+    if(APPLE)
+        target_compile_options(greencode_build_opts INTERFACE $<$<CONFIG:Release>:-flto=thin>)
+        target_link_options(greencode_build_opts INTERFACE $<$<CONFIG:Release>:-flto=thin -Wl,-dead_strip>)
+    else()
+        target_link_options(greencode_build_opts INTERFACE $<$<CONFIG:Release>:-Wl,--gc-sections>)
+    endif()
+endif()
+
+# ---------------------------------------------------------------------------
+# greencode_core: zero-GUI agent engine, providers, tools, sessions, git, db
+# ---------------------------------------------------------------------------
+set(GREENCODE_CORE_SOURCES
+    src/core/json.cpp
+    src/core/toml.cpp
+    src/core/crypto.cpp
+    src/core/config.cpp
+    src/core/auth.cpp
+    src/core/session.cpp
+    src/core/git.cpp
+    src/core/workspace_meta.cpp
+    src/core/provider/http.cpp
+    src/core/provider/anthropic.cpp
+    src/core/provider/openai.cpp
+    src/core/provider/mistral.cpp
+    src/core/provider/gemini.cpp
+    src/core/provider/acp.cpp
+    src/core/provider/external_cli.cpp
+    src/core/provider/registry.cpp
+    src/core/provider/compact.cpp
+    src/core/tools/registry.cpp
+    src/core/tools/fs_tools.cpp
+    src/core/tools/bash.cpp
+    src/core/tools/search.cpp
+    src/core/tools/web.cpp
+    src/core/tools/mcp.cpp
+    src/core/tools/lsp.cpp
+    src/core/tools/sandbox.cpp
+    src/core/agent/permission.cpp
+    src/core/agent/context.cpp
+    src/core/agent/agent_loop.cpp
+    src/core/agent/workflow.cpp
+)
+
+add_library(greencode_core STATIC ${GREENCODE_CORE_SOURCES})
+target_link_libraries(greencode_core
+    PUBLIC
+        greencode_build_opts
+        Threads::Threads
+        CURL::libcurl
+        SQLite3::SQLite3
+)
+if(APPLE)
+    target_link_libraries(greencode_core PUBLIC
+        "-framework Security"
+        "-framework CoreFoundation"
+        "-framework Foundation"
+    )
+else()
+    target_link_libraries(greencode_core PUBLIC OpenSSL::SSL OpenSSL::Crypto)
+endif()
+
+# ---------------------------------------------------------------------------
+# greencode-cli: headless runner, ANSI/VT TUI, ACP & MCP servers
+# ---------------------------------------------------------------------------
+set(GREENCODE_CLI_SOURCES
+    src/cli/main.cpp
+    src/cli/headless.cpp
+    src/cli/tui.cpp
+    src/cli/acp_server.cpp
+    src/cli/mcp_server.cpp
+    src/cli/subcommands.cpp
+)
+
+add_executable(greencode-cli ${GREENCODE_CLI_SOURCES})
+target_link_libraries(greencode-cli PRIVATE greencode_core)
+
+# ---------------------------------------------------------------------------
+# greencode_ui_engine: GPUI-class Metal + CoreText + AppKit 2D GPU engine
+# ---------------------------------------------------------------------------
+set(GREENCODE_UI_ENGINE_SOURCES
+    src/ui/engine/arena.cpp
+    src/ui/engine/theme.cpp
+    src/ui/engine/font_atlas.cpp
+    src/ui/engine/icons.cpp
+    src/ui/engine/renderer.cpp
+)
+
+if(APPLE)
+    list(APPEND GREENCODE_UI_ENGINE_SOURCES src/ui/engine/platform_macos.mm)
+    set_source_files_properties(src/ui/engine/platform_macos.mm PROPERTIES
+        COMPILE_FLAGS "-fobjc-arc"
+    )
+else()
+    list(APPEND GREENCODE_UI_ENGINE_SOURCES src/ui/engine/platform_stub.cpp)
+endif()
+
+add_library(greencode_ui_engine STATIC ${GREENCODE_UI_ENGINE_SOURCES})
+target_link_libraries(greencode_ui_engine PUBLIC greencode_core)
+if(APPLE)
+    target_link_libraries(greencode_ui_engine PUBLIC
+        "-framework AppKit"
+        "-framework Metal"
+        "-framework QuartzCore"
+        "-framework CoreText"
+        "-framework CoreGraphics"
+        "-framework Foundation"
+        "-framework UniformTypeIdentifiers"
+    )
+endif()
+
+# ---------------------------------------------------------------------------
+# greencode: Synara-style native C++20 Metal desktop app
+# ---------------------------------------------------------------------------
+set(GREENCODE_UI_SOURCES
+    src/ui/main.cpp
+    src/ui/shell/app_state.cpp
+    src/ui/shell/top_strip.cpp
+    src/ui/shell/rail.cpp
+    src/ui/shell/sidebar.cpp
+    src/ui/shell/palette.cpp
+    src/ui/shell/toasts.cpp
+    src/ui/shell/shortcuts_modal.cpp
+    src/ui/chat/markdown.cpp
+    src/ui/chat/transcript.cpp
+    src/ui/chat/work_log.cpp
+    src/ui/chat/composer.cpp
+    src/ui/chat/model_picker.cpp
+    src/ui/chat/chat_view.cpp
+    src/ui/inspector/pty.cpp
+    src/ui/inspector/vt100.cpp
+    src/ui/inspector/terminal_view.cpp
+    src/ui/inspector/file_explorer.cpp
+    src/ui/inspector/diff_viewer.cpp
+    src/ui/inspector/file_preview.cpp
+    src/ui/inspector/inspector_dock.cpp
+    src/ui/routes/settings_view.cpp
+    src/ui/routes/secondary_views.cpp
+)
+
+add_executable(greencode ${GREENCODE_UI_SOURCES})
+target_link_libraries(greencode PRIVATE greencode_ui_engine greencode_core)
+
+# ---------------------------------------------------------------------------
+# greencode_tests: unit & integration tests
+# ---------------------------------------------------------------------------
+enable_testing()
+add_executable(greencode_tests tests/greencode_tests.cpp)
+target_link_libraries(greencode_tests PRIVATE greencode_ui_engine greencode_core)
+add_test(NAME greencode_tests COMMAND greencode_tests)

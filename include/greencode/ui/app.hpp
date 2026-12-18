@@ -1,0 +1,258 @@
+#pragma once
+
+#include <atomic>
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "greencode/core/agent.hpp"
+#include "greencode/core/config.hpp"
+#include "greencode/core/git.hpp"
+#include "greencode/core/session.hpp"
+#include "greencode/core/workspace_meta.hpp"
+#include "greencode/ui/engine.hpp"
+
+namespace greencode::ui {
+
+enum class RouteKind : uint8_t {
+    Home,
+    Thread,
+    Inbox,
+    Projects,
+    Tasks,
+    Workflows,
+    PullRequests,
+    Plugins,
+    Settings,
+};
+
+enum class RightTab : uint8_t {
+    Explorer,
+    Diff,
+    Terminal,
+    Preview,
+};
+
+enum class SettingsTab : uint8_t {
+    General,
+    Providers,
+    Models,
+    Permissions,
+    Appearance,
+    Backends,
+};
+
+struct TabItem {
+    std::string session_id;
+    std::string title;
+    std::string provider_hint;
+    bool running = false;
+    bool unread = false;
+};
+
+struct ToastItem {
+    uint64_t id = 0;
+    std::string title;
+    std::string detail;
+    bool is_error = false;
+    uint64_t expires_at_ms = 0;
+};
+
+struct PendingPermission {
+    std::string tool;
+    std::string summary;
+    std::shared_ptr<std::promise<Decision>> reply;
+};
+
+struct WorkLogEntry {
+    std::string id;
+    std::string tool_name;
+    std::string summary;
+    std::string output;
+    bool running = true;
+    bool is_error = false;
+    uint64_t started_ms = 0;
+    uint64_t finished_ms = 0;
+};
+
+struct TranscriptTurn {
+    enum class Kind : uint8_t {
+        User,
+        Assistant,
+    };
+    Kind kind = Kind::User;
+    std::string text;
+    std::string thinking;
+    std::vector<WorkLogEntry> work_logs;
+    bool work_logs_expanded = false;
+    uint64_t duration_ms = 0;
+};
+
+struct ThreadRuntime {
+    std::string session_id;
+    std::shared_ptr<AgentSession> agent;
+    std::vector<TranscriptTurn> turns;
+    std::optional<PendingPermission> pending_permission;
+    Usage usage;
+    bool running = false;
+};
+
+class AppState {
+public:
+    AppState(Config cfg, std::shared_ptr<SessionStore> store, PlatformWindow* window);
+    ~AppState();
+
+    Config cfg;
+    std::shared_ptr<SessionStore> store;
+    std::unique_ptr<WorkspaceDb> db;
+    PlatformWindow* window = nullptr;
+
+    // Navigation & Chrome
+    RouteKind route = RouteKind::Home;
+    SettingsTab settings_tab = SettingsTab::General;
+    std::string active_session_id;
+    std::vector<TabItem> tabs;
+    std::vector<std::string> nav_history;
+    size_t nav_cursor = 0;
+
+    // Panes
+    bool sidebar_open = true;
+    float sidebar_width = metrics::SIDEBAR_DEFAULT_WIDTH;
+    bool right_dock_open = true;
+    float right_dock_width = metrics::INSPECTOR_DEFAULT_WIDTH;
+    RightTab right_tab = RightTab::Explorer;
+
+    // Overlays
+    bool command_palette_open = false;
+    bool shortcuts_modal_open = false;
+    bool model_picker_open = false;
+    bool access_picker_open = false;
+    bool search_focused = false;
+    std::string sidebar_filter;
+
+    // Theme
+    ThemeVariant theme_variant = ThemeVariant::Dark;
+
+    // Cached Workspace State
+    std::vector<SessionMeta> sessions;
+    std::vector<std::filesystem::path> projects;
+    std::filesystem::path active_cwd;
+    std::map<std::string, bool> collapsed_projects;
+    std::map<std::string, bool> expanded_projects;
+
+    // Live Thread Runtimes (bounded; evicts inactive transcripts)
+    std::map<std::string, std::shared_ptr<ThreadRuntime>> runtimes;
+    std::vector<ToastItem> toasts;
+    uint64_t next_toast_id = 1;
+
+    // Preview target for InspectorDock
+    std::optional<std::filesystem::path> preview_file;
+
+    void reload_sessions();
+    void add_project(const std::filesystem::path& dir);
+    void navigate(RouteKind r, const std::string& session_id = "");
+    void go_back();
+    void go_forward();
+    bool can_go_back() const noexcept;
+    bool can_go_forward() const noexcept;
+
+    std::string create_new_thread(const std::filesystem::path& cwd);
+    void open_thread(const std::string& session_id);
+    void close_tab(const std::string& session_id);
+    std::shared_ptr<ThreadRuntime> active_runtime();
+    std::shared_ptr<ThreadRuntime> ensure_runtime(const std::string& session_id);
+
+    void send_user_prompt(const std::string& text);
+    void cancel_active_turn();
+    void answer_permission(Decision d);
+
+    void set_active_model(const std::string& model_spec);
+    void set_active_mode(PermissionMode mode);
+    void set_active_effort(const std::optional<std::string>& effort);
+    void toggle_theme();
+
+    void push_toast(std::string title, std::string detail = "", bool is_error = false);
+    void open_link(std::string_view url);
+    void open_preview_file(const std::filesystem::path& p);
+
+    // Called on UI tick / event wakeup to drain events from active AgentSessions.
+    // Returns true if UI state changed and needs redraw.
+    bool poll_agent_events();
+    bool any_running() const noexcept;
+};
+
+// Component interfaces implemented across shell/, chat/, inspector/, routes/
+class ShellView {
+public:
+    ShellView(AppState& state);
+    ~ShellView();
+
+    // Renders TopStrip, Left Rail, Sidebar, overlays (Palette, Shortcuts, Toasts),
+    // and computes inner main_rect + inspector_rect for Chat/Routes and InspectorDock.
+    void render_frame(
+        IRenderer& r,
+        Size viewport,
+        Rect& out_main_rect,
+        Rect& out_inspector_rect);
+
+    void render_overlays(IRenderer& r, Size viewport);
+    bool handle_event(const InputEvent& ev, Size viewport);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+class ChatView {
+public:
+    explicit ChatView(AppState& state);
+    ~ChatView();
+
+    void render(IRenderer& r, Rect bounds);
+    void render_overlays(IRenderer& r, Rect bounds);
+    bool handle_event(const InputEvent& ev, Rect bounds);
+    void focus_composer();
+    void insert_text_into_composer(std::string_view text);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+class InspectorDock {
+public:
+    explicit InspectorDock(AppState& state);
+    ~InspectorDock();
+
+    void set_cwd(const std::filesystem::path& cwd);
+    void open_file_preview(const std::filesystem::path& file);
+    void refresh();
+
+    void render(IRenderer& r, Rect bounds);
+    bool handle_event(const InputEvent& ev, Rect bounds);
+    bool poll_terminal();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+class RoutesView {
+public:
+    explicit RoutesView(AppState& state);
+    ~RoutesView();
+
+    void render(IRenderer& r, Rect bounds);
+    bool handle_event(const InputEvent& ev, Rect bounds);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace greencode::ui

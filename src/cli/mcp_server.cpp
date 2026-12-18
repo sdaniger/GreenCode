@@ -1,0 +1,529 @@
+#include "internal.hpp"
+
+#include <cctype>
+#include <cstdio>
+#include <fstream>
+
+namespace greencode::cli {
+namespace {
+
+namespace fs = std::filesystem;
+
+// Workspace-scoped tools exposed over MCP. Names not present in the core
+// ToolRegistry fall back to the native implementations below.
+const char* kSafeTools[] = {"read", "write", "edit", "glob", "grep", "ls", "git_status", "git_diff"};
+
+struct McpToolEntry {
+    ToolDef def;
+    bool via_registry = false;
+};
+
+struct McpServer {
+    fs::path cwd;
+    Config cfg;
+    std::unique_ptr<ToolRegistry> registry;
+    PermissionEngine permissions;
+    EventQueue events;
+    std::atomic<bool> cancel{false};
+    ToolContext ctx;
+    std::map<std::string, McpToolEntry> tools;
+
+    McpServer() : permissions(PermissionMode::Full) {}
+};
+
+void to_lower(std::string& s) {
+    for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+}
+
+std::vector<std::string> split_lines(const std::string& s) {
+    std::vector<std::string> lines;
+    size_t start = 0;
+    while (start < s.size()) {
+        size_t nl = s.find('\n', start);
+        if (nl == std::string::npos) {
+            lines.push_back(s.substr(start));
+            return lines;
+        }
+        lines.push_back(s.substr(start, nl - start));
+        start = nl + 1;
+    }
+    return lines;
+}
+
+// Resolves a user-supplied path against the workspace root and rejects anything
+// that escapes it.
+bool resolve_workspace_path(const fs::path& cwd, const std::string& user, fs::path& out) {
+    fs::path p = user.empty() ? cwd : fs::path(user);
+    if (p.is_relative()) p = cwd / p;
+    std::error_code ec;
+    fs::path canon = fs::weakly_canonical(p, ec);
+    if (ec) return false;
+    fs::path base = fs::weakly_canonical(cwd, ec);
+    if (ec) return false;
+    std::string b = base.string();
+    std::string c = canon.string();
+    if (c == b) {
+        out = canon;
+        return true;
+    }
+    if (!b.empty() && b.back() != '/') b += '/';
+    if (c.size() > b.size() && c.compare(0, b.size(), b) == 0) {
+        out = canon;
+        return true;
+    }
+    return false;
+}
+
+bool glob_match_at(const std::string& pat, size_t pi, const std::string& str, size_t si) {
+    while (pi < pat.size()) {
+        char pc = pat[pi];
+        if (pc == '*') {
+            size_t pj = pi;
+            while (pj < pat.size() && pat[pj] == '*') pj++;
+            bool cross = (pj - pi) >= 2;  // '**' crosses directory separators
+            if (pj >= pat.size()) {
+                if (cross) return true;
+                return str.find('/', si) == std::string::npos;
+            }
+            if (cross && pat[pj] == '/' && glob_match_at(pat, pj + 1, str, si)) return true;  // '**/' = zero dirs
+            for (size_t k = si; k <= str.size(); k++) {
+                if (glob_match_at(pat, pj, str, k)) return true;
+                if (k == str.size()) break;
+                if (!cross && str[k] == '/') break;
+            }
+            return false;
+        }
+        if (si >= str.size()) return false;
+        if (pc == '?') {
+            if (str[si] == '/') return false;
+            pi++;
+            si++;
+            continue;
+        }
+        if (pc != str[si]) return false;
+        pi++;
+        si++;
+    }
+    return si >= str.size();
+}
+
+bool glob_match(const std::string& pattern, const std::string& str) {
+    return glob_match_at(pattern, 0, str, 0);
+}
+
+ToolOutput native_read(const Json& args, const fs::path& cwd) {
+    std::string rel = args.get_str("path");
+    if (rel.empty()) return ToolOutput{"read: missing 'path'", true};
+    fs::path fp;
+    if (!resolve_workspace_path(cwd, rel, fp)) return ToolOutput{"read: path escapes the workspace: " + rel, true};
+    std::ifstream in(fp, std::ios::binary);
+    if (!in) return ToolOutput{"read: cannot open " + rel, true};
+    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    int64_t offset = args.get_int("offset", 0);
+    int64_t limit = args.get_int("limit", 2000);
+    if (offset < 0) offset = 0;
+    if (limit <= 0) limit = 2000;
+    auto lines = split_lines(content);
+    std::string out;
+    int64_t end = std::min<int64_t>(static_cast<int64_t>(lines.size()), offset + limit);
+    for (int64_t i = offset; i < end; i++) {
+        out += lines[static_cast<size_t>(i)];
+        out += '\n';
+    }
+    return ToolOutput{out, false};
+}
+
+ToolOutput native_write(const Json& args, const fs::path& cwd) {
+    std::string rel = args.get_str("path");
+    std::string content = args.get_str("content");
+    if (rel.empty()) return ToolOutput{"write: missing 'path'", true};
+    fs::path fp;
+    if (!resolve_workspace_path(cwd, rel, fp)) return ToolOutput{"write: path escapes the workspace: " + rel, true};
+    std::error_code ec;
+    fs::create_directories(fp.parent_path(), ec);
+    std::ofstream out(fp, std::ios::binary | std::ios::trunc);
+    if (!out) return ToolOutput{"write: cannot open " + rel, true};
+    out << content;
+    out.flush();
+    if (!out) return ToolOutput{"write: failed writing " + rel, true};
+    return ToolOutput{"wrote " + std::to_string(content.size()) + " bytes to " + rel, false};
+}
+
+ToolOutput native_edit(const Json& args, const fs::path& cwd) {
+    std::string rel = args.get_str("path");
+    std::string old_s = args.get_str("old_string");
+    std::string new_s = args.get_str("new_string");
+    if (rel.empty() || old_s.empty()) return ToolOutput{"edit: 'path' and 'old_string' are required", true};
+    fs::path fp;
+    if (!resolve_workspace_path(cwd, rel, fp)) return ToolOutput{"edit: path escapes the workspace: " + rel, true};
+    std::ifstream in(fp, std::ios::binary);
+    if (!in) return ToolOutput{"edit: cannot open " + rel, true};
+    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    size_t first = content.find(old_s);
+    if (first == std::string::npos) return ToolOutput{"edit: old_string not found in " + rel, true};
+    if (content.find(old_s, first + 1) != std::string::npos) {
+        return ToolOutput{"edit: old_string is not unique in " + rel, true};
+    }
+    content.replace(first, old_s.size(), new_s);
+    std::ofstream out(fp, std::ios::binary | std::ios::trunc);
+    if (!out) return ToolOutput{"edit: cannot write " + rel, true};
+    out << content;
+    out.flush();
+    if (!out) return ToolOutput{"edit: failed writing " + rel, true};
+    return ToolOutput{"edited " + rel, false};
+}
+
+ToolOutput native_ls(const Json& args, const fs::path& cwd) {
+    std::string rel = args.get_str("path");
+    fs::path fp;
+    if (!resolve_workspace_path(cwd, rel, fp)) return ToolOutput{"ls: path escapes the workspace", true};
+    std::error_code ec;
+    if (!fs::is_directory(fp, ec)) {
+        return ToolOutput{"ls: not a directory: " + (rel.empty() ? std::string(".") : rel), true};
+    }
+    std::vector<std::string> entries;
+    for (fs::directory_iterator it(fp, ec), end; !ec && it != end; it.increment(ec)) {
+        std::string name = it->path().filename().string();
+        std::error_code dec;
+        if (it->is_directory(dec)) name += '/';
+        entries.push_back(name);
+    }
+    std::sort(entries.begin(), entries.end());
+    std::string out;
+    for (const auto& e : entries) {
+        out += e;
+        out += '\n';
+    }
+    return ToolOutput{out, false};
+}
+
+ToolOutput native_glob(const Json& args, const fs::path& cwd) {
+    std::string pattern = args.get_str("pattern");
+    if (pattern.empty()) return ToolOutput{"glob: missing 'pattern'", true};
+    fs::path base = cwd;
+    std::string rel_base = args.get_str("path");
+    if (!rel_base.empty() && !resolve_workspace_path(cwd, rel_base, base)) {
+        return ToolOutput{"glob: path escapes the workspace", true};
+    }
+    bool match_basename = pattern.find('/') == std::string::npos;
+    std::vector<std::string> matches;
+    std::error_code ec;
+    fs::recursive_directory_iterator it(base, fs::directory_options::skip_permission_denied, ec), end;
+    while (!ec && it != end) {
+        const fs::path& p = it->path();
+        std::error_code dec;
+        if (it->is_directory(dec)) {
+            if (p.filename() == ".git") it.disable_recursion_pending();
+        } else {
+            std::error_code rec;
+            std::string relp = fs::relative(p, base, rec).generic_string();
+            if (!rec && (glob_match(pattern, relp) ||
+                         (match_basename && glob_match(pattern, p.filename().string())))) {
+                matches.push_back(relp);
+                if (matches.size() >= 200) break;
+            }
+        }
+        it.increment(ec);
+    }
+    std::sort(matches.begin(), matches.end());
+    std::string out;
+    for (const auto& m : matches) {
+        out += m;
+        out += '\n';
+    }
+    return ToolOutput{out, false};
+}
+
+ToolOutput native_grep(const Json& args, const fs::path& cwd) {
+    std::string pattern = args.get_str("pattern");
+    if (pattern.empty()) return ToolOutput{"grep: missing 'pattern'", true};
+    bool ignore_case = args.get_bool("ignore_case", false);
+    fs::path base = cwd;
+    std::string rel_base = args.get_str("path");
+    if (!rel_base.empty() && !resolve_workspace_path(cwd, rel_base, base)) {
+        return ToolOutput{"grep: path escapes the workspace", true};
+    }
+    std::string needle = pattern;
+    if (ignore_case) to_lower(needle);
+    std::string out;
+    size_t hits = 0;
+    std::error_code ec;
+    fs::recursive_directory_iterator it(base, fs::directory_options::skip_permission_denied, ec), end;
+    while (!ec && it != end && hits < 100) {
+        const fs::path& p = it->path();
+        std::error_code dec;
+        if (it->is_directory(dec)) {
+            if (p.filename() == ".git") it.disable_recursion_pending();
+            it.increment(ec);
+            continue;
+        }
+        std::error_code szec;
+        uint64_t sz = it->file_size(szec);
+        if (!szec && sz <= 5 * 1024 * 1024) {
+            std::ifstream in(p, std::ios::binary);
+            if (in) {
+                std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                if (content.find('\0') == std::string::npos) {
+                    std::string hay = content;
+                    if (ignore_case) to_lower(hay);
+                    auto lines = split_lines(content);
+                    auto hay_lines = split_lines(hay);
+                    std::error_code rec;
+                    std::string relp = fs::relative(p, base, rec).generic_string();
+                    for (size_t li = 0; li < lines.size() && hits < 100; li++) {
+                        const std::string& probe = li < hay_lines.size() ? hay_lines[li] : lines[li];
+                        if (probe.find(needle) != std::string::npos) {
+                            out += relp;
+                            out += ':';
+                            out += std::to_string(li + 1);
+                            out += ':';
+                            out += lines[li];
+                            out += '\n';
+                            hits++;
+                        }
+                    }
+                }
+            }
+        }
+        it.increment(ec);
+    }
+    return ToolOutput{out, false};
+}
+
+ToolOutput native_git_status(const Json& args, const fs::path& cwd) {
+    (void)args;
+    auto st = git::status(cwd);
+    if (!st.ok) return ToolOutput{"git_status: " + st.err, true};
+    const git::GitStatus& g = st.value();
+    if (!g.is_repo) return ToolOutput{"not a git repository", true};
+    std::string out = "branch: " + g.branch;
+    if (!g.upstream.empty()) {
+        out += " (upstream " + g.upstream + ", ahead " + std::to_string(g.ahead) + ", behind " +
+               std::to_string(g.behind) + ")";
+    }
+    out += '\n';
+    for (const auto& f : g.files) {
+        out += f.index_status;
+        out += f.worktree_status;
+        out += ' ';
+        out += f.path;
+        if (f.additions != 0 || f.deletions != 0) {
+            out += " (+" + std::to_string(f.additions) + "/-" + std::to_string(f.deletions) + ")";
+        }
+        out += '\n';
+    }
+    return ToolOutput{out, false};
+}
+
+ToolOutput native_git_diff(const Json& args, const fs::path& cwd) {
+    std::string rel = args.get_str("path");
+    bool staged = args.get_bool("staged", false);
+    std::optional<std::string_view> file;
+    if (!rel.empty()) file = std::string_view(rel);
+    auto d = git::diff(cwd, file, staged);
+    if (!d.ok) return ToolOutput{"git_diff: " + d.err, true};
+    return ToolOutput{d.value(), false};
+}
+
+ToolOutput call_native_tool(const std::string& name, const Json& args, const fs::path& cwd) {
+    if (name == "read") return native_read(args, cwd);
+    if (name == "write") return native_write(args, cwd);
+    if (name == "edit") return native_edit(args, cwd);
+    if (name == "glob") return native_glob(args, cwd);
+    if (name == "grep") return native_grep(args, cwd);
+    if (name == "ls") return native_ls(args, cwd);
+    if (name == "git_status") return native_git_status(args, cwd);
+    if (name == "git_diff") return native_git_diff(args, cwd);
+    return ToolOutput{"unknown tool: " + name, true};
+}
+
+Json prop_schema(const char* type, const char* description) {
+    return json_obj({{"type", type}, {"description", description}});
+}
+
+ToolDef native_definition(const std::string& name) {
+    ToolDef d;
+    d.name = name;
+    if (name == "read") {
+        d.description = "Read a file inside the workspace. Returns up to 'limit' lines starting at line 'offset' (0-based).";
+        d.schema = json_obj({
+            {"type", "object"},
+            {"properties", json_obj({
+                {"path", prop_schema("string", "File path, relative to the workspace root")},
+                {"offset", prop_schema("integer", "0-based line offset (default 0)")},
+                {"limit", prop_schema("integer", "Maximum lines to return (default 2000)")}
+            })},
+            {"required", json_arr({"path"})}
+        });
+    } else if (name == "write") {
+        d.description = "Write a file inside the workspace, replacing its whole content. Parent directories are created.";
+        d.schema = json_obj({
+            {"type", "object"},
+            {"properties", json_obj({
+                {"path", prop_schema("string", "File path, relative to the workspace root")},
+                {"content", prop_schema("string", "Full file content")}
+            })},
+            {"required", json_arr({"path", "content"})}
+        });
+    } else if (name == "edit") {
+        d.description = "Replace an exact unique string in a workspace file.";
+        d.schema = json_obj({
+            {"type", "object"},
+            {"properties", json_obj({
+                {"path", prop_schema("string", "File path, relative to the workspace root")},
+                {"old_string", prop_schema("string", "Exact text to replace (must occur exactly once)")},
+                {"new_string", prop_schema("string", "Replacement text")}
+            })},
+            {"required", json_arr({"path", "old_string", "new_string"})}
+        });
+    } else if (name == "glob") {
+        d.description = "Find workspace files matching a glob pattern ('*', '**', '?').";
+        d.schema = json_obj({
+            {"type", "object"},
+            {"properties", json_obj({
+                {"pattern", prop_schema("string", "Glob pattern matched against workspace-relative paths, e.g. '**/*.cpp'")},
+                {"path", prop_schema("string", "Optional subdirectory to search in")}
+            })},
+            {"required", json_arr({"pattern"})}
+        });
+    } else if (name == "grep") {
+        d.description = "Search file contents in the workspace for a substring. Returns 'path:line: text' matches.";
+        d.schema = json_obj({
+            {"type", "object"},
+            {"properties", json_obj({
+                {"pattern", prop_schema("string", "Substring to search for")},
+                {"path", prop_schema("string", "Optional subdirectory to search in")},
+                {"ignore_case", prop_schema("boolean", "Case-insensitive search (default false)")}
+            })},
+            {"required", json_arr({"pattern"})}
+        });
+    } else if (name == "ls") {
+        d.description = "List a workspace directory. Directories are suffixed with '/'.";
+        d.schema = json_obj({
+            {"type", "object"},
+            {"properties", json_obj({
+                {"path", prop_schema("string", "Directory path relative to the workspace root (default: root)")}
+            })}
+        });
+    } else if (name == "git_status") {
+        d.description = "Show git status of the workspace (branch and changed files).";
+        d.schema = json_obj({{"type", "object"}, {"properties", Json::object()}});
+    } else if (name == "git_diff") {
+        d.description = "Show the git diff of the workspace, optionally for a single file.";
+        d.schema = json_obj({
+            {"type", "object"},
+            {"properties", json_obj({
+                {"path", prop_schema("string", "Optional file to diff")},
+                {"staged", prop_schema("boolean", "Diff the staged changes instead (default false)")}
+            })}
+        });
+    } else {
+        d.description = "Workspace tool.";
+        d.schema = json_obj({{"type", "object"}, {"properties", Json::object()}});
+    }
+    return d;
+}
+
+void handle_message(McpServer& srv, const std::string& line) {
+    auto parsed = Json::parse(line);
+    if (!parsed.has_value()) {
+        rpc_send_error(Json(), -32700, "parse error");
+        return;
+    }
+    const Json& msg = *parsed;
+    if (!msg.is_object()) return;
+    std::string method = msg.get_str("method");
+    if (method.empty()) return;             // response to a request we never sent
+    if (!msg.contains("id")) return;        // notification (e.g. notifications/initialized)
+    Json id = msg["id"];
+    const Json& params = msg["params"];
+
+    if (method == "initialize") {
+        std::string proto = params.get_str("protocolVersion", "2024-11-05");
+        rpc_send_response(id, json_obj({
+            {"protocolVersion", proto},
+            {"capabilities", json_obj({{"tools", json_obj({{"listChanged", false}})}})},
+            {"serverInfo", json_obj({{"name", "greencode-cli"}, {"version", GREENCODE_VERSION}})}
+        }));
+        return;
+    }
+    if (method == "ping") {
+        rpc_send_response(id, Json::object());
+        return;
+    }
+    if (method == "tools/list") {
+        Json arr = Json::array();
+        for (const auto& entry : srv.tools) {
+            Json schema = entry.second.def.schema;
+            if (!schema.is_object()) schema = json_obj({{"type", "object"}, {"properties", Json::object()}});
+            arr.push_back(json_obj({{"name", entry.second.def.name},
+                                    {"description", entry.second.def.description},
+                                    {"inputSchema", schema}}));
+        }
+        rpc_send_response(id, json_obj({{"tools", arr}}));
+        return;
+    }
+    if (method == "tools/call") {
+        std::string name = params.get_str("name");
+        Json arguments = params["arguments"];
+        if (!arguments.is_object()) arguments = Json::object();
+        auto it = srv.tools.find(name);
+        if (it == srv.tools.end()) {
+            rpc_send_error(id, -32602, "unknown tool: " + name);
+            return;
+        }
+        ToolOutput out;
+        if (it->second.via_registry && srv.registry) {
+            out = srv.registry->invoke(name, arguments, srv.ctx);
+            srv.events.drain();  // no UI attached; drop tool events
+        } else {
+            out = call_native_tool(name, arguments, srv.cwd);
+        }
+        Json content = json_arr({json_obj({{"type", "text"}, {"text", out.content}})});
+        rpc_send_response(id, json_obj({{"content", content}, {"isError", out.is_error}}));
+        return;
+    }
+    rpc_send_error(id, -32601, "method not found: " + method);
+}
+
+}  // namespace
+
+int run_mcp_server(const CliOptions& opts, const Config& cfg) {
+    McpServer srv;
+    srv.cwd = opts.cwd.empty() ? fs::current_path() : opts.cwd;
+    srv.cfg = cfg;
+    srv.registry = ToolRegistry::create_default(srv.cfg);
+
+    // The human explicitly launched this server to expose the workspace tools,
+    // so calls are auto-allowed; the exposed set is restricted to kSafeTools.
+    srv.ctx.cwd = srv.cwd;
+    srv.ctx.config = &srv.cfg;
+    srv.ctx.permissions = &srv.permissions;
+    srv.ctx.events = &srv.events;
+    srv.ctx.session_id = "mcp-stdio";
+    srv.ctx.cancel_flag = &srv.cancel;
+
+    for (const char* name : kSafeTools) {
+        McpToolEntry entry;
+        ITool* tool = srv.registry ? srv.registry->find(name) : nullptr;
+        if (tool != nullptr) {
+            entry.def = tool->definition();
+            entry.via_registry = true;
+        } else {
+            entry.def = native_definition(name);
+        }
+        if (entry.def.name.empty()) entry.def.name = name;
+        srv.tools[name] = std::move(entry);
+    }
+
+    StdinLines lines;
+    std::string line;
+    while (lines.read_line(line)) {
+        if (line.empty()) continue;
+        handle_message(srv, line);
+    }
+    return 0;
+}
+
+}  // namespace greencode::cli
