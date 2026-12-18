@@ -15,6 +15,8 @@
 
 #include "greencode/core/crypto.hpp"
 
+#include "web_ui.hpp"
+
 namespace greencode::cli {
 namespace {
 
@@ -103,9 +105,19 @@ void send_json(int fd, int status, const std::string& body) {
     const char* reason = status == 200 ? "OK" : status == 400 ? "Bad Request"
                          : status == 401 ? "Unauthorized" : status == 403 ? "Forbidden"
                          : status == 404 ? "Not Found" : status == 405 ? "Method Not Allowed"
+                         : status == 409 ? "Conflict"
                          : "Internal Server Error";
     std::string head = "HTTP/1.1 " + std::to_string(status) + " " + reason + "\r\n"
         "Content-Type: application/json\r\n"
+        "Content-Length: " + std::to_string(body.size()) + "\r\n"
+        "Connection: close\r\n\r\n";
+    send_all(fd, head + body);
+}
+
+void send_html(int fd, int status, const std::string& body) {
+    const char* reason = status == 200 ? "OK" : "Internal Server Error";
+    std::string head = "HTTP/1.1 " + std::to_string(status) + " " + reason + "\r\n"
+        "Content-Type: text/html; charset=utf-8\r\n"
         "Content-Length: " + std::to_string(body.size()) + "\r\n"
         "Connection: close\r\n\r\n";
     send_all(fd, head + body);
@@ -329,7 +341,11 @@ void handle_connection(int fd, const Config& cfg, const std::string& token) {
     };
 
     SessionStore store;
-    if (req.method == "GET" && req.path == "/api/health") {
+    if (req.method == "GET" && (req.path == "/" || req.path == "/index.html")) {
+        // Embedded single-page UI; the token arrives via the banner URL's
+        // ?token= and the page sends it as a Bearer header on every call.
+        send_html(fd, 200, web_ui_html());
+    } else if (req.method == "GET" && req.path == "/api/health") {
         send_json(fd, 200, "{\"ok\":true}");
     } else if (req.method == "GET" && req.path == "/api/threads") {
         if (guest.has_value()) {
@@ -399,6 +415,27 @@ void handle_connection(int fd, const Config& cfg, const std::string& token) {
                 root["messages"] = std::move(msgs);
                 send_json(fd, 200, root.dump());
             }
+        }
+    } else if (req.method == "POST" && req.path == "/api/threads") {
+        // Create a thread (the web UI's + button). Master token only.
+        if (guest.has_value()) {
+            forbid_guest();
+            return;
+        }
+        std::string error;
+        const auto body = Json::parse(req.body, &error);
+        std::filesystem::path cwd = std::filesystem::current_path();
+        if (body.has_value()) {
+            const std::string cwd_arg = body->get_str("cwd");
+            if (!cwd_arg.empty()) cwd = cwd_arg;
+        }
+        SessionMeta meta = SessionMeta::create_new(cwd, cfg.model, "native");
+        meta.mode = cfg.mode;
+        auto saved = store.save_meta(meta);
+        if (!saved.ok) {
+            send_json(fd, 500, "{\"error\":" + json_string(saved.err) + "}");
+        } else {
+            send_json(fd, 200, meta.to_json().dump());
         }
     } else if (req.method == "POST" && req.path.rfind("/api/threads/", 0) == 0 &&
                req.path.size() > std::string("/api/threads/").size() &&
@@ -600,7 +637,8 @@ int run_serve(const CliOptions& opts, const Config& cfg) {
     }
 
     std::printf("greencode serve: http://127.0.0.1:%u/?token=%s\n", port, token.c_str());
-    std::printf("API: GET /api/health | GET /api/threads | GET /api/threads/<id> | "
+    std::printf("Web UI: open the URL above in a browser.\n");
+    std::printf("API: GET /api/health | GET /api/threads | POST /api/threads | GET /api/threads/<id> | "
                 "GET /api/threads/<id>/turn | POST /api/threads/<id>/prompt {\"text\":\"...\" "
                 "(add \"stream\":true or ?stream=1 for SSE, \"async\":true or ?async=1 to start "
                 "a background turn and poll /turn)}\n");

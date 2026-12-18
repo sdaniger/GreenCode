@@ -5739,7 +5739,9 @@ TEST(headless_line_mode_switches_session_on_fork_and_resume) {
 }
 
 // Drives one HTTP request through serve's handle_connection over a
-// socketpair and returns the raw response bytes.
+// socketpair and returns the raw response bytes. The server side runs on
+// its own thread so large responses (the web UI page) cannot deadlock
+// against a full socket buffer while the client reads concurrently.
 static std::string serve_roundtrip(const Config& cfg, const std::string& token, const std::string& raw_request) {
     int fds[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) return "";
@@ -5750,7 +5752,7 @@ static std::string serve_roundtrip(const Config& cfg, const std::string& token, 
         off += static_cast<size_t>(n);
     }
     ::shutdown(fds[0], SHUT_WR);
-    greencode::cli::handle_connection(fds[1], cfg, token);  // reads one request, responds, closes fds[1]
+    std::thread server([&]() { greencode::cli::handle_connection(fds[1], cfg, token); });
     std::string response;
     char buf[4096];
     while (true) {
@@ -5758,6 +5760,7 @@ static std::string serve_roundtrip(const Config& cfg, const std::string& token, 
         if (n <= 0) break;
         response.append(buf, static_cast<size_t>(n));
     }
+    server.join();
     ::close(fds[0]);
     return response;
 }
@@ -5881,6 +5884,59 @@ TEST(serve_async_turn_starts_and_polls) {
                                 " HTTP/1.1\r\nHost: localhost\r\n\r\n";
         const std::string res = serve_roundtrip(cfg, token, raw);
         ASSERT_TRUE(res.find("404 Not Found") != std::string::npos);
+    }
+}
+
+TEST(serve_web_ui_and_thread_creation) {
+    TestHomeGuard home("gc_serve_webui");
+    Config cfg = Config::defaults();
+    const std::string token = "testtoken123";
+
+    // GET / with a token serves the embedded single-page UI.
+    {
+        const std::string raw = "GET /?token=" + token + " HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        const std::string res = serve_roundtrip(cfg, token, raw);
+        ASSERT_TRUE(res.find("200 OK") != std::string::npos);
+        ASSERT_TRUE(res.find("Content-Type: text/html") != std::string::npos);
+        ASSERT_TRUE(res.find("<title>GreenCode</title>") != std::string::npos);
+        // The page's JS drives the same JSON/SSE API curl clients use.
+        ASSERT_TRUE(res.find("/api/threads") != std::string::npos);
+        ASSERT_TRUE(res.find("stream: true") != std::string::npos);
+        ASSERT_TRUE(res.find("Authorization") != std::string::npos);
+    }
+
+    // GET / without a token is 401 like every other route.
+    {
+        const std::string raw = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        const std::string res = serve_roundtrip(cfg, token, raw);
+        ASSERT_TRUE(res.find("401 Unauthorized") != std::string::npos);
+    }
+
+    // POST /api/threads creates a thread and returns its meta.
+    std::string created_id;
+    {
+        const std::string body = "{\"cwd\": " + Json(std::string(home.dir)).dump() + "}";
+        const std::string raw = serve_post_request("/api/threads", body, token);
+        const std::string res = serve_roundtrip(cfg, token, raw);
+        ASSERT_TRUE(res.find("200 OK") != std::string::npos);
+        ASSERT_TRUE(res.find("\"id\":") != std::string::npos);
+        ASSERT_TRUE(res.find("\"model\":") != std::string::npos);
+    }
+    {
+        SessionStore verify;
+        auto metas = verify.list_metas();
+        ASSERT_OK(metas);
+        ASSERT_EQ(metas.value().size(), 1u);
+        created_id = metas.value().front().id;
+        ASSERT_TRUE(created_id.size() > 8);
+        ASSERT_EQ(metas.value().front().cwd, home.dir);
+    }
+
+    // The created thread shows up in the list the UI renders.
+    {
+        const std::string raw = "GET /api/threads?token=" + token + " HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        const std::string res = serve_roundtrip(cfg, token, raw);
+        ASSERT_TRUE(res.find(created_id) != std::string::npos);
     }
 }
 
