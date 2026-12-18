@@ -183,13 +183,12 @@ public:
         {
             Json params = Json::object();
             params["protocolVersion"] = 1;
-            Json caps = Json::object();
+            // We don't serve fs/* requests, so advertise no client capabilities.
             Json client_caps = Json::object();
             client_caps["fs"] = Json::object();
-            client_caps["fs"]["readTextFile"] = true;
-            client_caps["fs"]["writeTextFile"] = true;
-            caps["client"] = std::move(client_caps);
-            params["capabilities"] = std::move(caps);
+            client_caps["fs"]["readTextFile"] = false;
+            client_caps["fs"]["writeTextFile"] = false;
+            params["clientCapabilities"] = std::move(client_caps);
             Json client_info = Json::object();
             client_info["name"] = "greencode";
             client_info["version"] = "0.2.0";
@@ -228,6 +227,12 @@ public:
         if (!wait_for_response(session_req_id, std::chrono::seconds(30), &session_id)) {
             shutdown();
             return Result<void>::failure("timeout waiting for ACP session/new response");
+        }
+        if (session_id.empty()) {
+            std::string err = response_error(session_req_id);
+            shutdown();
+            return Result<void>::failure(name() + ": " + (err.empty() ? "session/new failed" : err) +
+                                         " (sign in from Settings > Providers)");
         }
         session_id_ = session_id;
 
@@ -280,11 +285,13 @@ public:
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
 
+        std::string err = response_error(prompt_req_id);
+        shutdown();
+        if (!err.empty()) return Result<void>::failure(name() + ": " + err);
+
         Event done;
         done.kind = Event::Kind::Done;
         events.push(std::move(done));
-
-        shutdown();
         return Result<void>::success();
     }
 
@@ -363,6 +370,16 @@ private:
         const std::string msg = make_jsonrpc_notification(method, params);
         std::lock_guard<std::mutex> lk(write_mu_);
         return write_all(stdin_fd_, msg);
+    }
+
+    // JSON-RPC error message of a finished request, or "" when it succeeded.
+    std::string response_error(int64_t id) {
+        std::lock_guard<std::mutex> lk(resp_mu_);
+        auto it = pending_responses_.find(id);
+        if (it == pending_responses_.end() || !it->second.contains("error")) return "";
+        const Json& e = it->second["error"];
+        std::string m = e.get_str("message");
+        return m.empty() ? e.dump() : m;
     }
 
     bool wait_for_response(int64_t id, std::chrono::seconds timeout,
@@ -451,8 +468,8 @@ private:
     }
 
     void handle_session_update(const Json& params, EventQueue& events) {
-        const std::string update_type = params.get_str("sessionUpdate");
-        const Json& update = params["update"];
+        const Json& update = params["update"];  // ACP: params.update.sessionUpdate
+        const std::string update_type = update.get_str("sessionUpdate");
 
         if (update_type == "agent_message_chunk") {
             const Json& content = update["content"];

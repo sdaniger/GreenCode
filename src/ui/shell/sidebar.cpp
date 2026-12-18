@@ -331,7 +331,6 @@ void ShellView::Impl::render_sidebar_settings(IRenderer& r, float x, float& y, f
         {SettingsTab::Models, "Models", IconId::Sparkles},
         {SettingsTab::Permissions, "Permissions", IconId::Shield},
         {SettingsTab::Appearance, "Appearance", IconId::Sun},
-        {SettingsTab::Backends, "Backends", IconId::Terminal},
     };
     for (const auto& def : kNav) {
         const Rect row{x, y, w, 30.f};

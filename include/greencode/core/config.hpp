@@ -101,4 +101,29 @@ struct Config {
     void detect_installed_backends();
 };
 
+// Coding-agent CLIs GreenCode can drive (Synara/t3code set plus vibe, hermes, gemini).
+struct HarnessDef {
+    const char* name;
+    const char* label;
+    const char* executable;
+    ExternalProtocol protocol;
+    std::vector<std::string> command;
+    const char* login;     // shell command run in Terminal to sign in
+    const char* docs_url;  // install instructions
+};
+const std::vector<HarnessDef>& harness_defs();
+const HarnessDef* find_harness(std::string_view name);
+
+// Direct API-key providers.
+struct ApiProviderDef {
+    const char* name;
+    const char* label;
+    WireKind wire;
+    const char* base_url;
+    const char* env;      // "" when no key is needed (local servers)
+    const char* key_url;  // where to create a key
+};
+const std::vector<ApiProviderDef>& api_provider_defs();
+const ApiProviderDef* find_api_provider(std::string_view name);
+
 }  // namespace greencode

@@ -44,7 +44,6 @@ enum class SettingsTab : uint8_t {
     Models,
     Permissions,
     Appearance,
-    Backends,
 };
 
 struct TabItem {

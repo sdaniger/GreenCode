@@ -577,24 +577,87 @@ std::vector<std::string> Config::all_picker_models() const {
     return deduped;
 }
 
+const std::vector<HarnessDef>& harness_defs() {
+    using P = ExternalProtocol;
+    static const std::vector<HarnessDef> defs = {
+        {"claude", "Claude Code", "claude", P::CliStream, {"claude"}, "claude auth login",
+         "https://code.claude.com/docs/en/installation"},
+        {"codex", "Codex", "codex", P::CliStream, {"codex"}, "codex login",
+         "https://github.com/openai/codex"},
+        {"cursor", "Cursor Agent", "cursor-agent", P::Acp, {"cursor-agent", "acp"},
+         "cursor-agent login", "https://docs.cursor.com/en/cli/installation"},
+        {"antigravity", "Antigravity", "agy", P::Acp, {"agy", "acp"}, "agy login",
+         "https://antigravity.google/docs/cli-using"},
+        {"grok", "Grok", "grok", P::Acp,
+         {"grok", "--permission-mode", "default", "agent", "--no-leader", "stdio"}, "grok login",
+         "https://trysynara.com/docs/providers/grok"},
+        {"droid", "Factory Droid", "droid", P::Acp, {"droid", "exec", "--output-format", "acp"},
+         "droid", "https://docs.factory.ai/cli/getting-started/quickstart"},
+        {"opencode", "OpenCode", "opencode", P::Acp, {"opencode", "acp"}, "opencode auth login",
+         "https://opencode.ai/docs/"},
+        {"pi", "Pi", "pi", P::Pi, {"pi"}, "pi auth login",
+         "https://www.npmjs.com/package/@earendil-works/pi-coding-agent"},
+        {"devin", "Devin", "devin", P::Acp, {"devin", "acp"}, "devin auth login",
+         "https://docs.devin.ai/cli"},
+        {"omp", "OMP", "omp", P::Acp, {"omp", "acp"}, "omp", "https://omp.sh/docs/quickstart"},
+        {"vibe", "Mistral Vibe", "vibe-acp", P::Acp, {"vibe-acp"}, "vibe --setup",
+         "https://github.com/mistralai/mistral-vibe"},
+        {"hermes", "Hermes", "hermes", P::CliStream, {"hermes"}, "hermes setup",
+         "https://github.com/NousResearch/hermes-agent"},
+        {"gemini", "Gemini CLI", "gemini", P::Acp, {"gemini", "--experimental-acp"}, "gemini",
+         "https://github.com/google-gemini/gemini-cli"},
+    };
+    return defs;
+}
+
+const HarnessDef* find_harness(std::string_view name) {
+    for (const auto& d : harness_defs())
+        if (name == d.name) return &d;
+    return nullptr;
+}
+
+const std::vector<ApiProviderDef>& api_provider_defs() {
+    using W = WireKind;
+    static const std::vector<ApiProviderDef> defs = {
+        {"anthropic", "Anthropic", W::Anthropic, "https://api.anthropic.com", "ANTHROPIC_API_KEY",
+         "https://console.anthropic.com/settings/keys"},
+        {"openai", "OpenAI", W::OpenAI, "https://api.openai.com/v1", "OPENAI_API_KEY",
+         "https://platform.openai.com/api-keys"},
+        {"google", "Google Gemini", W::Gemini, "https://generativelanguage.googleapis.com/v1beta",
+         "GEMINI_API_KEY", "https://aistudio.google.com/apikey"},
+        {"mistral", "Mistral", W::Mistral, "https://api.mistral.ai/v1", "MISTRAL_API_KEY",
+         "https://console.mistral.ai/api-keys"},
+        {"xai", "xAI", W::OpenAI, "https://api.x.ai/v1", "XAI_API_KEY", "https://console.x.ai"},
+        {"deepseek", "DeepSeek", W::OpenAI, "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY",
+         "https://platform.deepseek.com/api_keys"},
+        {"groq", "Groq", W::OpenAI, "https://api.groq.com/openai/v1", "GROQ_API_KEY",
+         "https://console.groq.com/keys"},
+        {"openrouter", "OpenRouter", W::OpenAI, "https://openrouter.ai/api/v1",
+         "OPENROUTER_API_KEY", "https://openrouter.ai/keys"},
+        {"together", "Together AI", W::OpenAI, "https://api.together.xyz/v1", "TOGETHER_API_KEY",
+         "https://api.together.ai/settings/api-keys"},
+        {"fireworks", "Fireworks", W::OpenAI, "https://api.fireworks.ai/inference/v1",
+         "FIREWORKS_API_KEY", "https://fireworks.ai/account/api-keys"},
+        {"cerebras", "Cerebras", W::OpenAI, "https://api.cerebras.ai/v1", "CEREBRAS_API_KEY",
+         "https://cloud.cerebras.ai"},
+        {"moonshot", "Moonshot (Kimi)", W::OpenAI, "https://api.moonshot.ai/v1", "MOONSHOT_API_KEY",
+         "https://platform.moonshot.ai/console/api-keys"},
+        {"zai", "Z.ai (GLM)", W::OpenAI, "https://api.z.ai/api/paas/v4", "ZAI_API_KEY",
+         "https://z.ai/manage-apikey/apikey-list"},
+        {"ollama", "Ollama (local)", W::OpenAI, "http://localhost:11434/v1", "", "https://ollama.com/download"},
+    };
+    return defs;
+}
+
+const ApiProviderDef* find_api_provider(std::string_view name) {
+    if (name == "gemini") name = "google";
+    for (const auto& d : api_provider_defs())
+        if (name == d.name) return &d;
+    return nullptr;
+}
+
 void Config::detect_installed_backends() {
-    struct BackendDef {
-        const char* name;
-        const char* executable;
-        ExternalProtocol protocol;
-        std::vector<std::string> default_command;
-    };
-
-    static const BackendDef defs[] = {
-        {"claude", "claude", ExternalProtocol::CliStream, {"claude"}},
-        {"codex", "codex", ExternalProtocol::CliStream, {"codex"}},
-        {"vibe", "vibe", ExternalProtocol::Acp, {"vibe"}},
-        {"opencode", "opencode", ExternalProtocol::Acp, {"opencode"}},
-        {"pi", "pi", ExternalProtocol::Pi, {"pi"}},
-        {"hermes", "hermes", ExternalProtocol::CliStream, {"hermes"}},
-    };
-
-    for (const auto& def : defs) {
+    for (const auto& def : harness_defs()) {
         // Check if already configured
         bool found = false;
         for (auto& b : backends) {
@@ -609,7 +672,7 @@ void Config::detect_installed_backends() {
             if (exe) {
                 BackendCfg b;
                 b.name = def.name;
-                b.command = def.default_command;
+                b.command = def.command;
                 b.protocol = def.protocol;
                 b.available = true;
                 b.enabled = true;

@@ -114,6 +114,9 @@ std::pair<std::string, std::string> ProviderRegistry::split_model_spec(std::stri
     if (model.rfind("deepseek-", 0) == 0) {
         return {"deepseek", model};
     }
+    if (model.rfind("grok-", 0) == 0) return {"xai", model};
+    if (model.rfind("kimi-", 0) == 0) return {"moonshot", model};
+    if (model.rfind("glm-", 0) == 0) return {"zai", model};
     if (model.rfind("qwen-", 0) == 0 || model.rfind("qwq-", 0) == 0 ||
         model.rfind("qvq-", 0) == 0) {
         return {"openrouter", model};
@@ -136,42 +139,15 @@ Result<std::unique_ptr<IProvider>> ProviderRegistry::create_provider(
         pcfg = it->second;
     } else {
         pcfg.name = provider_name;
-        if (provider_name == "anthropic") {
-            pcfg.wire = WireKind::Anthropic;
-            pcfg.base_url = "https://api.anthropic.com";
-            pcfg.api_key_env = "ANTHROPIC_API_KEY";
-        } else if (provider_name == "openai") {
-            pcfg.wire = WireKind::OpenAI;
-            pcfg.base_url = "https://api.openai.com/v1";
-            pcfg.api_key_env = "OPENAI_API_KEY";
-        } else if (provider_name == "mistral") {
-            pcfg.wire = WireKind::Mistral;
-            pcfg.base_url = "https://api.mistral.ai/v1";
-            pcfg.api_key_env = "MISTRAL_API_KEY";
-        } else if (provider_name == "google" || provider_name == "gemini") {
-            pcfg.wire = WireKind::Gemini;
-            pcfg.base_url = "https://generativelanguage.googleapis.com/v1beta";
-            pcfg.api_key_env = "GEMINI_API_KEY";
-        } else if (provider_name == "openrouter") {
-            pcfg.wire = WireKind::OpenAI;
-            pcfg.base_url = "https://openrouter.ai/api/v1";
-            pcfg.api_key_env = "OPENROUTER_API_KEY";
-        } else if (provider_name == "groq") {
-            pcfg.wire = WireKind::OpenAI;
-            pcfg.base_url = "https://api.groq.com/openai/v1";
-            pcfg.api_key_env = "GROQ_API_KEY";
-        } else if (provider_name == "deepseek") {
-            pcfg.wire = WireKind::OpenAI;
-            pcfg.base_url = "https://api.deepseek.com/v1";
-            pcfg.api_key_env = "DEEPSEEK_API_KEY";
-        } else if (provider_name == "ollama") {
-            pcfg.wire = WireKind::OpenAI;
-            pcfg.base_url = "http://localhost:11434/v1";
-            pcfg.api_key = "ollama";
-        } else {
+        const ApiProviderDef* def = find_api_provider(provider_name);
+        if (!def) {
             return Result<std::unique_ptr<IProvider>>::failure(
                 "unknown provider: " + provider_name);
         }
+        pcfg.wire = def->wire;
+        pcfg.base_url = def->base_url;
+        pcfg.api_key_env = def->env;
+        if (pcfg.api_key_env.empty()) pcfg.api_key = provider_name;  // local servers ignore the key
     }
 
     if (!pcfg.enabled) {
@@ -225,28 +201,13 @@ Result<std::unique_ptr<IBackend>> ProviderRegistry::create_external_backend(
         effective.name = std::string(backend_name);
         effective.enabled = true;
 
-        if (backend_name == "vibe") {
-            effective.protocol = ExternalProtocol::CliStream;
-            effective.command = {"vibe"};
-        } else if (backend_name == "claude") {
-            effective.protocol = ExternalProtocol::CliStream;
-            effective.command = {"claude"};
-        } else if (backend_name == "codex") {
-            effective.protocol = ExternalProtocol::CliStream;
-            effective.command = {"codex"};
-        } else if (backend_name == "pi") {
-            effective.protocol = ExternalProtocol::Pi;
-            effective.command = {"pi"};
-        } else if (backend_name == "opencode") {
-            effective.protocol = ExternalProtocol::CliStream;
-            effective.command = {"opencode"};
-        } else if (backend_name == "hermes") {
-            effective.protocol = ExternalProtocol::CliStream;
-            effective.command = {"hermes"};
-        } else {
+        const HarnessDef* def = find_harness(backend_name);
+        if (!def) {
             return Result<std::unique_ptr<IBackend>>::failure(
                 "unknown backend: " + std::string(backend_name));
         }
+        effective.protocol = def->protocol;
+        effective.command = def->command;
     }
 
     if (!effective.enabled) {

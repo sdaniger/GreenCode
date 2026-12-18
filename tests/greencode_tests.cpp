@@ -2568,6 +2568,24 @@ TEST(types_usage_accumulation) {
     ASSERT_EQ(u1.context(), 340u);
 }
 
+TEST(provider_and_harness_tables) {
+    using namespace greencode;
+    ASSERT_TRUE(harness_defs().size() >= 13);
+    for (const auto& h : harness_defs()) {
+        ASSERT_FALSE(h.command.empty());
+        ASSERT_TRUE(*h.login && *h.docs_url && *h.executable);
+        ASSERT_EQ(find_harness(h.name), &h);
+    }
+    ASSERT_TRUE(api_provider_defs().size() >= 14);
+    ASSERT_EQ(std::string(find_api_provider("gemini")->name), "google");
+    ASSERT_TRUE(find_api_provider("nope") == nullptr);
+    ASSERT_EQ(ProviderRegistry::split_model_spec("grok-5").first, "xai");
+    Config cfg;
+    ASSERT_TRUE(ProviderRegistry::create_provider(cfg, "together/llama").ok);
+    ASSERT_FALSE(ProviderRegistry::create_provider(cfg, "nope/x").ok);
+    ASSERT_TRUE(ProviderRegistry::create_external_backend(cfg, "cursor").ok);
+}
+
 TEST(types_role_string_roundtrip) {
     ASSERT_EQ(std::string(role_to_str(Role::User)), "user");
     ASSERT_EQ(std::string(role_to_str(Role::Assistant)), "assistant");
