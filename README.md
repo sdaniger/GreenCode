@@ -105,6 +105,8 @@ Flags (from `greencode-cli --help`):
 
 Subcommands: `auth list\|ls \| import \| login <provider> [--key <k>] \| logout <provider>`,
 `thread list [--json] \| show <id> [--json] \| fork <id> \| delete <id>`,
+`config path \| list \| get <key> \| set <key> <value> \| reset <key>` (dotted keys such as
+`worktree.on_start`; edits preserve comments and unknown keys),
 `workflow run <file.json\|toml>`, `acp` (ACP JSON-RPC stdio server), `mcp` (MCP JSON-RPC stdio
 server), and `update` (show current commit and update repo).
 

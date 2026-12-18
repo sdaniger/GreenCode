@@ -4708,6 +4708,165 @@ TEST(slash_unknown_command_still_runs_a_turn) {
 }
 
 // ===========================================================================
+// Comment-preserving config document edits (greencode-cli config)
+// ===========================================================================
+
+TEST(config_edit_get_reads_scalars_tables_and_missing) {
+    TestHomeGuard home("gc_cfg_get");
+    const fs::path path = home.dir / "config.toml";
+    write_file(path,
+               "# comment\n"
+               "model = \"anthropic/claude-x\"\n"
+               "max_tokens = 4096\n"
+               "sandbox = true\n"
+               "\n"
+               "[worktree]\n"
+               "on_start = \"create\"\n");
+
+    auto model = toml_document_get(path, "model");
+    ASSERT_OK(model);
+    ASSERT_EQ(model.value(), "anthropic/claude-x");  // strings print raw
+    auto tokens = toml_document_get(path, "max_tokens");
+    ASSERT_OK(tokens);
+    ASSERT_EQ(tokens.value(), "4096");
+    auto sandbox = toml_document_get(path, "sandbox");
+    ASSERT_OK(sandbox);
+    ASSERT_EQ(sandbox.value(), "true");
+    auto nested = toml_document_get(path, "worktree.on_start");
+    ASSERT_OK(nested);
+    ASSERT_EQ(nested.value(), "create");
+    auto table = toml_document_get(path, "worktree");
+    ASSERT_OK(table);
+    ASSERT_TRUE(table.value().find("\"on_start\"") != std::string::npos);
+
+    ASSERT_FALSE(toml_document_get(path, "missing").ok);
+    ASSERT_FALSE(toml_document_get(path, "worktree.missing").ok);
+    ASSERT_FALSE(toml_document_get(home.dir / "absent.toml", "model").ok);
+}
+
+TEST(config_edit_set_preserves_comments_and_layout) {
+    TestHomeGuard home("gc_cfg_set");
+    const fs::path path = home.dir / "config.toml";
+    write_file(path,
+               "# my config\n"
+               "model = \"old\" # keep this comment\n"
+               "max_tokens = 4096\n"
+               "\n"
+               "[worktree]\n"
+               "on_start = \"off\"\n"
+               "\n"
+               "[[backends]]\n"
+               "name = \"pi\"\n");
+
+    // Replace a value: indentation and the trailing comment survive.
+    ASSERT_OK(toml_document_set(path, "model", "\"new-value\""));
+    std::string content = read_file(path);
+    ASSERT_TRUE(content.find("model = \"new-value\" # keep this comment") != std::string::npos);
+    ASSERT_TRUE(content.find("# my config") != std::string::npos);
+
+    // New root key lands in the root section, before the first header.
+    ASSERT_OK(toml_document_set(path, "theme", "\"light\""));
+    content = read_file(path);
+    ASSERT_TRUE(content.find("max_tokens = 4096\ntheme = \"light\"\n\n[worktree]") != std::string::npos);
+
+    // New key in an existing table, blank line kept before the next header.
+    ASSERT_OK(toml_document_set(path, "worktree.on_exit", "\"remove\""));
+    content = read_file(path);
+    ASSERT_TRUE(content.find("on_start = \"off\"\non_exit = \"remove\"\n\n[[backends]]") != std::string::npos);
+
+    // Replacing a nested value keeps the rest of the file byte-identical.
+    ASSERT_OK(toml_document_set(path, "worktree.on_start", "\"ask\""));
+    content = read_file(path);
+    ASSERT_TRUE(content.find("on_start = \"ask\"") != std::string::npos);
+    ASSERT_TRUE(content.find("[[backends]]\nname = \"pi\"\n") != std::string::npos);
+}
+
+TEST(config_edit_set_creates_missing_table_at_eof) {
+    TestHomeGuard home("gc_cfg_newtable");
+    const fs::path path = home.dir / "config.toml";
+    write_file(path, "model = \"x\"\n");
+
+    ASSERT_OK(toml_document_set(path, "harness_settings.native.max_tokens", "8192"));
+    const std::string content = read_file(path);
+    ASSERT_TRUE(content.find("model = \"x\"\n\n[harness_settings.native]\nmax_tokens = 8192\n") !=
+                std::string::npos);
+
+    // On a missing file the document is created from scratch.
+    const fs::path fresh = home.dir / "fresh.toml";
+    ASSERT_OK(toml_document_set(fresh, "model", "\"y\""));
+    ASSERT_EQ(read_file(fresh), "model = \"y\"\n");
+}
+
+TEST(config_edit_reset_removes_only_the_key_line) {
+    TestHomeGuard home("gc_cfg_reset");
+    const fs::path path = home.dir / "config.toml";
+    write_file(path,
+               "# keep\n"
+               "model = \"x\"\n"
+               "theme = \"dark\"\n");
+    ASSERT_OK(toml_document_reset(path, "model"));
+    ASSERT_EQ(read_file(path), "# keep\ntheme = \"dark\"\n");
+    ASSERT_FALSE(toml_document_reset(path, "model").ok);
+    ASSERT_FALSE(toml_document_reset(home.dir / "absent.toml", "model").ok);
+}
+
+TEST(config_edit_rejects_array_tables_and_bad_keys) {
+    TestHomeGuard home("gc_cfg_reject");
+    const fs::path path = home.dir / "config.toml";
+    write_file(path, "[[backends]]\nname = \"pi\"\n");
+
+    auto arr = toml_document_set(path, "backends.name", "\"x\"");
+    ASSERT_FALSE(arr.ok);
+    ASSERT_TRUE(arr.err.find("array-of-tables") != std::string::npos);
+    ASSERT_FALSE(toml_document_set(path, "bad key", "1").ok);
+    ASSERT_FALSE(toml_document_set(path, "", "1").ok);
+    ASSERT_FALSE(toml_document_set(path, "a.", "1").ok);
+    // The file is untouched by the rejected edits.
+    ASSERT_EQ(read_file(path), "[[backends]]\nname = \"pi\"\n");
+}
+
+TEST(config_edit_literal_parsing) {
+    ASSERT_EQ(toml_literal_from_text("true"), "true");
+    ASSERT_EQ(toml_literal_from_text("false"), "false");
+    ASSERT_EQ(toml_literal_from_text("42"), "42");
+    ASSERT_EQ(toml_literal_from_text("-7"), "-7");
+    ASSERT_EQ(toml_literal_from_text("\"quoted\""), "\"quoted\"");
+    ASSERT_EQ(toml_literal_from_text("plain"), "\"plain\"");
+    ASSERT_EQ(toml_literal_from_text("two words"), "\"two words\"");
+    ASSERT_EQ(toml_literal_from_text("a\"b"), "\"a\\\"b\"");
+    ASSERT_EQ(toml_literal_from_text(""), "\"\"");
+}
+
+TEST(config_edit_roundtrip_stays_loadable_by_typed_config) {
+    TestHomeGuard home("gc_cfg_roundtrip");
+    const fs::path path = home.dir / "config.toml";
+    write_file(path,
+               "# comment survives\n"
+               "model = \"old\"\n"
+               "\n"
+               "[worktree]\n"
+               "on_start = \"off\"\n");
+
+    ASSERT_OK(toml_document_set(path, "model", "\"openai/gpt-test\""));
+    ASSERT_OK(toml_document_set(path, "max_tokens", "8192"));
+    ASSERT_OK(toml_document_set(path, "worktree.on_start", "\"create\""));
+    ASSERT_OK(toml_document_set(path, "sandbox", "true"));
+
+    // The edited document still parses as TOML and loads into the typed Config.
+    std::string error;
+    const auto parsed = toml::parse(read_file(path), &error);
+    ASSERT_TRUE(parsed.has_value());
+    auto loaded = Config::load_from(path);
+    ASSERT_OK(loaded);
+    ASSERT_EQ(loaded.value().model, "openai/gpt-test");
+    ASSERT_EQ(loaded.value().max_tokens, 8192u);
+    ASSERT_EQ(loaded.value().worktree.on_start, "create");
+    ASSERT_TRUE(loaded.value().sandbox);
+    // And the comment is still in the file (a typed load→save would drop it).
+    ASSERT_TRUE(read_file(path).find("# comment survives") != std::string::npos);
+}
+
+// ===========================================================================
 // Main
 // ===========================================================================
 

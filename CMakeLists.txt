@@ -92,6 +92,7 @@ set(GREENCODE_CORE_SOURCES
     src/core/agent/slash_commands.cpp
     src/core/agent/orchestrator.cpp
     src/core/agent/workflow.cpp
+    src/core/config_edit.cpp
 )
 
 if(APPLE)

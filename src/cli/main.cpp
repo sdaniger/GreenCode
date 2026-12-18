@@ -125,6 +125,7 @@ void print_usage() {
         "subcommands:\n"
         "  auth list|ls | import | login <provider> [--key <k>] | logout <provider>\n"
         "  thread list [--json] | show <id> [--json] | fork <id> | delete <id>\n"
+        "  config path | list | get <key> | set <key> <value> | reset <key>\n"
         "  workflow run <file.json|toml>\n"
         "  acp                       run the ACP JSON-RPC stdio server\n"
         "  mcp                       run the MCP JSON-RPC stdio server\n"
@@ -224,7 +225,7 @@ int main(int argc, char** argv) {
     }
 
     if (!positionals.empty()) {
-        static const char* kKnown[] = {"auth", "thread", "workflow", "update", "acp", "mcp", "mcp-computer"};
+        static const char* kKnown[] = {"auth", "thread", "config", "workflow", "update", "acp", "mcp", "mcp-computer"};
         bool known = false;
         for (const char* k : kKnown) {
             if (positionals[0] == k) {

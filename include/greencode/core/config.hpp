@@ -165,4 +165,33 @@ std::map<std::string, std::vector<std::string>> load_backend_models();
 void save_backend_models(const std::string& backend, const std::vector<std::string>& models);
 const ApiProviderDef* find_api_provider(std::string_view name);
 
+// ---------------------------------------------------------------------------
+// Comment-preserving edits on a TOML config document (used by `greencode-cli
+// config`). Unlike a load→save round-trip through the typed Config (which
+// rebuilds the file from known fields only), these helpers touch only the
+// lines of the addressed key, so comments and unknown keys survive.
+// ---------------------------------------------------------------------------
+
+// Looks up a dotted key ("model", "worktree.on_start") in the document at
+// `path`. A missing file reads as an empty document. Returns the value as
+// display text: strings raw, other scalars as their TOML literal, tables and
+// arrays as JSON.
+Result<std::string> toml_document_get(const std::filesystem::path& path, const std::string& dotted_key);
+
+// Converts CLI text into a TOML literal: true/false and integers stay bare,
+// already-quoted strings keep their quotes, anything else becomes a quoted
+// basic string.
+std::string toml_literal_from_text(const std::string& text);
+
+// Sets a dotted key, preserving comments: an existing `key = ...` line keeps
+// its indentation and trailing comment; a new key is appended to its table
+// section (the [table] header is created at EOF when missing). Keys inside
+// [[array-of-tables]] are rejected.
+Result<void> toml_document_set(const std::filesystem::path& path, const std::string& dotted_key,
+                               const std::string& value_toml);
+
+// Removes the `key = ...` line of a dotted key, leaving the rest of the file
+// (including comments) untouched. Fails when the key is not present.
+Result<void> toml_document_reset(const std::filesystem::path& path, const std::string& dotted_key);
+
 }  // namespace greencode

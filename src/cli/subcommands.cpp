@@ -1,6 +1,7 @@
 #include "internal.hpp"
 
 #include <cstdio>
+#include <fstream>
 #include <iostream>
 #include <thread>
 
@@ -8,6 +9,8 @@
 
 namespace greencode::cli {
 namespace {
+
+namespace fs = std::filesystem;
 
 int usage_auth() {
     std::fprintf(stderr, "usage: greencode-cli auth list|ls | import | login <provider> [--key <k>] | logout <provider>\n");
@@ -17,6 +20,96 @@ int usage_auth() {
 int usage_thread() {
     std::fprintf(stderr, "usage: greencode-cli thread list [--json] | show <id> [--json] | fork <id> | delete <id>\n");
     return 2;
+}
+
+int usage_config() {
+    std::fprintf(stderr,
+                 "usage: greencode-cli config path | list | get <key> | set <key> <value> | reset <key>\n"
+                 "keys are dotted (e.g. model, worktree.on_start); edits preserve comments\n");
+    return 2;
+}
+
+// Built-in defaults shown by `config get` when the key is not in the file.
+// Keep in sync with Config::defaults() / the Config field initializers.
+const std::map<std::string, std::string>& config_default_literals() {
+    static const std::map<std::string, std::string> kDefaults = {
+        {"model", "anthropic/claude-sonnet-5-5"},
+        {"mode", "ask"},
+        {"theme", "dark"},
+        {"max_tokens", "16384"},
+        {"max_tool_calls", "0"},
+        {"compact_at", "250000"},
+        {"compaction_enabled", "true"},
+        {"compaction_mid_turn", "true"},
+        {"compaction_method", "summary"},
+        {"old_read_previews", "true"},
+        {"no_tools", "false"},
+        {"context_files", "true"},
+        {"skills_enabled", "true"},
+        {"rules_enabled", "true"},
+        {"sandbox", "false"},
+        {"computer_use", "false"},
+        {"update_repo", "sdaniger/GreenCode"},
+        {"worktree.on_start", "off"},
+        {"worktree.on_exit", "keep"},
+    };
+    return kDefaults;
+}
+
+int cmd_config(const std::vector<std::string>& args) {
+    if (args.empty()) return usage_config();
+    const std::string& action = args[0];
+    const fs::path path = Config::config_path();
+
+    if (action == "path") {
+        std::printf("%s\n", path.string().c_str());
+        return 0;
+    }
+    if (action == "list") {
+        std::ifstream file(path, std::ios::binary);
+        if (!file) {
+            std::printf("# no config file at %s (defaults apply)\n", path.string().c_str());
+            return 0;
+        }
+        std::cout << file.rdbuf();
+        return 0;
+    }
+    if (action == "get") {
+        if (args.size() < 2) return usage_config();
+        auto res = toml_document_get(path, args[1]);
+        if (res.ok) {
+            std::printf("%s\n", res.value().c_str());
+            return 0;
+        }
+        const auto it = config_default_literals().find(args[1]);
+        if (it != config_default_literals().end()) {
+            std::printf("%s\n", it->second.c_str());
+            return 0;
+        }
+        std::fprintf(stderr, "config get: %s\n", res.err.c_str());
+        return 1;
+    }
+    if (action == "set") {
+        if (args.size() < 3) return usage_config();
+        std::string value = args[2];
+        for (size_t i = 3; i < args.size(); ++i) value += " " + args[i];
+        auto res = toml_document_set(path, args[1], toml_literal_from_text(value));
+        if (!res.ok) {
+            std::fprintf(stderr, "config set: %s\n", res.err.c_str());
+            return 1;
+        }
+        return 0;
+    }
+    if (action == "reset") {
+        if (args.size() < 2) return usage_config();
+        auto res = toml_document_reset(path, args[1]);
+        if (!res.ok) {
+            std::fprintf(stderr, "config reset: %s\n", res.err.c_str());
+            return 1;
+        }
+        return 0;
+    }
+    return usage_config();
 }
 
 // Reads a secret from stdin; on a terminal the prompt is shown on stderr with
@@ -242,6 +335,7 @@ int cmd_update(const Config& cfg) {
 int run_subcommand(const CliOptions& opts, const Config& cfg) {
     if (opts.subcommand == "auth") return cmd_auth(opts.sub_args, cfg);
     if (opts.subcommand == "thread") return cmd_thread(opts.sub_args);
+    if (opts.subcommand == "config") return cmd_config(opts.sub_args);
     if (opts.subcommand == "workflow") return cmd_workflow(opts.sub_args, cfg);
     if (opts.subcommand == "update") return cmd_update(cfg);
     std::fprintf(stderr, "greencode-cli: unknown subcommand '%s'\n", opts.subcommand.c_str());
