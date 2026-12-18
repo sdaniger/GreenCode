@@ -127,7 +127,7 @@ work in every frontend (headless `-p`, the TUI, and the desktop composer):
 | `/plan` | toggle plan mode (restores the previous mode) |
 | `/thinking [off\|minimal\|low\|medium\|high\|max\|xhigh]` | show or set the reasoning effort |
 | `/usage` | show the session's token usage |
-| `/export [path]` | export the transcript as Markdown (never overwrites) |
+| `/export [path]` | export the transcript (Markdown, or HTML for `.html` paths; never overwrites) |
 | `/compact` | compact the context now (native sessions) |
 | `/clear` | clear the context; the previous transcript is kept as a fork |
 

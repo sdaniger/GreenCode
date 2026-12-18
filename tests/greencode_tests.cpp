@@ -4577,6 +4577,55 @@ TEST(slash_export_writes_markdown_and_never_overwrites) {
     ASSERT_TRUE(events_text_of(again, Event::Kind::Error).find("no overwrite") != std::string::npos);
 }
 
+TEST(slash_export_html_escapes_content_and_renders_tools) {
+    TestHomeGuard home("gc_slash_export_html");
+    auto store = std::make_shared<SessionStore>();
+    const fs::path cwd = make_temp_dir("gc_slash_cwd");
+    SessionMeta meta = make_slash_meta(cwd);
+    ASSERT_OK(store->save_meta(meta));
+
+    Message user;
+    user.role = Role::User;
+    user.timestamp_ms = 1;
+    user.content.push_back(Block::make_text("<script>alert(1)</script> & \"quotes\""));
+    ASSERT_OK(store->append_message(meta.id, user));
+    Message assistant;
+    assistant.role = Role::Assistant;
+    assistant.timestamp_ms = 2;
+    Block call = Block::make_tool_use("call-1", "read", Json::object());
+    assistant.content.push_back(std::move(call));
+    ASSERT_OK(store->append_message(meta.id, assistant));
+    Message results;
+    results.role = Role::User;
+    results.timestamp_ms = 3;
+    results.content.push_back(Block::make_tool_result("call-1", "file contents <b>", false));
+    ASSERT_OK(store->append_message(meta.id, results));
+
+    AgentSession session(Config::defaults(), meta, store);
+    const fs::path html_path = cwd / "export.html";
+    auto evs = run_prompt_events(session, "/export " + html_path.string());
+    ASSERT_TRUE(events_text_of(evs, Event::Kind::Notify).find("exported 3 messages") != std::string::npos);
+    const std::string html = read_file(html_path);
+    ASSERT_TRUE(html.find("<!DOCTYPE html>") != std::string::npos);
+    ASSERT_TRUE(html.find("&lt;script&gt;alert(1)&lt;/script&gt;") != std::string::npos);
+    ASSERT_TRUE(html.find("&amp;") != std::string::npos);
+    ASSERT_TRUE(html.find("<script>alert") == std::string::npos);  // never raw
+    ASSERT_TRUE(html.find("Tool call:") != std::string::npos);
+    ASSERT_TRUE(html.find("read") != std::string::npos);
+    ASSERT_TRUE(html.find("file contents &lt;b&gt;") != std::string::npos);
+
+    // Uppercase extension also selects HTML (distinct basename: APFS is
+    // case-insensitive, so export.HTML would alias the export.html above).
+    const fs::path upper_path = cwd / "export-upper.HTML";
+    auto upper = run_prompt_events(session, "/export " + upper_path.string());
+    ASSERT_FALSE(events_have_kind(upper, Event::Kind::Error));
+    ASSERT_TRUE(read_file(upper_path).find("<!DOCTYPE html>") != std::string::npos);
+
+    // No-overwrite applies to HTML exports too.
+    auto again = run_prompt_events(session, "/export " + html_path.string());
+    ASSERT_TRUE(events_have_kind(again, Event::Kind::Error));
+}
+
 TEST(slash_compact_snap_truncates_old_tool_outputs_in_place) {
     TestHomeGuard home("gc_slash_compact");
     auto store = std::make_shared<SessionStore>();
