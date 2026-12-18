@@ -131,6 +131,7 @@ void print_usage() {
         "          start [text...] | send <id> <text...>   (ids may be prefixes)\n"
         "  config path | list | get <key> | set <key> <value> | reset <key>\n"
         "  triage [symptom...]       open a scratch investigation thread (read-only until confirmed)\n"
+        "  serve [--port N] [--rotate]  token-authenticated JSON API on 127.0.0.1\n"
         "  workflow run <file.json|toml>\n"
         "  acp                       run the ACP JSON-RPC stdio server\n"
         "  mcp                       run the MCP JSON-RPC stdio server\n"
@@ -203,6 +204,12 @@ int main(int argc, char** argv) {
                 auto v = need_value("--export");
                 if (!v.has_value()) return 2;
                 opts.export_path = *v;
+            } else if (a == "--port") {
+                auto v = need_value("--port");
+                if (!v.has_value()) return 2;
+                opts.serve_port = static_cast<uint16_t>(std::atoi(v->c_str()));
+            } else if (a == "--rotate") {
+                opts.serve_rotate = true;
             } else if (a == "--model") {
                 auto v = need_value("--model");
                 if (!v.has_value()) return 2;
@@ -235,7 +242,7 @@ int main(int argc, char** argv) {
     }
 
     if (!positionals.empty()) {
-        static const char* kKnown[] = {"auth", "thread", "config", "triage", "workflow", "update", "acp", "mcp", "mcp-computer"};
+        static const char* kKnown[] = {"auth", "thread", "config", "triage", "serve", "workflow", "update", "acp", "mcp", "mcp-computer"};
         bool known = false;
         for (const char* k : kKnown) {
             if (positionals[0] == k) {
@@ -325,6 +332,7 @@ int main(int argc, char** argv) {
         if (opts.subcommand == "acp") return run_acp_server(opts, cfg);
         if (opts.subcommand == "mcp") return run_mcp_server(opts, cfg);
         if (opts.subcommand == "mcp-computer") return run_mcp_computer_server(opts, cfg);
+        if (opts.subcommand == "serve") return run_serve(opts, cfg);
         return run_subcommand(opts, cfg);
     }
 

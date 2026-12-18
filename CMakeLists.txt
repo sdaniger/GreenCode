@@ -140,6 +140,7 @@ set(GREENCODE_CLI_SOURCES
     src/cli/mcp_server.cpp
     src/cli/mcp_computer.cpp
     src/cli/subcommands.cpp
+    src/cli/serve.cpp
 )
 
 add_executable(greencode-cli ${GREENCODE_CLI_SOURCES})

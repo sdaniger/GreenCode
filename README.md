@@ -111,7 +111,9 @@ on an existing thread),
 `config path \| list \| get <key> \| set <key> <value> \| reset <key>` (dotted keys such as
 `worktree.on_start`; edits preserve comments and unknown keys),
 `workflow run <file.json\|toml>`, `triage [symptom…]` (open a scratch investigation thread:
-read-only until the user confirms a fix), `acp` (ACP JSON-RPC stdio server), `mcp` (MCP JSON-RPC stdio
+read-only until the user confirms a fix), `serve [--port N] [--rotate]` (token-authenticated JSON
+API on 127.0.0.1: `GET /api/health`, `GET /api/threads`, `GET /api/threads/<id>`,
+`POST /api/threads/<id>/prompt`; no web UI yet), `acp` (ACP JSON-RPC stdio server), `mcp` (MCP JSON-RPC stdio
 server; exposes the workspace tools plus read-only `search_threads`, `wait_thread`, and
 cooperative `stop_thread` over saved threads), and `update` (show current commit and update repo).
 
