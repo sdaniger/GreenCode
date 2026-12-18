@@ -35,6 +35,7 @@ const std::vector<ShortcutSection>& shortcut_sections() {
          {{"New Thread", "Start a new conversation thread", {"⌘", "N"}},
           {"Send Message", "Submit the current composer prompt (queues while a turn runs)", {"Enter"}},
           {"Steer Running Turn", "Inject the draft into the running turn instead of queueing", {"Cmd", "Shift", "Enter"}},
+          {"Edit Last Queued", "Recall the last queued follow-up into the draft (empty draft, non-empty queue)", {"⌥", "↑"}},
           {"New Line", "Insert a line break in the composer", {"Shift", "Enter"}},
           {"Cancel / Dismiss", "Close active dialogs, menus, or overlays", {"Esc"}}}},
         {"Panels & Tools",

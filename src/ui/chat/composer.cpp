@@ -1366,6 +1366,24 @@ bool composer_handle_key(ChatCtx& ctx, const InputEvent& ev) {
             move_horizontal(ctx, 1, m.shift);
             return true;
         case KeyCode::Up:
+            // ⌥↑ recalls the last queued follow-up into the draft for editing
+            // (t3code's edit-last-queued); with an empty queue it falls back
+            // to normal cursor movement.
+            if (m.alt && !m.shift) {
+                if (!trim_copy(c.text).empty() || !c.images.empty()) {
+                    ctx.state.push_toast("Draft in progress",
+                                         "Clear the draft before recalling a queued message", true);
+                    return true;
+                }
+                if (auto recalled = ctx.state.recall_last_queued()) {
+                    c.text = std::move(*recalled);
+                    c.cursor = c.text.size();
+                    c.clear_selection();
+                    c.hist_pos = std::string::npos;
+                    ctx.state.push_toast("Recalled queued message", "Edit and press Enter to resend", false);
+                    return true;
+                }
+            }
             move_vertical(ctx, -1, m.shift);
             return true;
         case KeyCode::Down:

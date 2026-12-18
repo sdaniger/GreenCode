@@ -181,6 +181,10 @@ public:
     // `steer` injects the text into the running turn; the default queues it
     // as a follow-up (t3code behavior) when a turn is in flight.
     void send_user_prompt(const std::string& text, std::vector<ImageAttachment> images = {}, bool steer = false);
+    // Pops the last queued follow-up off the active thread (removing its
+    // optimistic transcript bubble) and returns the text for the composer
+    // draft; nullopt when there is no active thread or the queue is empty.
+    std::optional<std::string> recall_last_queued();
     void cancel_active_turn();
     void answer_permission(Decision d);
 

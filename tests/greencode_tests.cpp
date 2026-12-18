@@ -5423,6 +5423,58 @@ TEST(shell_desktop_queue_while_running_and_drains_on_done) {
     ASSERT_FALSE(rt->running);
 }
 
+TEST(shell_desktop_recall_last_queued) {
+    TestHomeGuard home("gc_desktop_recall");
+    auto store = std::make_shared<SessionStore>(2);
+    // Unknown provider: turns fail fast without any network.
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_TRUE(store->save_meta(meta).ok);
+
+    ui::AppState state(Config::defaults(), store, nullptr);
+    state.active_cwd = home.dir;
+    state.reload_sessions();
+    state.navigate(ui::RouteKind::Thread, meta.id);
+    auto rt = state.ensure_runtime(meta.id);
+    ASSERT_TRUE(rt != nullptr);
+
+    // Empty queue: recall is a no-op.
+    ASSERT_FALSE(state.recall_last_queued().has_value());
+
+    // Queue two follow-ups while a turn is in flight.
+    rt->running = true;
+    state.send_user_prompt("first queued", {});
+    state.send_user_prompt("second queued", {});
+    ASSERT_EQ(rt->agent->queued_turns().size(), 2u);
+    const size_t turns_with_bubbles = rt->turns.size();
+    ASSERT_TRUE(turns_with_bubbles >= 2u);
+
+    // Recall pops the LAST queued text together with its optimistic bubble.
+    auto first_recall = state.recall_last_queued();
+    ASSERT_TRUE(first_recall.has_value());
+    ASSERT_EQ(*first_recall, "second queued");
+    ASSERT_EQ(rt->agent->queued_turns().size(), 1u);
+    ASSERT_EQ(rt->agent->queued_turns().front(), "first queued");
+    ASSERT_EQ(rt->turns.size(), turns_with_bubbles - 1);
+    ASSERT_TRUE(rt->turns.back().kind == ui::TranscriptTurn::Kind::User);
+    ASSERT_EQ(rt->turns.back().text, "first queued");
+
+    // Recall again drains the queue completely.
+    auto second_recall = state.recall_last_queued();
+    ASSERT_TRUE(second_recall.has_value());
+    ASSERT_EQ(*second_recall, "first queued");
+    ASSERT_EQ(rt->agent->queued_turns().size(), 0u);
+    ASSERT_EQ(rt->turns.size(), turns_with_bubbles - 2);
+    ASSERT_FALSE(state.recall_last_queued().has_value());
+
+    // Off-thread route: nullopt and the queue stays untouched.
+    rt->running = true;
+    state.send_user_prompt("third queued", {});
+    ASSERT_EQ(rt->agent->queued_turns().size(), 1u);
+    state.navigate(ui::RouteKind::Settings, "");
+    ASSERT_FALSE(state.recall_last_queued().has_value());
+    ASSERT_EQ(rt->agent->queued_turns().size(), 1u);
+}
+
 TEST(slash_fork_and_resume_emit_session_switch) {
     TestHomeGuard home("gc_slash_switch");
     auto store = std::make_shared<SessionStore>();

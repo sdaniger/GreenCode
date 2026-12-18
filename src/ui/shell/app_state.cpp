@@ -813,6 +813,28 @@ void AppState::send_user_prompt(const std::string& text, std::vector<ImageAttach
     if (window) window->set_animating(true);
 }
 
+std::optional<std::string> AppState::recall_last_queued() {
+    if (route != RouteKind::Thread || active_session_id.empty()) return std::nullopt;
+    auto rt = active_runtime();
+    if (!rt || !rt->agent) return std::nullopt;
+    const auto queued = rt->agent->queued_turns();
+    if (queued.empty()) return std::nullopt;
+    std::string text = queued.back();
+    rt->agent->remove_queued_turn(queued.size() - 1);
+    // Drop the matching optimistic bubble (queued turns append one User turn
+    // each, in order, so the last queued text sits at the transcript tail
+    // while a turn is in flight) and unwind its commit bookkeeping.
+    if (!rt->turns.empty() && rt->turns.back().kind == TranscriptTurn::Kind::User &&
+        rt->turns.back().text == text) {
+        rt->turns.pop_back();
+        book_note_optimistic_turn(this, active_session_id, false);
+    }
+    for (auto& m : sessions) {
+        if (m.id == active_session_id) m.updated = unix_time_ms();
+    }
+    return text;
+}
+
 void AppState::cancel_active_turn() {
     auto rt = active_runtime();
     if (!rt || !rt->agent) return;
