@@ -659,8 +659,19 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
         ToolContext tool_context{meta.cwd, &cfg, permissions.get(), &events_, meta.id, &cancel_flag_};
 
         uint32_t completed_tool_rounds = 0;
+        // Cooperative cancellation: the in-process atomic plus the
+        // cross-process cancel file (MCP stop_thread). A file request also
+        // sets the atomic so the Done event reports "cancelled".
+        auto cancel_requested = [this, &meta]() {
+            if (cancel_flag_.load(std::memory_order_acquire)) return true;
+            if (cancel_file_requested(meta.id)) {
+                cancel_flag_.store(true, std::memory_order_release);
+                return true;
+            }
+            return false;
+        };
         for (;;) {
-            if (cancel_flag_.load(std::memory_order_acquire)) return;
+            if (cancel_requested()) return;
 
             std::vector<std::string> steering;
             {
@@ -801,13 +812,13 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
             for (const auto& block : reply.blocks) {
                 if (block.kind == Block::Kind::ToolUse) tool_calls.push_back(block);
             }
-            if (tool_calls.empty() || cancel_flag_.load(std::memory_order_acquire)) return;
+            if (tool_calls.empty() || cancel_requested()) return;
 
             Message tool_results;
             tool_results.role = Role::User;
             tool_results.timestamp_ms = unix_time_ms();
             for (const auto& call : tool_calls) {
-                if (cancel_flag_.load(std::memory_order_acquire)) break;
+                if (cancel_requested()) break;
                 Event started;
                 started.kind = Event::Kind::ToolStart;
                 started.id = call.id;
@@ -840,7 +851,7 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
                 history.push_back(std::move(tool_results));
             }
             ++completed_tool_rounds;
-            if (cancel_flag_.load(std::memory_order_acquire)) return;
+            if (cancel_requested()) return;
             if (cfg.max_tool_calls > 0 && completed_tool_rounds >= cfg.max_tool_calls) {
                 emit_notify(events_, "Maximum tool-call rounds reached");
                 return;

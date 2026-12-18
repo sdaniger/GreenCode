@@ -5244,6 +5244,26 @@ TEST(turn_marker_lifecycle_staleness_and_turn_cleanup) {
     ASSERT_FALSE(fs::exists(turn_marker_path(meta.id)));
 }
 
+TEST(cancel_request_file_consume_on_read_and_reset_on_turn_start) {
+    TestHomeGuard home("gc_cancel_file");
+    const std::string id = "bbbbbbbb-0000-4000-8000-0000000000ct";
+
+    ASSERT_FALSE(cancel_file_requested(id));
+    request_turn_cancel(id);
+    ASSERT_TRUE(fs::exists(cancel_request_path(id)));
+    // Consume-on-read: the first check sees it, the second does not.
+    ASSERT_TRUE(cancel_file_requested(id));
+    ASSERT_FALSE(cancel_file_requested(id));
+    ASSERT_FALSE(fs::exists(cancel_request_path(id)));
+
+    // A leftover request is cleared when a new turn starts.
+    request_turn_cancel(id);
+    ASSERT_TRUE(fs::exists(cancel_request_path(id)));
+    write_turn_marker(id);
+    ASSERT_FALSE(fs::exists(cancel_request_path(id)));
+    clear_turn_marker(id);
+}
+
 // ===========================================================================
 // Main
 // ===========================================================================

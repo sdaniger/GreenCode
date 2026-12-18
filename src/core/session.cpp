@@ -695,6 +695,10 @@ void write_turn_marker(const std::string& session_id) {
     if (!file) return;
     file << static_cast<long long>(::getpid()) << " "
          << static_cast<long long>(unix_time_ms()) << "\n";
+    file.close();
+    // A new turn starts clean: drop any cancel request left over from a
+    // previous turn that ended before consuming it.
+    std::filesystem::remove(cancel_request_path(session_id), ec);
 }
 
 void clear_turn_marker(const std::string& session_id) {
@@ -729,6 +733,31 @@ bool session_turn_active(const std::string& session_id) {
     if (::kill(static_cast<pid_t>(pid), 0) == 0 || errno == EPERM) return true;
     remove_stale();
     return false;
+}
+
+std::filesystem::path cancel_request_path(const std::string& session_id) {
+    return SessionStore::sessions_dir() / (session_id + ".cancel");
+}
+
+void request_turn_cancel(const std::string& session_id) {
+    if (session_id.empty()) return;
+    const auto path = cancel_request_path(session_id);
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    if (!file) return;
+    file << static_cast<long long>(::getpid()) << " "
+         << static_cast<long long>(unix_time_ms()) << "\n";
+}
+
+bool cancel_file_requested(const std::string& session_id) {
+    if (session_id.empty()) return false;
+    const auto path = cancel_request_path(session_id);
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) return false;
+    // Consume on read: one request cancels one turn boundary crossing.
+    std::filesystem::remove(path, ec);
+    return true;
 }
 
 }  // namespace greencode

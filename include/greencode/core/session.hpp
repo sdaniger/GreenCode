@@ -137,4 +137,12 @@ void write_turn_marker(const std::string& session_id);
 void clear_turn_marker(const std::string& session_id);
 bool session_turn_active(const std::string& session_id);
 
+// Cooperative cross-process cancellation: request_turn_cancel drops a
+// <id>.cancel file that the running worker consumes at its next turn
+// boundary (cancel_file_requested is consume-on-read). Starting a turn
+// clears any leftover request.
+std::filesystem::path cancel_request_path(const std::string& session_id);
+void request_turn_cancel(const std::string& session_id);
+bool cancel_file_requested(const std::string& session_id);
+
 }  // namespace greencode

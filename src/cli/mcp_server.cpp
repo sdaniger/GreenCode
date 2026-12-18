@@ -15,7 +15,7 @@ namespace fs = std::filesystem;
 // tools (search_threads). Names not present in the core ToolRegistry fall
 // back to the native implementations below.
 const char* kSafeTools[] = {"read", "write", "edit", "glob", "grep", "ls", "git_status", "git_diff",
-                            "search_threads", "wait_thread"};
+                            "search_threads", "wait_thread", "stop_thread"};
 
 struct McpToolEntry {
     ToolDef def;
@@ -375,6 +375,25 @@ ToolOutput native_wait_thread(const Json& args) {
     }
 }
 
+// Cooperative cross-process cancellation: drops the cancel-request file the
+// running worker consumes at its next turn boundary.
+ToolOutput native_stop_thread(const Json& args) {
+    const std::string id_arg = args.get_str("id");
+    if (id_arg.empty()) return ToolOutput{"stop_thread: missing 'id'", true};
+    SessionStore store;
+    auto resolved = store.resolve_id(id_arg);
+    if (!resolved.ok) return ToolOutput{"stop_thread: " + resolved.err, true};
+    const std::string id = resolved.value();
+    const std::string short_id = id.size() > 8 ? id.substr(0, 8) : id;
+    if (!session_turn_active(id)) {
+        return ToolOutput{"thread " + short_id + " is idle (nothing to stop)", false};
+    }
+    request_turn_cancel(id);
+    return ToolOutput{"cancel requested for thread " + short_id +
+                          " (takes effect at the next turn boundary)",
+                      false};
+}
+
 ToolOutput call_native_tool(const std::string& name, const Json& args, const fs::path& cwd) {
     if (name == "read") return native_read(args, cwd);
     if (name == "write") return native_write(args, cwd);
@@ -386,6 +405,7 @@ ToolOutput call_native_tool(const std::string& name, const Json& args, const fs:
     if (name == "git_diff") return native_git_diff(args, cwd);
     if (name == "search_threads") return native_search_threads(args);
     if (name == "wait_thread") return native_wait_thread(args);
+    if (name == "stop_thread") return native_stop_thread(args);
     return ToolOutput{"unknown tool: " + name, true};
 }
 
@@ -486,6 +506,15 @@ ToolDef native_definition(const std::string& name) {
             {"properties", json_obj({
                 {"id", prop_schema("string", "Session id or unambiguous prefix")},
                 {"timeout_ms", prop_schema("integer", "Maximum wait in milliseconds (default 30000, max 300000)")}
+            })},
+            {"required", json_arr({"id"})}
+        });
+    } else if (name == "stop_thread") {
+        d.description = "Request cancellation of a GreenCode thread's running turn (cross-process, cooperative: takes effect at the next turn boundary). Returns immediately when the thread is idle.";
+        d.schema = json_obj({
+            {"type", "object"},
+            {"properties", json_obj({
+                {"id", prop_schema("string", "Session id or unambiguous prefix")}
             })},
             {"required", json_arr({"id"})}
         });
