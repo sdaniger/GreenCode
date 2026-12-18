@@ -14,6 +14,7 @@
 #include "greencode/ui/app.hpp"
 
 #include "settings_logic.hpp"
+#include "../../core/tools/computer.hpp"
 
 namespace greencode::ui {
 
@@ -89,8 +90,7 @@ void cancel_edit() {
 
 void save_cfg(AppState& st) {
     auto res = st.cfg.save();
-    if (res.ok) st.push_toast("Settings saved");
-    else st.push_toast("Save failed", res.err, true);
+    if (!res.ok) st.push_toast("Save failed", res.err, true);
 }
 
 // ---------------------------------------------------------------------------
@@ -412,7 +412,9 @@ void render_dropdown(IRenderer& r, Rect content, Rect column, AppState& state) {
 void draw_dropdown_row(Card& c, IRenderer& r, const std::string& id, std::string_view title,
                        std::string_view desc, const std::string& value) {
     Rect row = card_row(c, [id](AppState&) { toggle_dropdown(id); });
-    draw_row_text(r, row, title, desc, 0.f, 260.f);
+    // Reserve only what the value needs so the description isn't cut short.
+    const float value_w = r.measure_text(value, metrics::TEXT_UI_SM, FontStyle::Ui).w;
+    draw_row_text(r, row, title, desc, 0.f, std::min(value_w + 40.f, 260.f));
     draw_value_chevron(r, row, value, row.right() - kCardPadX);
     if (g_dropdown == id) g_dropdown_anchor = row;
 }
@@ -474,12 +476,12 @@ void render_general(IRenderer& r, Rect column, AppState& state, float& y) {
     {
         Card c = card_begin(r, column, y, 3);
         draw_dropdown_row(c, r, "model", "Active model",
-                          "Used for new threads and the active session", cfg.model);
+                          "For new threads", cfg.model);
         draw_dropdown_row(c, r, "subagent_model", "Subagent model",
-                          "Used for delegated subagent tasks",
+                          "For delegated tasks",
                           cfg.subagent_model.value_or(kSameAsActive));
         Rect row = card_row(c);
-        draw_row_text(r, row, "Reasoning effort", "Applies to native providers", 0.f, 300.f);
+        draw_row_text(r, row, "Reasoning effort", "API models only", 0.f, 260.f);
         draw_effort_segmented(r, row, state, row.right() - kCardPadX);
         y = c.bottom();
     }
@@ -763,7 +765,7 @@ void render_models(IRenderer& r, Rect column, AppState& state, float& y) {
     {
         Card c = card_begin(r, column, y, 1);
         Rect row = card_row(c);
-        draw_row_text(r, row, "Effort", "Applies to native providers", 0.f, 300.f);
+        draw_row_text(r, row, "Effort", "API models only", 0.f, 260.f);
         draw_effort_segmented(r, row, state, row.right() - kCardPadX);
         y = c.bottom();
     }
@@ -845,6 +847,54 @@ void render_permissions(IRenderer& r, Rect column, AppState& state, float& y) {
         draw_row_text(r, row, "Shell sandbox", "Restrict bash to the workspace directory", 0.f,
                       80.f);
         draw_toggle(r, row.right() - kCardPadX, row.y + row.h * 0.5f, cfg.sandbox);
+        y = c.bottom();
+    }
+    y += kSectionGap;
+
+    draw_section_header(r, y, column, "Computer use");
+    {
+        // TCC lookups are cheap but not free; refresh at most every 2 s.
+        static computer::Permissions perms;
+        static uint64_t checked_ms = 0;
+        const uint64_t now = unix_time_ms();
+        if (now - checked_ms > 2000) {
+            perms = computer::computer_permissions();
+            checked_ms = now;
+        }
+        Card c = card_begin(r, column, y, 3);
+        Rect row = card_row(c, [](AppState& st) {
+            st.cfg.computer_use = !st.cfg.computer_use;
+            save_cfg(st);
+        });
+        draw_row_text(r, row, "Let agents use the computer",
+                      "Screenshots, clicks and typing on a private virtual display (new threads)",
+                      0.f, 80.f);
+        draw_toggle(r, row.right() - kCardPadX, row.y + row.h * 0.5f, cfg.computer_use);
+
+        struct PermRow {
+            const char* title;
+            const char* desc;
+            const char* kind;
+            bool granted;
+        };
+        const PermRow rows[] = {
+            {"Accessibility", "Needed to click, type and move windows", "accessibility",
+             perms.accessibility},
+            {"Screen Recording", "Needed to take screenshots", "screen_recording",
+             perms.screen_recording},
+        };
+        for (const auto& pr : rows) {
+            const std::string kind = pr.kind;
+            row = card_row(c, [kind](AppState&) {
+                computer::open_privacy_settings(kind);
+                checked_ms = 0;  // re-check after the user returns
+            });
+            draw_row_text(r, row, pr.title, pr.granted ? pr.desc : "Click to open System Settings",
+                          0.f, 110.f);
+            draw_badge(r, row.right() - kCardPadX, row.y + row.h * 0.5f,
+                       pr.granted ? "granted" : "not granted",
+                       pr.granted ? th.success : th.warning);
+        }
         y = c.bottom();
     }
 }
