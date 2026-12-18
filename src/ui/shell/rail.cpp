@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 
 #include "greencode/core/auth.hpp"
+#include "greencode/core/crypto.hpp"
 #include "greencode/core/json.hpp"
 #include "greencode/core/provider.hpp"
 
@@ -394,30 +395,116 @@ std::optional<AnthropicCreds> load_anthropic_creds_local() {
     return std::nullopt;
 }
 
-std::optional<AnthropicCreds> read_claude_cli_creds_readonly() {
-    if (is_isolated_test_home()) return std::nullopt;
-    auto j = read_json_file(user_home_dir() / ".claude" / ".credentials.json");
+// stdout of a fixed shell command (never built from user input).
+std::string capture_stdout(const std::string& cmd) {
+    std::string out;
+    FILE* f = ::popen(cmd.c_str(), "r");
+    if (!f) return out;
+    char buf[4096];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
+    ::pclose(f);
+    return out;
+}
+
+std::optional<AnthropicCreds> parse_claude_cli_creds(const std::optional<Json>& j) {
     if (!j || !j->is_object()) return std::nullopt;
     const Json& oauth = (*j)["claudeAiOauth"];
     if (!oauth.is_object()) return std::nullopt;
     AnthropicCreds c;
     c.access_token = oauth.get_str("accessToken");
-    const uint64_t exp_ms = oauth["expiresAt"].as_uint();
-    c.expires_at_s = exp_ms / 1000ULL;
+    c.expires_at_s = oauth["expiresAt"].as_uint() / 1000ULL;
     const std::string sub = oauth.get_str("subscriptionType");
     if (!sub.empty()) c.plan_name = capitalize_first(sub);
     if (c.access_token.empty()) return std::nullopt;
     return c;
 }
 
+// Claude Code keeps its live login in the macOS Keychain; ~/.claude/.credentials.json
+// is often a stale copy. Use whichever expires last.
+std::optional<AnthropicCreds> read_claude_cli_creds_readonly() {
+    if (is_isolated_test_home()) return std::nullopt;
+    auto file = parse_claude_cli_creds(read_json_file(user_home_dir() / ".claude" / ".credentials.json"));
+#ifdef __APPLE__
+    auto kc = parse_claude_cli_creds(Json::parse(capture_stdout(
+        "/usr/bin/security find-generic-password -s 'Claude Code-credentials' -w 2>/dev/null")));
+    if (kc && (!file || kc->expires_at_s >= file->expires_at_s)) return kc;
+#endif
+    return file;
+}
+
+// Antigravity's own `/usage` report (same source Synara uses); empty when unavailable.
+std::vector<shell::UsageLimitRow> fetch_antigravity_limits(bool* needs_login) {
+    std::vector<shell::UsageLimitRow> out;
+    std::error_code ec;
+    const auto dir = std::filesystem::temp_directory_path(ec) / "greencode-agy-usage";
+    std::filesystem::create_directories(dir, ec);
+    const std::string q = "'" + dir.string() + "'";
+    const std::string text = capture_stdout(
+        "cd " + q + " && AGY_CLI_DISABLE_AUTO_UPDATE=true agy --print /usage --output-format json"
+        " --print-timeout 10s --settings '{\"disableSlashCommands\":false}'"
+        " --disable-slash-commands=false --log-file " + q + "/agy.log </dev/null 2>" + q + "/err.txt");
+    std::filesystem::remove_all(dir, ec);  // drop the log: it can hold account details
+    auto report = Json::parse(text);
+    if (!report || !report->is_object()) {
+        if (needs_login) *needs_login = text.find("Authentication required") != std::string::npos;
+        return out;
+    }
+    const Json& cmd = (*report)["command"];
+    // Only the CLI's command result counts; a model reply is never a quota report.
+    if (report->get_str("status") != "SUCCESS" || cmd.get_str("name") != "usage") return out;
+    const Json& groups = cmd["data"]["groups"];
+    if (!groups.is_array()) return out;
+    for (const auto& g : groups.as_array()) {
+        const std::string group = g.get_str("name");
+        if (!g["buckets"].is_array()) continue;
+        for (const auto& b : g["buckets"].as_array()) {
+            if (b["disabled"].is_bool() && b["disabled"].as_bool()) continue;
+            if (!b["remaining_fraction"].is_number()) continue;
+            const std::string win = b.get_str("window");
+            const std::string id = b.get_str("id");
+            const bool primary = id == "gemini-5h" || id == "gemini-weekly";
+            std::string label = win == "5h" ? "5h" : win == "weekly" ? "Weekly" : b.get_str("name");
+            if (!primary && (win == "5h" || win == "weekly")) label = group + " " + label;
+            if (label.empty()) continue;
+            const double frac = std::clamp(b["remaining_fraction"].as_double(), 0.0, 1.0);
+            const uint64_t resets =
+                b["reset_time"].is_string() ? parse_iso8601_unix_s(b["reset_time"].as_string()) : 0;
+            const uint64_t secs = win == "5h" ? 18000ULL : win == "weekly" ? 604800ULL : 0;
+            out.push_back({std::move(label), static_cast<float>(frac * 100.0), resets, secs});
+        }
+    }
+    // Primary Gemini windows first, like Synara.
+    std::stable_partition(out.begin(), out.end(), [](const shell::UsageLimitRow& r) {
+        return r.label == "5h" || r.label == "Weekly";
+    });
+    return out;
+}
+
+// exp claim of a JWT (0 when unreadable).
+uint64_t jwt_exp(const std::string& tok) {
+    const auto a = tok.find('.'), b = tok.find('.', a + 1);
+    if (a == std::string::npos || b == std::string::npos) return 0;
+    std::string seg = tok.substr(a + 1, b - a - 1);
+    for (char& c : seg) c = c == '-' ? '+' : c == '_' ? '/' : c;
+    while (seg.size() % 4) seg += '=';
+    auto bytes = crypto::base64_decode(seg);
+    if (!bytes) return 0;
+    auto j = Json::parse(std::string(bytes->begin(), bytes->end()));
+    return j && j->is_object() ? (*j)["exp"].as_uint() : 0;
+}
+
+// GreenCode's own ChatGPT login or the Codex CLI's, whichever is still valid
+// (the Codex CLI refreshes its token; our copy can go stale).
 std::optional<std::pair<std::string, std::string>> read_openai_oauth_token_readonly() {
+    std::vector<std::pair<std::string, std::string>> found;
     if (auto j = read_json_file(home_dir() / "chatgpt-oauth.json")) {
         if (j->is_object()) {
             std::string tok = j->get_str("access");
             if (tok.empty()) tok = (*j)["tokens"].get_str("access_token");
             std::string acc = j->get_str("account_id");
             if (acc.empty()) acc = (*j)["tokens"].get_str("account_id");
-            if (!tok.empty()) return std::make_pair(std::move(tok), std::move(acc));
+            if (!tok.empty()) found.emplace_back(std::move(tok), std::move(acc));
         }
     }
     if (!is_isolated_test_home()) {
@@ -427,12 +514,16 @@ std::optional<std::pair<std::string, std::string>> read_openai_oauth_token_reado
                 if (tokens.is_object()) {
                     std::string tok = tokens.get_str("access_token");
                     std::string acc = tokens.get_str("account_id");
-                    if (!tok.empty()) return std::make_pair(std::move(tok), std::move(acc));
+                    if (!tok.empty()) found.emplace_back(std::move(tok), std::move(acc));
                 }
             }
         }
     }
-    return std::nullopt;
+    if (found.empty()) return std::nullopt;
+    auto best = std::max_element(found.begin(), found.end(), [](const auto& x, const auto& y) {
+        return jwt_exp(x.first) < jwt_exp(y.first);
+    });
+    return *best;
 }
 
 std::optional<AnthropicCreds> refresh_anthropic_oauth(const AnthropicCreds& cur) {
@@ -933,6 +1024,13 @@ void ShellView::Impl::refresh_usage_rings(const Theme& tk, bool force) {
         selected.push_back(pid);
     };
 
+    // Cached once: credential probes spawn `security`/stat files.
+    static const bool has_claude = read_claude_cli_creds_readonly() || load_anthropic_creds_local();
+    static const bool has_codex = read_openai_oauth_token_readonly().has_value();
+    const bool has_agy = !is_isolated_test_home() && Config::find_executable("agy").has_value();
+    if (has_claude) push_unique("anthropic");
+    if (has_codex) push_unique("openai");
+    if (has_agy) push_unique("google");
     for (const auto& kv : quota_snap) {
         if (!kv.second.limits.empty()) push_unique(normalize_provider(kv.first));
     }
@@ -1020,12 +1118,55 @@ void ShellView::Impl::refresh_usage_rings(const Theme& tk, bool force) {
                     : 0.14f;
             info.progress = std::clamp(info.progress, 0.12f, 1.f);
         }
+        trigger_quota_fetch(pid, false);  // keep ring limits live without opening the popover
         usage_rings.push_back(std::move(info));
     }
 }
 
 void ShellView::Impl::trigger_quota_fetch(const std::string& provider_id, bool force) {
-    if ((provider_id != "anthropic" && provider_id != "openai") || !quota_cache) return;
+    if ((provider_id != "anthropic" && provider_id != "openai" && provider_id != "google") ||
+        !quota_cache)
+        return;
+
+    if (provider_id == "google") {
+        if (is_isolated_test_home() || !Config::find_executable("agy")) return;
+        const uint64_t now_ms = unix_time_ms();
+        {
+            std::lock_guard<std::mutex> lk(quota_cache->mu);
+            shell::QuotaEntry& e = quota_cache->entries[provider_id];
+            if (e.loading) return;  // agy is slow; never run two at once
+            if (!force && e.fetched_ms > 0 && now_ms - e.fetched_ms < 60000ULL) return;
+            e.loading = true;
+            if (force) e.status_note.clear();
+        }
+        quota_cache->dirty.store(true, std::memory_order_release);
+        std::shared_ptr<shell::QuotaCache> cache = quota_cache;
+        PlatformWindow* win = state.window;
+        std::thread([cache, win, provider_id]() {
+            bool needs_login = false;
+            auto rows = fetch_antigravity_limits(&needs_login);
+            if (cache->destroyed.load(std::memory_order_acquire)) return;
+            const bool updated = !rows.empty();
+            {
+                std::lock_guard<std::mutex> lk(cache->mu);
+                shell::QuotaEntry& e = cache->entries[provider_id];
+                e.loading = false;
+                e.fetched_ms = unix_time_ms();
+                if (updated) {
+                    e.limits = std::move(rows);
+                    e.status_note.clear();
+                } else if (needs_login) {
+                    e.status_note = "Sign in to Antigravity (Settings > Providers)";
+                } else if (e.limits.empty()) {
+                    e.status_note = "Could not read limits from Antigravity";
+                }
+            }
+            if (updated) save_quota_cache_disk(*cache);
+            cache->dirty.store(true, std::memory_order_release);
+            if (!cache->destroyed.load(std::memory_order_acquire) && win) win->request_redraw();
+        }).detach();
+        return;
+    }
 
     if (provider_id == "anthropic") {
         auto local = load_anthropic_creds_local();
@@ -1056,7 +1197,8 @@ void ShellView::Impl::trigger_quota_fetch(const std::string& provider_id, bool f
         std::thread([cache, win, provider_id, local, cli]() {
             const uint64_t now_s = unix_time_s();
             std::string bearer;
-            if (local) {
+            if (cli && cli->expires_at_s > now_s + 60) bearer = cli->access_token;
+            if (bearer.empty() && local) {
                 if (local->expires_at_s > now_s + 60 || local->expires_at_s == 0) {
                     bearer = local->access_token;
                 } else if (!local->refresh_token.empty()) {
