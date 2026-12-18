@@ -2757,6 +2757,56 @@ TEST(shell_sidebar_thread_menu_pin_and_archive) {
     ASSERT_TRUE(state.sessions.empty());
 }
 
+TEST(shell_dock_file_tabs_open_switch_close) {
+    using ui::inspector::MediaKind;
+    ASSERT_TRUE(ui::inspector::media_kind("a/Shot.PNG") == MediaKind::Image);
+    ASSERT_TRUE(ui::inspector::media_kind("clip.mp4") == MediaKind::Video);
+    ASSERT_TRUE(ui::inspector::media_kind("main.cpp") == MediaKind::None);
+
+    TestHomeGuard home("gc_dock_tabs");
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(Config::defaults(), store, nullptr);
+    state.active_cwd = home.dir;
+    state.open_preview_file(home.dir / "a.png");
+    state.open_preview_file(home.dir / "b.mp4");
+    state.open_preview_file(home.dir / "a.png");  // re-open activates, no duplicate
+    ASSERT_EQ(state.open_files.size(), size_t{2});
+    ASSERT_TRUE(state.preview_file == home.dir / "a.png");
+
+    ui::ShellView shell(state);
+    MockUiRenderer renderer;
+    auto render_pass = [&]() {
+        renderer.clear_frame();
+        ui::Rect main_rc, insp_rc;
+        shell.render_frame(renderer, renderer.vp, main_rc, insp_rc);
+    };
+    auto click_at = [&](ui::Point p) {
+        ui::InputEvent ev;
+        ev.type = ui::InputEvent::Type::MouseDown;
+        ev.pos = p;
+        return shell.handle_event(ev, renderer.vp);
+    };
+
+    render_pass();
+    auto b = renderer.box_of("b.mp4");
+    ASSERT_TRUE(b.has_value());
+    ASSERT_TRUE(click_at({b->x + 4.f, b->y + b->h * 0.5f}));
+    ASSERT_TRUE(state.preview_file == home.dir / "b.mp4");
+    ASSERT_TRUE(state.right_tab == ui::RightTab::Preview);
+
+    render_pass();
+    b = renderer.box_of("b.mp4");
+    ASSERT_TRUE(b.has_value());
+    ASSERT_TRUE(click_at({b->right() + 11.f, b->y + b->h * 0.5f}));  // its close ×
+    ASSERT_EQ(state.open_files.size(), size_t{1});
+    ASSERT_TRUE(state.preview_file == home.dir / "a.png");
+
+    state.close_preview_file(home.dir / "a.png");
+    ASSERT_TRUE(state.open_files.empty());
+    ASSERT_TRUE(!state.preview_file.has_value());
+    ASSERT_TRUE(state.right_tab == ui::RightTab::Explorer);
+}
+
 TEST(shell_rail_usage_popover_click_and_dismiss) {
     TestHomeGuard home("gc_rail_usage");
     const uint64_t now_s = unix_time_s();

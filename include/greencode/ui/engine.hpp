@@ -442,6 +442,10 @@ public:
     virtual std::optional<std::string> open_file_dialog() = 0;
     virtual void open_url_external(std::string_view url) = 0;
 
+    // Overlay a native image/video view at `rect` (logical, top-left origin).
+    // Empty path hides it. Re-called every frame; same path just moves it.
+    virtual void show_media(std::string_view /*path*/, Rect /*rect*/, bool /*video*/) {}
+
     virtual void release_unused_memory() = 0;
     virtual void quit() = 0;
 };

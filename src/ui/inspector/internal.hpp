@@ -4,6 +4,8 @@
 // file explorer, diff viewer, file preview). Keep this header cleanly includable:
 // it must not depend on any other src/ui tree so tests can include it directly.
 
+#include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -254,6 +256,21 @@ private:
 // FilePreview: source code previewer with line numbers.
 // ---------------------------------------------------------------------------
 
+// Files the dock shows with a native image/video view instead of as text.
+enum class MediaKind { None, Image, Video };
+inline MediaKind media_kind(const std::filesystem::path& path) {
+    std::string ext = path.extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    static const char* kImage[] = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic",
+                                   ".bmp", ".tif", ".tiff", ".ico"};
+    static const char* kVideo[] = {".mp4", ".mov", ".m4v",
+                                   ".mp3", ".m4a", ".wav", ".aac", ".flac"};
+    for (const char* e : kImage) if (ext == e) return MediaKind::Image;
+    for (const char* e : kVideo) if (ext == e) return MediaKind::Video;
+    return MediaKind::None;
+}
+
 class FilePreview {
 public:
     explicit FilePreview(greencode::ui::AppState& state);
@@ -261,6 +278,8 @@ public:
 
     void open_file(const std::filesystem::path& path);
     void set_cwd(const std::filesystem::path& cwd);
+    MediaKind media() const;
+    const std::filesystem::path& file() const;
 
     void render(IRenderer& r, Rect bounds);
     bool handle_event(const InputEvent& ev, Rect bounds);

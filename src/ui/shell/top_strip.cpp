@@ -334,7 +334,7 @@ bool ShellView::Impl::over_shell_button(Point p) const {
         H.toolbar_diff.contains(p) || H.toolbar_terminal.contains(p) ||
         H.toolbar_split_pane.contains(p) || H.theme_toggle.contains(p) ||
         H.dock_tab_explorer.contains(p) || H.dock_tab_diff.contains(p) ||
-        H.dock_tab_terminal.contains(p) || H.dock_tab_preview.contains(p) ||
+        H.dock_tab_terminal.contains(p) || shell::hit_key(H.dock_file_tabs, p) ||
         H.dock_close.contains(p) || H.dock_overflow.contains(p) || H.top_help.contains(p) ||
         H.rail_help.contains(p) || H.rail_account.contains(p) || H.rail_palette.contains(p) ||
         H.sidebar_search.contains(p) || H.sidebar_add_folder.contains(p) ||
@@ -519,6 +519,9 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
         const float tabs_max_x = strip.right() - metrics::INSET_GAP - trailing_w;
 
         for (size_t i = 0; i < 3; ++i) {
+            // Diff/Terminal live in the toolbar; only show them here while active
+            // so file tabs get the room (Synara shows Explorer + file tabs).
+            if (i > 0 && st.right_tab != defs[i].tab) continue;
             const float label_w =
                 r.measure_text(defs[i].label, metrics::TEXT_UI_SM, FontStyle::Ui).w;
             const float w = 8.f + 13.f + 5.f + label_w + 8.f;
@@ -528,38 +531,40 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
             tx += w + 2.f;
         }
 
-        // Preview file chip when a preview target is set.
-        if (st.preview_file.has_value()) {
-            const std::string name = shell::path_basename(*st.preview_file);
+        // One tab per opened file (Synara-style), each with its own close button.
+        for (const auto& file : st.open_files) {
+            const std::string name = shell::path_basename(file);
             const float label_w =
                 r.measure_text(name, metrics::TEXT_UI_SM, FontStyle::Ui).w;
             const float w = std::min(8.f + 13.f + 5.f + label_w + 22.f + 8.f, 160.f);
-            if (tx + w <= tabs_max_x) {
-                const Rect rc{tx, tab_y, w, tab_h};
-                const bool active = st.right_tab == RightTab::Preview;
-                const bool hovered = rc.contains(m);
+            if (tx + w > tabs_max_x) break;
+            const Rect rc{tx, tab_y, w, tab_h};
+            const bool active = st.right_tab == RightTab::Preview && st.preview_file == file;
+            const bool hovered = rc.contains(m);
+            if (active) {
                 r.push_quad(rc, chrome.tab_active_bg, shell::kTabRadius, 0.5f,
                             tk.rail_inset_border);
-                const Color fg = tk.foreground;
-                r.draw_icon(IconId::File, {rc.x + 8.f, rc.y + (rc.h - 13.f) * 0.5f, 13.f, 13.f},
-                            fg);
-                const float label_x = rc.x + 8.f + 13.f + 5.f;
-                const float label_max = rc.right() - 24.f - label_x;
-                if (label_max > 4.f) {
-                    const std::string shown = shell::ellipsize(r, name, label_max,
-                                                               metrics::TEXT_UI_SM, FontStyle::Ui);
-                    r.push_clipped_text(shown, {label_x, rc.y, label_max, rc.h},
-                                        metrics::TEXT_UI_SM, fg, FontStyle::Ui, true);
-                }
-                const Rect close_rc{rc.right() - 20.f, rc.y + (rc.h - 14.f) * 0.5f, 14.f, 14.f};
-                const bool close_hovered = close_rc.contains(m);
-                r.draw_icon(IconId::Close, close_rc.inset(2.f),
-                            close_hovered ? tk.foreground : tk.text_tertiary);
-                H.dock_tab_preview = rc;
-                tx += w + 2.f;
-                (void)active;
-                (void)hovered;
+            } else if (hovered) {
+                r.push_quad(rc, tk.list_hover, shell::kTabRadius);
             }
+            const Color fg = active || hovered ? tk.foreground : tk.text_secondary;
+            r.draw_icon(IconId::File, {rc.x + 8.f, rc.y + (rc.h - 13.f) * 0.5f, 13.f, 13.f}, fg);
+            const float label_x = rc.x + 8.f + 13.f + 5.f;
+            const float label_max = rc.right() - 24.f - label_x;
+            if (label_max > 4.f) {
+                const std::string shown = shell::ellipsize(r, name, label_max,
+                                                           metrics::TEXT_UI_SM, FontStyle::Ui);
+                r.push_clipped_text(shown, {label_x, rc.y, label_max, rc.h},
+                                    metrics::TEXT_UI_SM, fg, FontStyle::Ui, true);
+            }
+            const Rect close_rc{rc.right() - 20.f, rc.y + (rc.h - 14.f) * 0.5f, 14.f, 14.f};
+            if (active || hovered) {
+                r.draw_icon(IconId::Close, close_rc.inset(2.f),
+                            close_rc.contains(m) ? tk.foreground : tk.text_tertiary);
+            }
+            H.dock_file_tabs.push_back({rc, file.string()});
+            H.dock_file_tab_close.push_back({close_rc, file.string()});
+            tx += w + 2.f;
         }
 
         // Trailing: ChevronDown overflow + Close dock button.
@@ -838,8 +843,15 @@ bool ShellView::Impl::event_top_strip(const InputEvent& ev) {
             toggle_right_tab(st, RightTab::Terminal);
             return true;
         }
-        if (H.dock_tab_preview.contains(p)) {
-            toggle_right_tab(st, RightTab::Preview);
+        // Close buttons first: they sit inside their tab's rect.
+        if (const auto* key = shell::hit_key(H.dock_file_tab_close, p)) {
+            st.close_preview_file(*key);
+            return true;
+        }
+        if (const auto* key = shell::hit_key(H.dock_file_tabs, p)) {
+            st.preview_file = std::filesystem::path(*key);
+            st.right_tab = RightTab::Preview;
+            st.right_dock_open = true;
             return true;
         }
         if (H.dock_close.contains(p)) {

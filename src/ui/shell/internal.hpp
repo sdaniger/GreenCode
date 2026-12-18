@@ -396,7 +396,6 @@ struct ShellHits {
     Rect dock_tab_explorer{};
     Rect dock_tab_diff{};
     Rect dock_tab_terminal{};
-    Rect dock_tab_preview{};
     Rect dock_close{};
     Rect dock_overflow{};
     // Legacy (kept for over_shell_button compat)
@@ -415,6 +414,8 @@ struct ShellHits {
     Rect rail_help{};      // HelpCircle → shortcuts modal
     Rect rail_account{};   // UserCircle → settings general
     std::vector<KeyedHit> usage_rings{};
+    std::vector<KeyedHit> dock_file_tabs{};       // key = file path
+    std::vector<KeyedHit> dock_file_tab_close{};
 
     // Rail usage popover
     Rect usage_popover_card{};
@@ -468,6 +469,14 @@ struct ShellHits {
     };
     std::vector<ToastHit> toasts{};
 };
+
+// Key of the first keyed hit containing p, or nullptr.
+inline const std::string* hit_key(const std::vector<ShellHits::KeyedHit>& hits, Point p) {
+    for (const auto& h : hits) {
+        if (h.rect.contains(p)) return &h.key;
+    }
+    return nullptr;
+}
 
 // ---------------------------------------------------------------------------
 // Command palette model

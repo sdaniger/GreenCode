@@ -149,6 +149,8 @@ target_link_libraries(greencode_ui_engine PUBLIC greencode_core)
 if(APPLE)
     target_link_libraries(greencode_ui_engine PUBLIC
         "-framework AppKit"
+        "-framework AVFoundation"
+        "-framework AVKit"
         "-framework Metal"
         "-framework QuartzCore"
         "-framework CoreText"

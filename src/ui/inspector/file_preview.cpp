@@ -62,6 +62,7 @@ struct FilePreview::Impl {
     float scroll_x = 0.f;
     float char_w = 7.2f;
     size_t max_line_len = 0;
+    MediaKind media = MediaKind::None;
 
     explicit Impl(AppState& s) : state(s) {}
 
@@ -70,7 +71,8 @@ struct FilePreview::Impl {
         loaded = false;
         is_binary = false;
         max_line_len = 0;
-        if (file_path.empty()) return;
+        media = media_kind(file_path);
+        if (file_path.empty() || media != MediaKind::None) return;
 
         std::error_code ec;
         auto sz = std::filesystem::file_size(file_path, ec);
@@ -125,6 +127,9 @@ void FilePreview::set_cwd(const std::filesystem::path& cwd) {
     impl_->cwd = cwd;
 }
 
+MediaKind FilePreview::media() const { return impl_->media; }
+const std::filesystem::path& FilePreview::file() const { return impl_->file_path; }
+
 void FilePreview::render(IRenderer& r, Rect bounds) {
     if (bounds.empty()) return;
     auto& th = r.theme();
@@ -149,6 +154,22 @@ void FilePreview::render(IRenderer& r, Rect bounds) {
         r.push_clipped_text("Select a file from the Explorer",
                             code_area.inset(16.f), metrics::TEXT_UI_SM,
                             th.text_tertiary, FontStyle::Ui, true);
+        r.pop_clip();
+        return;
+    }
+
+    if (impl.media != MediaKind::None) {
+        // Checkerboard backdrop; the native image/video view is placed on top
+        // of this rect by the platform layer (see InspectorDock::media_view).
+        constexpr float kCell = 10.f;
+        const Color light = th.surface_divider;
+        for (float y = code_area.y; y < code_area.bottom(); y += kCell) {
+            const int row = static_cast<int>((y - code_area.y) / kCell);
+            for (float x = code_area.x + ((row & 1) ? kCell : 0.f); x < code_area.right();
+                 x += kCell * 2.f) {
+                r.push_quad({x, y, kCell, kCell}, light);
+            }
+        }
         r.pop_clip();
         return;
     }

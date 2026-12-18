@@ -149,7 +149,8 @@ public:
     std::vector<ToastItem> toasts;
     uint64_t next_toast_id = 1;
 
-    // Preview target for InspectorDock
+    // Right-dock file tabs (one per opened file); preview_file is the active one.
+    std::vector<std::filesystem::path> open_files;
     std::optional<std::filesystem::path> preview_file;
 
     void reload_sessions();
@@ -178,6 +179,7 @@ public:
     void push_toast(std::string title, std::string detail = "", bool is_error = false);
     void open_link(std::string_view url);
     void open_preview_file(const std::filesystem::path& p);
+    void close_preview_file(const std::filesystem::path& p);
 
     // Called on UI tick / event wakeup to drain events from active AgentSessions.
     // Returns true if UI state changed and needs redraw.
@@ -235,6 +237,15 @@ public:
     void render(IRenderer& r, Rect bounds);
     bool handle_event(const InputEvent& ev, Rect bounds);
     bool poll_terminal();
+
+    // Image/video shown in the last rendered frame (empty path = none); the
+    // platform layer overlays a native view on `rect`.
+    struct MediaView {
+        std::string path;
+        Rect rect{};
+        bool video = false;
+    };
+    MediaView media_view() const;
 
 private:
     struct Impl;

@@ -9,6 +9,7 @@
 
 #include "internal.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <map>
 #include <mutex>
@@ -797,9 +798,26 @@ void AppState::open_link(std::string_view url) {
 }
 
 void AppState::open_preview_file(const std::filesystem::path& p) {
+    if (std::find(open_files.begin(), open_files.end(), p) == open_files.end()) {
+        open_files.push_back(p);
+    }
     preview_file = p;
     right_dock_open = true;
     right_tab = RightTab::Preview;
+}
+
+void AppState::close_preview_file(const std::filesystem::path& p) {
+    auto it = std::find(open_files.begin(), open_files.end(), p);
+    if (it == open_files.end()) return;
+    const size_t idx = static_cast<size_t>(it - open_files.begin());
+    open_files.erase(it);
+    if (preview_file != p) return;
+    if (open_files.empty()) {
+        preview_file.reset();
+        if (right_tab == RightTab::Preview) right_tab = RightTab::Explorer;
+    } else {
+        preview_file = open_files[std::min(idx, open_files.size() - 1)];
+    }
 }
 
 // ---------------------------------------------------------------------------

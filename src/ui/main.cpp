@@ -213,6 +213,15 @@ int main(int argc, char* argv[]) {
 
             // Shell overlays (command palette, shortcuts modal, toasts) on top.
             shell.render_overlays(r, viewport);
+
+            // Native media view sits above Metal, so hide it under modal overlays.
+            auto media = state.right_dock_open ? inspector.media_view()
+                                               : InspectorDock::MediaView{};
+            if (state.command_palette_open || state.shortcuts_modal_open ||
+                state.model_picker_open || state.access_picker_open) {
+                media = {};
+            }
+            window->show_media(media.path, media.rect, media.video);
         },
 
         // on_event

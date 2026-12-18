@@ -1,5 +1,7 @@
 #include "internal.hpp"
 
+#import <AVFoundation/AVFoundation.h>
+#import <AVKit/AVKit.h>
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
@@ -604,6 +606,7 @@ public:
     std::optional<std::string> open_folder_dialog() override;
     std::optional<std::string> open_file_dialog() override;
     void open_url_external(std::string_view url) override;
+    void show_media(std::string_view path, Rect rect, bool video) override;
     void release_unused_memory() override;
     void quit() override;
 
@@ -620,6 +623,8 @@ private:
     GCWindow* window_ = nil;
     NSVisualEffectView* vibrancy_view_ = nil;
     GCMetalView* view_ = nil;
+    NSView* media_view_ = nil;
+    std::string media_path_;
     GCWindowDelegate* window_delegate_ = nil;
     GCAppDelegate* app_delegate_ = nil;
     NSTimer* tick_timer_ = nil;
@@ -1690,6 +1695,45 @@ std::optional<std::string> MacPlatformWindow::open_file_dialog() {
 void MacPlatformWindow::open_url_external(std::string_view url) {
     NSURL* native_url = [NSURL URLWithString:string_from_view(url)];
     if (native_url) [[NSWorkspace sharedWorkspace] openURL:native_url];
+}
+
+void MacPlatformWindow::show_media(std::string_view path, Rect rect, bool video) {
+    if (path.empty() || rect.empty()) {
+        if (media_view_) {
+            if ([media_view_ isKindOfClass:[AVPlayerView class]]) {
+                [((AVPlayerView*)media_view_).player pause];
+            }
+            [media_view_ removeFromSuperview];
+            media_view_ = nil;
+            media_path_.clear();
+            [window_ makeFirstResponder:view_];
+        }
+        return;
+    }
+    if (!media_view_ || media_path_ != path) {
+        show_media({}, {}, false);
+        NSString* ns_path = string_from_view(path);
+        if (video) {
+            AVPlayerView* pv = [[AVPlayerView alloc] initWithFrame:NSZeroRect];
+            pv.player = [AVPlayer playerWithURL:[NSURL fileURLWithPath:ns_path]];
+            pv.controlsStyle = AVPlayerViewControlsStyleInline;
+            pv.showsFullScreenToggleButton = YES;
+            pv.videoGravity = AVLayerVideoGravityResizeAspect;
+            media_view_ = pv;
+        } else {
+            NSImageView* iv = [[NSImageView alloc] initWithFrame:NSZeroRect];
+            iv.image = [[NSImage alloc] initWithContentsOfFile:ns_path];
+            iv.imageScaling = NSImageScaleProportionallyDown;
+            iv.animates = YES;
+            media_view_ = iv;
+        }
+        media_path_ = std::string(path);
+        [window_.contentView addSubview:media_view_ positioned:NSWindowAbove relativeTo:view_];
+    }
+    // Metal coordinates are top-left; the content view is bottom-left.
+    const CGFloat h = window_.contentView.bounds.size.height;
+    const NSRect frame = NSMakeRect(rect.x, h - rect.y - rect.h, rect.w, rect.h);
+    if (!NSEqualRects(media_view_.frame, frame)) media_view_.frame = frame;
 }
 
 void MacPlatformWindow::release_unused_memory() {

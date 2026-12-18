@@ -28,11 +28,16 @@ std::vector<std::pair<std::string, bool>> build_breadcrumb(const AppState& state
     switch (state.right_tab) {
         case RightTab::Preview:
             if (state.preview_file) {
-                if (!parent_name.empty()) {
-                    segments.emplace_back(parent_name, false);
+                // repo > dir > ... > file, like Synara's file breadcrumb.
+                std::error_code ec;
+                auto rel = std::filesystem::relative(*state.preview_file, cwd, ec);
+                if (ec || rel.empty() || *rel.begin() == "..") {
+                    rel = state.preview_file->filename();
+                } else {
+                    segments.emplace_back(repo_name, false);
                 }
-                segments.emplace_back(repo_name, false);
-                segments.emplace_back(state.preview_file->filename().string(), true);
+                for (const auto& part : rel) segments.emplace_back(part.string(), false);
+                if (!segments.empty()) segments.back().second = true;
             } else {
                 if (!parent_name.empty()) {
                     segments.emplace_back(parent_name, false);
@@ -80,6 +85,7 @@ struct InspectorDock::Impl {
     inspector::FilePreview file_preview;
 
     std::filesystem::path last_preview_path;
+    InspectorDock::MediaView media;
 
     // Sub-header hit regions (recomputed each frame).
     Rect hit_refresh{};
@@ -178,6 +184,7 @@ void InspectorDock::render(IRenderer& r, Rect bounds) {
     auto& impl = *impl_;
 
     impl.sync_preview_from_state();
+    impl.media = {};
 
     // ShellView already draws the unified rounded inset card (content_bg +
     // rail_inset_border) and the vertical hairline seam. We only render the
@@ -303,11 +310,22 @@ void InspectorDock::render(IRenderer& r, Rect bounds) {
                 break;
             case RightTab::Preview:
                 impl.file_preview.render(r, view_area);
+                if (const auto kind = impl.file_preview.media();
+                    kind != inspector::MediaKind::None && state.preview_file) {
+                    impl.media = {impl.file_preview.file().string(),
+                                  {view_area.x, view_area.y + 4.f, view_area.w,
+                                   view_area.h - 4.f},
+                                  kind == inspector::MediaKind::Video};
+                }
                 break;
         }
     }
 
     r.pop_clip();
+}
+
+InspectorDock::MediaView InspectorDock::media_view() const {
+    return impl_->media;
 }
 
 bool InspectorDock::handle_event(const InputEvent& ev, Rect bounds) {
