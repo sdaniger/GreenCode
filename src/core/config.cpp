@@ -413,16 +413,35 @@ Result<void> Config::save() const {
 }
 
 Result<void> Config::save_to(const std::filesystem::path& path) const {
-    // Build TOML from config
-    Json root = Json::object();
+    // Start from the loaded document (raw_extra) so keys the typed model does
+    // not manage — unknown/future settings, extra keys inside tables — survive
+    // a load->save round-trip. Known keys are overwritten below; conditionally
+    // written keys are erased when unset so clearing a value still works.
+    // Arrays (models, tools, backends, ...) keep replace semantics; object
+    // tables (model_roles, providers, harness_settings, worktree) merge
+    // per-entry and prune entries removed from the typed model.
+    Json root = raw_extra.is_object() ? raw_extra : Json::object();
+    auto erase_key = [&root](const char* key) { root.as_object_mut().erase(std::string(key)); };
+    // Const accessors: the non-const operator[] inserts a null entry on read,
+    // which would leak into the dumped document.
+    auto has_object = [&root](const char* key) {
+        const Json& cr = root;
+        return cr[key].is_object();
+    };
+    auto get_object = [&root](const char* key) -> Json {
+        const Json& cr = root;
+        const Json& v = cr[key];
+        return v.is_object() ? v : Json::object();
+    };
 
     root["model"] = model;
-    if (subagent_model) root["subagent_model"] = *subagent_model;
-    if (effort) root["effort"] = *effort;
-    if (advisor_model) root["advisor_model"] = *advisor_model;
-    if (system_prompt) root["system_prompt"] = *system_prompt;
+    if (subagent_model) root["subagent_model"] = *subagent_model; else erase_key("subagent_model");
+    if (effort) root["effort"] = *effort; else erase_key("effort");
+    if (advisor_model) root["advisor_model"] = *advisor_model; else erase_key("advisor_model");
+    if (system_prompt) root["system_prompt"] = *system_prompt; else erase_key("system_prompt");
     if (append_system_prompt) root["append_system_prompt"] = *append_system_prompt;
-    if (update_repo) root["update_repo"] = *update_repo;
+    else erase_key("append_system_prompt");
+    if (update_repo) root["update_repo"] = *update_repo; else erase_key("update_repo");
     root["theme"] = theme;
     root["mode"] = permission_mode_to_str(mode);
     root["max_tokens"] = static_cast<int64_t>(max_tokens);
@@ -443,27 +462,46 @@ Result<void> Config::save_to(const std::filesystem::path& path) const {
         Json arr = Json::array();
         for (const auto& m : models) arr.push_back(m);
         root["models"] = std::move(arr);
+    } else {
+        erase_key("models");
     }
     if (!tools.empty()) {
         Json arr = Json::array();
         for (const auto& t : tools) arr.push_back(t);
         root["tools"] = std::move(arr);
+    } else {
+        erase_key("tools");
     }
-    if (!model_roles.empty()) {
-        Json obj = Json::object();
-        for (const auto& [k, v] : model_roles) obj[k] = v;
-        root["model_roles"] = std::move(obj);
+    if (!model_roles.empty() || has_object("model_roles")) {
+        Json merged = get_object("model_roles");
+        for (const auto& [k, v] : model_roles) merged[k] = v;
+        std::vector<std::string> stale;
+        for (const auto& [k, v] : merged.as_object()) {
+            if (model_roles.find(k) == model_roles.end()) stale.push_back(k);
+        }
+        for (const auto& k : stale) merged.as_object_mut().erase(k);
+        if (!merged.as_object().empty()) {
+            root["model_roles"] = std::move(merged);
+        } else {
+            erase_key("model_roles");
+        }
     }
     if (!favorite_models.empty()) {
         Json arr = Json::array();
         for (const auto& f : favorite_models) arr.push_back(f);
         root["favorite_models"] = std::move(arr);
+    } else {
+        erase_key("favorite_models");
     }
-    if (!harness_settings.empty()) {
-        Json hs_obj = Json::object();
+    if (!harness_settings.empty() || has_object("harness_settings")) {
+        Json hs_obj = get_object("harness_settings");
         for (const auto& [hid, hs] : harness_settings) {
-            Json hj = Json::object();
-            if (hs.effort && !hs.effort->empty()) hj["effort"] = *hs.effort;
+            Json hj = hs_obj[hid].is_object() ? hs_obj[hid] : Json::object();
+            if (hs.effort && !hs.effort->empty()) {
+                hj["effort"] = *hs.effort;
+            } else {
+                hj.as_object_mut().erase("effort");
+            }
             hj["max_tokens"] = static_cast<int64_t>(hs.max_tokens);
             hj["context_window"] = static_cast<int64_t>(hs.context_window);
             hj["compact_at"] = static_cast<int64_t>(hs.compact_at);
@@ -471,40 +509,66 @@ Result<void> Config::save_to(const std::filesystem::path& path) const {
             hj["auto_compact_mode"] = hs.auto_compact_mode;
             hs_obj[hid] = std::move(hj);
         }
-        root["harness_settings"] = std::move(hs_obj);
+        std::vector<std::string> stale;
+        for (const auto& [k, v] : hs_obj.as_object()) {
+            if (harness_settings.find(k) == harness_settings.end()) stale.push_back(k);
+        }
+        for (const auto& k : stale) hs_obj.as_object_mut().erase(k);
+        if (!hs_obj.as_object().empty()) {
+            root["harness_settings"] = std::move(hs_obj);
+        } else {
+            erase_key("harness_settings");
+        }
     }
     if (!projects.empty()) {
         Json arr = Json::array();
         for (const auto& p : projects) arr.push_back(p.string());
         root["projects"] = std::move(arr);
+    } else {
+        erase_key("projects");
     }
 
     // Providers
-    if (!providers.empty()) {
-        Json prov_obj = Json::object();
+    if (!providers.empty() || has_object("providers")) {
+        Json prov_obj = get_object("providers");
         for (const auto& [name, p] : providers) {
-            Json pj = Json::object();
+            Json pj = prov_obj[name].is_object() ? prov_obj[name] : Json::object();
             pj["wire"] = wire_kind_to_str(p.wire);
             pj["base_url"] = p.base_url;
             if (!p.api_key_env.empty()) pj["api_key_env"] = p.api_key_env;
+            else pj.as_object_mut().erase("api_key_env");
             if (!p.api_key.empty()) pj["api_key"] = p.api_key;
+            else pj.as_object_mut().erase("api_key");
             pj["enabled"] = p.enabled;
             if (!p.models.empty()) {
                 Json arr = Json::array();
                 for (const auto& m : p.models) arr.push_back(m);
                 pj["models"] = std::move(arr);
+            } else {
+                pj.as_object_mut().erase("models");
             }
             if (!p.headers.empty()) {
                 Json hobj = Json::object();
                 for (const auto& [hk, hv] : p.headers) hobj[hk] = hv;
                 pj["headers"] = std::move(hobj);
+            } else {
+                pj.as_object_mut().erase("headers");
             }
             prov_obj[name] = std::move(pj);
         }
-        root["providers"] = std::move(prov_obj);
+        std::vector<std::string> stale;
+        for (const auto& [k, v] : prov_obj.as_object()) {
+            if (providers.find(k) == providers.end()) stale.push_back(k);
+        }
+        for (const auto& k : stale) prov_obj.as_object_mut().erase(k);
+        if (!prov_obj.as_object().empty()) {
+            root["providers"] = std::move(prov_obj);
+        } else {
+            erase_key("providers");
+        }
     }
 
-    // Backends
+    // Backends (array: replace semantics; unknown keys inside entries are not preserved)
     if (!backends.empty()) {
         Json arr = Json::array();
         for (const auto& b : backends) {
@@ -531,14 +595,20 @@ Result<void> Config::save_to(const std::filesystem::path& path) const {
             arr.push_back(std::move(bj));
         }
         root["backends"] = std::move(arr);
+    } else {
+        erase_key("backends");
     }
 
-    // Worktree
+    // Worktree (merge so unknown keys inside the table survive)
     {
-        Json wt = Json::object();
+        Json wt = get_object("worktree");
         wt["on_start"] = worktree.on_start;
         wt["on_exit"] = worktree.on_exit;
-        if (!worktree.base_dir.empty()) wt["base_dir"] = worktree.base_dir;
+        if (!worktree.base_dir.empty()) {
+            wt["base_dir"] = worktree.base_dir;
+        } else {
+            wt.as_object_mut().erase("base_dir");
+        }
         root["worktree"] = std::move(wt);
     }
 

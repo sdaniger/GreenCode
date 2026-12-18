@@ -5018,6 +5018,125 @@ TEST(search_threads_matches_titles_content_and_cwd) {
     ASSERT_FALSE(search_threads(store, "   ").ok);
 }
 
+TEST(config_save_preserves_unknown_keys_on_roundtrip) {
+    TestHomeGuard home("gc_cfg_preserve");
+    const fs::path path = home.dir / "config.toml";
+    write_file(path,
+               "model = \"anthropic/claude-x\"\n"
+               "theme = \"dark\"\n"
+               "future_setting = 42\n"
+               "\n"
+               "[future_table]\n"
+               "enabled = true\n"
+               "\n"
+               "[providers.anthropic]\n"
+               "wire = \"anthropic\"\n"
+               "base_url = \"https://api.anthropic.com\"\n"
+               "future_provider_key = \"keep-me\"\n"
+               "\n"
+               "[worktree]\n"
+               "on_start = \"off\"\n"
+               "on_exit = \"keep\"\n"
+               "future_wt_key = \"keep-me-too\"\n");
+
+    auto loaded = Config::load_from(path);
+    ASSERT_OK(loaded);
+    Config cfg = loaded.value();
+    cfg.theme = "light";  // a typed change
+    ASSERT_OK(cfg.save_to(path));
+
+    const std::string saved = read_file(path);
+    // Typed change applied.
+    ASSERT_TRUE(saved.find("theme = \"light\"") != std::string::npos);
+    // Unknown root key, unknown table, and unknown keys inside managed tables survive.
+    ASSERT_TRUE(saved.find("future_setting = 42") != std::string::npos);
+    ASSERT_TRUE(saved.find("[future_table]") != std::string::npos);
+    ASSERT_TRUE(saved.find("future_provider_key = \"keep-me\"") != std::string::npos);
+    ASSERT_TRUE(saved.find("future_wt_key = \"keep-me-too\"") != std::string::npos);
+    // Known keys are still written from the typed model.
+    ASSERT_TRUE(saved.find("model = \"anthropic/claude-x\"") != std::string::npos);
+    ASSERT_TRUE(saved.find("on_start = \"off\"") != std::string::npos);
+
+    // The saved document still parses and loads.
+    auto reloaded = Config::load_from(path);
+    ASSERT_OK(reloaded);
+    ASSERT_EQ(reloaded.value().theme, "light");
+
+    // No null-entry leaks from the merge logic.
+    std::string error;
+    const auto parsed = toml::parse(saved, &error);
+    ASSERT_TRUE(parsed.has_value());
+    ASSERT_FALSE(parsed->contains("harness_settings"));
+    ASSERT_FALSE(parsed->contains("model_roles"));
+    ASSERT_FALSE(parsed->contains("backends"));
+}
+
+TEST(config_save_erases_cleared_values_and_deleted_entries) {
+    TestHomeGuard home("gc_cfg_erase");
+    const fs::path path = home.dir / "config.toml";
+    write_file(path,
+               "model = \"anthropic/claude-x\"\n"
+               "effort = \"high\"\n"
+               "models = [\"a\", \"b\"]\n"
+               "\n"
+               "[providers.anthropic]\n"
+               "wire = \"anthropic\"\n"
+               "base_url = \"https://api.anthropic.com\"\n"
+               "api_key_env = \"ANTHROPIC_API_KEY\"\n"
+               "custom_provider_key = \"keep\"\n"
+               "\n"
+               "[providers.openai]\n"
+               "wire = \"openai\"\n"
+               "base_url = \"https://api.openai.com\"\n"
+               "\n"
+               "[worktree]\n"
+               "on_start = \"off\"\n"
+               "on_exit = \"keep\"\n"
+               "base_dir = \"/tmp/wt\"\n");
+
+    // Note: load_from starts from Config::defaults(), so the typed model also
+    // carries the built-in provider presets and default tools; assertions below
+    // target the saved document, not the reloaded defaults.
+    auto loaded = Config::load_from(path);
+    ASSERT_OK(loaded);
+    Config cfg = loaded.value();
+    ASSERT_TRUE(cfg.effort.has_value());
+    ASSERT_EQ(cfg.models.size(), 2u);
+
+    cfg.effort.reset();
+    cfg.models.clear();
+    cfg.providers["anthropic"].api_key_env.clear();
+    cfg.providers.erase("openai");
+    cfg.worktree.base_dir.clear();
+    ASSERT_OK(cfg.save_to(path));
+
+    std::string error;
+    const auto parsed = toml::parse(read_file(path), &error);
+    ASSERT_TRUE(parsed.has_value());
+    const Json& root = *parsed;
+    // Cleared root keys are gone from the document.
+    ASSERT_FALSE(root.contains("effort"));
+    ASSERT_FALSE(root.contains("models"));
+    // No null-entry leaks from the merge logic.
+    ASSERT_FALSE(root.contains("harness_settings"));
+    ASSERT_FALSE(root.contains("model_roles"));
+    // The deleted provider is pruned; the kept provider lost api_key_env but
+    // kept its unknown key.
+    ASSERT_TRUE(root.contains("providers"));
+    const Json& provs = root["providers"];
+    ASSERT_FALSE(provs.contains("openai"));
+    ASSERT_TRUE(provs.contains("anthropic"));
+    const Json& anth = provs["anthropic"];
+    ASSERT_FALSE(anth.contains("api_key_env"));
+    ASSERT_EQ(anth.get_str("custom_provider_key"), "keep");
+    // worktree.base_dir cleared, other worktree keys kept.
+    ASSERT_TRUE(root.contains("worktree"));
+    ASSERT_FALSE(root["worktree"].contains("base_dir"));
+    ASSERT_EQ(root["worktree"].get_str("on_start"), "off");
+    // Untouched known keys remain.
+    ASSERT_EQ(root.get_str("model"), "anthropic/claude-x");
+}
+
 // ===========================================================================
 // Main
 // ===========================================================================
