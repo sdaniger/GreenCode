@@ -85,11 +85,21 @@ set(GREENCODE_CORE_SOURCES
     src/core/tools/mcp.cpp
     src/core/tools/lsp.cpp
     src/core/tools/sandbox.cpp
+    src/core/tools/computer.cpp
     src/core/agent/permission.cpp
     src/core/agent/context.cpp
     src/core/agent/agent_loop.cpp
     src/core/agent/workflow.cpp
 )
+
+if(APPLE)
+    list(APPEND GREENCODE_CORE_SOURCES src/core/tools/computer_macos.mm)
+    set_source_files_properties(src/core/tools/computer_macos.mm PROPERTIES
+        COMPILE_FLAGS "-fobjc-arc"
+    )
+else()
+    list(APPEND GREENCODE_CORE_SOURCES src/core/tools/computer_stub.cpp)
+endif()
 
 add_library(greencode_core STATIC ${GREENCODE_CORE_SOURCES})
 target_link_libraries(greencode_core
@@ -104,6 +114,11 @@ if(APPLE)
         "-framework Security"
         "-framework CoreFoundation"
         "-framework Foundation"
+        "-framework ApplicationServices"
+        "-framework CoreGraphics"
+        "-framework ImageIO"
+        "-framework AppKit"
+        "-framework UniformTypeIdentifiers"
     )
 else()
     target_link_libraries(greencode_core PUBLIC OpenSSL::SSL OpenSSL::Crypto)
@@ -118,6 +133,7 @@ set(GREENCODE_CLI_SOURCES
     src/cli/tui.cpp
     src/cli/acp_server.cpp
     src/cli/mcp_server.cpp
+    src/cli/mcp_computer.cpp
     src/cli/subcommands.cpp
 )
 

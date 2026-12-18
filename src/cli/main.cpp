@@ -128,6 +128,7 @@ void print_usage() {
         "  workflow run <file.json|toml>\n"
         "  acp                       run the ACP JSON-RPC stdio server\n"
         "  mcp                       run the MCP JSON-RPC stdio server\n"
+        "  mcp-computer              run the MCP computer-use stdio server (macOS)\n"
         "  update                    show current commit and update repo\n"
         "\n"
         "flags:\n"
@@ -223,7 +224,7 @@ int main(int argc, char** argv) {
     }
 
     if (!positionals.empty()) {
-        static const char* kKnown[] = {"auth", "thread", "workflow", "update", "acp", "mcp"};
+        static const char* kKnown[] = {"auth", "thread", "workflow", "update", "acp", "mcp", "mcp-computer"};
         bool known = false;
         for (const char* k : kKnown) {
             if (positionals[0] == k) {
@@ -273,6 +274,7 @@ int main(int argc, char** argv) {
     if (!opts.subcommand.empty()) {
         if (opts.subcommand == "acp") return run_acp_server(opts, cfg);
         if (opts.subcommand == "mcp") return run_mcp_server(opts, cfg);
+        if (opts.subcommand == "mcp-computer") return run_mcp_computer_server(opts, cfg);
         return run_subcommand(opts, cfg);
     }
 

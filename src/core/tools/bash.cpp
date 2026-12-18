@@ -261,7 +261,7 @@ ToolOutput execute_bash(const Json& input, ToolContext& ctx) {
     result += suffix;
     if (result.empty()) result = "[no output]\n";
     if (result.size() > kOutputCap) result = cap_head_tail(result, kOutputCap);
-    return ToolOutput{std::move(result), timed_out || was_cancelled || exit_code != 0};
+    return ToolOutput{std::move(result), timed_out || was_cancelled || exit_code != 0, {}};
 }
 
 }  // namespace

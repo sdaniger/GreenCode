@@ -90,6 +90,9 @@ struct Block {
     std::string mime_type;     // Image mime type
     std::string data_base64;   // Image base64 payload (or path reference)
     Json raw;                  // Verbatim wire payload for Kind::Other
+    // ToolResult only: images returned by the tool alongside the text content.
+    // Each entry is (mime_type, base64_data).
+    std::vector<std::pair<std::string, std::string>> images;
 
     static Block make_text(std::string t) {
         Block b;
@@ -120,6 +123,14 @@ struct Block {
         b.tool_use_id = std::move(id_);
         b.text = std::move(content_);
         b.is_error = err_;
+        return b;
+    }
+
+    static Block make_image(std::string mime, std::string data_b64) {
+        Block b;
+        b.kind = Kind::Image;
+        b.mime_type = std::move(mime);
+        b.data_base64 = std::move(data_b64);
         return b;
     }
 

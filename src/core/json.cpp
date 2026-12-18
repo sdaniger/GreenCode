@@ -490,7 +490,27 @@ Json Block::to_json() const {
         case Kind::ToolResult:
             j["type"] = "tool_result";
             j["tool_use_id"] = tool_use_id;
-            j["content"] = text;
+            if (!images.empty()) {
+                // Content as an array of blocks: text first, then images.
+                Json content_arr = Json::array();
+                Json text_block = Json::object();
+                text_block["type"] = "text";
+                text_block["text"] = text;
+                content_arr.push_back(std::move(text_block));
+                for (const auto& [mime, data] : images) {
+                    Json img = Json::object();
+                    img["type"] = "image";
+                    Json src = Json::object();
+                    src["type"] = "base64";
+                    src["media_type"] = mime;
+                    src["data"] = data;
+                    img["source"] = std::move(src);
+                    content_arr.push_back(std::move(img));
+                }
+                j["content"] = std::move(content_arr);
+            } else {
+                j["content"] = text;
+            }
             if (is_error) j["is_error"] = true;
             break;
         case Kind::Image:
@@ -530,11 +550,15 @@ Block Block::from_json(const Json& j) {
         if (content.is_string()) {
             b.text = content.as_string();
         } else if (content.is_array()) {
-            // Concatenate text from nested blocks
+            // Concatenate text from nested blocks; collect images
             for (const auto& item : content.as_array()) {
-                if (item.get_str("type") == "text") {
+                const std::string item_type = item.get_str("type");
+                if (item_type == "text") {
                     if (!b.text.empty()) b.text += '\n';
                     b.text += item.get_str("text");
+                } else if (item_type == "image") {
+                    const Json& src = item["source"];
+                    b.images.emplace_back(src.get_str("media_type"), src.get_str("data"));
                 }
             }
         }

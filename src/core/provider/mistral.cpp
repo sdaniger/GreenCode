@@ -94,6 +94,9 @@ void append_mistral_message(Json& msgs, const Message& msg) {
             jm["content"] = text_part;
             msgs.push_back(std::move(jm));
         }
+        // Collect images from tool results to send as a follow-up user message
+        // (Mistral chat tool messages are text-only, same as OpenAI).
+        Json image_parts = Json::array();
         for (const auto& blk : msg.content) {
             if (blk.kind == Block::Kind::ToolResult) {
                 Json jt = Json::object();
@@ -101,7 +104,30 @@ void append_mistral_message(Json& msgs, const Message& msg) {
                 jt["tool_call_id"] = blk.tool_use_id;
                 jt["content"] = blk.text;
                 msgs.push_back(std::move(jt));
+                for (const auto& [mime, data] : blk.images) {
+                    Json part = Json::object();
+                    part["type"] = "image_url";
+                    Json url_obj = Json::object();
+                    url_obj["url"] = "data:" + (mime.empty() ? std::string("image/jpeg") : mime) +
+                                     ";base64," + data;
+                    part["image_url"] = std::move(url_obj);
+                    image_parts.push_back(std::move(part));
+                }
+            } else if (blk.kind == Block::Kind::Image) {
+                Json part = Json::object();
+                part["type"] = "image_url";
+                Json url_obj = Json::object();
+                url_obj["url"] = "data:" + (blk.mime_type.empty() ? std::string("image/png") : blk.mime_type) +
+                                 ";base64," + blk.data_base64;
+                part["image_url"] = std::move(url_obj);
+                image_parts.push_back(std::move(part));
             }
+        }
+        if (!image_parts.empty()) {
+            Json jm = Json::object();
+            jm["role"] = "user";
+            jm["content"] = std::move(image_parts);
+            msgs.push_back(std::move(jm));
         }
     } else {
         msgs.push_back(build_mistral_message(msg));

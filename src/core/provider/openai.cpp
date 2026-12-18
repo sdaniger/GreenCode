@@ -95,6 +95,9 @@ void append_message_to_chat(Json& msgs, const Message& msg) {
             jm["content"] = text_part;
             msgs.push_back(std::move(jm));
         }
+        // Collect images from tool results to send as a follow-up user message
+        // (OpenAI chat tool messages are text-only).
+        Json image_parts = Json::array();
         for (const auto& blk : msg.content) {
             if (blk.kind == Block::Kind::ToolResult) {
                 Json jt = Json::object();
@@ -102,7 +105,30 @@ void append_message_to_chat(Json& msgs, const Message& msg) {
                 jt["tool_call_id"] = blk.tool_use_id;
                 jt["content"] = blk.text;
                 msgs.push_back(std::move(jt));
+                for (const auto& [mime, data] : blk.images) {
+                    Json part = Json::object();
+                    part["type"] = "image_url";
+                    Json url_obj = Json::object();
+                    url_obj["url"] = "data:" + (mime.empty() ? std::string("image/jpeg") : mime) +
+                                     ";base64," + data;
+                    part["image_url"] = std::move(url_obj);
+                    image_parts.push_back(std::move(part));
+                }
+            } else if (blk.kind == Block::Kind::Image) {
+                Json part = Json::object();
+                part["type"] = "image_url";
+                Json url_obj = Json::object();
+                url_obj["url"] = "data:" + (blk.mime_type.empty() ? std::string("image/png") : blk.mime_type) +
+                                 ";base64," + blk.data_base64;
+                part["image_url"] = std::move(url_obj);
+                image_parts.push_back(std::move(part));
             }
+        }
+        if (!image_parts.empty()) {
+            Json jm = Json::object();
+            jm["role"] = "user";
+            jm["content"] = std::move(image_parts);
+            msgs.push_back(std::move(jm));
         }
     } else {
         msgs.push_back(build_chat_message(msg));
@@ -188,6 +214,36 @@ Json build_responses_input(const CompletionRequest& req) {
                     item["type"] = "function_call_output";
                     item["call_id"] = blk.tool_use_id;
                     item["output"] = blk.text;
+                    input.push_back(std::move(item));
+                    // Images from the tool result go as a follow-up message with
+                    // input_image content parts (Responses API).
+                    if (!blk.images.empty()) {
+                        Json img_msg = Json::object();
+                        img_msg["type"] = "message";
+                        img_msg["role"] = "user";
+                        Json content = Json::array();
+                        for (const auto& [mime, data] : blk.images) {
+                            Json part = Json::object();
+                            part["type"] = "input_image";
+                            part["image_url"] = "data:" + (mime.empty() ? std::string("image/jpeg") : mime) +
+                                                ";base64," + data;
+                            content.push_back(std::move(part));
+                        }
+                        img_msg["content"] = std::move(content);
+                        input.push_back(std::move(img_msg));
+                    }
+                    continue;
+                }
+                case Block::Kind::Image: {
+                    item["type"] = "message";
+                    item["role"] = role_to_str(m.role);
+                    Json content = Json::array();
+                    Json part = Json::object();
+                    part["type"] = "input_image";
+                    part["image_url"] = "data:" + (blk.mime_type.empty() ? std::string("image/png") : blk.mime_type) +
+                                        ";base64," + blk.data_base64;
+                    content.push_back(std::move(part));
+                    item["content"] = std::move(content);
                     break;
                 }
                 default:

@@ -233,6 +233,7 @@ Result<Config> Config::load_from(const std::filesystem::path& path) {
     cfg.skills_enabled = root.get_bool("skills_enabled", cfg.skills_enabled);
     cfg.rules_enabled = root.get_bool("rules_enabled", cfg.rules_enabled);
     cfg.sandbox = root.get_bool("sandbox", cfg.sandbox);
+    cfg.computer_use = root.get_bool("computer_use", cfg.computer_use);
 
     // models list
     if (root.contains("models")) {
@@ -398,6 +399,7 @@ Result<void> Config::save_to(const std::filesystem::path& path) const {
     root["skills_enabled"] = skills_enabled;
     root["rules_enabled"] = rules_enabled;
     root["sandbox"] = sandbox;
+    root["computer_use"] = computer_use;
 
     if (!models.empty()) {
         Json arr = Json::array();

@@ -65,6 +65,18 @@ Json build_gemini_content(const Message& msg) {
     Json parts = Json::array();
     for (const auto& blk : msg.content) {
         parts.push_back(build_gemini_part(blk));
+        // Tool results carrying images: emit inlineData parts after the
+        // functionResponse part (Gemini accepts mixed parts in one content).
+        if (blk.kind == Block::Kind::ToolResult && !blk.images.empty()) {
+            for (const auto& [mime, data] : blk.images) {
+                Json img_part = Json::object();
+                Json inline_data = Json::object();
+                inline_data["mime_type"] = mime.empty() ? "image/jpeg" : mime;
+                inline_data["data"] = data;
+                img_part["inlineData"] = std::move(inline_data);
+                parts.push_back(std::move(img_part));
+            }
+        }
     }
     if (parts.empty()) {
         Json p = Json::object();

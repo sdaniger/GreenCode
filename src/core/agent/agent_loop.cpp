@@ -170,7 +170,7 @@ ToolOutput run_delegate(const std::shared_ptr<DelegateState>& state, const Json&
         if (had_error) return tools_internal::tool_error("Delegated task failed without a textual response");
         answer = "Delegated task completed without a textual response";
     }
-    return ToolOutput{std::move(answer), had_error};
+    return ToolOutput{std::move(answer), had_error, {}};
 }
 
 std::unique_ptr<ITool> make_delegate_tool(const std::shared_ptr<DelegateState>& state) {
@@ -647,10 +647,15 @@ void AgentSession::run_turn_worker(std::string prompt) {
                 finished.id = call.id;
                 finished.name = call.name;
                 finished.input = call.input;
+                // Tool cards show a short human line, never base64 image data.
                 finished.text = output.content;
                 finished.is_error = output.is_error;
                 events_.push(finished);
-                tool_results.content.push_back(Block::make_tool_result(call.id, std::move(output.content), output.is_error));
+                Block result_block = Block::make_tool_result(call.id, std::move(output.content), output.is_error);
+                for (auto& img : output.images) {
+                    result_block.images.emplace_back(std::move(img.mime_type), std::move(img.data_base64));
+                }
+                tool_results.content.push_back(std::move(result_block));
             }
             if (!tool_results.content.empty()) {
                 auto results_saved = store->append_message(meta.id, tool_results);

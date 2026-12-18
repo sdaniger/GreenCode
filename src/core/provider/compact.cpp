@@ -210,7 +210,38 @@ Result<std::vector<Message>> ContextCompactor::compact(
                     Block::make_text("I have the context from our previous conversation."));
                 compacted.push_back(std::move(ack_msg));
 
-                // Append recent messages verbatim
+                // Append recent messages verbatim, but drop old screenshots
+                // beyond the most recent 3 to save context.
+                {
+                    constexpr size_t kMaxRecentImages = 3;
+                    size_t images_seen = 0;
+                    for (size_t i = recent_messages.size(); i-- > 0;) {
+                        auto& m = recent_messages[i];
+                        size_t msg_images = 0;
+                        for (const auto& blk : m.content) {
+                            if (blk.kind == Block::Kind::Image && !blk.data_base64.empty()) ++msg_images;
+                            msg_images += blk.images.size();
+                        }
+                        if (msg_images == 0) continue;
+                        if (images_seen + msg_images > kMaxRecentImages) {
+                            for (auto& blk : m.content) {
+                                if (blk.kind == Block::Kind::Image && !blk.data_base64.empty()) {
+                                    blk.data_base64.clear();
+                                    blk.text = "[screenshot omitted]";
+                                    blk.kind = Block::Kind::Text;
+                                    blk.mime_type.clear();
+                                }
+                                if (!blk.images.empty()) {
+                                    blk.images.clear();
+                                    if (blk.text.empty()) blk.text = "[screenshot omitted]";
+                                    else blk.text += "\n[screenshot omitted]";
+                                }
+                            }
+                        } else {
+                            images_seen += msg_images;
+                        }
+                    }
+                }
                 for (auto& m : recent_messages) {
                     compacted.push_back(std::move(m));
                 }
@@ -224,9 +255,29 @@ Result<std::vector<Message>> ContextCompactor::compact(
     if (method == "snap" || method.empty()) {
         constexpr size_t kRecentTurnsToKeep = 6;
         constexpr size_t kMaxToolOutputChars = 500;
+        constexpr size_t kMaxRecentImages = 3;
 
         const size_t keep_from =
             messages.size() > kRecentTurnsToKeep ? messages.size() - kRecentTurnsToKeep : 0;
+
+        // Count images from the most recent messages backwards; drop older ones.
+        // Images live inside ToolResult blocks (blk.images) and standalone
+        // Image blocks (blk.kind == Image with data_base64).
+        size_t images_seen = 0;
+        std::vector<bool> drop_image(messages.size(), false);
+        for (size_t i = messages.size(); i-- > 0;) {
+            size_t msg_images = 0;
+            for (const auto& blk : messages[i].content) {
+                if (blk.kind == Block::Kind::Image && !blk.data_base64.empty()) ++msg_images;
+                msg_images += blk.images.size();
+            }
+            if (msg_images == 0) continue;
+            if (images_seen + msg_images > kMaxRecentImages) {
+                drop_image[i] = true;
+            } else {
+                images_seen += msg_images;
+            }
+        }
 
         std::vector<Message> compacted;
         compacted.reserve(messages.size());
@@ -244,6 +295,23 @@ Result<std::vector<Message>> ContextCompactor::compact(
                     // Also truncate very long text blocks in old messages
                     if (blk.kind == Block::Kind::Text && blk.text.size() > 4000) {
                         blk.text = truncate_tool_output(blk.text, 4000);
+                    }
+                }
+            }
+
+            // Drop old screenshots to save context.
+            if (drop_image[i]) {
+                for (auto& blk : msg.content) {
+                    if (blk.kind == Block::Kind::Image && !blk.data_base64.empty()) {
+                        blk.data_base64.clear();
+                        blk.text = "[screenshot omitted]";
+                        blk.kind = Block::Kind::Text;
+                        blk.mime_type.clear();
+                    }
+                    if (!blk.images.empty()) {
+                        blk.images.clear();
+                        if (blk.text.empty()) blk.text = "[screenshot omitted]";
+                        else blk.text += "\n[screenshot omitted]";
                     }
                 }
             }

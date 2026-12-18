@@ -63,6 +63,7 @@ int run_headless(const CliOptions& opts, const Config& cfg);
 int run_tui(const CliOptions& opts, const Config& cfg);
 int run_acp_server(const CliOptions& opts, const Config& cfg);
 int run_mcp_server(const CliOptions& opts, const Config& cfg);
+int run_mcp_computer_server(const CliOptions& opts, const Config& cfg);
 int run_subcommand(const CliOptions& opts, const Config& cfg);
 
 // Shared helpers defined in main.cpp.

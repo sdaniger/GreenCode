@@ -76,6 +76,7 @@ struct Config {
     bool skills_enabled = true;
     bool rules_enabled = true;
     bool sandbox = false;
+    bool computer_use = false;  // enables the `computer` tool (macOS only)
 
     std::optional<std::string> system_prompt;
     std::optional<std::string> append_system_prompt;

@@ -51,7 +51,27 @@ Json build_content_blocks(const Message& msg, bool is_last) {
             case Block::Kind::ToolResult: {
                 j["type"] = "tool_result";
                 j["tool_use_id"] = blk.tool_use_id;
-                j["content"] = blk.text;
+                if (!blk.images.empty()) {
+                    // Content as array: text block first, then image blocks.
+                    Json content_arr = Json::array();
+                    Json text_block = Json::object();
+                    text_block["type"] = "text";
+                    text_block["text"] = blk.text;
+                    content_arr.push_back(std::move(text_block));
+                    for (const auto& [mime, data] : blk.images) {
+                        Json img = Json::object();
+                        img["type"] = "image";
+                        Json src = Json::object();
+                        src["type"] = "base64";
+                        src["media_type"] = mime.empty() ? "image/jpeg" : mime;
+                        src["data"] = data;
+                        img["source"] = std::move(src);
+                        content_arr.push_back(std::move(img));
+                    }
+                    j["content"] = std::move(content_arr);
+                } else {
+                    j["content"] = blk.text;
+                }
                 if (blk.is_error) j["is_error"] = true;
                 if (last_block) {
                     j["cache_control"] = Json::object();

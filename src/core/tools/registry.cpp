@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include "computer.hpp"
 
 namespace greencode {
 namespace {
@@ -87,7 +88,6 @@ ToolOutput ToolRegistry::invoke(std::string_view name, const Json& input, ToolCo
 }
 
 std::unique_ptr<ToolRegistry> ToolRegistry::create_default(const Config& cfg) {
-    (void)cfg;
     auto registry = std::make_unique<ToolRegistry>();
     registry->register_tool(tools_internal::make_read_tool());
     registry->register_tool(tools_internal::make_write_tool());
@@ -101,6 +101,11 @@ std::unique_ptr<ToolRegistry> ToolRegistry::create_default(const Config& cfg) {
     registry->register_tool(tools_internal::make_git_diff_tool());
     registry->register_tool(tools_internal::make_todo_write_tool());
     registry->register_tool(tools_internal::make_web_fetch_tool());
+#ifdef __APPLE__
+    if (cfg.computer_use) {
+        registry->register_tool(computer::make_computer_tool());
+    }
+#endif
     return registry;
 }
 

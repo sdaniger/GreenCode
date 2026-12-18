@@ -50,9 +50,16 @@ struct ToolContext {
     const std::atomic<bool>* cancel_flag = nullptr;
 };
 
+// An image produced by a tool call: (mime_type, base64-encoded data).
+struct ToolImage {
+    std::string mime_type;
+    std::string data_base64;
+};
+
 struct ToolOutput {
     std::string content;
     bool is_error = false;
+    std::vector<ToolImage> images;
 };
 
 class ITool {

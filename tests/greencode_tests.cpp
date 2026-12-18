@@ -40,6 +40,7 @@
 
 // Internal headers explicitly designed for test inclusion.
 #include "../src/ui/inspector/internal.hpp"
+#include "../src/core/tools/computer.hpp"
 
 // vt100.cpp is compiled into the `greencode` executable target, not into
 // any library. Including the .cpp here compiles it directly into the test
@@ -1860,6 +1861,523 @@ TEST(tools_secret_redaction_in_output) {
     ASSERT_FALSE(result.is_error);
     ASSERT_TRUE(result.content.find("sk-ant-api03") == std::string::npos);
     ASSERT_TRUE(result.content.find("[REDACTED_ANTHROPIC]") != std::string::npos);
+}
+
+// ===========================================================================
+// Computer tool tests (pure logic only; no real screen/input APIs)
+// ===========================================================================
+
+TEST(computer_action_strings_roundtrip) {
+    using computer::Action;
+    const Action all[] = {
+        Action::CreateDisplay, Action::EndDisplay, Action::ListDisplays,
+        Action::LaunchApp, Action::ListWindows, Action::Screenshot,
+        Action::Zoom, Action::LeftClick, Action::RightClick,
+        Action::DoubleClick, Action::MiddleClick, Action::MouseMove,
+        Action::LeftClickDrag, Action::Scroll, Action::Type,
+        Action::Key, Action::Wait,
+    };
+    for (const Action a : all) {
+        const char* s = computer::action_to_string(a);
+        ASSERT_TRUE(s != nullptr);
+        ASSERT_TRUE(computer::action_from_string(s) == a);
+    }
+    ASSERT_TRUE(computer::action_from_string("nonexistent") == Action::Unknown);
+    ASSERT_TRUE(computer::action_from_string("") == Action::Unknown);
+}
+
+TEST(computer_action_mutating_flags) {
+    using computer::Action;
+    ASSERT_FALSE(computer::action_is_mutating(Action::Screenshot));
+    ASSERT_FALSE(computer::action_is_mutating(Action::Zoom));
+    ASSERT_FALSE(computer::action_is_mutating(Action::ListDisplays));
+    ASSERT_FALSE(computer::action_is_mutating(Action::ListWindows));
+    ASSERT_TRUE(computer::action_is_mutating(Action::LeftClick));
+    ASSERT_TRUE(computer::action_is_mutating(Action::Type));
+    ASSERT_TRUE(computer::action_is_mutating(Action::Key));
+    ASSERT_TRUE(computer::action_is_mutating(Action::CreateDisplay));
+    ASSERT_TRUE(computer::action_is_mutating(Action::LaunchApp));
+    ASSERT_TRUE(computer::action_is_mutating(Action::Scroll));
+    ASSERT_TRUE(computer::action_is_mutating(Action::Wait));
+}
+
+TEST(computer_parse_args_missing_action) {
+    Json input = Json::object();
+    const auto args = computer::parse_args(input);
+    ASSERT_FALSE(args.error.empty());
+    ASSERT_TRUE(args.error.find("action") != std::string::npos);
+}
+
+TEST(computer_parse_args_unknown_action) {
+    Json input = Json::object();
+    input["action"] = "fly_to_moon";
+    const auto args = computer::parse_args(input);
+    ASSERT_FALSE(args.error.empty());
+    ASSERT_TRUE(args.error.find("unknown action") != std::string::npos);
+}
+
+TEST(computer_parse_args_create_display_defaults) {
+    Json input = Json::object();
+    input["action"] = "create_display";
+    const auto args = computer::parse_args(input);
+    ASSERT_TRUE(args.error.empty());
+    ASSERT_TRUE(args.action == computer::Action::CreateDisplay);
+    ASSERT_EQ(args.width, 1280);
+    ASSERT_EQ(args.height, 800);
+}
+
+TEST(computer_parse_args_create_display_custom_size) {
+    Json input = Json::object();
+    input["action"] = "create_display";
+    input["width"] = 1920;
+    input["height"] = 1080;
+    const auto args = computer::parse_args(input);
+    ASSERT_TRUE(args.error.empty());
+    ASSERT_EQ(args.width, 1920);
+    ASSERT_EQ(args.height, 1080);
+}
+
+TEST(computer_parse_args_create_display_invalid_size) {
+    Json input = Json::object();
+    input["action"] = "create_display";
+    input["width"] = -5;
+    const auto args = computer::parse_args(input);
+    ASSERT_FALSE(args.error.empty());
+}
+
+TEST(computer_parse_args_end_display_requires_id) {
+    Json input = Json::object();
+    input["action"] = "end_display";
+    const auto args = computer::parse_args(input);
+    ASSERT_FALSE(args.error.empty());
+    ASSERT_TRUE(args.error.find("display_id") != std::string::npos);
+}
+
+TEST(computer_parse_args_end_display_ok) {
+    Json input = Json::object();
+    input["action"] = "end_display";
+    input["display_id"] = 42;
+    const auto args = computer::parse_args(input);
+    ASSERT_TRUE(args.error.empty());
+    ASSERT_TRUE(args.has_display_id);
+    ASSERT_EQ(args.display_id, 42u);
+}
+
+TEST(computer_parse_args_launch_app_requires_app) {
+    Json input = Json::object();
+    input["action"] = "launch_app";
+    input["display_id"] = 1;
+    const auto args = computer::parse_args(input);
+    ASSERT_FALSE(args.error.empty());
+    ASSERT_TRUE(args.error.find("app") != std::string::npos);
+}
+
+TEST(computer_parse_args_launch_app_ok) {
+    Json input = Json::object();
+    input["action"] = "launch_app";
+    input["display_id"] = 7;
+    input["app"] = "TextEdit";
+    input["arguments"] = "--new-window";
+    input["open"] = "/tmp/file.txt";
+    const auto args = computer::parse_args(input);
+    ASSERT_TRUE(args.error.empty());
+    ASSERT_EQ(args.app, "TextEdit");
+    ASSERT_EQ(args.arguments, "--new-window");
+    ASSERT_EQ(args.open_target, "/tmp/file.txt");
+    ASSERT_EQ(args.display_id, 7u);
+}
+
+TEST(computer_parse_args_click_requires_coordinate) {
+    Json input = Json::object();
+    input["action"] = "left_click";
+    input["display_id"] = 1;
+    const auto args = computer::parse_args(input);
+    ASSERT_FALSE(args.error.empty());
+    ASSERT_TRUE(args.error.find("coordinate") != std::string::npos);
+}
+
+TEST(computer_parse_args_click_ok) {
+    Json input = Json::object();
+    input["action"] = "left_click";
+    input["display_id"] = 1;
+    Json coord = Json::array();
+    coord.push_back(640);
+    coord.push_back(400);
+    input["coordinate"] = coord;
+    const auto args = computer::parse_args(input);
+    ASSERT_TRUE(args.error.empty());
+    ASSERT_TRUE(args.has_coordinate);
+    ASSERT_EQ(args.coordinate.x, 640.0);
+    ASSERT_EQ(args.coordinate.y, 400.0);
+}
+
+TEST(computer_parse_args_drag_requires_both_points) {
+    Json input = Json::object();
+    input["action"] = "left_click_drag";
+    input["display_id"] = 1;
+    Json coord = Json::array();
+    coord.push_back(100);
+    coord.push_back(200);
+    input["coordinate"] = coord;
+    // Missing start_coordinate
+    const auto args = computer::parse_args(input);
+    ASSERT_FALSE(args.error.empty());
+    ASSERT_TRUE(args.error.find("start_coordinate") != std::string::npos);
+}
+
+TEST(computer_parse_args_drag_ok) {
+    Json input = Json::object();
+    input["action"] = "left_click_drag";
+    input["display_id"] = 1;
+    Json start = Json::array();
+    start.push_back(10);
+    start.push_back(20);
+    Json end = Json::array();
+    end.push_back(300);
+    end.push_back(400);
+    input["start_coordinate"] = start;
+    input["coordinate"] = end;
+    const auto args = computer::parse_args(input);
+    ASSERT_TRUE(args.error.empty());
+    ASSERT_TRUE(args.has_start_coordinate);
+    ASSERT_TRUE(args.has_coordinate);
+    ASSERT_EQ(args.start_coordinate.x, 10.0);
+    ASSERT_EQ(args.coordinate.x, 300.0);
+}
+
+TEST(computer_parse_args_zoom_requires_region) {
+    Json input = Json::object();
+    input["action"] = "zoom";
+    input["display_id"] = 1;
+    const auto args = computer::parse_args(input);
+    ASSERT_FALSE(args.error.empty());
+    ASSERT_TRUE(args.error.find("region") != std::string::npos);
+}
+
+TEST(computer_parse_args_zoom_ok) {
+    Json input = Json::object();
+    input["action"] = "zoom";
+    input["display_id"] = 1;
+    Json region = Json::array();
+    region.push_back(100);
+    region.push_back(100);
+    region.push_back(500);
+    region.push_back(400);
+    input["region"] = region;
+    const auto args = computer::parse_args(input);
+    ASSERT_TRUE(args.error.empty());
+    ASSERT_TRUE(args.has_region);
+    ASSERT_EQ(args.region[0], 100);
+    ASSERT_EQ(args.region[2], 500);
+}
+
+TEST(computer_parse_args_zoom_invalid_region_order) {
+    Json input = Json::object();
+    input["action"] = "zoom";
+    input["display_id"] = 1;
+    Json region = Json::array();
+    region.push_back(500);
+    region.push_back(400);
+    region.push_back(100);
+    region.push_back(100);
+    input["region"] = region;
+    const auto args = computer::parse_args(input);
+    ASSERT_FALSE(args.error.empty());
+}
+
+TEST(computer_parse_args_scroll_direction_validation) {
+    Json input = Json::object();
+    input["action"] = "scroll";
+    input["display_id"] = 1;
+    Json coord = Json::array();
+    coord.push_back(100);
+    coord.push_back(100);
+    input["coordinate"] = coord;
+    input["scroll_direction"] = "diagonal";
+    const auto args = computer::parse_args(input);
+    ASSERT_FALSE(args.error.empty());
+    ASSERT_TRUE(args.error.find("scroll_direction") != std::string::npos);
+}
+
+TEST(computer_parse_args_scroll_ok) {
+    Json input = Json::object();
+    input["action"] = "scroll";
+    input["display_id"] = 1;
+    Json coord = Json::array();
+    coord.push_back(100);
+    coord.push_back(100);
+    input["coordinate"] = coord;
+    input["scroll_direction"] = "up";
+    input["scroll_amount"] = 5;
+    const auto args = computer::parse_args(input);
+    ASSERT_TRUE(args.error.empty());
+    ASSERT_EQ(args.scroll_direction, "up");
+    ASSERT_EQ(args.scroll_amount, 5);
+}
+
+TEST(computer_parse_args_type_requires_text) {
+    Json input = Json::object();
+    input["action"] = "type";
+    input["display_id"] = 1;
+    const auto args = computer::parse_args(input);
+    ASSERT_FALSE(args.error.empty());
+    ASSERT_TRUE(args.error.find("text") != std::string::npos);
+}
+
+TEST(computer_parse_args_key_validates_combo) {
+    Json input = Json::object();
+    input["action"] = "key";
+    input["display_id"] = 1;
+    input["text"] = "cmd+nonexistentkey";
+    const auto args = computer::parse_args(input);
+    ASSERT_FALSE(args.error.empty());
+}
+
+TEST(computer_parse_args_key_ok) {
+    Json input = Json::object();
+    input["action"] = "key";
+    input["display_id"] = 1;
+    input["text"] = "cmd+s";
+    const auto args = computer::parse_args(input);
+    ASSERT_TRUE(args.error.empty());
+    ASSERT_EQ(args.text, "cmd+s");
+}
+
+TEST(computer_parse_args_wait_duration) {
+    Json input = Json::object();
+    input["action"] = "wait";
+    input["duration"] = 2.5;
+    const auto args = computer::parse_args(input);
+    ASSERT_TRUE(args.error.empty());
+    ASSERT_EQ(args.wait_duration, 2.5);
+}
+
+TEST(computer_parse_args_wait_clamped_to_10) {
+    Json input = Json::object();
+    input["action"] = "wait";
+    input["duration"] = 60.0;
+    const auto args = computer::parse_args(input);
+    ASSERT_TRUE(args.error.empty());
+    ASSERT_EQ(args.wait_duration, 10.0);
+}
+
+TEST(computer_parse_args_wait_rejects_nonpositive) {
+    Json input = Json::object();
+    input["action"] = "wait";
+    input["duration"] = -1.0;
+    const auto args = computer::parse_args(input);
+    ASSERT_FALSE(args.error.empty());
+}
+
+TEST(computer_key_combo_simple_letter) {
+    const auto combo = computer::parse_key_combo("s");
+    ASSERT_TRUE(combo.valid);
+    ASSERT_EQ(combo.keycode, 0x01);  // kVK_S
+    ASSERT_EQ(combo.modifiers, 0u);
+    ASSERT_EQ(combo.unicode_text, "s");
+}
+
+TEST(computer_key_combo_cmd_s) {
+    const auto combo = computer::parse_key_combo("cmd+s");
+    ASSERT_TRUE(combo.valid);
+    ASSERT_EQ(combo.keycode, 0x01);  // kVK_S
+    ASSERT_EQ(combo.modifiers, computer::mod::kCommand);
+}
+
+TEST(computer_key_combo_ctrl_shift_t) {
+    const auto combo = computer::parse_key_combo("ctrl+shift+t");
+    ASSERT_TRUE(combo.valid);
+    ASSERT_EQ(combo.keycode, 0x11);  // kVK_T
+    ASSERT_EQ(combo.modifiers, computer::mod::kControl | computer::mod::kShift);
+}
+
+TEST(computer_key_combo_cmd_shift_t) {
+    const auto combo = computer::parse_key_combo("cmd+shift+t");
+    ASSERT_TRUE(combo.valid);
+    ASSERT_EQ(combo.keycode, 0x11);  // kVK_T
+    ASSERT_EQ(combo.modifiers, computer::mod::kCommand | computer::mod::kShift);
+}
+
+TEST(computer_key_combo_return) {
+    const auto combo = computer::parse_key_combo("Return");
+    ASSERT_TRUE(combo.valid);
+    ASSERT_EQ(combo.keycode, 0x24);  // kVK_Return
+    ASSERT_EQ(combo.modifiers, 0u);
+}
+
+TEST(computer_key_combo_escape) {
+    const auto combo = computer::parse_key_combo("Escape");
+    ASSERT_TRUE(combo.valid);
+    ASSERT_EQ(combo.keycode, 0x35);  // kVK_Escape
+}
+
+TEST(computer_key_combo_space) {
+    const auto combo = computer::parse_key_combo("space");
+    ASSERT_TRUE(combo.valid);
+    ASSERT_EQ(combo.keycode, 0x31);  // kVK_Space
+    ASSERT_EQ(combo.unicode_text, " ");
+}
+
+TEST(computer_key_combo_tab) {
+    const auto combo = computer::parse_key_combo("Tab");
+    ASSERT_TRUE(combo.valid);
+    ASSERT_EQ(combo.keycode, 0x30);  // kVK_Tab
+}
+
+TEST(computer_key_combo_backspace) {
+    const auto combo = computer::parse_key_combo("BackSpace");
+    ASSERT_TRUE(combo.valid);
+    ASSERT_EQ(combo.keycode, 0x33);  // kVK_Delete (backspace)
+}
+
+TEST(computer_key_combo_arrows) {
+    const auto up = computer::parse_key_combo("Up");
+    ASSERT_TRUE(up.valid);
+    ASSERT_EQ(up.keycode, 0x7E);
+    const auto down = computer::parse_key_combo("Down");
+    ASSERT_TRUE(down.valid);
+    ASSERT_EQ(down.keycode, 0x7D);
+    const auto left = computer::parse_key_combo("Left");
+    ASSERT_TRUE(left.valid);
+    ASSERT_EQ(left.keycode, 0x7B);
+    const auto right = computer::parse_key_combo("Right");
+    ASSERT_TRUE(right.valid);
+    ASSERT_EQ(right.keycode, 0x7C);
+}
+
+TEST(computer_key_combo_function_keys) {
+    const auto f1 = computer::parse_key_combo("F1");
+    ASSERT_TRUE(f1.valid);
+    ASSERT_EQ(f1.keycode, 0x7A);
+    const auto f12 = computer::parse_key_combo("F12");
+    ASSERT_TRUE(f12.valid);
+    ASSERT_EQ(f12.keycode, 0x6F);
+}
+
+TEST(computer_key_combo_alt_option) {
+    const auto combo = computer::parse_key_combo("alt+x");
+    ASSERT_TRUE(combo.valid);
+    ASSERT_EQ(combo.modifiers, computer::mod::kAlternate);
+    const auto combo2 = computer::parse_key_combo("option+x");
+    ASSERT_TRUE(combo2.valid);
+    ASSERT_EQ(combo2.modifiers, computer::mod::kAlternate);
+}
+
+TEST(computer_key_combo_unknown_key_error) {
+    const auto combo = computer::parse_key_combo("cmd+notakey");
+    ASSERT_FALSE(combo.valid);
+    ASSERT_FALSE(combo.error.empty());
+}
+
+TEST(computer_key_combo_unknown_modifier_error) {
+    const auto combo = computer::parse_key_combo("hyper+x");
+    ASSERT_FALSE(combo.valid);
+    ASSERT_FALSE(combo.error.empty());
+}
+
+TEST(computer_key_combo_empty_error) {
+    const auto combo = computer::parse_key_combo("");
+    ASSERT_FALSE(combo.valid);
+    ASSERT_FALSE(combo.error.empty());
+}
+
+TEST(computer_key_combo_modifier_only_error) {
+    const auto combo = computer::parse_key_combo("cmd");
+    ASSERT_FALSE(combo.valid);
+}
+
+TEST(computer_screenshot_scale_no_downscale) {
+    ASSERT_EQ(computer::screenshot_scale(800, 600), 1.0);
+    ASSERT_EQ(computer::screenshot_scale(1280, 800), 1.0);
+    ASSERT_EQ(computer::screenshot_scale(1280, 1280), 1.0);
+}
+
+TEST(computer_screenshot_scale_downscales_long_side) {
+    // 2560x1440 -> long side 2560, scale = 1280/2560 = 0.5
+    const double s = computer::screenshot_scale(2560, 1440);
+    ASSERT_TRUE(std::abs(s - 0.5) < 0.0001);
+    // 1920x1080 -> scale = 1280/1920 = 0.6667
+    const double s2 = computer::screenshot_scale(1920, 1080);
+    ASSERT_TRUE(std::abs(s2 - 1280.0 / 1920.0) < 0.0001);
+}
+
+TEST(computer_coordinate_scaling_roundtrip) {
+    const double scale = 0.5;
+    const computer::Point display_pt{640.0, 400.0};
+    const computer::Point screenshot_pt = computer::scale_to_screenshot(display_pt, scale);
+    ASSERT_EQ(screenshot_pt.x, 320.0);
+    ASSERT_EQ(screenshot_pt.y, 200.0);
+    const computer::Point back = computer::scale_to_display(screenshot_pt, scale);
+    ASSERT_EQ(back.x, 640.0);
+    ASSERT_EQ(back.y, 400.0);
+}
+
+TEST(computer_tool_result_image_json_roundtrip) {
+    // Build a tool result block carrying an image, serialize, parse back.
+    Block blk = Block::make_tool_result("call-1", "display 1 1280x800, scale 0.5", false);
+    blk.images.emplace_back("image/jpeg", "/9j/4AAQSkZJRg==");
+
+    const Json j = blk.to_json();
+    ASSERT_EQ(j.get_str("type"), "tool_result");
+    ASSERT_EQ(j.get_str("tool_use_id"), "call-1");
+
+    // Content should be an array with text + image blocks.
+    const Json& content = j["content"];
+    ASSERT_TRUE(content.is_array());
+    ASSERT_EQ(content.size(), 2u);
+    ASSERT_EQ(content.at(0).get_str("type"), "text");
+    ASSERT_EQ(content.at(0).get_str("text"), "display 1 1280x800, scale 0.5");
+    ASSERT_EQ(content.at(1).get_str("type"), "image");
+    const Json& src = content.at(1)["source"];
+    ASSERT_EQ(src.get_str("media_type"), "image/jpeg");
+    ASSERT_EQ(src.get_str("data"), "/9j/4AAQSkZJRg==");
+
+    // Round-trip back.
+    const Block restored = Block::from_json(j);
+    ASSERT_TRUE(restored.kind == Block::Kind::ToolResult);
+    ASSERT_EQ(restored.tool_use_id, "call-1");
+    ASSERT_EQ(restored.text, "display 1 1280x800, scale 0.5");
+    ASSERT_EQ(restored.images.size(), 1u);
+    ASSERT_EQ(restored.images[0].first, "image/jpeg");
+    ASSERT_EQ(restored.images[0].second, "/9j/4AAQSkZJRg==");
+}
+
+TEST(computer_tool_result_without_images_serializes_as_string) {
+    Block blk = Block::make_tool_result("call-2", "plain text result", false);
+    const Json j = blk.to_json();
+    ASSERT_TRUE(j["content"].is_string());
+    ASSERT_EQ(j["content"].as_string(), "plain text result");
+}
+
+TEST(computer_message_with_tool_result_image_survives_session_json) {
+    // Build a user message containing a tool result with an image,
+    // serialize the full message, and verify the image survives.
+    Message msg;
+    msg.role = Role::User;
+    Block tr = Block::make_tool_result("call-abc", "screenshot line", false);
+    tr.images.emplace_back("image/jpeg", "BASE64DATA HERE");
+    msg.content.push_back(std::move(tr));
+
+    const Json j = msg.to_json();
+    const Message restored = Message::from_json(j);
+    ASSERT_EQ(restored.content.size(), 1u);
+    ASSERT_TRUE(restored.content[0].kind == Block::Kind::ToolResult);
+    ASSERT_EQ(restored.content[0].images.size(), 1u);
+    ASSERT_EQ(restored.content[0].images[0].second, "BASE64DATA HERE");
+}
+
+TEST(computer_make_image_block) {
+    Block img = Block::make_image("image/png", "iVBORw0KGgo=");
+    ASSERT_TRUE(img.kind == Block::Kind::Image);
+    ASSERT_EQ(img.mime_type, "image/png");
+    ASSERT_EQ(img.data_base64, "iVBORw0KGgo=");
+
+    const Json j = img.to_json();
+    ASSERT_EQ(j.get_str("type"), "image");
+    const Block restored = Block::from_json(j);
+    ASSERT_TRUE(restored.kind == Block::Kind::Image);
+    ASSERT_EQ(restored.mime_type, "image/png");
+    ASSERT_EQ(restored.data_base64, "iVBORw0KGgo=");
 }
 
 // ===========================================================================

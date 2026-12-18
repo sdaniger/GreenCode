@@ -28,11 +28,11 @@ constexpr size_t kReadCap = 48 * 1024;
 constexpr size_t kOutputCap = 32 * 1024;
 
 inline ToolOutput tool_ok(std::string content) {
-    return ToolOutput{std::move(content), false};
+    return ToolOutput{std::move(content), false, {}};
 }
 
 inline ToolOutput tool_error(std::string content) {
-    return ToolOutput{std::move(content), true};
+    return ToolOutput{std::move(content), true, {}};
 }
 
 inline Json make_object(std::initializer_list<std::pair<std::string, Json>> fields) {
