@@ -65,10 +65,19 @@ int main(int argc, char* argv[]) {
     cfg.detect_installed_backends();
 
     // --- Resolve working directory ---
+    bool explicit_cwd = false;
+    for (int i = 1; i < argc; ++i) {
+        std::string_view arg(argv[i]);
+        if (arg == "--cwd" || arg.rfind("--cwd=", 0) == 0 ||
+            arg.rfind("greencode://", 0) == 0) {
+            explicit_cwd = true;
+            break;
+        }
+    }
     std::filesystem::path cwd = parse_cwd_arg(argc, argv);
     std::error_code ec;
     if (!std::filesystem::is_directory(cwd, ec)) {
-        cwd = std::filesystem::current_path();
+        cwd = user_home_dir();
     }
     auto canonical = std::filesystem::canonical(cwd, ec);
     if (!ec && !canonical.empty()) {
@@ -95,9 +104,29 @@ int main(int argc, char* argv[]) {
 
     // --- Application state ---
     AppState state(std::move(cfg), store, window.get());
+    state.reload_sessions();
+    // Finder / LaunchServices launches macOS .app bundles with cwd == "/".
+    // Fall back to the first known project, latest session cwd, or user home.
+    if (!explicit_cwd && cwd == "/") {
+        std::filesystem::path chosen;
+        for (const auto& p : state.cfg.projects) {
+            if (p != "/" && std::filesystem::is_directory(p, ec)) {
+                chosen = p;
+                break;
+            }
+        }
+        if (chosen.empty()) {
+            for (const auto& m : state.sessions) {
+                if (!m.cwd.empty() && m.cwd != "/" && std::filesystem::is_directory(m.cwd, ec)) {
+                    chosen = m.cwd;
+                    break;
+                }
+            }
+        }
+        cwd = chosen.empty() ? user_home_dir() : chosen;
+    }
     state.active_cwd = cwd;
     state.add_project(cwd);
-    state.reload_sessions();
 
     // Apply theme from config.
     if (state.cfg.theme == "light") {

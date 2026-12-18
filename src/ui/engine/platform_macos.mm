@@ -14,6 +14,7 @@
 #include <utility>
 
 @class GCMetalView;
+@class GCWindow;
 @class GCWindowDelegate;
 
 namespace greencode::ui {
@@ -610,9 +611,10 @@ public:
     void render_frame();
     void handle_resize(Size size);
     void layout_traffic_lights();
+    void wake_event_loop();
 
 private:
-    NSWindow* window_ = nil;
+    GCWindow* window_ = nil;
     NSVisualEffectView* vibrancy_view_ = nil;
     GCMetalView* view_ = nil;
     GCWindowDelegate* window_delegate_ = nil;
@@ -623,12 +625,26 @@ private:
     std::function<bool(const InputEvent&)> on_event_;
     std::function<void()> on_tick_;
     std::atomic<bool> running_{false};
+    std::atomic<bool> needs_redraw_{true};
     bool valid_ = false;
     double animation_start_ = 0.0;
     Point last_mouse_position_{};
 };
 
 }  // namespace greencode::ui
+
+@interface GCVibrancyView : NSVisualEffectView
+@end
+
+@implementation GCVibrancyView
+- (NSView*)hitTest:(NSPoint)point {
+    return nil;
+}
+@end
+
+@interface GCWindow : NSWindow
+@property(nonatomic, weak) GCMetalView* metalView;
+@end
 
 @interface GCMetalView : NSView <NSTextInputClient> {
 @private
@@ -753,6 +769,10 @@ KeyCode key_code_for_event(NSEvent* event) {
     return YES;
 }
 
+- (BOOL)mouseDownCanMoveWindow {
+    return NO;
+}
+
 - (void)updateTrackingAreas {
     [super updateTrackingAreas];
     if (_tracking_area) {
@@ -813,7 +833,11 @@ KeyCode key_code_for_event(NSEvent* event) {
     layer.drawableSize = CGSizeMake(
         self.bounds.size.width * layer.contentsScale,
         self.bounds.size.height * layer.contentsScale);
-    [self requestOwnerRedraw];
+    greencode::ui::MacPlatformWindow* owner = [self owner];
+    if (owner) {
+        owner->request_redraw();
+        owner->render_frame();
+    }
 }
 
 - (void)viewDidChangeEffectiveAppearance {
@@ -840,7 +864,10 @@ KeyCode key_code_for_event(NSEvent* event) {
 
 - (void)requestOwnerRedraw {
     greencode::ui::MacPlatformWindow* owner = [self owner];
-    if (owner) owner->request_redraw();
+    if (owner) {
+        owner->request_redraw();
+        owner->wake_event_loop();
+    }
 }
 
 - (greencode::ui::MacPlatformWindow*)owner {
@@ -851,10 +878,12 @@ KeyCode key_code_for_event(NSEvent* event) {
     if (_animating == active) return;
     _animating = active;
     if (active) {
+        __weak GCMetalView* weak_self = self;
         _animation_timer = [NSTimer timerWithTimeInterval:1.0 / 60.0
                                                   repeats:YES
                                                     block:^(NSTimer* timer) {
-            [self setNeedsDisplay:YES];
+            GCMetalView* strong_self = weak_self;
+            if (strong_self) [strong_self requestOwnerRedraw];
         }];
         [[NSRunLoop mainRunLoop] addTimer:_animation_timer forMode:NSRunLoopCommonModes];
     } else {
@@ -969,6 +998,10 @@ KeyCode key_code_for_event(NSEvent* event) {
 - (void)keyDown:(NSEvent*)event {
     greencode::ui::MacPlatformWindow* owner = [self owner];
     if (!owner) return;
+    if ([self hasMarkedText]) {
+        [self interpretKeyEvents:@[event]];
+        return;
+    }
     greencode::ui::InputEvent input{};
     input.type = greencode::ui::InputEvent::Type::KeyDown;
     input.pos = [self eventPosition:event];
@@ -976,10 +1009,10 @@ KeyCode key_code_for_event(NSEvent* event) {
     input.codepoint = greencode::ui::first_codepoint(event.charactersIgnoringModifiers);
     input.mods = greencode::ui::modifiers_from_flags(event.modifierFlags);
     input.text = greencode::ui::string_from_ns(event.characters);
-    const bool handled = owner->handle_event(input);
+    owner->handle_event(input);
     const bool printable = input.key == greencode::ui::KeyCode::Char ||
                            input.key == greencode::ui::KeyCode::Space;
-    if (!handled && printable && !input.mods.cmd && !input.mods.ctrl) {
+    if (printable && !input.mods.cmd && !input.mods.ctrl) {
         [self interpretKeyEvents:@[event]];
     }
 }
@@ -1085,6 +1118,65 @@ KeyCode key_code_for_event(NSEvent* event) {
 
 @end
 
+@implementation GCWindow
+
+- (BOOL)pointHitsTrafficLights:(NSPoint)locationInWindow {
+    const NSWindowButton buttons[] = {
+        NSWindowCloseButton,
+        NSWindowMiniaturizeButton,
+        NSWindowZoomButton,
+    };
+    for (NSUInteger i = 0; i < 3; ++i) {
+        NSButton* button = [self standardWindowButton:buttons[i]];
+        if (!button || button.hidden) continue;
+        const NSPoint local = [button convertPoint:locationInWindow fromView:nil];
+        if (NSPointInRect(local, NSInsetRect(button.bounds, -3.0, -3.0))) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (BOOL)pointInResizeMargin:(NSPoint)p {
+    const NSSize sz = self.frame.size;
+    return p.x < 6.0 || p.x > sz.width - 6.0 || p.y < 6.0 || p.y > sz.height - 6.0;
+}
+
+- (void)sendEvent:(NSEvent*)event {
+    const NSEventType type = event.type;
+    const BOOL is_mouse =
+        type == NSEventTypeLeftMouseDown || type == NSEventTypeLeftMouseUp ||
+        type == NSEventTypeRightMouseDown || type == NSEventTypeRightMouseUp ||
+        type == NSEventTypeOtherMouseDown || type == NSEventTypeOtherMouseUp ||
+        type == NSEventTypeLeftMouseDragged || type == NSEventTypeMouseMoved;
+    if (is_mouse && self.metalView) {
+        const NSPoint p = event.locationInWindow;
+        const CGFloat content_h = self.contentView ? self.contentView.bounds.size.height : self.frame.size.height;
+        const CGFloat top_bar_bottom = content_h - greencode::ui::metrics::TOP_BAR_HEIGHT;
+        if (p.y >= top_bar_bottom && ![self pointHitsTrafficLights:p] && ![self pointInResizeMargin:p]) {
+            if (type == NSEventTypeLeftMouseDown || type == NSEventTypeRightMouseDown ||
+                type == NSEventTypeOtherMouseDown) {
+                if (!self.isKeyWindow) [self makeKeyAndOrderFront:nil];
+                [self makeFirstResponder:self.metalView];
+            }
+            switch (type) {
+                case NSEventTypeLeftMouseDown: [self.metalView mouseDown:event]; return;
+                case NSEventTypeLeftMouseUp: [self.metalView mouseUp:event]; return;
+                case NSEventTypeRightMouseDown: [self.metalView rightMouseDown:event]; return;
+                case NSEventTypeRightMouseUp: [self.metalView rightMouseUp:event]; return;
+                case NSEventTypeOtherMouseDown: [self.metalView otherMouseDown:event]; return;
+                case NSEventTypeOtherMouseUp: [self.metalView otherMouseUp:event]; return;
+                case NSEventTypeLeftMouseDragged: [self.metalView mouseDragged:event]; return;
+                case NSEventTypeMouseMoved: [self.metalView mouseMoved:event]; return;
+                default: break;
+            }
+        }
+    }
+    [super sendEvent:event];
+}
+
+@end
+
 @implementation GCWindowDelegate
 
 - (greencode::ui::MacPlatformWindow*)owner {
@@ -1104,6 +1196,7 @@ KeyCode key_code_for_event(NSEvent* event) {
     const NSSize size = window.contentView.bounds.size;
     owner->handle_resize({static_cast<float>(size.width), static_cast<float>(size.height)});
     owner->layout_traffic_lights();
+    owner->render_frame();
 }
 
 - (void)windowDidChangeBackingProperties:(NSNotification*)notification {
@@ -1130,13 +1223,18 @@ MacPlatformWindow::MacPlatformWindow(const WindowConfig& cfg) {
                                     NSWindowStyleMaskMiniaturizable |
                                     NSWindowStyleMaskResizable |
                                     NSWindowStyleMaskFullSizeContentView;
-    window_ = [[NSWindow alloc] initWithContentRect:frame
+    window_ = [[GCWindow alloc] initWithContentRect:frame
                                          styleMask:style
                                            backing:NSBackingStoreBuffered
                                              defer:NO];
     window_.title = string_from_view(cfg.title);
     window_.titlebarAppearsTransparent = YES;
     window_.titleVisibility = NSWindowTitleHidden;
+    if (@available(macOS 11.0, *)) {
+        window_.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
+    }
+    window_.ignoresMouseEvents = NO;
+    window_.acceptsMouseMovedEvents = YES;
     window_.minSize = NSMakeSize(cfg.min_width, cfg.min_height);
     window_.releasedWhenClosed = NO;
     window_.opaque = NO;
@@ -1150,7 +1248,7 @@ MacPlatformWindow::MacPlatformWindow(const WindowConfig& cfg) {
     content_view.wantsLayer = YES;
     content_view.layer.opaque = NO;
 
-    vibrancy_view_ = [[NSVisualEffectView alloc] initWithFrame:content_view.bounds];
+    vibrancy_view_ = [[GCVibrancyView alloc] initWithFrame:content_view.bounds];
     vibrancy_view_.blendingMode = NSVisualEffectBlendingModeBehindWindow;
     vibrancy_view_.material = NSVisualEffectMaterialUnderWindowBackground;
     vibrancy_view_.state = NSVisualEffectStateActive;
@@ -1163,6 +1261,7 @@ MacPlatformWindow::MacPlatformWindow(const WindowConfig& cfg) {
     view_.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     [content_view addSubview:view_];
     window_.contentView = content_view;
+    window_.metalView = view_;
     window_delegate_ = [GCWindowDelegate new];
     window_delegate_.ownerContext = this;
     window_.delegate = window_delegate_;
@@ -1222,6 +1321,7 @@ void MacPlatformWindow::run(
     appearance.type = InputEvent::Type::AppearanceChanged;
     appearance.dark_appearance = system_is_dark();
     handle_event(appearance);
+    needs_redraw_.store(false, std::memory_order_release);
     render_frame();
 
     while (running_) {
@@ -1231,7 +1331,9 @@ void MacPlatformWindow::run(
                                                    inMode:NSDefaultRunLoopMode
                                                   dequeue:YES];
             while (event && running_) {
-                [NSApp sendEvent:event];
+                if (event.type != NSEventTypeApplicationDefined) {
+                    [NSApp sendEvent:event];
+                }
                 event = [NSApp nextEventMatchingMask:NSEventMaskAny
                                            untilDate:[NSDate distantPast]
                                               inMode:NSDefaultRunLoopMode
@@ -1239,6 +1341,9 @@ void MacPlatformWindow::run(
             }
             [NSApp updateWindows];
             if (on_tick_) on_tick_();
+            if (needs_redraw_.exchange(false, std::memory_order_acq_rel)) {
+                render_frame();
+            }
         }
     }
 }
@@ -1299,15 +1404,24 @@ void MacPlatformWindow::render_frame() {
         renderer_->arena(), renderer_->batches(), renderer_->atlas(), viewport, scale, is_dark);
 }
 
+void MacPlatformWindow::wake_event_loop() {
+    if (!running_.load(std::memory_order_acquire)) return;
+    NSEvent* wakeup = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                         location:NSZeroPoint
+                                    modifierFlags:0
+                                        timestamp:0
+                                     windowNumber:0
+                                          context:nil
+                                          subtype:0
+                                            data1:0
+                                            data2:0];
+    if (wakeup) [NSApp postEvent:wakeup atStart:NO];
+}
+
 void MacPlatformWindow::request_redraw() {
-    GCMetalView* view = view_;
-    if (!view) return;
-    if ([NSThread isMainThread]) {
-        [view setNeedsDisplay:YES];
-    } else {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [view setNeedsDisplay:YES];
-        });
+    needs_redraw_.store(true, std::memory_order_release);
+    if (![NSThread isMainThread]) {
+        wake_event_loop();
     }
 }
 

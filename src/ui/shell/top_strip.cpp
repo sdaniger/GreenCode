@@ -179,6 +179,10 @@ bool ShellView::handle_event(const InputEvent& ev, Size viewport) {
             }
             return false;  // let the focused view handle it
         }
+        if (shell::is_cmd_key(ev, 'q')) {
+            if (st.window) st.window->quit();
+            return true;
+        }
         if (shell::is_cmd_key(ev, 'k') || shell::is_cmd_key(ev, 'p')) {
             st.command_palette_open = !st.command_palette_open;
             return true;
