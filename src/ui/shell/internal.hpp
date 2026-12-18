@@ -487,6 +487,8 @@ enum class PaletteAction : uint8_t {
     NewWorktreeThread,
     ForkThread,
     OpenOrchestration,
+    LaunchPipeline,
+    LaunchFanout,
     ToggleSidebar,
     ToggleInspector,
     ToggleTheme,

@@ -51,6 +51,36 @@ std::vector<shell::PaletteEntry> ShellView::Impl::build_palette_entries() const 
         out.push_back(std::move(e));
     }
 
+    // Goal-driven orchestration launches: when the user has typed something,
+    // offer to launch a pipeline / fan-out with that text as the goal. These
+    // come AFTER the static actions so an exact label match (e.g. searching
+    // "orchestration" to open the board) still wins on Enter; when the query
+    // matches nothing else they are the only entries and launch directly.
+    if (!q.empty()) {
+        std::string goal = palette_query;
+        const size_t first = goal.find_first_not_of(" \t\n\r");
+        const size_t last = goal.find_last_not_of(" \t\n\r");
+        goal = (first == std::string::npos) ? "" : goal.substr(first, last - first + 1);
+        if (!goal.empty()) {
+            const std::string short_goal =
+                goal.size() > 60 ? goal.substr(0, 57) + "..." : goal;
+            shell::PaletteEntry pe;
+            pe.action = shell::PaletteAction::LaunchPipeline;
+            pe.label = "Launch pipeline with goal: " + short_goal;
+            pe.hint = "Planner → Worker → Reviewer";
+            pe.section = "Actions";
+            pe.icon = IconId::Workflows;
+            out.push_back(std::move(pe));
+            shell::PaletteEntry fe;
+            fe.action = shell::PaletteAction::LaunchFanout;
+            fe.label = "Launch fan-out with goal: " + short_goal;
+            fe.hint = "Parallel agents + synthesizer";
+            fe.section = "Actions";
+            fe.icon = IconId::Sparkles;
+            out.push_back(std::move(fe));
+        }
+    }
+
     // Recent threads (sessions are kept sorted by recency).
     size_t count = 0;
     for (const auto& meta : st.sessions) {
@@ -120,6 +150,21 @@ void ShellView::Impl::run_palette_action(const shell::PaletteEntry& entry) {
         case shell::PaletteAction::OpenOrchestration:
             st.navigate(RouteKind::Workflows);
             break;
+        case shell::PaletteAction::LaunchPipeline:
+        case shell::PaletteAction::LaunchFanout: {
+            // palette_query still holds the typed goal here (it is cleared on
+            // the next palette open, in render_palette). Trim stray whitespace.
+            std::string goal = palette_query;
+            const size_t first = goal.find_first_not_of(" \t\n\r");
+            const size_t last = goal.find_last_not_of(" \t\n\r");
+            goal = (first == std::string::npos) ? "" : goal.substr(first, last - first + 1);
+            if (entry.action == shell::PaletteAction::LaunchPipeline) {
+                (void)st.launch_pipeline_orchestration(goal);
+            } else {
+                (void)st.launch_fanout_orchestration(goal);
+            }
+            break;
+        }
         case shell::PaletteAction::ToggleSidebar:
             st.sidebar_open = !st.sidebar_open;
             break;

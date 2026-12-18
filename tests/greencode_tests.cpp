@@ -5864,6 +5864,82 @@ TEST(export_renders_error_annotation) {
     ASSERT_TRUE(html.find("provider exploded") != std::string::npos);
 }
 
+// ---------------------------------------------------------------------------
+// Orchestration exposure (core run_sync + serve routes)
+// ---------------------------------------------------------------------------
+
+TEST(orchestrator_validate_and_interpolate) {
+    // validate_plan rejects degenerate plans.
+    OrchestrationPlan empty;
+    empty.id = "x";
+    ASSERT_FALSE(Orchestrator::validate_plan(empty).ok);
+
+    OrchestrationPlan bad_dep;
+    bad_dep.id = "y";
+    bad_dep.goal = "g";
+    OrchestrationTaskSpec t;
+    t.id = "a";
+    t.title = "A";
+    t.prompt = "do {{goal}}";
+    t.depends_on = {"nonexistent"};
+    bad_dep.tasks.push_back(t);
+    ASSERT_FALSE(Orchestrator::validate_plan(bad_dep).ok);
+
+    OrchestrationPlan good = bad_dep;
+    good.tasks[0].depends_on.clear();
+    ASSERT_OK(Orchestrator::validate_plan(good));
+
+    // Template interpolation: {{goal}} and {{steps.<id>.output}}; unknown
+    // placeholders are left verbatim.
+    std::map<std::string, std::string> outputs;
+    outputs["plan"] = "the plan text";
+    const std::string out = Orchestrator::interpolate_prompt(
+        "Goal: {{goal}}. Plan: {{steps.plan.output}}. Missing: {{steps.nope.output}}.", "my goal", outputs);
+    ASSERT_TRUE(out.find("Goal: my goal.") != std::string::npos);
+    ASSERT_TRUE(out.find("Plan: the plan text.") != std::string::npos);
+    ASSERT_TRUE(out.find("Missing: {{steps.nope.output}}.") != std::string::npos);
+}
+
+TEST(orchestrator_run_sync_persists_and_lists) {
+    TestHomeGuard home("gc_orch_run");
+    // Unknown provider: every task fails fast without any network. home.dir is
+    // not a git repo, so tasks run in place (no worktrees are created).
+    Config cfg = Config::defaults();
+    cfg.model = "zzunknownprovider/model-x";
+    auto store = std::make_shared<SessionStore>();
+
+    Orchestrator orch(cfg, store);
+    const auto plan = OrchestrationPlan::make_pipeline(home.dir, "test goal", cfg.model, cfg.model, cfg.model);
+    auto result = orch.run_sync(plan);
+    ASSERT_OK(result);
+    const OrchestrationRun& run = result.value();
+    ASSERT_FALSE(run.run_id.empty());
+    ASSERT_TRUE(run.status == TaskStatus::Failed);  // planner failed -> dependents skipped
+    ASSERT_EQ(run.tasks.size(), 3u);
+    ASSERT_TRUE(run.tasks[0].status == TaskStatus::Failed);
+    ASSERT_FALSE(run.tasks[0].error.empty());
+    ASSERT_TRUE(run.tasks[1].status == TaskStatus::Skipped);
+    ASSERT_TRUE(run.tasks[2].status == TaskStatus::Skipped);
+
+    // The run persisted to disk and is visible to a fresh Orchestrator.
+    Orchestrator fresh(cfg, store);
+    fresh.load_persisted_runs();
+    auto runs = fresh.list_runs();
+    ASSERT_FALSE(runs.empty());
+    bool found = false;
+    for (const auto& r : runs) {
+        if (r.run_id == run.run_id) {
+            found = true;
+            ASSERT_EQ(r.goal, "test goal");
+            ASSERT_EQ(r.tasks.size(), 3u);
+        }
+    }
+    ASSERT_TRUE(found);
+    auto got = fresh.get_run(run.run_id);
+    ASSERT_TRUE(got.has_value());
+    ASSERT_EQ(got->goal, "test goal");
+}
+
 // Drives one HTTP request through serve's handle_connection over a
 // socketpair and returns the raw response bytes. The server side runs on
 // its own thread so large responses (the web UI page) cannot deadlock
@@ -6010,6 +6086,82 @@ TEST(serve_async_turn_starts_and_polls) {
                                 " HTTP/1.1\r\nHost: localhost\r\n\r\n";
         const std::string res = serve_roundtrip(cfg, token, raw);
         ASSERT_TRUE(res.find("404 Not Found") != std::string::npos);
+    }
+}
+
+TEST(serve_orchestration_routes) {
+    TestHomeGuard home("gc_serve_orch");
+    // Unknown provider: orchestration tasks fail fast without any network.
+    Config cfg = Config::defaults();
+    cfg.model = "zzunknownprovider/model-x";
+    const std::string token = "testtoken123";
+
+    // POST /api/orchestrations launches a pipeline run and returns its id.
+    std::string run_id;
+    {
+        const std::string raw = serve_post_request("/api/orchestrations",
+                                                   "{\"type\":\"pipeline\",\"goal\":\"serve orch test\"}", token);
+        const std::string res = serve_roundtrip(cfg, token, raw);
+        ASSERT_TRUE(res.find("200 OK") != std::string::npos);
+        ASSERT_TRUE(res.find("\"run_id\":\"") != std::string::npos);
+        const size_t p = res.find("\"run_id\":\"");
+        const size_t end = res.find('"', p + 10);
+        run_id = res.substr(p + 10, end - (p + 10));
+        ASSERT_FALSE(run_id.empty());
+    }
+
+    // GET /api/orchestrations lists the run.
+    {
+        const std::string raw = "GET /api/orchestrations?token=" + token + " HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        const std::string res = serve_roundtrip(cfg, token, raw);
+        ASSERT_TRUE(res.find(run_id) != std::string::npos);
+        ASSERT_TRUE(res.find("serve orch test") != std::string::npos);
+    }
+
+    // GET /api/orchestrations/<id> shows the run; tasks fail fast on the
+    // unknown provider, so poll until the run settles.
+    std::string show;
+    for (int i = 0; i < 60; ++i) {
+        const std::string raw = "GET /api/orchestrations/" + run_id + "?token=" + token +
+                                " HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        show = serve_roundtrip(cfg, token, raw);
+        if (show.find("failed") != std::string::npos || show.find("completed") != std::string::npos ||
+            show.find("cancelled") != std::string::npos) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    ASSERT_TRUE(show.find("200 OK") != std::string::npos);
+    ASSERT_TRUE(show.find("serve orch test") != std::string::npos);
+
+    // Cancel of a known run is accepted; unknown run 404s.
+    {
+        const std::string raw = serve_post_request("/api/orchestrations/" + run_id + "/cancel", "{}", token);
+        const std::string res = serve_roundtrip(cfg, token, raw);
+        ASSERT_TRUE(res.find("200 OK") != std::string::npos);
+        ASSERT_TRUE(res.find("\"cancel_requested\":true") != std::string::npos);
+    }
+    {
+        const std::string raw = serve_post_request("/api/orchestrations/zzzzzz/cancel", "{}", token);
+        const std::string res = serve_roundtrip(cfg, token, raw);
+        ASSERT_TRUE(res.find("404 Not Found") != std::string::npos);
+    }
+
+    // Bogus type and empty goal are 400; no token is 401.
+    {
+        const std::string raw = serve_post_request("/api/orchestrations", "{\"type\":\"bogus\",\"goal\":\"x\"}", token);
+        const std::string res = serve_roundtrip(cfg, token, raw);
+        ASSERT_TRUE(res.find("400 Bad Request") != std::string::npos);
+    }
+    {
+        const std::string raw = serve_post_request("/api/orchestrations", "{\"type\":\"pipeline\",\"goal\":\"\"}", token);
+        const std::string res = serve_roundtrip(cfg, token, raw);
+        ASSERT_TRUE(res.find("400 Bad Request") != std::string::npos);
+    }
+    {
+        const std::string raw = serve_post_request("/api/orchestrations", "{\"type\":\"pipeline\",\"goal\":\"x\"}", "");
+        const std::string res = serve_roundtrip(cfg, token, raw);
+        ASSERT_TRUE(res.find("401 Unauthorized") != std::string::npos);
     }
 }
 

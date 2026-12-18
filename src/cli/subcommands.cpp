@@ -7,6 +7,8 @@
 
 #include <termios.h>
 
+#include "greencode/core/orchestrator.hpp"
+
 namespace greencode::cli {
 namespace {
 
@@ -494,6 +496,139 @@ int cmd_workflow(const std::vector<std::string>& args, const Config& cfg) {
     return 0;
 }
 
+int usage_orchestrate() {
+    std::fprintf(stderr, "usage: greencode-cli orchestrate pipeline|fanout <goal...> | list | show <run-id>\n");
+    return 2;
+}
+
+// Loads persisted runs into a fresh Orchestrator and returns them newest first.
+std::vector<OrchestrationRun> load_orchestration_runs(const Config& cfg) {
+    Orchestrator orch(cfg, std::make_shared<SessionStore>());
+    orch.load_persisted_runs();
+    auto runs = orch.list_runs();
+    std::sort(runs.begin(), runs.end(), [](const OrchestrationRun& a, const OrchestrationRun& b) {
+        return a.created_at > b.created_at;
+    });
+    return runs;
+}
+
+int cmd_orchestrate(const std::vector<std::string>& args, const Config& cfg) {
+    if (args.empty()) return usage_orchestrate();
+    const std::string& action = args[0];
+
+    if (action == "pipeline" || action == "fanout") {
+        std::string goal;
+        for (size_t i = 1; i < args.size(); ++i) {
+            if (i > 1) goal += " ";
+            goal += args[i];
+        }
+        if (trim_copy(goal).empty()) {
+            std::fprintf(stderr, "orchestrate %s: empty goal\n", action.c_str());
+            return usage_orchestrate();
+        }
+        // main.cpp already switched the process cwd to --cwd before dispatch.
+        const fs::path cwd = fs::current_path();
+        OrchestrationPlan plan;
+        if (action == "pipeline") {
+            plan = OrchestrationPlan::make_pipeline(cwd, goal, cfg.model, cfg.model, cfg.model);
+        } else {
+            // Same backend pairing as AppState::launch_fanout_orchestration:
+            // available+enabled backends (up to 3), else native twice.
+            std::vector<std::pair<std::string, std::string>> pairs;
+            for (const auto& b : cfg.backends) {
+                if (b.available && b.enabled && pairs.size() < 3) {
+                    pairs.push_back({b.name, cfg.model});
+                }
+            }
+            if (pairs.size() < 2) {
+                pairs.clear();
+                pairs.push_back({"native", cfg.model});
+                pairs.push_back({"native", cfg.subagent_model.value_or(cfg.model)});
+            }
+            plan = OrchestrationPlan::make_fanout(cwd, goal, std::move(pairs));
+        }
+        Orchestrator orch(cfg, std::make_shared<SessionStore>());
+        auto result = orch.run_sync(plan);
+        if (!result.ok) {
+            std::fprintf(stderr, "orchestrate: %s\n", result.err.c_str());
+            return 1;
+        }
+        const OrchestrationRun& run = result.value();
+        std::printf("run %s (%s)\n", run.run_id.c_str(), task_status_to_str(run.status));
+        for (const auto& t : run.tasks) {
+            std::printf("[%s] %s %s\n", task_status_to_str(t.status), t.role.c_str(), t.title.c_str());
+            if (!t.output.empty()) std::printf("%s\n", truncate_text(t.output, 400).c_str());
+            if (!t.error.empty()) std::printf("error: %s\n", truncate_text(t.error, 400).c_str());
+        }
+        return run.status == TaskStatus::Completed ? 0 : 1;
+    }
+
+    if (action == "list") {
+        auto runs = load_orchestration_runs(cfg);
+        if (runs.empty()) {
+            std::printf("no orchestration runs\n");
+            return 0;
+        }
+        std::printf("%-10s %-10s %-28s %-40s %5s %s\n", "run", "status", "name", "goal", "tasks", "created");
+        for (const auto& r : runs) {
+            std::printf("%-10s %-10s %-28s %-40s %5zu %s\n", short_id(r.run_id).c_str(),
+                        task_status_to_str(r.status), truncate_text(r.name, 28).c_str(),
+                        first_line(r.goal, 40).c_str(), r.tasks.size(),
+                        format_timestamp_ms(r.created_at).c_str());
+        }
+        return 0;
+    }
+
+    if (action == "show") {
+        if (args.size() < 2) return usage_orchestrate();
+        auto runs = load_orchestration_runs(cfg);
+        const OrchestrationRun* match = nullptr;
+        for (const auto& r : runs) {
+            if (r.run_id == args[1]) {
+                match = &r;
+                break;
+            }
+        }
+        if (!match) {
+            bool ambiguous = false;
+            for (const auto& r : runs) {
+                if (r.run_id.rfind(args[1], 0) != 0) continue;  // prefix match
+                if (match) {
+                    ambiguous = true;
+                    break;
+                }
+                match = &r;
+            }
+            if (ambiguous) {
+                std::fprintf(stderr, "orchestrate show: '%s' matches several runs\n", args[1].c_str());
+                return 1;
+            }
+        }
+        if (!match) {
+            std::fprintf(stderr, "orchestrate show: no run matches '%s'\n", args[1].c_str());
+            return 1;
+        }
+        const OrchestrationRun& r = *match;
+        std::printf("run:      %s\n", r.run_id.c_str());
+        std::printf("name:     %s\n", r.name.c_str());
+        std::printf("status:   %s\n", task_status_to_str(r.status));
+        std::printf("goal:     %s\n", r.goal.c_str());
+        std::printf("repo:     %s\n", r.repo_cwd.string().c_str());
+        std::printf("created:  %s\n", format_timestamp_ms(r.created_at).c_str());
+        std::printf("finished: %s\n",
+                    r.finished_at != 0 ? format_timestamp_ms(r.finished_at).c_str() : "-");
+        for (const auto& t : r.tasks) {
+            std::printf("[%s] %s %s (model=%s backend=%s)\n", task_status_to_str(t.status), t.role.c_str(),
+                        t.title.c_str(), t.model.c_str(), t.backend.c_str());
+            if (!t.output.empty()) std::printf("%s\n", truncate_text(t.output, 800).c_str());
+            if (!t.error.empty()) std::printf("error: %s\n", truncate_text(t.error, 800).c_str());
+        }
+        return 0;
+    }
+
+    return usage_orchestrate();
+}
+
 int cmd_update(const Config& cfg) {
     std::printf("greencode-cli %s (%s)\n", GREENCODE_VERSION, GREENCODE_BUILD_COMMIT);
     std::printf("update repo: %s\n", cfg.update_repo.value_or("sdaniger/GreenCode").c_str());
@@ -511,6 +646,7 @@ int run_subcommand(const CliOptions& opts, const Config& cfg) {
     if (opts.subcommand == "guest-link") return cmd_guest_link(opts.sub_args, opts);
     if (opts.subcommand == "triage") return cmd_triage(opts.sub_args, opts, cfg);
     if (opts.subcommand == "workflow") return cmd_workflow(opts.sub_args, cfg);
+    if (opts.subcommand == "orchestrate") return cmd_orchestrate(opts.sub_args, cfg);
     if (opts.subcommand == "update") return cmd_update(cfg);
     std::fprintf(stderr, "greencode-cli: unknown subcommand '%s'\n", opts.subcommand.c_str());
     return 2;

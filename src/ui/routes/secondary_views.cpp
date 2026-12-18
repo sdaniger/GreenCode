@@ -317,7 +317,10 @@ void render_workflows(IRenderer& r, Rect bounds, AppState& state) {
                         {pick_btn.x + 28.f, pick_btn.y, pick_btn.w - 32.f, btn_h},
                         metrics::TEXT_UI_XS, th.foreground, FontStyle::UiMedium, true);
 
-    float y = content.y + btn_h + 20.f;
+    float y = content.y + btn_h + 10.f;
+    r.push_text("Tip: press Cmd+K, type a goal, then choose \"Launch pipeline/fan-out with goal\". The buttons above use a default goal.",
+                {content.x, y}, metrics::TEXT_UI_XS, th.text_tertiary);
+    y += 20.f;
 
     // Active & Recent Orchestration Runs
     r.push_text("ORCHESTRATION RUNS", {content.x, y}, metrics::TEXT_UI_XS, th.text_tertiary,

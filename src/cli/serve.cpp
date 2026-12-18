@@ -14,6 +14,7 @@
 #include <thread>
 
 #include "greencode/core/crypto.hpp"
+#include "greencode/core/orchestrator.hpp"
 
 #include "web_ui.hpp"
 
@@ -45,6 +46,23 @@ struct TurnRecord {
 
 std::mutex g_turns_mu;
 std::map<std::string, TurnRecord> g_turns;
+
+// ---------------------------------------------------------------------------
+// Process-global orchestrator: serve is persistent, so async orchestration
+// runs must live across requests. Lazily constructed on first use;
+// load_persisted_runs() makes runs from earlier serve processes visible.
+// ---------------------------------------------------------------------------
+std::mutex g_orch_mu;
+std::unique_ptr<Orchestrator> g_orch;
+
+// Caller must hold g_orch_mu.
+Orchestrator& orchestrator_locked(const Config& cfg) {
+    if (!g_orch) {
+        g_orch = std::make_unique<Orchestrator>(cfg, std::make_shared<SessionStore>());
+        g_orch->load_persisted_runs();
+    }
+    return *g_orch;
+}
 
 uint64_t now_ms() {
     return static_cast<uint64_t>(
@@ -637,6 +655,119 @@ void handle_connection(int fd, const Config& cfg, const std::string& token) {
             root["done"] = done;
             send_json(fd, 200, root.dump());
         }
+    } else if (req.method == "POST" && req.path == "/api/orchestrations") {
+        // Launch an orchestration run: {"type":"pipeline"|"fanout","goal":"..."}.
+        // pipeline = Planner -> Worker -> Reviewer; fanout = parallel candidates
+        // + synthesizer. Master token only.
+        if (guest.has_value()) {
+            forbid_guest();
+            return;
+        }
+        std::string error;
+        const auto body = Json::parse(req.body, &error);
+        const std::string type = body.has_value() ? body->get_str("type") : "";
+        const std::string goal = body.has_value() ? body->get_str("goal") : "";
+        if (type != "pipeline" && type != "fanout") {
+            send_json(fd, 400, "{\"error\":\"'type' must be \\\"pipeline\\\" or \\\"fanout\\\"\"}");
+            ::close(fd);
+            return;
+        }
+        if (goal.empty()) {
+            send_json(fd, 400, "{\"error\":\"missing 'goal'\"}");
+            ::close(fd);
+            return;
+        }
+        OrchestrationPlan plan;
+        if (type == "pipeline") {
+            plan = OrchestrationPlan::make_pipeline(std::filesystem::current_path(), goal,
+                                                    cfg.model, cfg.model, cfg.model);
+        } else {
+            // Same backend pairing as AppState::launch_fanout_orchestration:
+            // available+enabled backends up to 3, else fall back to native with
+            // the subagent model for the second candidate.
+            std::vector<std::pair<std::string, std::string>> pairs;
+            for (const auto& b : cfg.backends) {
+                if (b.available && b.enabled && pairs.size() < 3) {
+                    pairs.push_back({b.name, cfg.model});
+                }
+            }
+            if (pairs.size() < 2) {
+                pairs.clear();
+                pairs.push_back({"native", cfg.model});
+                pairs.push_back({"native", cfg.subagent_model.value_or(cfg.model)});
+            }
+            plan = OrchestrationPlan::make_fanout(std::filesystem::current_path(), goal, pairs);
+        }
+        std::string run_id;
+        {
+            std::lock_guard<std::mutex> lock(g_orch_mu);
+            run_id = orchestrator_locked(cfg).start_async(plan);
+        }
+        Json root = Json::object();
+        root["run_id"] = run_id;
+        root["type"] = type;
+        root["goal"] = goal;
+        send_json(fd, 200, root.dump());
+    } else if (req.method == "GET" && req.path == "/api/orchestrations") {
+        // List all orchestration runs, newest first (list_runs sorts by
+        // created_at descending). Master token only.
+        if (guest.has_value()) {
+            forbid_guest();
+            return;
+        }
+        std::vector<OrchestrationRun> runs;
+        {
+            std::lock_guard<std::mutex> lock(g_orch_mu);
+            runs = orchestrator_locked(cfg).list_runs();
+        }
+        Json arr = Json::array();
+        for (const OrchestrationRun& r : runs) arr.push_back(r.to_json());
+        Json root = Json::object();
+        root["runs"] = std::move(arr);
+        send_json(fd, 200, root.dump());
+    } else if (req.method == "POST" && req.path.rfind("/api/orchestrations/", 0) == 0 &&
+               req.path.size() > std::string("/api/orchestrations/").size() + 7 &&
+               req.path.compare(req.path.size() - 7, 7, "/cancel") == 0) {
+        // Cooperatively cancel an orchestration run. Master token only.
+        if (guest.has_value()) {
+            forbid_guest();
+            return;
+        }
+        const std::string run_id = req.path.substr(std::string("/api/orchestrations/").size(),
+                                                   req.path.size() - std::string("/api/orchestrations/").size() - 7);
+        bool known = false;
+        {
+            std::lock_guard<std::mutex> lock(g_orch_mu);
+            Orchestrator& orch = orchestrator_locked(cfg);
+            known = orch.get_run(run_id).has_value();
+            if (known) orch.cancel_run(run_id);
+        }
+        if (!known) {
+            send_json(fd, 404, "{\"error\":\"unknown orchestration run\"}");
+            ::close(fd);
+            return;
+        }
+        Json root = Json::object();
+        root["cancel_requested"] = true;
+        root["run_id"] = run_id;
+        send_json(fd, 200, root.dump());
+    } else if (req.method == "GET" && req.path.rfind("/api/orchestrations/", 0) == 0) {
+        // Fetch a single orchestration run by id. Master token only.
+        if (guest.has_value()) {
+            forbid_guest();
+            return;
+        }
+        const std::string run_id = req.path.substr(std::string("/api/orchestrations/").size());
+        std::optional<OrchestrationRun> run;
+        {
+            std::lock_guard<std::mutex> lock(g_orch_mu);
+            run = orchestrator_locked(cfg).get_run(run_id);
+        }
+        if (!run.has_value()) {
+            send_json(fd, 404, "{\"error\":\"unknown orchestration run\"}");
+        } else {
+            send_json(fd, 200, run->to_json().dump());
+        }
     } else if (req.path.rfind("/api/", 0) == 0) {
         send_json(fd, 405, "{\"error\":\"method or route not allowed\"}");
     } else {
@@ -687,6 +818,9 @@ int run_serve(const CliOptions& opts, const Config& cfg) {
                 "GET /api/threads/<id>/turn | POST /api/threads/<id>/prompt {\"text\":\"...\" "
                 "(add \"stream\":true or ?stream=1 for SSE, \"async\":true or ?async=1 to start "
                 "a background turn and poll /turn) | POST /api/threads/<id>/cancel\n");
+    std::printf("Orchestrations: POST /api/orchestrations {\"type\":\"pipeline\"|\"fanout\",\"goal\":\"...\"} | "
+                "GET /api/orchestrations | GET /api/orchestrations/<run_id> | "
+                "POST /api/orchestrations/<run_id>/cancel\n");
     std::fflush(stdout);
 
     for (;;) {
