@@ -616,7 +616,7 @@ void slash_help(TuiState& st) {
         "/resume [id] - list recent sessions or resume one",
         "/fork - fork the current session",
         "/quit, /exit - leave the TUI",
-        "/queue | /queue clear - list or clear follow-ups queued while a turn runs",
+        "/queue | /queue clear | /queue remove <n> | /queue edit <n> <text> | /queue steer <n> - manage queued follow-ups",
         "/steer <text> - inject text into the running turn (while a turn runs)",
         "/queue <text> - enqueue text as the next turn (while a turn runs, overrides follow_up = steer)",
         "keys: Enter send (follow_up setting decides queue vs steer while a turn runs) | Alt+Enter or Ctrl+J newline | Alt+Up recall last queued into draft | Up/Down history | Esc cancel turn | Ctrl+C clear draft (twice to quit)",
@@ -687,6 +687,98 @@ void slash_clear(TuiState& st) {
     st.lines.clear();
     st.usage = Usage{};
     push_line(st, LineKind::Info, "new session " + short_id(meta.id));
+}
+
+// Shared /queue handling for both the idle slash path and the mid-turn
+// submit override. Supports t3code-style queue management:
+//   /queue                     list queued follow-ups
+//   /queue clear               remove all
+//   /queue remove <n>          remove item n (1-based, as listed)
+//   /queue edit <n> <text...>  replace item n's text in place
+//   /queue steer <n>           promote item n into the running turn now
+//   /queue <text...>           (mid-turn only) enqueue text as a follow-up
+void handle_queue_arg(TuiState& st, const std::string& arg, bool running) {
+    auto usage = [&]() {
+        push_line(st, LineKind::Info,
+                  "usage: /queue | /queue clear | /queue remove <n> | /queue edit <n> <text>"
+                  " | /queue steer <n> (while running) | /queue <text> (while running)");
+    };
+    if (arg.empty()) {
+        const auto queued = st.session->queued_turns();
+        if (queued.empty()) {
+            push_line(st, LineKind::Info, "queue is empty");
+            return;
+        }
+        for (size_t i = 0; i < queued.size(); ++i) {
+            push_line(st, LineKind::Info,
+                      std::to_string(i + 1) + ". " + truncate_text(queued[i], 80));
+        }
+        push_line(st, LineKind::Info, "usage: /queue | /queue clear | /queue remove <n> | /queue edit <n> <text>");
+        return;
+    }
+    if (arg == "clear") {
+        st.session->clear_queued_turns();
+        push_line(st, LineKind::Info, "queue cleared");
+        return;
+    }
+    // Subcommands take "<verb> <n> [text...]".
+    const size_t sp = arg.find(' ');
+    const std::string verb = sp == std::string::npos ? arg : arg.substr(0, sp);
+    if (verb == "remove" || verb == "edit" || verb == "steer") {
+        std::string rest = sp == std::string::npos ? "" : trim_copy(arg.substr(sp + 1));
+        const size_t sp2 = rest.find(' ');
+        const std::string num = sp2 == std::string::npos ? rest : rest.substr(0, sp2);
+        const std::string text = sp2 == std::string::npos ? "" : trim_copy(rest.substr(sp2 + 1));
+        int n = 0;
+        try {
+            n = std::stoi(num);
+        } catch (...) {
+            n = 0;
+        }
+        const auto queued = st.session->queued_turns();
+        if (n < 1 || static_cast<size_t>(n) > queued.size()) {
+            push_line(st, LineKind::Error, "queue item " + num + " out of range (1.." +
+                                               std::to_string(queued.size()) + ")");
+            return;
+        }
+        const size_t index = static_cast<size_t>(n - 1);
+        if (verb == "remove") {
+            st.session->remove_queued_turn(index);
+            push_line(st, LineKind::Info, "removed queue item " + std::to_string(n));
+            return;
+        }
+        if (verb == "edit") {
+            if (text.empty()) {
+                push_line(st, LineKind::Error, "usage: /queue edit <n> <text>");
+                return;
+            }
+            if (st.session->set_queued_turn(index, text)) {
+                push_line(st, LineKind::Info, "updated queue item " + std::to_string(n));
+            } else {
+                push_line(st, LineKind::Error, "could not update queue item " + std::to_string(n));
+            }
+            return;
+        }
+        // steer: promote the item into the running turn now.
+        if (!running) {
+            push_line(st, LineKind::Error, "no running turn to steer into - wait for a turn or use /queue remove");
+            return;
+        }
+        const std::string steer_text = queued[index];
+        st.session->remove_queued_turn(index);
+        st.session->steer(steer_text);
+        push_line(st, LineKind::Info, "steered queue item " + std::to_string(n) + " into the running turn");
+        return;
+    }
+    if (running) {
+        // Mid-turn plain text enqueues as a follow-up (overrides a
+        // follow_up = "steer" setting).
+        st.session->enqueue_turn(arg);
+        push_line(st, LineKind::Info,
+                  "queued (" + std::to_string(st.session->queued_turns().size()) + " waiting)");
+        return;
+    }
+    usage();
 }
 
 void handle_slash(TuiState& st, const std::string& text) {
@@ -767,21 +859,8 @@ void handle_slash(TuiState& st, const std::string& text) {
     } else if (cmd == "quit" || cmd == "exit") {
         st.quit = true;
     } else if (cmd == "queue") {
-        if (arg == "clear") {
-            st.session->clear_queued_turns();
-            push_line(st, LineKind::Info, "queue cleared");
-            return;
-        }
-        const auto queued = st.session->queued_turns();
-        if (queued.empty()) {
-            push_line(st, LineKind::Info, "queue is empty");
-            return;
-        }
-        for (size_t i = 0; i < queued.size(); ++i) {
-            push_line(st, LineKind::Info,
-                      std::to_string(i + 1) + ". " + truncate_text(queued[i], 80));
-        }
-        push_line(st, LineKind::Info, "usage: /queue | /queue clear");
+        handle_queue_arg(st, arg, /*running=*/false);
+        return;
     } else if (cmd == "steer") {
         push_line(st, LineKind::Info, "/steer <text> injects into the running turn - only meaningful while a turn runs");
     } else if (AgentSession::is_slash_command(text)) {
@@ -833,26 +912,10 @@ void submit_draft(TuiState& st) {
         if (text.rfind("/queue ", 0) == 0 || text == "/queue") {
             // /queue keeps its idle meanings mid-turn (list, clear); any other
             // argument is treated as text to enqueue, overriding a
-            // follow_up = "steer" setting.
+            // follow_up = "steer" setting. /queue keeps its idle meanings
+            // mid-turn (list, clear) and adds remove/edit/steer management.
             const std::string arg = text == "/queue" ? "" : trim_copy(text.substr(7));
-            if (arg.empty()) {
-                const auto queued = st.session->queued_turns();
-                if (queued.empty()) {
-                    push_line(st, LineKind::Info, "queue is empty");
-                } else {
-                    for (size_t i = 0; i < queued.size(); ++i) {
-                        push_line(st, LineKind::Info,
-                                  std::to_string(i + 1) + ". " + truncate_text(queued[i], 80));
-                    }
-                }
-            } else if (arg == "clear") {
-                st.session->clear_queued_turns();
-                push_line(st, LineKind::Info, "queue cleared");
-            } else {
-                st.session->enqueue_turn(arg);
-                push_line(st, LineKind::Info,
-                          "queued (" + std::to_string(st.session->queued_turns().size()) + " waiting)");
-            }
+            handle_queue_arg(st, arg, /*running=*/true);
             st.dirty = true;
             return;
         }

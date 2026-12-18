@@ -4705,6 +4705,57 @@ TEST(slash_compact_snap_truncates_old_tool_outputs_in_place) {
     ASSERT_TRUE(first.text.size() < 1000u);
 }
 
+TEST(slash_compact_snap_preserves_error_annotations) {
+    TestHomeGuard home("gc_slash_compact_ann");
+    auto store = std::make_shared<SessionStore>();
+    const fs::path cwd = make_temp_dir("gc_slash_cwd");
+    SessionMeta meta = make_slash_meta(cwd);
+    ASSERT_OK(store->save_meta(meta));
+
+    // 10 content messages (4 oldest carry 5000-char tool results) plus one
+    // error annotation after the third message.
+    for (int i = 0; i < 10; ++i) {
+        Message m;
+        m.role = (i % 2 == 0) ? Role::User : Role::Assistant;
+        m.timestamp_ms = static_cast<uint64_t>(i + 1);
+        if (i < 4) {
+            Block result = Block::make_tool_result("call-" + std::to_string(i), std::string(5000, 'x'), false);
+            m.content.push_back(std::move(result));
+        } else {
+            m.content.push_back(Block::make_text("message " + std::to_string(i)));
+        }
+        ASSERT_OK(store->append_message(meta.id, m));
+        if (i == 2) {
+            Message ann;
+            ann.role = Role::Assistant;
+            ann.timestamp_ms = 100;
+            ann.error = "provider exploded";
+            ASSERT_OK(store->append_message(meta.id, ann));
+        }
+    }
+
+    Config cfg = Config::defaults();
+    cfg.compaction_method = "snap";
+    AgentSession session(cfg, meta, store);
+    auto evs = run_prompt_events(session, "/compact");
+    const std::string out = events_text_of(evs, Event::Kind::CommandResult);
+    ASSERT_TRUE(out.find("compacted") != std::string::npos);
+    ASSERT_FALSE(events_have_kind(evs, Event::Kind::Error));
+
+    // Snap kept the message count, so the annotation survives at its original
+    // position (index 3) while the tool outputs around it were truncated.
+    auto loaded = store->load_full(meta.id);
+    ASSERT_OK(loaded);
+    ASSERT_EQ(loaded.value().messages.size(), 11u);  // 10 content + 1 annotation
+    const Message& ann = loaded.value().messages[3];
+    ASSERT_TRUE(ann.role == Role::Assistant);
+    ASSERT_TRUE(ann.content.empty());
+    ASSERT_EQ(ann.error, "provider exploded");
+    const Block& first = loaded.value().messages.front().content.front();
+    ASSERT_TRUE(first.kind == Block::Kind::ToolResult);
+    ASSERT_TRUE(first.text.size() < 1000u);
+}
+
 TEST(slash_compact_small_history_and_external_backend) {
     TestHomeGuard home("gc_slash_compact_small");
     auto store = std::make_shared<SessionStore>();
@@ -5748,6 +5799,39 @@ TEST(headless_line_mode_switches_session_on_fork_and_resume) {
 // ---------------------------------------------------------------------------
 // Persisted turn-error annotations (failed turns must survive reload)
 // ---------------------------------------------------------------------------
+
+TEST(agent_queue_edit_and_remove) {
+    TestHomeGuard home("gc_queue_mgmt");
+    auto store = std::make_shared<SessionStore>();
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_OK(store->save_meta(meta));
+    AgentSession session(Config::defaults(), meta, store);
+
+    session.enqueue_turn("first");
+    session.enqueue_turn("second");
+    session.enqueue_turn("third");
+    ASSERT_EQ(session.queued_turns().size(), 3u);
+
+    // Edit in place (t3code queue edit).
+    ASSERT_TRUE(session.set_queued_turn(1, "second edited"));
+    ASSERT_EQ(session.queued_turns().size(), 3u);
+    ASSERT_EQ(session.queued_turns()[1], "second edited");
+    // Out-of-range index and empty text are rejected.
+    ASSERT_FALSE(session.set_queued_turn(9, "x"));
+    ASSERT_FALSE(session.set_queued_turn(0, ""));
+
+    // The edit persisted to the session meta on disk.
+    auto loaded = store->load_meta(meta.id);
+    ASSERT_OK(loaded);
+    ASSERT_EQ(loaded.value().queue.size(), 3u);
+    ASSERT_EQ(loaded.value().queue[1], "second edited");
+
+    // Remove shifts the rest down.
+    ASSERT_TRUE(session.remove_queued_turn(0));
+    ASSERT_EQ(session.queued_turns().size(), 2u);
+    ASSERT_EQ(session.queued_turns().front(), "second edited");
+    ASSERT_FALSE(session.remove_queued_turn(9));
+}
 
 TEST(message_error_annotation_roundtrip) {
     // to_json/from_json preserve the annotation; omitted entirely when empty.

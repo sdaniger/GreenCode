@@ -287,6 +287,15 @@ bool AgentSession::try_run_slash_command(const std::string& text, SessionMeta& m
             return true;
         }
         std::vector<Message> history = std::move(loaded.value().messages);
+        // Error annotations are UI metadata, not conversation: keep them out of
+        // the compactor (the summary method makes a model call with this
+        // history). Remember their positions so they can be re-inserted
+        // afterwards when compaction keeps the message count (snap truncates
+        // in place); when the count changes (summary replaces history) they
+        // are dropped along with the old messages — consistent with
+        // compaction's destructive semantics.
+        std::vector<Message> original = history;
+        std::erase_if(history, [](const Message& m) { return !m.error.empty(); });
         if (history.size() < 2) {
             emit_command(events_, "nothing to compact");
             return true;
@@ -311,24 +320,43 @@ bool AgentSession::try_run_slash_command(const std::string& text, SessionMeta& m
             emit_error(events_, "compact failed: " + compacted.err);
             return true;
         }
-        const uint64_t after = ContextCompactor::estimate_tokens(system, compacted.value());
+        const size_t compacted_count = compacted.value().size();
+        // Re-insert annotations at their original positions when compaction
+        // preserved the filtered message count (snap truncates in place):
+        // walk the original and compacted vectors in parallel. When the count
+        // changed (summary), annotations are gone with the old history.
+        std::vector<Message> final_messages = std::move(compacted.value());
+        if (final_messages.size() == history.size() && original.size() != history.size()) {
+            std::vector<Message> with_annotations;
+            with_annotations.reserve(original.size());
+            size_t j = 0;
+            for (const auto& m : original) {
+                if (!m.error.empty()) {
+                    with_annotations.push_back(m);  // annotation message, verbatim
+                } else {
+                    with_annotations.push_back(std::move(final_messages[j++]));
+                }
+            }
+            final_messages = std::move(with_annotations);
+        }
+        const uint64_t after = ContextCompactor::estimate_tokens(system, final_messages);
         // Snap compaction truncates tool outputs in place (same message count),
         // so success is fewer messages or a smaller token estimate.
-        const bool changed = compacted.value().size() < history.size() || after < before;
+        const bool changed = compacted_count < history.size() || after < before;
         if (!changed) {
             emit_command(events_, "context is already compact (" + std::to_string(history.size()) +
                                      " messages, ~" + std::to_string(before) + " tokens)");
             return true;
         }
-        auto rewritten = store->rewrite_messages(meta.id, compacted.value());
+        auto rewritten = store->rewrite_messages(meta.id, final_messages);
         if (!rewritten) {
             emit_error(events_, "compact failed: " + rewritten.err);
             return true;
         }
         std::string report;
-        if (compacted.value().size() != history.size()) {
+        if (compacted_count != history.size()) {
             report = "compacted " + std::to_string(history.size()) + " -> " +
-                     std::to_string(compacted.value().size()) + " messages";
+                     std::to_string(compacted_count) + " messages";
         } else {
             report = "compacted context (" + std::to_string(history.size()) + " messages)";
         }

@@ -357,6 +357,22 @@ bool AgentSession::remove_queued_turn(size_t index) {
     return true;
 }
 
+bool AgentSession::set_queued_turn(size_t index, std::string text) {
+    if (text.empty()) return false;
+    SessionMeta snapshot;
+    std::shared_ptr<SessionStore> store;
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        if (index >= meta_.queue.size()) return false;
+        meta_.queue[index] = std::move(text);
+        meta_.updated = unix_time_ms();
+        snapshot = meta_;
+        store = store_;
+    }
+    if (store && !snapshot.id.empty()) (void)store->save_meta(snapshot);
+    return true;
+}
+
 void AgentSession::clear_queued_turns() {
     SessionMeta snapshot;
     std::shared_ptr<SessionStore> store;
@@ -851,7 +867,17 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
             for (const auto& block : reply.blocks) {
                 if (block.kind == Block::Kind::ToolUse) tool_calls.push_back(block);
             }
-            if (tool_calls.empty() || cancel_requested()) return;
+            if (cancel_requested()) return;
+            if (tool_calls.empty()) {
+                // Steering that arrived while the model was streaming still
+                // deserves its own round; otherwise it would sit in the queue
+                // until some later, unrelated turn. The top of the loop drains
+                // the queue, so this cannot spin: once drained, an empty queue
+                // ends the turn.
+                std::lock_guard<std::mutex> lock(steer_mu_);
+                if (steer_queue_.empty()) return;
+                continue;
+            }
 
             Message tool_results;
             tool_results.role = Role::User;

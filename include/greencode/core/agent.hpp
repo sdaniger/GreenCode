@@ -55,6 +55,10 @@ public:
     void enqueue_turn(std::string text);
     std::vector<std::string> queued_turns() const;
     bool remove_queued_turn(size_t index);
+    // Replaces the text of the queued turn at `index` in place (t3code's
+    // queue edit); returns false when the index is out of range or the text
+    // is empty.
+    bool set_queued_turn(size_t index, std::string text);
     void clear_queued_turns();
     std::optional<std::string> pop_next_queued_turn();
     // Queues a steering instruction while a turn is running.
