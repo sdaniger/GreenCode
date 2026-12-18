@@ -178,7 +178,9 @@ public:
     std::shared_ptr<ThreadRuntime> active_runtime();
     std::shared_ptr<ThreadRuntime> ensure_runtime(const std::string& session_id);
 
-    void send_user_prompt(const std::string& text, std::vector<ImageAttachment> images = {});
+    // `steer` injects the text into the running turn; the default queues it
+    // as a follow-up (t3code behavior) when a turn is in flight.
+    void send_user_prompt(const std::string& text, std::vector<ImageAttachment> images = {}, bool steer = false);
     void cancel_active_turn();
     void answer_permission(Decision d);
 

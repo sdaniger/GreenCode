@@ -5369,6 +5369,60 @@ TEST(guest_links_create_list_find_revoke_and_expiry) {
     }
 }
 
+TEST(shell_desktop_queue_while_running_and_drains_on_done) {
+    TestHomeGuard home("gc_desktop_queue");
+    auto store = std::make_shared<SessionStore>(2);
+    // Unknown provider: turns fail fast without any network.
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_TRUE(store->save_meta(meta).ok);
+
+    ui::AppState state(Config::defaults(), store, nullptr);
+    state.active_cwd = home.dir;
+    state.reload_sessions();
+    state.navigate(ui::RouteKind::Thread, meta.id);
+    auto rt = state.ensure_runtime(meta.id);
+    ASSERT_TRUE(rt != nullptr);
+
+    // Simulate an in-flight turn, then send: the default is queue, not steer.
+    rt->running = true;
+    state.send_user_prompt("queued follow-up", {});
+    ASSERT_EQ(rt->agent->queued_turns().size(), 1u);
+    ASSERT_EQ(rt->agent->queued_turns().front(), "queued follow-up");
+    // The optimistic bubble shows the queued message in the transcript.
+    ASSERT_FALSE(rt->turns.empty());
+    ASSERT_TRUE(rt->turns.back().kind == ui::TranscriptTurn::Kind::User);
+    ASSERT_EQ(rt->turns.back().text, "queued follow-up");
+
+    // Explicit steer still injects instead of queueing.
+    state.send_user_prompt("steered text", {}, /*steer=*/true);
+    ASSERT_EQ(rt->agent->queued_turns().size(), 1u);  // unchanged
+
+    // A completed (not cancelled) Done drains the queue: the queued turn is
+    // popped and sent (it then fails fast on the unknown provider).
+    Event done;
+    done.kind = Event::Kind::Done;
+    done.id = meta.id;
+    rt->agent->events().push(done);
+    state.poll_agent_events();
+    ASSERT_EQ(rt->agent->queued_turns().size(), 0u);  // popped
+    rt->agent->wait_idle();                            // the sent turn finishes (provider error)
+    state.poll_agent_events();
+    ASSERT_FALSE(rt->running);
+
+    // A cancelled Done leaves the queue intact.
+    rt->running = true;
+    state.send_user_prompt("second queued", {});
+    ASSERT_EQ(rt->agent->queued_turns().size(), 1u);
+    Event cancelled;
+    cancelled.kind = Event::Kind::Done;
+    cancelled.id = meta.id;
+    cancelled.text = "cancelled";
+    rt->agent->events().push(cancelled);
+    state.poll_agent_events();
+    ASSERT_EQ(rt->agent->queued_turns().size(), 1u);  // not drained
+    ASSERT_FALSE(rt->running);
+}
+
 // ===========================================================================
 // Main
 // ===========================================================================

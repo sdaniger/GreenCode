@@ -716,7 +716,7 @@ std::shared_ptr<ThreadRuntime> AppState::ensure_runtime(const std::string& sessi
 // Prompting & permissions
 // ---------------------------------------------------------------------------
 
-void AppState::send_user_prompt(const std::string& text, std::vector<ImageAttachment> images) {
+void AppState::send_user_prompt(const std::string& text, std::vector<ImageAttachment> images, bool steer) {
     const bool blank = std::all_of(text.begin(), text.end(), [](unsigned char c) {
         return std::isspace(c) != 0;
     });
@@ -745,6 +745,30 @@ void AppState::send_user_prompt(const std::string& text, std::vector<ImageAttach
     const bool core_command = AgentSession::is_slash_command(text);
     if (steering && core_command) {
         push_toast("Turn in progress", "Wait for the current turn to finish before running a command", true);
+        return;
+    }
+
+    if (steering && !steer) {
+        // t3code-style follow-up queue: the text runs as the next turn once
+        // the current one finishes. The optimistic bubble shows it in the
+        // transcript; the commit bookkeeping matches when the turn starts.
+        if (!core_command) {
+            TranscriptTurn user_turn;
+            user_turn.kind = TranscriptTurn::Kind::User;
+            user_turn.text = text;
+            rt->turns.push_back(std::move(user_turn));
+            book_note_optimistic_turn(this, sid, true);
+        }
+        rt->agent->enqueue_turn(text);
+        push_toast("Queued",
+                   std::to_string(rt->agent->queued_turns().size()) + " waiting", false);
+        for (auto& tab : tabs) {
+            if (tab.session_id == sid) tab.unread = false;
+        }
+        for (auto& m : sessions) {
+            if (m.id == sid) m.updated = unix_time_ms();
+        }
+        if (window) window->set_animating(true);
         return;
     }
 
@@ -1168,8 +1192,27 @@ bool AppState::poll_agent_events() {
                             }
                         }
                     }
+                    // Follow-up queue: a completed (not cancelled) turn drains
+                    // the next queued prompt. Cancelled turns leave the queue
+                    // intact for the user to review.
+                    if (ev.text != "cancelled") {
+                        if (auto next = rt->agent->pop_next_queued_turn()) {
+                            rt->running = true;
+                            book_set_turn_start(this, sid, now);
+                            auto res = rt->agent->send_prompt(*next);
+                            if (!res.ok) {
+                                rt->running = false;
+                                (void)book_take_turn_start(this, sid);
+                                push_toast("Unable to send message", res.err, true);
+                            } else {
+                                for (auto& tab : tabs) {
+                                    if (tab.session_id == sid) tab.running = true;
+                                }
+                            }
+                        }
+                    }
                     if (!any_running() && window) window->set_animating(false);
-                    if (!tab_open) evict_after.push_back(sid);
+                    if (!tab_open && !rt->running) evict_after.push_back(sid);
                     break;
                 }
             }

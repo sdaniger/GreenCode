@@ -1324,6 +1324,10 @@ bool composer_handle_key(ChatCtx& ctx, const InputEvent& ev) {
                 c.cursor = c.text.size();
                 c.clear_selection();
                 return true;
+            case KeyCode::Enter:
+                // ⌘⏎ sends; ⌘⇧⏎ steers the running turn instead of queueing.
+                composer_send(ctx, m.shift);
+                return true;
             default:
                 return false;
         }
@@ -1407,7 +1411,7 @@ bool composer_handle_key(ChatCtx& ctx, const InputEvent& ev) {
 // Send / slash commands
 // ---------------------------------------------------------------------------
 
-void composer_send(ChatCtx& ctx) {
+void composer_send(ChatCtx& ctx, bool steer) {
     ComposerState& c = ctx.composer;
     std::string text = trim_copy(c.text);
     if (text.empty() && c.images.empty()) return;
@@ -1441,7 +1445,7 @@ void composer_send(ChatCtx& ctx) {
         st.set_active_model(ctx.model_picker.pending);
     }
     ctx.model_picker.pending.clear();
-    st.send_user_prompt(text, std::move(images));
+    st.send_user_prompt(text, std::move(images), steer);
 }
 
 void run_slash_command(ChatCtx& ctx, const std::string& cmd) {
