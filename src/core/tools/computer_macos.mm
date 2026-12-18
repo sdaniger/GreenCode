@@ -207,14 +207,16 @@ CGImageRef capture_display_image(CGDirectDisplayID display, std::string* error) 
 
     CGImageRef image = nullptr;
     @autoreleasepool {
-        NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
-        CGImageSourceRef src = CGImageSourceCreateWithURL((CFURLRef)url, nullptr);
+        // Read into memory first: CGImageSource decodes lazily, and the file is
+        // deleted below (an unscaled image would otherwise encode truncated).
+        NSData* bytes = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:path.c_str()]];
+        CGImageSourceRef src = bytes ? CGImageSourceCreateWithData((__bridge CFDataRef)bytes, nullptr)
+                                     : nullptr;
         if (src) {
-            image = CGImageSourceCreateImageAtIndex(src, 0, nullptr);
+            NSDictionary* opts = @{(id)kCGImageSourceShouldCacheImmediately: @YES};
+            image = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
             CFRelease(src);
         }
-        // Retain beyond the autoreleasepool.
-        if (image) CFRetain(image);
     }
     std::remove(path.c_str());
 
