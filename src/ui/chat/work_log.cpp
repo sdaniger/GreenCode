@@ -30,7 +30,9 @@ uint64_t turn_duration_ms(const TranscriptTurn& t) {
 std::string output_preview(const WorkLogEntry& e) {
     std::string out = e.output;
     if (out.size() > kOutputMaxChars) {
-        out.resize(kOutputMaxChars);
+        size_t cap = kOutputMaxChars;
+        while (cap > 0 && (static_cast<unsigned char>(out[cap]) & 0xC0) == 0x80) --cap;
+        out.resize(cap);
         out += "\n...";
     }
     size_t lines = 1;

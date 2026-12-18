@@ -17,9 +17,16 @@ void ensure_curl_global_init() {
     std::call_once(flag, [] { curl_global_init(CURL_GLOBAL_DEFAULT); });
 }
 
+constexpr size_t kMaxHttpBodyBytes = 32 * 1024 * 1024;  // 32 MiB safety cap
+constexpr size_t kMaxSseLineBytes = 16 * 1024 * 1024;   // 16 MiB line safety cap
+constexpr size_t kMaxSseErrorPreview = 4096;
+
 size_t write_callback(char* ptr, size_t size, size_t nmemb, void* userdata) {
     auto* body = static_cast<std::string*>(userdata);
     const size_t total = size * nmemb;
+    if (body->size() + total > kMaxHttpBodyBytes) {
+        return 0;  // Abort oversized response to prevent OOM
+    }
     body->append(ptr, total);
     return total;
 }
@@ -52,6 +59,7 @@ struct SseContext {
     const std::function<bool(std::string_view)>* on_line = nullptr;
     const std::atomic<bool>* cancel_flag = nullptr;
     std::string line_buffer;
+    std::string error_preview;
     bool cancelled = false;
     std::string callback_error;
 };
@@ -63,6 +71,16 @@ size_t sse_write_callback(char* ptr, size_t size, size_t nmemb, void* userdata) 
     if (ctx->cancel_flag && ctx->cancel_flag->load(std::memory_order_relaxed)) {
         ctx->cancelled = true;
         return 0;  // Abort transfer
+    }
+
+    if (ctx->error_preview.size() < kMaxSseErrorPreview) {
+        const size_t take = std::min(total, kMaxSseErrorPreview - ctx->error_preview.size());
+        ctx->error_preview.append(ptr, take);
+    }
+
+    if (ctx->line_buffer.size() + total > kMaxSseLineBytes) {
+        ctx->callback_error = "SSE line exceeded maximum size";
+        return 0;
     }
 
     ctx->line_buffer.append(ptr, total);
@@ -266,9 +284,10 @@ HttpResponse HttpClient::post_sse(
     curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &ctx);
 
     set_common_opts(curl, timeout_ms);
-    // SSE streams can be long-lived; disable the low-speed abort for them
-    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 0L);
-    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 0L);
+    // SSE streams can pause while a model thinks, so allow up to 90s of zero
+    // bytes before aborting a stalled/half-open connection.
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 90L);
 
     struct curl_slist* header_list = nullptr;
     for (const auto& [k, v] : headers) {
@@ -290,6 +309,10 @@ HttpResponse HttpClient::post_sse(
 
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &resp.status);
     curl_easy_cleanup(curl);
+
+    if (resp.status >= 400 && resp.body.empty() && !ctx.error_preview.empty()) {
+        resp.body = ctx.error_preview;
+    }
 
     // Flush any remaining partial line
     if (!ctx.line_buffer.empty() && !ctx.cancelled) {

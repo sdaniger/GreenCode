@@ -71,6 +71,52 @@ Json build_mistral_message(const Message& msg) {
     return j;
 }
 
+namespace {
+
+// True when a user turn carries attached images (composer paste / attach).
+bool user_message_has_images(const Message& msg) {
+    if (msg.role != Role::User) return false;
+    for (const auto& blk : msg.content) {
+        if (blk.kind == Block::Kind::Image) return true;
+    }
+    return false;
+}
+
+// Serializes a user turn with attached images as multimodal content parts
+// (text part first, then one image_url part per image; Mistral accepts the
+// OpenAI-style image_url chunk format).
+Json build_user_image_message(const Message& msg) {
+    Json parts = Json::array();
+    std::string text_part;
+    for (const auto& blk : msg.content) {
+        if (blk.kind != Block::Kind::Text) continue;
+        if (!text_part.empty()) text_part += "\n";
+        text_part += blk.text;
+    }
+    if (!text_part.empty()) {
+        Json tp = Json::object();
+        tp["type"] = "text";
+        tp["text"] = std::move(text_part);
+        parts.push_back(std::move(tp));
+    }
+    for (const auto& blk : msg.content) {
+        if (blk.kind != Block::Kind::Image) continue;
+        Json part = Json::object();
+        part["type"] = "image_url";
+        Json url_obj = Json::object();
+        url_obj["url"] = "data:" + (blk.mime_type.empty() ? std::string("image/png") : blk.mime_type) +
+                         ";base64," + blk.data_base64;
+        part["image_url"] = std::move(url_obj);
+        parts.push_back(std::move(part));
+    }
+    Json jm = Json::object();
+    jm["role"] = "user";
+    jm["content"] = std::move(parts);
+    return jm;
+}
+
+}  // namespace
+
 void append_mistral_message(Json& msgs, const Message& msg) {
     bool has_tool_result = false;
     for (const auto& blk : msg.content) {
@@ -129,6 +175,8 @@ void append_mistral_message(Json& msgs, const Message& msg) {
             jm["content"] = std::move(image_parts);
             msgs.push_back(std::move(jm));
         }
+    } else if (user_message_has_images(msg)) {
+        msgs.push_back(build_user_image_message(msg));
     } else {
         msgs.push_back(build_mistral_message(msg));
     }

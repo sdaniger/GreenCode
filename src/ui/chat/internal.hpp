@@ -225,6 +225,7 @@ enum class HitKind : uint8_t {
     ComposerSend,
     ComposerStop,
     ComposerAttach,
+    ComposerImageRemove,  // a = index into ComposerState::images
     ComposerMic,
     PermAllow,
     PermAlways,
@@ -234,8 +235,15 @@ enum class HitKind : uint8_t {
     ModelButton,
     ModelSelect,       // payload = model spec ("provider/model")
     BackendSelect,     // payload = backend name
-    EffortSelect,      // payload = "low" | "medium" | "high" | "max" (model picker popover)
+    EffortSelect,      // payload = "off" | "low" | "medium" | "high" | "xhigh" | "max" (model picker popover)
     EffortBarClick,    // a = 0..3 bar index (control-bar 4-bar meter, direct set)
+    PickerTabSelect,   // payload = harness id or "favorites"
+    PickerAddHarness,  // '+' button in model picker top bar
+    PickerSearchFocus, // click on "Search models..." row
+    PickerFavoriteToggle, // payload = model spec
+    PickerEffortReset, // payload = active harness id
+    PickerCompactRow,  // payload = active harness id (toggles auto-compact drawer)
+    PickerCompactPreset, // a = preset index, payload = active harness id
     AtSelect,          // payload = relative file path
     SlashSelect,       // payload = command name (no leading '/')
 };
@@ -257,6 +265,12 @@ struct ComposerState {
     size_t sel_anchor = 0;    // selection anchor byte offset
     bool has_selection = false;
     bool focused = false;
+
+    // Images attached to the outgoing prompt (clipboard paste / attach
+    // button). Rendered as removable chips above the bottom button row.
+    std::vector<ImageAttachment> images;
+    float chips_y = 0.f;      // chips row top (screen coords, set by layout)
+    float chips_h = 0.f;      // chips row height (0 when no images)
 
     // IME composition (marked text lives outside `text` until committed)
     std::string marked;
@@ -342,6 +356,11 @@ struct ChatTokens {
 
 struct ModelPickerState {
     float scroll = 0.f;
+    std::string active_tab;          // "favorites", "codex", "claude", "antigravity", "cursor", "opencode", "pi", ...
+    std::string search_query;
+    bool search_focused = false;
+    bool compact_drawer_open = false;
+    std::vector<std::string> visible_models;  // top visible models for Cmd+1..Cmd+9 shortcuts
 };
 
 // ---------------------------------------------------------------------------
@@ -359,6 +378,7 @@ struct TurnLayout {
     std::vector<LineGeom> user_lines;
     float user_line_h = 0.f;
     float user_card_w = 0.f;
+    float user_images_h = 0.f;  // attached-image chip row (0 when none)
 
     // assistant turn
     MdParseCache text_cache;
@@ -495,6 +515,10 @@ bool composer_handle_text(ChatCtx& ctx, const InputEvent& ev);
 void composer_insert_text(ChatCtx& ctx, std::string_view text);
 void composer_send(ChatCtx& ctx);
 void run_slash_command(ChatCtx& ctx, const std::string& cmd);
+// Adds an image to the outgoing prompt (no-op when the cap is reached).
+void composer_add_image(ChatCtx& ctx, ImageAttachment image);
+// Attach-button file pick: images become chips, other files insert an @mention.
+void composer_attach_file(ChatCtx& ctx, const std::string& path);
 // Click inside the composer: focuses and positions the caret from `pos`.
 void composer_focus_click(ChatCtx& ctx, Point pos);
 // Popup acceptance (dispatched from hit regions).

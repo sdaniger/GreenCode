@@ -463,7 +463,7 @@ struct FontAtlas::Impl {
     bool allocate_glyph(uint32_t w, uint32_t h, uint32_t& out_x, uint32_t& out_y) {
         const uint32_t packed_w = w + 2;
         const uint32_t packed_h = h + 2;
-        for (int attempt = 0; attempt < 2; ++attempt) {
+        for (int attempt = 0; attempt < 3; ++attempt) {
             uint32_t x = shelf_x;
             uint32_t y = shelf_y;
             uint32_t row_height = shelf_height;
@@ -481,6 +481,16 @@ struct FontAtlas::Impl {
                 return true;
             }
             if (attempt == 0 && expand_atlas()) continue;
+            if (attempt == 1) {
+                // Atlas is full at max width: reset glyph cache so active glyphs re-rasterize
+                glyph_cache.clear();
+                std::fill(pixels.begin(), pixels.end(), uint8_t{0});
+                shelf_x = 0;
+                shelf_y = 0;
+                shelf_height = 0;
+                ++atlas_version;
+                continue;
+            }
             break;
         }
         return false;

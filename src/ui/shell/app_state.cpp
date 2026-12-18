@@ -185,15 +185,20 @@ std::vector<TranscriptTurn> turns_from_messages(const std::vector<Message>& mess
     for (const auto& m : messages) {
         if (m.role == Role::User) {
             std::string text;
+            uint32_t image_count = 0;
             for (const auto& b : m.content) {
-                if (b.kind != Block::Kind::Text) continue;
-                if (!text.empty()) text += "\n";
-                text += b.text;
+                if (b.kind == Block::Kind::Text) {
+                    if (!text.empty()) text += "\n";
+                    text += b.text;
+                } else if (b.kind == Block::Kind::Image) {
+                    ++image_count;
+                }
             }
-            if (text.empty()) continue;  // pure tool-result message
+            if (text.empty() && image_count == 0) continue;  // pure tool-result message
             TranscriptTurn turn;
             turn.kind = TranscriptTurn::Kind::User;
             turn.text = std::move(text);
+            turn.image_count = image_count;
             turns.push_back(std::move(turn));
             continue;
         }
@@ -437,7 +442,8 @@ std::string AppState::create_new_thread(const std::filesystem::path& cwd) {
         if (ec) dir = home_dir();
     }
 
-    SessionMeta meta = SessionMeta::create_new(dir, cfg.model, "native");
+    SessionMeta meta = SessionMeta::create_new(dir, cfg.model,
+                                               active_backend.empty() ? "native" : active_backend);
     meta.mode = cfg.mode;
     if (store) {
         auto saved = store->save_meta(meta);
@@ -455,6 +461,112 @@ std::string AppState::create_new_thread(const std::filesystem::path& cwd) {
     (void)ensure_runtime(meta.id);
     navigate(RouteKind::Thread, meta.id);
     return meta.id;
+}
+
+std::string AppState::create_worktree_thread(const std::filesystem::path& repo_cwd,
+                                             const std::string& branch) {
+    std::filesystem::path dir = repo_cwd.empty() ? active_cwd : repo_cwd;
+    auto root = git::repo_root(dir);
+    if (!root) {
+        push_toast("Not a Git repository", "Open a Git project to create an isolated worktree thread", true);
+        return {};
+    }
+    git::WorktreeCreateOptions opts;
+    opts.branch = branch.empty() ? ("gc/wt-" + std::to_string(unix_time_ms() % 1000000)) : branch;
+    opts.base_ref = "HEAD";
+    std::string base_branch = git::current_branch(*root);
+    auto wt = git::create_worktree_ex(*root, opts);
+    if (!wt) {
+        push_toast("Worktree creation failed", wt.err, true);
+        return {};
+    }
+
+    SessionMeta meta = SessionMeta::create_new(wt.value().path, cfg.model,
+                                               active_backend.empty() ? "native" : active_backend);
+    meta.title = "Worktree: " + wt.value().branch;
+    meta.mode = cfg.mode;
+    meta.repo = *root;
+    WorktreeBinding wb;
+    wb.repo_root = *root;
+    wb.worktree_path = wt.value().path;
+    wb.branch = wt.value().branch;
+    wb.base_branch = base_branch;
+    wb.auto_cleanup = false;
+    meta.worktree = std::move(wb);
+
+    if (store) (void)store->save_meta(meta);
+    sessions.insert(sessions.begin(), meta);
+
+    TabItem tab;
+    tab.session_id = meta.id;
+    tab.title = meta.title;
+    tab.provider_hint = shell::provider_of_model(meta.model);
+    tabs.push_back(std::move(tab));
+
+    (void)ensure_runtime(meta.id);
+    navigate(RouteKind::Thread, meta.id);
+    push_toast("Worktree thread created", wt.value().branch);
+    return meta.id;
+}
+
+std::string AppState::fork_active_thread() {
+    if (active_session_id.empty() || !store) {
+        push_toast("No active thread to fork", "", true);
+        return {};
+    }
+    auto forked = store->fork_session(active_session_id);
+    if (!forked) {
+        push_toast("Fork failed", forked.err, true);
+        return {};
+    }
+    SessionMeta meta = std::move(forked.value());
+    sessions.insert(sessions.begin(), meta);
+    open_thread(meta.id);
+    push_toast("Thread forked", meta.title.empty() ? meta.id : meta.title);
+    return meta.id;
+}
+
+std::shared_ptr<Orchestrator> AppState::ensure_orchestrator() {
+    if (!orchestrator) {
+        orchestrator = std::make_shared<Orchestrator>(cfg, store);
+        orchestrator->load_persisted_runs();
+        auto* win = window;
+        orchestrator->set_progress_callback([win](const OrchestrationRun&) {
+            if (win) win->request_redraw();
+        });
+    } else {
+        orchestrator->update_config(cfg);
+    }
+    return orchestrator;
+}
+
+std::string AppState::launch_pipeline_orchestration(const std::string& goal) {
+    auto orch = ensure_orchestrator();
+    std::string g = goal.empty() ? "Analyze the repository, implement improvements, and review the diff" : goal;
+    auto plan = OrchestrationPlan::make_pipeline(active_cwd, g, cfg.model, cfg.model, cfg.model);
+    std::string run_id = orch->start_async(plan);
+    push_toast("Pipeline launched", "Planner → Worker → Reviewer (" + run_id + ")");
+    return run_id;
+}
+
+std::string AppState::launch_fanout_orchestration(const std::string& goal) {
+    auto orch = ensure_orchestrator();
+    std::string g = goal.empty() ? "Explore two independent solutions and synthesize the best approach" : goal;
+    std::vector<std::pair<std::string, std::string>> pairs;
+    for (const auto& b : cfg.backends) {
+        if (b.available && b.enabled && pairs.size() < 3) {
+            pairs.push_back({b.name, cfg.model});
+        }
+    }
+    if (pairs.size() < 2) {
+        pairs.clear();
+        pairs.push_back({"native", cfg.model});
+        pairs.push_back({"native", cfg.subagent_model.value_or(cfg.model)});
+    }
+    auto plan = OrchestrationPlan::make_fanout(active_cwd, g, pairs);
+    std::string run_id = orch->start_async(plan);
+    push_toast("Fan-out launched", std::to_string(pairs.size()) + " parallel agents (" + run_id + ")");
+    return run_id;
 }
 
 void AppState::open_thread(const std::string& session_id) {
@@ -571,11 +683,11 @@ std::shared_ptr<ThreadRuntime> AppState::ensure_runtime(const std::string& sessi
 // Prompting & permissions
 // ---------------------------------------------------------------------------
 
-void AppState::send_user_prompt(const std::string& text) {
+void AppState::send_user_prompt(const std::string& text, std::vector<ImageAttachment> images) {
     const bool blank = std::all_of(text.begin(), text.end(), [](unsigned char c) {
         return std::isspace(c) != 0;
     });
-    if (text.empty() || blank) return;
+    if ((text.empty() || blank) && images.empty()) return;
 
     std::string sid;
     if (route == RouteKind::Thread && !active_session_id.empty()) {
@@ -589,11 +701,17 @@ void AppState::send_user_prompt(const std::string& text) {
     if (!rt || !rt->agent) return;
 
     const bool steering = rt->running;
+    if (steering && !images.empty()) {
+        // Steering queue is text-only; keep the draft so nothing is lost.
+        push_toast("Turn in progress", "Wait for the current turn to finish before sending images", true);
+        return;
+    }
 
     // Optimistic user turn so the UI feels instant.
     TranscriptTurn user_turn;
     user_turn.kind = TranscriptTurn::Kind::User;
     user_turn.text = text;
+    user_turn.image_count = static_cast<uint32_t>(images.size());
     rt->turns.push_back(std::move(user_turn));
 
     if (steering) {
@@ -602,7 +720,7 @@ void AppState::send_user_prompt(const std::string& text) {
         rt->running = true;
         book_set_turn_start(this, sid, unix_time_ms());
         book_note_optimistic_turn(this, sid, true);
-        auto res = rt->agent->send_prompt(text);
+        auto res = rt->agent->send_prompt(text, std::move(images));
         if (!res) {
             rt->running = false;
             (void)book_take_turn_start(this, sid);
@@ -652,17 +770,19 @@ void AppState::answer_permission(Decision d) {
 
 void AppState::set_active_model(const std::string& model_spec) {
     if (model_spec.empty()) return;
-    bool is_backend = (model_spec == "native");
-    if (!is_backend) {
+    auto has_backend_name = [&](std::string_view name) -> bool {
+        if (name == "native") return true;
         for (const auto& b : cfg.backends) {
-            if (b.name == model_spec) {
-                is_backend = true;
-                break;
-            }
+            if (b.name == name) return true;
         }
-    }
+        return false;
+    };
+
     auto rt = active_runtime();
-    if (is_backend) {
+
+    // Case 1: Bare backend name (e.g. "antigravity", "claude", "gemini", "native")
+    if (has_backend_name(model_spec)) {
+        active_backend = model_spec;
         if (rt && rt->agent) rt->agent->set_backend(model_spec);
         for (auto& m : sessions) {
             if (m.id != active_session_id) continue;
@@ -676,6 +796,35 @@ void AppState::set_active_model(const std::string& model_spec) {
         return;
     }
 
+    // Case 2: Backend-qualified model (e.g. "antigravity/gemini-4-hydrogen", "codex/gpt-6.2-sol",
+    // "omp/anthropic/claude-opus-5-5")
+    auto slash = model_spec.find('/');
+    if (slash != std::string::npos) {
+        std::string prefix = model_spec.substr(0, slash);
+        std::string sub_model = model_spec.substr(slash + 1);
+        if (prefix != "native" && has_backend_name(prefix) && !sub_model.empty()) {
+            active_backend = prefix;
+            cfg.model = sub_model;
+            if (rt && rt->agent) {
+                rt->agent->set_backend(prefix);
+                rt->agent->set_model(sub_model);
+            }
+            for (auto& m : sessions) {
+                if (m.id != active_session_id) continue;
+                m.backend = prefix;
+                m.model = sub_model;
+                if (store) (void)store->save_meta(m);
+                for (auto& tab : tabs) {
+                    if (tab.session_id == m.id) tab.provider_hint = prefix;
+                }
+                break;
+            }
+            return;
+        }
+    }
+
+    // Case 3: Direct API provider model (e.g. "anthropic/claude-sonnet-5-5", "openai/gpt-6-luna")
+    active_backend = "native";
     cfg.model = model_spec;
     if (rt && rt->agent) {
         rt->agent->set_backend("native");

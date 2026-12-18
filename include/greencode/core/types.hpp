@@ -138,6 +138,15 @@ struct Block {
     static Block from_json(const Json& j);
 };
 
+// An image attached to an outgoing user prompt (composer paste / attach button).
+// Carried alongside the prompt text until the agent loop folds it into the
+// user Message as Block::Kind::Image blocks.
+struct ImageAttachment {
+    std::string mime_type;   // "image/png", "image/jpeg", ...
+    std::string data_base64;  // base64-encoded image bytes
+    std::string name;        // display name (optional)
+};
+
 struct Message {
     Role role = Role::User;
     std::vector<Block> content;
@@ -243,12 +252,14 @@ struct Event {
 class EventQueue {
 public:
     void push(Event ev) {
+        std::function<void()> cb;
         {
             std::lock_guard<std::mutex> lk(mu_);
             queue_.push_back(std::move(ev));
+            cb = on_notify_;
         }
         cv_.notify_one();
-        if (on_notify_) on_notify_();
+        if (cb) cb();
     }
 
     std::vector<Event> drain() {

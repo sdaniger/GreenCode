@@ -1108,6 +1108,67 @@ TEST(session_store_create_append_list_load) {
     ASSERT_EQ(store.cached_count(), 1u);
 }
 
+TEST(block_image_json_roundtrip) {
+    Block img = Block::make_image("image/png", "aGVsbG8td29ybGQ=");
+    Block parsed = Block::from_json(img.to_json());
+    ASSERT_EQ(parsed.kind, Block::Kind::Image);
+    ASSERT_EQ(parsed.mime_type, "image/png");
+    ASSERT_EQ(parsed.data_base64, "aGVsbG8td29ybGQ=");
+
+    // A user message mixing text and images survives a Message round-trip.
+    Message m;
+    m.role = Role::User;
+    m.content.push_back(Block::make_text("look at this"));
+    m.content.push_back(Block::make_image("image/jpeg", "AAEBBA=="));
+    Message back = Message::from_json(m.to_json());
+    ASSERT_EQ(back.role, Role::User);
+    ASSERT_EQ(back.content.size(), 2u);
+    ASSERT_EQ(back.content[0].kind, Block::Kind::Text);
+    ASSERT_EQ(back.content[0].text, "look at this");
+    ASSERT_EQ(back.content[1].kind, Block::Kind::Image);
+    ASSERT_EQ(back.content[1].mime_type, "image/jpeg");
+    ASSERT_EQ(back.content[1].data_base64, "AAEBBA==");
+}
+
+TEST(session_store_image_message_roundtrip) {
+    TestHomeGuard home("gc_session_image");
+
+    SessionStore store;
+    SessionMeta meta = SessionMeta::create_new("/tmp/project", "test-model");
+    ASSERT_OK(store.save_meta(meta));
+
+    // Image-only user turn (composer paste with no text).
+    Message image_only;
+    image_only.role = Role::User;
+    image_only.content.push_back(Block::make_image("image/png", "iVBORw0KGgo="));
+    ASSERT_OK(store.append_message(meta.id, image_only));
+
+    // Text + image user turn.
+    Message mixed;
+    mixed.role = Role::User;
+    mixed.content.push_back(Block::make_text("what is in this screenshot?"));
+    mixed.content.push_back(Block::make_image("image/png", "iVBORw0KGgo="));
+    ASSERT_OK(store.append_message(meta.id, mixed));
+
+    store.clear_cache();  // force reload from disk
+    auto full = store.load_full(meta.id);
+    ASSERT_OK(full);
+    ASSERT_EQ(full.value().messages.size(), 2u);
+
+    const auto& first = full.value().messages[0];
+    ASSERT_EQ(first.role, Role::User);
+    ASSERT_EQ(first.content.size(), 1u);
+    ASSERT_EQ(first.content[0].kind, Block::Kind::Image);
+    ASSERT_EQ(first.content[0].mime_type, "image/png");
+    ASSERT_EQ(first.content[0].data_base64, "iVBORw0KGgo=");
+
+    const auto& second = full.value().messages[1];
+    ASSERT_EQ(second.content.size(), 2u);
+    ASSERT_EQ(second.content[0].kind, Block::Kind::Text);
+    ASSERT_EQ(second.content[0].text, "what is in this screenshot?");
+    ASSERT_EQ(second.content[1].kind, Block::Kind::Image);
+}
+
 TEST(session_store_lru_bounded_cache) {
     TestHomeGuard home("gc_session_lru");
 
@@ -3846,6 +3907,261 @@ TEST(settings_providers_tab_scrolls) {
     ASSERT_TRUE(after->y < before->y);  // content moved up
 
     reset_settings_ui_state();
+}
+
+// ===========================================================================
+// Per-Harness Token Limits, Compaction Hardening, Worktrees & Orchestrator
+// ===========================================================================
+
+TEST(config_per_harness_limits_and_roundtrip) {
+    TestHomeGuard home("gc_harness_cfg");
+    Config cfg = Config::defaults();
+
+    // Distinct context windows and conservative Synara-style auto-compact defaults
+    ASSERT_EQ(cfg.effective_context_window("claude"), 1000000u);
+    ASSERT_EQ(cfg.effective_context_window("claude", "claude-haiku-4-5-20251001"), 200000u);
+    ASSERT_EQ(cfg.effective_context_window("codex"), 400000u);
+    ASSERT_EQ(cfg.effective_context_window("gemini"), 1000000u);
+    ASSERT_EQ(cfg.effective_context_window("vibe"), 256000u);
+    ASSERT_EQ(cfg.effective_context_window("ollama"), 32768u);
+    ASSERT_EQ(cfg.effective_context_window("omp", "anthropic/claude-opus-5-5"), 1000000u);
+    ASSERT_EQ(cfg.effective_context_window("omp", "openai-codex/gpt-6.2-sol"), 400000u);
+    ASSERT_EQ(cfg.effective_compact_at("claude"), 160000u);
+    ASSERT_EQ(cfg.effective_compact_at("codex"), 160000u);
+    ASSERT_EQ(cfg.effective_compact_at("gemini"), 160000u);
+    ASSERT_EQ(cfg.effective_compact_at("deepseek"), 110000u);
+    ASSERT_EQ(cfg.effective_compact_at("ollama"), 28000u);
+    ASSERT_EQ(cfg.effective_max_tokens("codex"), 32768u);
+    ASSERT_EQ(cfg.effective_max_tokens("gemini"), 65536u);
+    ASSERT_EQ(Config::harness_display_name("claude"), "Claude Code");
+    ASSERT_EQ(Config::harness_effort_levels("claude").size(), 6u);
+    ASSERT_EQ(Config::harness_effort_levels("claude").back(), "max");
+    ASSERT_EQ(Config::harness_effort_levels("codex").back(), "max");
+    ASSERT_EQ(Config::harness_effort_levels("google").back(), "max");
+    ASSERT_EQ(Config::harness_effort_levels("antigravity").back(), "max");
+
+    // Antigravity must NOT hijack google/* direct API models, and must expose its own discovered models
+    cfg.discovered_backend_models["antigravity"] = {"gemini-4-hydrogen", "claude-opus-5-5"};
+    BackendCfg agy_b;
+    agy_b.name = "antigravity";
+    agy_b.available = true;
+    agy_b.enabled = true;
+    cfg.backends.push_back(agy_b);
+    auto agy_models = cfg.models_for_harness("antigravity");
+    ASSERT_EQ(agy_models.size(), 2u);
+    ASSERT_EQ(agy_models[0], "antigravity/gemini-4-hydrogen");
+    for (const auto& m : agy_models) {
+        ASSERT_TRUE(m.rfind("google/", 0) != 0);
+    }
+    // "all" must include all provider models + discovered backend models
+    ASSERT_TRUE(cfg.models_for_harness("all").size() >= cfg.all_picker_models().size() + 2u);
+
+    // Override per-harness settings + favorites and round-trip through TOML
+    HarnessSettings claude_ov = Config::default_harness_settings("claude");
+    claude_ov.effort = "xhigh";
+    claude_ov.auto_compact_mode = false;
+    claude_ov.compact_at = 120000;
+    cfg.harness_settings["claude"] = claude_ov;
+    cfg.favorite_models = {"anthropic/claude-opus-4-5", "openai/gpt-5.2"};
+
+    auto cfg_path = Config::config_path();
+    ASSERT_OK(cfg.save_to(cfg_path));
+    auto loaded = Config::load_from(cfg_path);
+    ASSERT_OK(loaded);
+    ASSERT_EQ(loaded.value().effective_compact_at("claude"), 120000u);
+    ASSERT_EQ(loaded.value().effective_context_window("claude"), 120000u);
+    ASSERT_EQ(loaded.value().effective_compact_at("gemini"), 160000u);
+    ASSERT_EQ(loaded.value().effective_context_window("gemini"), 1000000u);
+    ASSERT_TRUE(loaded.value().effective_effort("claude").has_value());
+    ASSERT_EQ(*loaded.value().effective_effort("claude"), "xhigh");
+    ASSERT_EQ(loaded.value().favorite_models.size(), 2u);
+    ASSERT_EQ(loaded.value().models_for_harness("favorites").size(), 2u);
+}
+
+TEST(compact_utf8_underflow_and_image_tokens) {
+    // Image token estimate should be ~1600/image, not base64.size()/3.5 (~285K for 1MB)
+    Message img_msg;
+    img_msg.role = Role::User;
+    img_msg.content.push_back(Block::make_image("image/png", std::string(100000, 'A')));
+    uint64_t est = ContextCompactor::estimate_tokens("", {img_msg});
+    ASSERT_TRUE(est >= 1000u && est < 5000u);
+
+    // Snap compaction with Japanese UTF-8 tool output must keep valid UTF-8 and never orphan tool_result
+    std::vector<Message> msgs;
+    for (int i = 0; i < 12; ++i) {
+        msgs.push_back(Message::user("質問 " + std::to_string(i)));
+        Message asst;
+        asst.role = Role::Assistant;
+        asst.content.push_back(Block::make_tool_use("call_" + std::to_string(i), "read_file", Json::object()));
+        msgs.push_back(std::move(asst));
+
+        Message tr_msg;
+        tr_msg.role = Role::User;
+        std::string jp_out;
+        for (int k = 0; k < 200; ++k) jp_out += "日本語テスト出力";
+        tr_msg.content.push_back(Block::make_tool_result("call_" + std::to_string(i), std::move(jp_out)));
+        msgs.push_back(std::move(tr_msg));
+    }
+    auto compacted = ContextCompactor::compact(nullptr, "test-model", msgs, "snap");
+    ASSERT_OK(compacted);
+    ASSERT_FALSE(compacted.value().empty());
+    // Must not contain truncated UTF-8 sequences
+    for (const auto& m : compacted.value()) {
+        for (const auto& p : m.content) {
+            for (size_t i = 0; i < p.text.size(); ) {
+                unsigned char c = static_cast<unsigned char>(p.text[i]);
+                size_t len = (c < 0x80) ? 1 : ((c & 0xE0) == 0xC0) ? 2 : ((c & 0xF0) == 0xE0) ? 3 : 4;
+                ASSERT_TRUE(i + len <= p.text.size());
+                i += len;
+            }
+        }
+    }
+}
+
+TEST(session_worktree_binding_and_turn_queue) {
+    TestHomeGuard home("gc_wt_queue");
+    auto store = std::make_shared<SessionStore>();
+    SessionMeta meta = SessionMeta::create_new("/tmp/wt-test", "anthropic/claude-sonnet-5-5");
+    WorktreeBinding wb;
+    wb.repo_root = "/tmp/repo";
+    wb.worktree_path = "/tmp/repo/.greencode/worktrees/gc-feat";
+    wb.branch = "gc/feat";
+    wb.base_branch = "main";
+    wb.auto_cleanup = true;
+    meta.worktree = wb;
+    meta.orchestration_run_id = "orch-1234";
+
+    Json j = meta.to_json();
+    SessionMeta back = SessionMeta::from_json(j);
+    ASSERT_TRUE(back.worktree.has_value());
+    ASSERT_EQ(back.worktree->branch, "gc/feat");
+    ASSERT_EQ(back.worktree->base_branch, "main");
+    ASSERT_TRUE(back.worktree->auto_cleanup);
+    ASSERT_TRUE(back.orchestration_run_id.has_value());
+    ASSERT_EQ(*back.orchestration_run_id, "orch-1234");
+
+    ASSERT_OK(store->save_meta(meta));
+    AgentSession session(Config::defaults(), meta, store);
+    session.enqueue_turn("first queued turn");
+    session.enqueue_turn("second queued turn");
+    ASSERT_EQ(session.queued_turns().size(), 2u);
+    auto popped = session.pop_next_queued_turn();
+    ASSERT_TRUE(popped.has_value());
+    ASSERT_EQ(*popped, "first queued turn");
+    ASSERT_EQ(session.queued_turns().size(), 1u);
+    ASSERT_TRUE(session.remove_queued_turn(0));
+    ASSERT_EQ(session.queued_turns().size(), 0u);
+}
+
+TEST(git_worktree_lifecycle_diff_and_merge) {
+    TestHomeGuard home("gc_git_wt");
+    fs::path repo = home.dir / "repo";
+    fs::create_directories(repo);
+
+    auto run_git = [&](const fs::path& dir, const std::string& args) {
+        std::string cmd = "git -C \"" + dir.string() + "\" " + args + " >/dev/null 2>&1";
+        ASSERT_EQ(std::system(cmd.c_str()), 0);
+    };
+    run_git(repo, "init -b main");
+    run_git(repo, "config user.email test@greencode.dev");
+    run_git(repo, "config user.name GreenCodeTest");
+    write_file(repo / "README.md", "base\n");
+    run_git(repo, "add -A");
+    run_git(repo, "commit -m \"initial\"");
+
+    git::WorktreeCreateOptions opts;
+    opts.branch = "gc/test-feature";
+    opts.base_ref = "main";
+    auto wt = git::create_worktree_ex(repo, opts);
+    ASSERT_OK(wt);
+    ASSERT_TRUE(fs::exists(wt.value().path));
+    ASSERT_EQ(wt.value().branch, "gc/test-feature");
+
+    write_file(wt.value().path / "feature.txt", "hello worktree\n");
+    ASSERT_OK(git::stage_all(wt.value().path));
+    ASSERT_OK(git::commit(wt.value().path, "add feature"));
+
+    auto dr = git::diff_range(wt.value().path, "main", "HEAD");
+    ASSERT_OK(dr);
+    ASSERT_TRUE(dr.value().find("hello worktree") != std::string::npos);
+
+    auto merged = git::merge_branch(repo, "gc/test-feature", false, "Merge feature");
+    ASSERT_OK(merged);
+    ASSERT_TRUE(merged.value().merged);
+    ASSERT_FALSE(merged.value().had_conflicts);
+    ASSERT_TRUE(fs::exists(repo / "feature.txt"));
+
+    ASSERT_OK(git::remove_worktree(repo, wt.value().path, true));
+    ASSERT_OK(git::prune_worktrees(repo));
+    ASSERT_OK(git::delete_branch(repo, "gc/test-feature", true));
+}
+
+TEST(orchestrator_validation_pipeline_fanout_and_failure_skip) {
+    TestHomeGuard home("gc_orch");
+    auto store = std::make_shared<SessionStore>();
+
+    // 1. Validation: cycle detection
+    OrchestrationPlan cyc;
+    cyc.tasks.push_back(OrchestrationTaskSpec{"a", "A", "worker", "p", "", "", PermissionMode::Ask, {"b"}});
+    cyc.tasks.push_back(OrchestrationTaskSpec{"b", "B", "worker", "p", "", "", PermissionMode::Ask, {"a"}});
+    ASSERT_FALSE(Orchestrator::validate_plan(cyc).ok);
+
+    // 2. Prompt interpolation
+    std::map<std::string, std::string> outs = {{"plan", "step1-plan"}};
+    std::string interp = Orchestrator::interpolate_prompt("Goal={{goal}}; Plan={{steps.plan.output}}", "Ship v2", outs);
+    ASSERT_EQ(interp, "Goal=Ship v2; Plan=step1-plan");
+
+    // 3. Planner -> Worker -> Reviewer pipeline execution
+    std::mutex log_mu;
+    std::vector<std::string> exec_order;
+    Orchestrator orch(Config::defaults(), store,
+        [&](const OrchestrationTaskSpec& spec, const fs::path&, const std::string& prompt, const std::atomic<bool>&) {
+            {
+                std::lock_guard<std::mutex> lk(log_mu);
+                exec_order.push_back(spec.id);
+            }
+            if (spec.id == "implement") {
+                if (prompt.find("OUT:plan") == std::string::npos) {
+                    return Result<std::string>::failure("missing interpolated plan output");
+                }
+            }
+            return Result<std::string>::success("OUT:" + spec.id);
+        });
+
+    auto pipe = OrchestrationPlan::make_pipeline(home.dir, "Build feature", "", "", "", IsolationMode::SharedCwd);
+    auto run_res = orch.run_sync(pipe);
+    ASSERT_OK(run_res);
+    ASSERT_EQ(run_res.value().status, TaskStatus::Completed);
+    ASSERT_EQ(exec_order.size(), 3u);
+    ASSERT_EQ(exec_order[0], "plan");
+    ASSERT_EQ(exec_order[1], "implement");
+    ASSERT_EQ(exec_order[2], "review");
+
+    // 4. Multi-agent fan-out execution + JSON round-trip
+    auto fan = OrchestrationPlan::make_fanout(
+        home.dir, "Compare approaches",
+        {{"claude", "anthropic/claude-opus-4-5"}, {"codex", "openai/gpt-5.2"}},
+        IsolationMode::SharedCwd);
+    auto fan_res = orch.run_sync(fan);
+    ASSERT_OK(fan_res);
+    ASSERT_EQ(fan_res.value().status, TaskStatus::Completed);
+    ASSERT_EQ(fan_res.value().tasks.size(), 3u);
+    OrchestrationRun rt = OrchestrationRun::from_json(fan_res.value().to_json());
+    ASSERT_EQ(rt.run_id, fan_res.value().run_id);
+    ASSERT_EQ(rt.tasks.size(), 3u);
+
+    // 5. Upstream failure skips downstream dependent task
+    Orchestrator fail_orch(Config::defaults(), store,
+        [](const OrchestrationTaskSpec& spec, const fs::path&, const std::string&, const std::atomic<bool>&) {
+            if (spec.id == "plan") return Result<std::string>::failure("boom");
+            return Result<std::string>::success("ok");
+        });
+    auto fail_res = fail_orch.run_sync(pipe);
+    ASSERT_OK(fail_res);
+    ASSERT_EQ(fail_res.value().status, TaskStatus::Failed);
+    ASSERT_EQ(fail_res.value().tasks[0].status, TaskStatus::Failed);
+    ASSERT_EQ(fail_res.value().tasks[1].status, TaskStatus::Skipped);
+    ASSERT_EQ(fail_res.value().tasks[2].status, TaskStatus::Skipped);
 }
 
 // ===========================================================================

@@ -216,7 +216,11 @@ struct McpClient::Impl {
         auto written = send(message);
         if (!written) return Result<Json>::failure(written.err);
 
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(15000);
         for (;;) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return Result<Json>::failure("MCP request timed out: " + std::string(method));
+            }
             auto incoming = read_message();
             if (!incoming) return incoming;
             const Json& response = incoming.value();

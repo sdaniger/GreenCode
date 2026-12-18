@@ -12,6 +12,7 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -56,14 +57,22 @@ bool set_nonblocking(int fd) {
     return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
-bool write_all(int fd, std::string_view data) {
+bool write_all(int fd, std::string_view data, const std::atomic<bool>* stop_flag = nullptr) {
     size_t off = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (off < data.size()) {
+        if (stop_flag && stop_flag->load(std::memory_order_relaxed)) return false;
         const ssize_t n = write(fd, data.data() + off, data.size() - off);
         if (n < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                if (std::chrono::steady_clock::now() >= deadline) return false;
+                struct pollfd pfd{};
+                pfd.fd = fd;
+                pfd.events = POLLOUT;
+                int pr = poll(&pfd, 1, 100);
+                if (pr < 0 && errno != EINTR) return false;
+                if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) return false;
                 continue;
             }
             return false;
@@ -132,9 +141,15 @@ public:
         }
 
         if (pid == 0) {
-            // Child process
+            // Child process: isolate process group and silence stderr to prevent pipe/TUI hangs
+            setpgid(0, 0);
             dup2(stdin_pipe.read_fd, STDIN_FILENO);
             dup2(stdout_pipe.write_fd, STDOUT_FILENO);
+            int devnull = open("/dev/null", O_WRONLY);
+            if (devnull >= 0) {
+                dup2(devnull, STDERR_FILENO);
+                close(devnull);
+            }
 
             stdin_pipe.close_read();
             stdin_pipe.close_write();
@@ -164,10 +179,15 @@ public:
 
         // Parent process
         pid_ = pid;
+        setpgid(pid, pid);
         stdin_pipe.close_read();
         stdout_pipe.close_write();
 
-        stdin_fd_ = stdin_pipe.write_fd;
+        {
+            std::lock_guard<std::mutex> lk(io_->write_mu);
+            io_->stdin_fd = stdin_pipe.write_fd;
+            io_->stopped.store(false, std::memory_order_release);
+        }
         stdout_fd_ = stdout_pipe.read_fd;
         stdin_pipe.write_fd = -1;
         stdout_pipe.read_fd = -1;
@@ -205,11 +225,6 @@ public:
             return Result<void>::failure("timeout waiting for ACP initialize response");
         }
 
-        {
-            Json params = Json::object();
-            send_notification("notifications/initialized", params);
-        }
-
         // Create session
         int64_t session_req_id = 2;
         {
@@ -236,8 +251,21 @@ public:
         }
         session_id_ = session_id;
 
+        // Apply requested model via ACP config option if specified (non-fatal if unsupported).
+        int64_t next_req_id = 3;
+        if (!model.empty()) {
+            Json mparams = Json::object();
+            mparams["sessionId"] = session_id_;
+            mparams["configId"] = "model";
+            mparams["value"] = std::string(model);
+            if (send_request(next_req_id, "session/set_config_option", mparams)) {
+                (void)wait_for_response(next_req_id, std::chrono::seconds(5));
+            }
+            ++next_req_id;
+        }
+
         // Send prompt
-        int64_t prompt_req_id = 3;
+        int64_t prompt_req_id = next_req_id;
         {
             Json params = Json::object();
             params["sessionId"] = session_id_;
@@ -274,7 +302,7 @@ public:
 
             int status = 0;
             const pid_t result = waitpid(pid_, &status, WNOHANG);
-            if (result == pid_ || result < 0) {
+            if (result == pid_ || (result < 0 && errno != EINTR)) {
                 break;
             }
 
@@ -296,9 +324,14 @@ public:
     }
 
     void steer(std::string_view text) override {
-        if (session_id_.empty() || stdin_fd_ < 0) return;
+        std::string sid;
+        {
+            std::lock_guard<std::mutex> lk(io_->write_mu);
+            if (io_->stdin_fd < 0 || session_id_.empty()) return;
+            sid = session_id_;
+        }
         Json params = Json::object();
-        params["sessionId"] = session_id_;
+        params["sessionId"] = std::move(sid);
         Json content = Json::array();
         Json text_block = Json::object();
         text_block["type"] = "text";
@@ -306,21 +339,26 @@ public:
         content.push_back(std::move(text_block));
         params["prompt"] = std::move(content);
 
-        std::lock_guard<std::mutex> lk(write_mu_);
+        // send_request acquires io_->write_mu internally (avoid recursive self-deadlock)
         send_request(100, "session/prompt", params);
     }
 
 private:
+    struct SharedIo {
+        std::mutex write_mu;
+        int stdin_fd = -1;
+        std::atomic<bool> stopped{false};
+    };
+
     BackendCfg cfg_;
     pid_t pid_ = -1;
-    int stdin_fd_ = -1;
+    std::shared_ptr<SharedIo> io_ = std::make_shared<SharedIo>();
     int stdout_fd_ = -1;
     std::string session_id_;
 
     std::thread reader_thread_;
     std::atomic<bool> reader_stop_{false};
 
-    std::mutex write_mu_;
     std::mutex resp_mu_;
     std::map<int64_t, Json> pending_responses_;
     std::set<int64_t> completed_requests_;
@@ -328,12 +366,17 @@ private:
 
     void shutdown() {
         reader_stop_ = true;
+        io_->stopped.store(true, std::memory_order_release);
         if (reader_thread_.joinable()) {
             reader_thread_.join();
         }
-        if (stdin_fd_ >= 0) {
-            close(stdin_fd_);
-            stdin_fd_ = -1;
+        {
+            std::lock_guard<std::mutex> lk(io_->write_mu);
+            if (io_->stdin_fd >= 0) {
+                close(io_->stdin_fd);
+                io_->stdin_fd = -1;
+            }
+            session_id_.clear();
         }
         if (stdout_fd_ >= 0) {
             close(stdout_fd_);
@@ -341,35 +384,39 @@ private:
         }
         if (pid_ > 0) {
             int status = 0;
-            waitpid(pid_, &status, WNOHANG);
-            if (kill(pid_, 0) == 0) {
-                kill(pid_, SIGTERM);
+            pid_t r = waitpid(pid_, &status, WNOHANG);
+            if (r == 0) {
+                kill(-pid_, SIGTERM);
+                bool reaped = false;
                 for (int i = 0; i < 20; ++i) {
-                    if (waitpid(pid_, &status, WNOHANG) == pid_) break;
+                    r = waitpid(pid_, &status, WNOHANG);
+                    if (r == pid_ || (r < 0 && errno != EINTR)) {
+                        reaped = true;
+                        break;
+                    }
                     std::this_thread::sleep_for(std::chrono::milliseconds(50));
                 }
-                if (kill(pid_, 0) == 0) {
-                    kill(pid_, SIGKILL);
-                    waitpid(pid_, &status, 0);
+                if (!reaped) {
+                    kill(-pid_, SIGKILL);
+                    while (waitpid(pid_, &status, 0) < 0 && errno == EINTR) {}
                 }
             }
             pid_ = -1;
         }
-        session_id_.clear();
     }
 
     bool send_request(int64_t id, std::string_view method, const Json& params) {
-        if (stdin_fd_ < 0) return false;
         const std::string msg = make_jsonrpc_request(id, method, params);
-        std::lock_guard<std::mutex> lk(write_mu_);
-        return write_all(stdin_fd_, msg);
+        std::lock_guard<std::mutex> lk(io_->write_mu);
+        if (io_->stdin_fd < 0) return false;
+        return write_all(io_->stdin_fd, msg, &io_->stopped);
     }
 
     bool send_notification(std::string_view method, const Json& params) {
-        if (stdin_fd_ < 0) return false;
         const std::string msg = make_jsonrpc_notification(method, params);
-        std::lock_guard<std::mutex> lk(write_mu_);
-        return write_all(stdin_fd_, msg);
+        std::lock_guard<std::mutex> lk(io_->write_mu);
+        if (io_->stdin_fd < 0) return false;
+        return write_all(io_->stdin_fd, msg, &io_->stopped);
     }
 
     // JSON-RPC error message of a finished request, or "" when it succeeded.
@@ -516,6 +563,20 @@ private:
                 }
                 events.push(std::move(ev));
             }
+        } else if (update_type == "usage_update") {
+            Event ev;
+            ev.kind = Event::Kind::UsageUpdate;
+            if (update.contains("_meta") && update["_meta"].is_object()) {
+                const Json& meta = update["_meta"];
+                ev.usage.input = static_cast<uint64_t>(meta.get_int("promptTokens", 0));
+                ev.usage.output = static_cast<uint64_t>(meta.get_int("completionTokens", 0));
+                ev.usage.cache_read = static_cast<uint64_t>(meta.get_int("cachedTokens", 0));
+            } else {
+                ev.usage.input = static_cast<uint64_t>(update.get_int("used", 0));
+            }
+            if (ev.usage.input > 0 || ev.usage.output > 0 || ev.usage.cache_read > 0) {
+                events.push(std::move(ev));
+            }
         }
     }
 
@@ -533,9 +594,18 @@ private:
         ev.permission_reply = std::make_shared<std::promise<Decision>>();
         events.push(ev);
 
-        std::thread([this, id, reply = ev.permission_reply]() mutable {
+        auto io = io_;
+        std::thread([io = std::move(io), id, reply = ev.permission_reply]() mutable {
             auto future = reply->get_future();
-            const Decision decision = future.get();
+            while (future.wait_for(std::chrono::milliseconds(50)) != std::future_status::ready) {
+                if (io->stopped.load(std::memory_order_acquire)) return;
+            }
+            Decision decision = Decision::Deny;
+            try {
+                decision = future.get();
+            } catch (...) {
+                return;
+            }
 
             Json result = Json::object();
             Json outcome = Json::object();
@@ -553,9 +623,9 @@ private:
             resp["result"] = std::move(result);
             const std::string msg_str = resp.dump() + "\n";
 
-            std::lock_guard<std::mutex> lk(write_mu_);
-            if (stdin_fd_ >= 0) {
-                write_all(stdin_fd_, msg_str);
+            std::lock_guard<std::mutex> lk(io->write_mu);
+            if (!io->stopped.load(std::memory_order_acquire) && io->stdin_fd >= 0) {
+                write_all(io->stdin_fd, msg_str, &io->stopped);
             }
         }).detach();
     }

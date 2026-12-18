@@ -30,7 +30,7 @@ public:
     AgentSession(const AgentSession&) = delete;
     AgentSession& operator=(const AgentSession&) = delete;
 
-    const SessionMeta& meta() const;
+    SessionMeta meta() const;
     std::vector<Message> messages() const;
     bool is_running() const noexcept;
 
@@ -41,7 +41,15 @@ public:
     void update_config(Config cfg);
 
     // Starts a new turn asynchronously; emits Event::Done when finished.
-    Result<void> send_prompt(std::string text);
+    // `images` are attached to the user message (native providers only;
+    // external backends receive the text prompt alone).
+    Result<void> send_prompt(std::string text, std::vector<ImageAttachment> images = {});
+    // Turn queue (t3code / Synara style): enqueue follow-up turns while running.
+    void enqueue_turn(std::string text);
+    std::vector<std::string> queued_turns() const;
+    bool remove_queued_turn(size_t index);
+    void clear_queued_turns();
+    std::optional<std::string> pop_next_queued_turn();
     // Queues a steering instruction while a turn is running.
     void steer(std::string text);
     // Requests immediate cooperative cancellation of the active turn.
@@ -70,7 +78,7 @@ private:
     std::thread worker_;
 
     void join_worker();
-    void run_turn_worker(std::string prompt);
+    void run_turn_worker(std::string prompt, std::vector<ImageAttachment> images);
 };
 
 // Lightweight multi-step YAML/JSON/TOML workflow executor (serial or parallel steps).

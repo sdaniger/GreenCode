@@ -220,7 +220,7 @@ AgentSession::~AgentSession() {
     active_backends.erase(this);
 }
 
-const SessionMeta& AgentSession::meta() const {
+SessionMeta AgentSession::meta() const {
     std::lock_guard<std::mutex> lock(state_mu_);
     return meta_;
 }
@@ -274,7 +274,7 @@ void AgentSession::update_config(Config cfg) {
     cfg_.mode = meta_.mode;
 }
 
-Result<void> AgentSession::send_prompt(std::string text) {
+Result<void> AgentSession::send_prompt(std::string text, std::vector<ImageAttachment> images) {
     std::lock_guard<std::mutex> lock(state_mu_);
     if (running_.load(std::memory_order_acquire))
         return Result<void>::failure("Agent session is already running");
@@ -282,12 +282,76 @@ Result<void> AgentSession::send_prompt(std::string text) {
     cancel_flag_.store(false, std::memory_order_release);
     running_.store(true, std::memory_order_release);
     try {
-        worker_ = std::thread(&AgentSession::run_turn_worker, this, std::move(text));
+        worker_ = std::thread(&AgentSession::run_turn_worker, this, std::move(text), std::move(images));
     } catch (const std::exception& exception) {
         running_.store(false, std::memory_order_release);
         return Result<void>::failure("Unable to start agent worker: " + std::string(exception.what()));
     }
     return Result<void>::success();
+}
+
+void AgentSession::enqueue_turn(std::string text) {
+    if (text.empty()) return;
+    SessionMeta snapshot;
+    std::shared_ptr<SessionStore> store;
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        meta_.queue.push_back(std::move(text));
+        meta_.updated = unix_time_ms();
+        snapshot = meta_;
+        store = store_;
+    }
+    if (store && !snapshot.id.empty()) (void)store->save_meta(snapshot);
+}
+
+std::vector<std::string> AgentSession::queued_turns() const {
+    std::lock_guard<std::mutex> lock(state_mu_);
+    return meta_.queue;
+}
+
+bool AgentSession::remove_queued_turn(size_t index) {
+    SessionMeta snapshot;
+    std::shared_ptr<SessionStore> store;
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        if (index >= meta_.queue.size()) return false;
+        meta_.queue.erase(meta_.queue.begin() + static_cast<std::ptrdiff_t>(index));
+        meta_.updated = unix_time_ms();
+        snapshot = meta_;
+        store = store_;
+    }
+    if (store && !snapshot.id.empty()) (void)store->save_meta(snapshot);
+    return true;
+}
+
+void AgentSession::clear_queued_turns() {
+    SessionMeta snapshot;
+    std::shared_ptr<SessionStore> store;
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        meta_.queue.clear();
+        meta_.updated = unix_time_ms();
+        snapshot = meta_;
+        store = store_;
+    }
+    if (store && !snapshot.id.empty()) (void)store->save_meta(snapshot);
+}
+
+std::optional<std::string> AgentSession::pop_next_queued_turn() {
+    std::optional<std::string> next;
+    SessionMeta snapshot;
+    std::shared_ptr<SessionStore> store;
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        if (meta_.queue.empty()) return std::nullopt;
+        next = std::move(meta_.queue.front());
+        meta_.queue.erase(meta_.queue.begin());
+        meta_.updated = unix_time_ms();
+        snapshot = meta_;
+        store = store_;
+    }
+    if (store && !snapshot.id.empty()) (void)store->save_meta(snapshot);
+    return next;
 }
 
 void AgentSession::steer(std::string text) {
@@ -344,7 +408,7 @@ Result<void> AgentSession::rewind_to(size_t message_index) {
     return saved ? Result<void>::success() : Result<void>::failure(saved.err);
 }
 
-void AgentSession::run_turn_worker(std::string prompt) {
+void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachment> images) {
     TurnFinalizer turn_finalizer(running_, events_, cancel_flag_);
     Config cfg;
     SessionMeta meta;
@@ -380,14 +444,20 @@ void AgentSession::run_turn_worker(std::string prompt) {
             return;
         }
         if (meta.title.empty()) {
-            meta.title = make_title(prompt);
+            meta.title = make_title(prompt.empty() && !images.empty() ? "Image message" : prompt);
             std::lock_guard<std::mutex> lock(state_mu_);
             meta_.title = meta.title;
             (void)store->save_meta(meta_);
         }
 
-        Message user = Message::user(prompt);
+        Message user;
+        user.role = Role::User;
         user.timestamp_ms = unix_time_ms();
+        if (!prompt.empty()) user.content.push_back(Block::make_text(prompt));
+        for (const auto& img : images) {
+            user.content.push_back(Block::make_image(img.mime_type, img.data_base64));
+        }
+        if (user.content.empty()) user.content.push_back(Block::make_text(std::string()));
         if (meta.backend != "native") {
             auto appended = store->append_message(meta.id, user);
             if (!appended) {
@@ -399,6 +469,10 @@ void AgentSession::run_turn_worker(std::string prompt) {
             committed.id = meta.id;
             committed.text = prompt;
             events_.push(std::move(committed));
+            if (!images.empty()) {
+                emit_notify(events_,
+                            "Images are saved to the transcript; external backends receive text only");
+            }
 
             auto backend_result = ProviderRegistry::create_external_backend(cfg, meta.backend);
             if (!backend_result) {
@@ -516,16 +590,28 @@ void AgentSession::run_turn_worker(std::string prompt) {
                 history.push_back(std::move(steer_message));
             }
 
-            if (cfg.compaction_enabled && cfg.compact_at > 0 &&
+            // Resolve per-harness token limits, compaction threshold, and effort
+            const std::string active_harness = meta.backend.empty() ? "native" : meta.backend;
+            const HarnessSettings hs = cfg.effective_harness(active_harness);
+            const uint64_t effective_compact = cfg.effective_compact_at(active_harness, meta.model);
+            const uint32_t effective_max_tokens = cfg.effective_max_tokens(active_harness);
+            const std::optional<std::string> effective_effort =
+                cfg.effort.has_value() ? cfg.effort : hs.effort;
+
+            // Guard against compaction retry storms if history stays above threshold
+            bool attempted_compaction_this_round = false;
+            if (hs.compaction_enabled && effective_compact > 0 &&
+                !attempted_compaction_this_round &&
                 (completed_tool_rounds == 0 || cfg.compaction_mid_turn)) {
                 const uint64_t estimated = ContextCompactor::estimate_tokens(system, history);
-                if (estimated > cfg.compact_at) {
+                if (estimated > effective_compact && history.size() > 4) {
+                    attempted_compaction_this_round = true;
                     auto compacted = ContextCompactor::compact(provider.get(), model, history, cfg.compaction_method);
-                    if (compacted) {
+                    if (compacted && compacted.value().size() < history.size()) {
                         history = std::move(compacted.value());
                         auto rewritten = store->rewrite_messages(meta.id, history);
                         if (!rewritten) emit_notify(events_, "Context compacted in memory; transcript update failed: " + rewritten.err);
-                    } else {
+                    } else if (!compacted) {
                         emit_notify(events_, "Context compaction failed: " + compacted.err);
                     }
                 }
@@ -536,8 +622,8 @@ void AgentSession::run_turn_worker(std::string prompt) {
             request.system = system;
             request.messages = history;
             request.tools = tool_definitions;
-            request.max_tokens = cfg.max_tokens;
-            request.effort = cfg.effort;
+            request.max_tokens = effective_max_tokens;
+            request.effort = effective_effort;
 
             std::string streamed_text;
             std::string streamed_thinking;

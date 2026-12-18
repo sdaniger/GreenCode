@@ -484,6 +484,9 @@ inline const std::string* hit_key(const std::vector<ShellHits::KeyedHit>& hits, 
 
 enum class PaletteAction : uint8_t {
     NewThread,
+    NewWorktreeThread,
+    ForkThread,
+    OpenOrchestration,
     ToggleSidebar,
     ToggleInspector,
     ToggleTheme,

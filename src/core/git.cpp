@@ -1,6 +1,7 @@
 #include "greencode/core/git.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <sstream>
 #include <string>
@@ -8,6 +9,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -25,7 +27,8 @@ struct SubprocessResult {
 
 // Safe subprocess execution using pipe + fork + execvp (NO shell, NO injection)
 SubprocessResult run_command(const std::filesystem::path& cwd,
-                             const std::vector<std::string>& args) {
+                             const std::vector<std::string>& args,
+                             int timeout_sec = 60) {
     SubprocessResult result;
     if (args.empty()) return result;
 
@@ -47,7 +50,11 @@ SubprocessResult run_command(const std::filesystem::path& cwd,
     }
 
     if (pid == 0) {
-        // Child process
+        // Child process: isolate process group so timeout kills all descendants
+        setpgid(0, 0);
+        // Prevent git from hanging on interactive credential prompts
+        setenv("GIT_TERMINAL_PROMPT", "0", 1);
+
         // Redirect stdout/stderr to pipes
         dup2(stdout_pipe[1], STDOUT_FILENO);
         dup2(stderr_pipe[1], STDERR_FILENO);
@@ -74,83 +81,86 @@ SubprocessResult run_command(const std::filesystem::path& cwd,
     }
 
     // Parent process
+    setpgid(pid, pid);
     close(stdout_pipe[1]);
     close(stderr_pipe[1]);
 
-    // Read stdout and stderr
+    // Set pipes to non-blocking to avoid deadlock (preserve existing flags)
+    auto set_nb = [](int fd) {
+        int fl = fcntl(fd, F_GETFL, 0);
+        if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    };
+    set_nb(stdout_pipe[0]);
+    set_nb(stderr_pipe[0]);
+
     std::array<char, 4096> buf;
-    ssize_t n;
-
-    // Set pipes to non-blocking to avoid deadlock
-    fcntl(stdout_pipe[0], F_SETFL, O_NONBLOCK);
-    fcntl(stderr_pipe[0], F_SETFL, O_NONBLOCK);
-
     bool stdout_open = true;
     bool stderr_open = true;
+    bool timed_out = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_sec);
 
     while (stdout_open || stderr_open) {
-        bool any_read = false;
+        if (std::chrono::steady_clock::now() >= deadline) {
+            timed_out = true;
+            kill(-pid, SIGTERM);
+            usleep(50000);
+            kill(-pid, SIGKILL);
+            break;
+        }
 
+        struct pollfd pfds[2];
+        int nfds = 0;
+        int out_idx = -1, err_idx = -1;
         if (stdout_open) {
-            n = read(stdout_pipe[0], buf.data(), buf.size());
-            if (n > 0) {
-                result.stdout_str.append(buf.data(), static_cast<size_t>(n));
-                any_read = true;
-            } else if (n == 0) {
-                stdout_open = false;
-                close(stdout_pipe[0]);
-            } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
-                stdout_open = false;
-                close(stdout_pipe[0]);
-            }
+            out_idx = nfds;
+            pfds[nfds++] = {stdout_pipe[0], POLLIN, 0};
         }
-
         if (stderr_open) {
-            n = read(stderr_pipe[0], buf.data(), buf.size());
-            if (n > 0) {
-                result.stderr_str.append(buf.data(), static_cast<size_t>(n));
-                any_read = true;
-            } else if (n == 0) {
-                stderr_open = false;
-                close(stderr_pipe[0]);
-            } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
-                stderr_open = false;
-                close(stderr_pipe[0]);
-            }
+            err_idx = nfds;
+            pfds[nfds++] = {stderr_pipe[0], POLLIN, 0};
         }
 
-        if (!any_read && (stdout_open || stderr_open)) {
-            // Check if child has exited
-            int status;
-            pid_t ret = waitpid(pid, &status, WNOHANG);
-            if (ret == pid) {
-                // Child exited; drain remaining data
-                while (stdout_open) {
-                    n = read(stdout_pipe[0], buf.data(), buf.size());
-                    if (n > 0) result.stdout_str.append(buf.data(), static_cast<size_t>(n));
-                    else { stdout_open = false; close(stdout_pipe[0]); }
+        int pr = poll(pfds, nfds, 100);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+
+        auto drain_fd = [&](int fd, bool& open_flag, std::string& dest) {
+            while (open_flag) {
+                ssize_t n = read(fd, buf.data(), buf.size());
+                if (n > 0) {
+                    dest.append(buf.data(), static_cast<size_t>(n));
+                } else if (n == 0) {
+                    open_flag = false;
+                    close(fd);
+                } else {
+                    if (errno == EINTR) continue;
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                    open_flag = false;
+                    close(fd);
                 }
-                while (stderr_open) {
-                    n = read(stderr_pipe[0], buf.data(), buf.size());
-                    if (n > 0) result.stderr_str.append(buf.data(), static_cast<size_t>(n));
-                    else { stderr_open = false; close(stderr_pipe[0]); }
-                }
-                if (WIFEXITED(status)) {
-                    result.exit_code = WEXITSTATUS(status);
-                } else if (WIFSIGNALED(status)) {
-                    result.exit_code = 128 + WTERMSIG(status);
-                }
-                return result;
             }
-            // Small sleep to avoid busy-waiting
-            usleep(1000);
+        };
+
+        if (out_idx >= 0 && (pfds[out_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+            drain_fd(stdout_pipe[0], stdout_open, result.stdout_str);
+        }
+        if (err_idx >= 0 && (pfds[err_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+            drain_fd(stderr_pipe[0], stderr_open, result.stderr_str);
         }
     }
 
-    // Both pipes closed; wait for child
-    int status;
-    waitpid(pid, &status, 0);
-    if (WIFEXITED(status)) {
+    if (stdout_open) close(stdout_pipe[0]);
+    if (stderr_open) close(stderr_pipe[0]);
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (timed_out) {
+        result.exit_code = 124;
+        if (!result.stderr_str.empty()) result.stderr_str += "\n";
+        result.stderr_str += "git command timed out";
+    } else if (WIFEXITED(status)) {
         result.exit_code = WEXITSTATUS(status);
     } else if (WIFSIGNALED(status)) {
         result.exit_code = 128 + WTERMSIG(status);
@@ -510,6 +520,49 @@ Result<WorktreeInfo> create_worktree(const std::filesystem::path& repo,
     return Result<WorktreeInfo>::success(std::move(info));
 }
 
+Result<WorktreeInfo> create_worktree_ex(const std::filesystem::path& repo,
+                                        const WorktreeCreateOptions& opts) {
+    if (opts.branch.empty()) {
+        return Result<WorktreeInfo>::failure("worktree branch name is required");
+    }
+    std::string safe_dir = opts.branch;
+    for (char& c : safe_dir) {
+        if (c == '/' || c == '\\' || c == ' ' || c == ':') c = '-';
+    }
+    std::filesystem::path root = opts.base_dir.empty()
+        ? (repo / ".greencode" / "worktrees")
+        : opts.base_dir;
+    std::error_code ec;
+    std::filesystem::create_directories(root, ec);
+    std::filesystem::path wt_path = root / safe_dir;
+
+    std::vector<std::string> args = {"git", "worktree", "add"};
+    if (opts.create_branch) {
+        args.push_back("-b");
+        args.push_back(opts.branch);
+        args.push_back(wt_path.string());
+        if (!opts.base_ref.empty()) args.push_back(opts.base_ref);
+    } else {
+        args.push_back(wt_path.string());
+        args.push_back(opts.branch);
+    }
+    auto result = run_command(repo, args);
+    if (result.exit_code != 0 && opts.create_branch) {
+        // Fallback when branch already exists
+        result = run_command(repo, {"git", "worktree", "add", wt_path.string(), opts.branch});
+    }
+    if (result.exit_code != 0) {
+        return Result<WorktreeInfo>::failure("git worktree add failed: " + result.stderr_str);
+    }
+
+    WorktreeInfo info;
+    info.path = wt_path;
+    info.branch = opts.branch;
+    auto head_result = run_command(wt_path, {"git", "rev-parse", "HEAD"});
+    if (head_result.exit_code == 0) info.head = trim(head_result.stdout_str);
+    return Result<WorktreeInfo>::success(std::move(info));
+}
+
 Result<void> remove_worktree(const std::filesystem::path& repo,
                              const std::filesystem::path& worktree_path,
                              bool force) {
@@ -519,6 +572,78 @@ Result<void> remove_worktree(const std::filesystem::path& repo,
     auto result = run_command(repo, args);
     if (result.exit_code != 0) {
         return Result<void>::failure("git worktree remove failed: " + result.stderr_str);
+    }
+    return Result<void>::success();
+}
+
+Result<void> prune_worktrees(const std::filesystem::path& repo) {
+    auto result = run_command(repo, {"git", "worktree", "prune"});
+    if (result.exit_code != 0) {
+        return Result<void>::failure("git worktree prune failed: " + result.stderr_str);
+    }
+    return Result<void>::success();
+}
+
+Result<std::string> diff_range(const std::filesystem::path& dir,
+                               std::string_view base_ref,
+                               std::string_view head_ref) {
+    std::string range = std::string(base_ref) + "..." + std::string(head_ref.empty() ? "HEAD" : head_ref);
+    auto result = run_command(dir, {"git", "diff", range});
+    if (result.exit_code != 0) {
+        return Result<std::string>::failure("git diff range failed: " + result.stderr_str);
+    }
+    return Result<std::string>::success(std::move(result.stdout_str));
+}
+
+Result<MergeResult> merge_branch(const std::filesystem::path& dir,
+                                 std::string_view source_branch,
+                                 bool squash,
+                                 std::string_view message) {
+    if (source_branch.empty()) {
+        return Result<MergeResult>::failure("source_branch is empty");
+    }
+    std::vector<std::string> args = {"git", "merge"};
+    if (squash) {
+        args.push_back("--squash");
+    } else {
+        args.push_back("--no-edit");
+        if (!message.empty()) {
+            args.push_back("-m");
+            args.push_back(std::string(message));
+        }
+    }
+    args.push_back(std::string(source_branch));
+
+    auto res = run_command(dir, args);
+    MergeResult out;
+    out.output = res.stdout_str + (res.stderr_str.empty() ? "" : ("\n" + res.stderr_str));
+    if (res.exit_code != 0) {
+        if (out.output.find("CONFLICT") != std::string::npos ||
+            out.output.find("Automatic merge failed") != std::string::npos) {
+            out.had_conflicts = true;
+            // Abort partial merge cleanly so repo stays usable
+            (void)run_command(dir, {"git", "merge", "--abort"});
+            return Result<MergeResult>::success(std::move(out));
+        }
+        return Result<MergeResult>::failure("git merge failed: " + out.output);
+    }
+    if (squash) {
+        std::string msg = message.empty() ? ("Merge " + std::string(source_branch)) : std::string(message);
+        auto cres = commit(dir, msg);
+        if (!cres) return Result<MergeResult>::failure(cres.err);
+        out.commit_hash = cres.value();
+    } else {
+        auto hres = run_command(dir, {"git", "rev-parse", "HEAD"});
+        if (hres.exit_code == 0) out.commit_hash = trim(hres.stdout_str);
+    }
+    out.merged = true;
+    return Result<MergeResult>::success(std::move(out));
+}
+
+Result<void> delete_branch(const std::filesystem::path& dir, std::string_view branch, bool force) {
+    auto res = run_command(dir, {"git", "branch", force ? "-D" : "-d", std::string(branch)});
+    if (res.exit_code != 0) {
+        return Result<void>::failure("git branch delete failed: " + res.stderr_str);
     }
     return Result<void>::success();
 }

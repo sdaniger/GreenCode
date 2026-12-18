@@ -220,7 +220,20 @@ void TerminalView::render(IRenderer& r, Rect bounds) {
         } else {
             int screen_y = abs_line - static_cast<int>(scrollback);
             if (screen_y >= 0 && screen_y < rows) {
-                // Render directly from screen.
+                // Render directly from screen, batching contiguous cells with identical
+                // foreground color & bold style into a single CoreText call per run.
+                std::string run_text;
+                run_text.reserve(static_cast<size_t>(cols));
+                float run_start_x = 0.f;
+                Color run_fg{};
+                bool run_bold = false;
+                auto flush_run = [&]() {
+                    if (!run_text.empty()) {
+                        r.push_text(run_text, {run_start_x + kCellPadX, py}, kFontSize, run_fg,
+                                    run_bold ? FontStyle::MonoBold : FontStyle::Mono);
+                        run_text.clear();
+                    }
+                };
                 for (int x = 0; x < cols; ++x) {
                     const Vt100Cell& c = impl_->screen->cell(x, screen_y);
                     float px = term_area.x + x * impl_->char_w;
@@ -235,7 +248,6 @@ void TerminalView::render(IRenderer& r, Rect bounds) {
                         fg = fg.mul_alpha(0.6f);
                     }
                     if (c.bold) {
-                        // Slight brightening for bold.
                         fg = Color::mix(fg, Color::rgba(1, 1, 1, 1), 0.3f);
                     }
 
@@ -252,7 +264,25 @@ void TerminalView::render(IRenderer& r, Rect bounds) {
                         r.push_quad({px, py, impl_->char_w, impl_->char_h}, bg, 0.f);
                     }
 
-                    if (c.ch != U' ' && c.ch != 0) {
+                    const bool is_space = (c.ch == U' ' || c.ch == 0);
+                    const bool is_ascii_printable = (c.ch >= 0x20 && c.ch < 0x7F);
+                    if (is_space) {
+                        if (!run_text.empty()) run_text.push_back(' ');
+                    } else if (is_ascii_printable) {
+                        const bool same_style = !run_text.empty() &&
+                                                run_bold == c.bold &&
+                                                run_fg.r == fg.r && run_fg.g == fg.g &&
+                                                run_fg.b == fg.b && run_fg.a == fg.a;
+                        if (!same_style) {
+                            flush_run();
+                            run_start_x = px;
+                            run_fg = fg;
+                            run_bold = c.bold;
+                        }
+                        run_text.push_back(static_cast<char>(c.ch));
+                    } else {
+                        // Non-ASCII / wide glyph: flush run and draw at exact cell position
+                        flush_run();
                         std::string utf8 = cell_to_utf8(c.ch);
                         r.push_text(utf8, {px + kCellPadX, py}, kFontSize, fg,
                                     c.bold ? FontStyle::MonoBold : FontStyle::Mono);
@@ -263,6 +293,7 @@ void TerminalView::render(IRenderer& r, Rect bounds) {
                                     1.f, fg);
                     }
                 }
+                flush_run();
                 continue;
             } else {
                 continue;

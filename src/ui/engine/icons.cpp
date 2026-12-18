@@ -253,6 +253,11 @@ void draw_icon(IRenderer& renderer, IconId id, Rect bounds, Color color, float p
             pen.polyline({{0.62f, 0.20f}, {0.30f, 0.52f}, {0.24f, 0.46f}, {0.56f, 0.14f}, {0.76f, 0.34f}, {0.42f, 0.68f}, {0.36f, 0.62f}, {0.64f, 0.34f}}, 0.85f);
             pen.polyline({{0.30f, 0.52f}, {0.42f, 0.76f}, {0.62f, 0.86f}, {0.82f, 0.66f}}, 0.85f);
             break;
+        case IconId::Image:
+            pen.outline_rect(0.14f, 0.18f, 0.72f, 0.64f, 0.10f, 0.90f);
+            pen.circle(0.35f, 0.39f, 0.055f);
+            pen.polyline({{0.17f, 0.74f}, {0.39f, 0.53f}, {0.53f, 0.65f}, {0.65f, 0.55f}, {0.83f, 0.74f}}, 0.85f);
+            break;
         case IconId::File:
             pen.polyline({{0.24f, 0.12f}, {0.62f, 0.12f}, {0.80f, 0.30f}, {0.80f, 0.88f}, {0.24f, 0.88f}, {0.24f, 0.12f}});
             pen.polyline({{0.62f, 0.12f}, {0.62f, 0.30f}, {0.80f, 0.30f}}, 0.75f);

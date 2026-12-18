@@ -12,7 +12,18 @@ constexpr float kUserPadY = 10.f;
 constexpr float kUserMaxWidthRatio = 0.78f;
 constexpr float kUserMaxWidthCap = 520.f;
 constexpr float kUserBubbleRadius = 16.f;
+constexpr float kUserImageChipH = 24.f;
 constexpr float kThinkingStripH = 24.f;
+
+// Label + width of the "N images" chip shown on user turns with attachments.
+std::string image_chip_label(uint32_t count) {
+    return count == 1 ? std::string("1 image") : std::to_string(count) + " images";
+}
+
+float image_chip_width(IRenderer& r, uint32_t count) {
+    return 8.f + 12.f + 6.f +
+           text_width(r, image_chip_label(count), metrics::TEXT_UI_SM, FontStyle::UiMedium) + 10.f;
+}
 
 // Hash of everything that affects a turn's layout, so cached layouts are
 // rebuilt only when the underlying content actually changed.
@@ -25,6 +36,7 @@ uint64_t turn_content_hash(ChatCtx& ctx, const TranscriptTurn& t, size_t idx, bo
     h ^= static_cast<uint64_t>(running && last) << 9;
     h ^= static_cast<uint64_t>(ctx.expanded_thinking.count(idx) != 0) << 10;
     h ^= static_cast<uint64_t>(running && last && t.text.empty()) << 11;
+    h ^= static_cast<uint64_t>(t.image_count) * 0x9E3779B97F4A7C15ull;
     if (turn_any_running(t)) h ^= unix_time_ms() / 1000;  // live duration ticks once a second
     for (const WorkLogEntry& e : t.work_logs) {
         fnv1a_mix(h, e.id);
@@ -70,11 +82,20 @@ void ensure_turn_layout(IRenderer& r, ChatCtx& ctx, size_t idx, float col_w) {
             std::string_view piece(L.user_plain.data() + ln.start, ln.end - ln.start);
             max_line_w = std::max(max_line_w, text_width(r, piece, metrics::TEXT_CHAT, FontStyle::Ui));
         }
-        L.user_card_w = std::min(card_max, max_line_w + 2.f * kUserPadX);
+        // Attached-image chip row rides at the top of the bubble.
+        float chip_w = 0.f;
+        if (t.image_count > 0) {
+            chip_w = image_chip_width(r, t.image_count);
+            L.user_images_h = kUserImageChipH + (t.text.empty() ? 0.f : 6.f);
+        }
+        L.user_card_w = std::min(card_max, std::max(max_line_w, chip_w) + 2.f * kUserPadX);
         if (L.user_card_w < 40.f) L.user_card_w = 40.f;
-        float lines_h = L.user_lines.empty() ? L.user_line_h
-                                             : L.user_lines.back().y + L.user_line_h;
-        L.height = lines_h + 2.f * kUserPadY;
+        float lines_h = 0.f;
+        if (!t.text.empty()) {
+            lines_h = L.user_lines.empty() ? L.user_line_h
+                                           : L.user_lines.back().y + L.user_line_h;
+        }
+        L.height = L.user_images_h + lines_h + 2.f * kUserPadY;
         return;
     }
 
@@ -168,8 +189,23 @@ void render_turn(IRenderer& r, ChatCtx& ctx, size_t idx, Point origin, float col
     if (t.kind == TranscriptTurn::Kind::User) {
         Rect card{origin.x + col_w - L.user_card_w, origin.y, L.user_card_w, L.height};
         r.push_quad(card, tk.user_msg_bg, kUserBubbleRadius, 1.f, tk.border_light);
+        float base_y = origin.y + kUserPadY;
+        if (t.image_count > 0 && L.user_images_h > 0.f) {
+            // "N images" chip row at the top of the bubble.
+            const float size = metrics::TEXT_UI_SM;
+            const float chip_w = image_chip_width(r, t.image_count);
+            Rect chip{card.x + card.w - kUserPadX - chip_w, base_y, chip_w, kUserImageChipH};
+            r.push_quad(chip, Color::mix(tk.user_msg_bg, tk.foreground, 0.06f),
+                        kUserImageChipH * 0.5f, 1.f, tk.border_light);
+            r.draw_icon(IconId::Image,
+                        Rect{chip.x + 8.f, chip.y + (kUserImageChipH - 12.f) * 0.5f, 12.f, 12.f},
+                        tk.text_secondary);
+            draw_text(r, image_chip_label(t.image_count), chip.x + 8.f + 12.f + 6.f,
+                      chip.y + (kUserImageChipH - nat_line_h(r, size, FontStyle::UiMedium)) * 0.5f,
+                      size, tk.text_secondary, FontStyle::UiMedium);
+            base_y += L.user_images_h;
+        }
         const float nat = nat_line_h(r, metrics::TEXT_CHAT, FontStyle::Ui);
-        const float base_y = origin.y + kUserPadY;
         for (const LineGeom& ln : L.user_lines) {
             float sy = base_y + ln.y;
             if (sy + ln.h < view.y || sy > view.y + view.h) continue;

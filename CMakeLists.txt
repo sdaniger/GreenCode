@@ -89,6 +89,7 @@ set(GREENCODE_CORE_SOURCES
     src/core/agent/permission.cpp
     src/core/agent/context.cpp
     src/core/agent/agent_loop.cpp
+    src/core/agent/orchestrator.cpp
     src/core/agent/workflow.cpp
 )
 

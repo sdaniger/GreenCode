@@ -62,17 +62,15 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             if (st.window) {
                 std::optional<std::string> picked = st.window->open_file_dialog();
                 if (picked && !picked->empty()) {
-                    // Prefer a cwd-relative path for the @ mention.
-                    std::string path = *picked;
-                    std::error_code ec;
-                    std::filesystem::path rel =
-                        std::filesystem::path(*picked).lexically_relative(st.active_cwd);
-                    if (!rel.empty()) {
-                        std::string rs = rel.string();
-                        if (rs.rfind("..", 0) != 0) path = rs;
-                    }
-                    chat::composer_insert_text(ctx, "@" + path + " ");
+                    chat::composer_attach_file(ctx, *picked);
                 }
+            }
+            return true;
+        }
+        case HitKind::ComposerImageRemove: {
+            auto& images = ctx.composer.images;
+            if (hit.a < images.size()) {
+                images.erase(images.begin() + static_cast<std::ptrdiff_t>(hit.a));
             }
             return true;
         }
@@ -106,24 +104,99 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
         }
         case HitKind::ModelButton:
             st.model_picker_open = !st.model_picker_open;
-            if (st.model_picker_open) st.access_picker_open = false;
+            if (st.model_picker_open) {
+                st.access_picker_open = false;
+                ctx.model_picker.search_query.clear();
+                ctx.model_picker.search_focused = false;
+                ctx.model_picker.compact_drawer_open = false;
+                ctx.model_picker.scroll = 0.f;
+            }
             return true;
         case HitKind::ModelSelect:
             if (!st.model_picker_open) return false;
             st.set_active_model(hit.payload);
-            st.model_picker_open = false;
             return true;
         case HitKind::BackendSelect:
             if (!st.model_picker_open) return false;
-            // Contract: AppState::set_active_model routes a spec equal to a
-            // configured backend name to AgentSession::set_backend.
             st.set_active_model(hit.payload);
-            st.model_picker_open = false;
             return true;
-        case HitKind::EffortSelect:
+        case HitKind::EffortSelect: {
             if (!st.model_picker_open) return false;
-            st.set_active_effort(hit.payload);
-            return true;  // popover stays open so the pill update is visible
+            std::string harness = "native";
+            std::string level = hit.payload;
+            auto colon = hit.payload.find(':');
+            if (colon != std::string::npos) {
+                harness = hit.payload.substr(0, colon);
+                level = hit.payload.substr(colon + 1);
+            }
+            HarnessSettings& hs = st.cfg.harness_settings[harness];
+            if (hs.context_window == 0) hs = Config::default_harness_settings(harness);
+            hs.effort = level;
+            st.set_active_effort(level);
+            (void)st.cfg.save();
+            return true;
+        }
+        case HitKind::PickerTabSelect:
+            if (!st.model_picker_open) return false;
+            ctx.model_picker.active_tab = hit.payload;
+            ctx.model_picker.scroll = 0.f;
+            ctx.model_picker.compact_drawer_open = false;
+            return true;
+        case HitKind::PickerAddHarness:
+            if (!st.model_picker_open) return false;
+            st.model_picker_open = false;
+            st.navigate(RouteKind::Settings);
+            return true;
+        case HitKind::PickerSearchFocus:
+            if (!st.model_picker_open) return false;
+            ctx.model_picker.search_focused = true;
+            ctx.composer.focused = false;
+            return true;
+        case HitKind::PickerFavoriteToggle: {
+            if (!st.model_picker_open) return false;
+            auto& favs = st.cfg.favorite_models;
+            auto it = std::find(favs.begin(), favs.end(), hit.payload);
+            if (it != favs.end()) favs.erase(it);
+            else favs.push_back(hit.payload);
+            (void)st.cfg.save();
+            return true;
+        }
+        case HitKind::PickerEffortReset: {
+            if (!st.model_picker_open) return false;
+            const std::string& h = hit.payload;
+            HarnessSettings def = Config::default_harness_settings(h);
+            HarnessSettings& hs = st.cfg.harness_settings[h];
+            hs.effort = def.effort;
+            st.set_active_effort(def.effort);
+            (void)st.cfg.save();
+            return true;
+        }
+        case HitKind::PickerCompactRow:
+            if (!st.model_picker_open) return false;
+            ctx.model_picker.compact_drawer_open = !ctx.model_picker.compact_drawer_open;
+            return true;
+        case HitKind::PickerCompactPreset: {
+            if (!st.model_picker_open) return false;
+            const std::string& h = hit.payload;
+            HarnessSettings& hs = st.cfg.harness_settings[h];
+            if (hs.context_window == 0) hs = Config::default_harness_settings(h);
+            static const uint64_t kThresholds[] = {0, 200000, 400000, 1000000, 0};
+            if (hit.a == 0) {
+                hs.compaction_enabled = true;
+                hs.auto_compact_mode = true;
+                hs.compact_at = 0;
+            } else if (hit.a == 4) {
+                hs.compaction_enabled = false;
+                hs.auto_compact_mode = false;
+            } else if (hit.a < 4) {
+                hs.compaction_enabled = true;
+                hs.auto_compact_mode = false;
+                hs.compact_at = kThresholds[hit.a];
+            }
+            (void)st.cfg.save();
+            ctx.model_picker.compact_drawer_open = false;
+            return true;
+        }
         case HitKind::EffortBarClick: {
             // Direct click on the 4-bar meter in the control bar.
             static const char* kEffortValues[] = {"low", "medium", "high", "max"};
@@ -260,11 +333,37 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
             return false;
         }
         case InputEvent::Type::KeyDown: {
-            if (ev.key == KeyCode::Escape) {
-                if (ctx.state.model_picker_open) {
-                    ctx.state.model_picker_open = false;
+            if (ctx.state.model_picker_open) {
+                if (ev.key == KeyCode::Escape) {
+                    if (!ctx.model_picker.search_query.empty()) {
+                        ctx.model_picker.search_query.clear();
+                    } else {
+                        ctx.state.model_picker_open = false;
+                    }
                     return true;
                 }
+                if (ev.mods.cmd && ev.key == KeyCode::Char && ev.text.size() == 1 &&
+                    ev.text[0] >= '1' && ev.text[0] <= '9') {
+                    size_t idx = static_cast<size_t>(ev.text[0] - '1');
+                    if (idx < ctx.model_picker.visible_models.size()) {
+                        ctx.state.set_active_model(ctx.model_picker.visible_models[idx]);
+                        return true;
+                    }
+                }
+                if (ev.key == KeyCode::Backspace && ctx.model_picker.search_focused &&
+                    !ctx.model_picker.search_query.empty()) {
+                    size_t prev = chat::utf8_prev(ctx.model_picker.search_query,
+                                                  ctx.model_picker.search_query.size());
+                    ctx.model_picker.search_query.erase(prev);
+                    ctx.model_picker.scroll = 0.f;
+                    return true;
+                }
+                if (ev.key == KeyCode::Enter && !ctx.model_picker.visible_models.empty()) {
+                    ctx.state.set_active_model(ctx.model_picker.visible_models.front());
+                    return true;
+                }
+            }
+            if (ev.key == KeyCode::Escape) {
                 if (ctx.state.access_picker_open) {
                     ctx.state.access_picker_open = false;
                     return true;
@@ -274,6 +373,12 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
             return chat::composer_handle_key(ctx, ev);
         }
         case InputEvent::Type::TextInput:
+            if (ctx.state.model_picker_open && ctx.model_picker.search_focused && !ev.text.empty()) {
+                ctx.model_picker.search_query += ev.text;
+                ctx.model_picker.scroll = 0.f;
+                return true;
+            }
+            return chat::composer_handle_text(ctx, ev);
         case InputEvent::Type::ImeMarkedText:
         case InputEvent::Type::ImeUnmark:
             return chat::composer_handle_text(ctx, ev);

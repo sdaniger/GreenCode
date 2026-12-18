@@ -20,6 +20,14 @@ struct LinkedPr {
     uint64_t changed_at = 0;
 };
 
+struct WorktreeBinding {
+    std::filesystem::path repo_root;
+    std::filesystem::path worktree_path;
+    std::string branch;
+    std::string base_branch;
+    bool auto_cleanup = false;
+};
+
 struct SessionMeta {
     std::string id;
     std::filesystem::path cwd;
@@ -31,6 +39,8 @@ struct SessionMeta {
     uint64_t updated = 0;
     std::optional<std::filesystem::path> repo;
     std::optional<std::string> parent;
+    std::optional<WorktreeBinding> worktree;
+    std::optional<std::string> orchestration_run_id;
 
     // UI metadata
     std::string draft;

@@ -446,7 +446,11 @@ bool DiffViewer::handle_event(const InputEvent& ev, Rect bounds) {
         case InputEvent::Type::KeyDown: {
             if (!impl.commit_focused) return false;
             if (ev.key == KeyCode::Backspace) {
-                if (!impl.commit_message.empty()) impl.commit_message.pop_back();
+                if (!impl.commit_message.empty()) {
+                    size_t sz = impl.commit_message.size() - 1;
+                    while (sz > 0 && (static_cast<unsigned char>(impl.commit_message[sz]) & 0xC0) == 0x80) --sz;
+                    impl.commit_message.resize(sz);
+                }
                 return true;
             }
             if (ev.key == KeyCode::Enter) {

@@ -1178,7 +1178,9 @@ bool handle_settings_event(const InputEvent& ev, Rect bounds, AppState& state) {
                         g_edit_buffer.clear();
                         g_edit_fresh = false;
                     } else if (!g_edit_buffer.empty()) {
-                        g_edit_buffer.pop_back();  // editors are ASCII
+                        size_t sz = g_edit_buffer.size() - 1;
+                        while (sz > 0 && (static_cast<unsigned char>(g_edit_buffer[sz]) & 0xC0) == 0x80) --sz;
+                        g_edit_buffer.resize(sz);
                     }
                 } else if (ev.mods.cmd && ev.key == KeyCode::Char && ev.codepoint == 'v' &&
                            state.window) {

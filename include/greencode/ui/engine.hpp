@@ -3,12 +3,15 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include "greencode/core/types.hpp"
 
 namespace greencode::ui {
 
@@ -277,6 +280,7 @@ enum class IconId : uint16_t {
     StopSquare,
     Mic,
     Attach,
+    Image,
     Folder,
     FolderOpen,
     File,
@@ -437,6 +441,12 @@ public:
 
     virtual std::string clipboard_get() const = 0;
     virtual void clipboard_set(std::string_view utf8) = 0;
+
+    // Image paste / attach helpers. Return nullopt when the clipboard or file
+    // holds no decodable image. Payloads come back downscaled (max 2048px on
+    // the long edge) and base64-encoded, ready for Block::Kind::Image.
+    virtual std::optional<ImageAttachment> clipboard_image_get() = 0;
+    virtual std::optional<ImageAttachment> load_image_file(const std::filesystem::path& path) = 0;
 
     virtual std::optional<std::string> open_folder_dialog() = 0;
     virtual std::optional<std::string> open_file_dialog() = 0;

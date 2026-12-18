@@ -30,6 +30,9 @@ std::vector<shell::PaletteEntry> ShellView::Impl::build_palette_entries() const 
     };
     static constexpr ActionDef kActions[] = {
         {shell::PaletteAction::NewThread, "New thread", "⌘N", IconId::NewThread},
+        {shell::PaletteAction::NewWorktreeThread, "New worktree thread", "", IconId::GitBranch},
+        {shell::PaletteAction::ForkThread, "Fork active thread", "", IconId::SplitPane},
+        {shell::PaletteAction::OpenOrchestration, "Orchestration & Workflows", "", IconId::Workflows},
         {shell::PaletteAction::ToggleSidebar, "Toggle sidebar", "⌘B", IconId::SidebarToggle},
         {shell::PaletteAction::ToggleInspector, "Toggle inspector", "⌘J", IconId::Grid},
         {shell::PaletteAction::ToggleTheme, "Toggle theme", "", IconId::Sun},
@@ -107,6 +110,15 @@ void ShellView::Impl::run_palette_action(const shell::PaletteEntry& entry) {
     switch (entry.action) {
         case shell::PaletteAction::NewThread:
             (void)st.create_new_thread(st.active_cwd);
+            break;
+        case shell::PaletteAction::NewWorktreeThread:
+            (void)st.create_worktree_thread(st.active_cwd);
+            break;
+        case shell::PaletteAction::ForkThread:
+            (void)st.fork_active_thread();
+            break;
+        case shell::PaletteAction::OpenOrchestration:
+            st.navigate(RouteKind::Workflows);
             break;
         case shell::PaletteAction::ToggleSidebar:
             st.sidebar_open = !st.sidebar_open;

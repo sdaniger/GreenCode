@@ -1,5 +1,7 @@
 #include "internal.hpp"
 
+#include "greencode/core/crypto.hpp"
+
 #import <AVFoundation/AVFoundation.h>
 #import <AVKit/AVKit.h>
 #import <AppKit/AppKit.h>
@@ -303,9 +305,10 @@ public:
         sampler_descriptor.tAddressMode = MTLSamplerAddressModeClampToEdge;
         sampler_ = [device_ newSamplerStateWithDescriptor:sampler_descriptor];
 
-        uniform_buffer_ = [device_ newBufferWithLength:sizeof(MetalUniforms)
-                                               options:MTLResourceStorageModeShared];
+        frame_sem_ = dispatch_semaphore_create(2);
         for (int i = 0; i < 2; ++i) {
+            uniform_buffers_[i] = [device_ newBufferWithLength:sizeof(MetalUniforms)
+                                                       options:MTLResourceStorageModeShared];
             quad_capacities_[i] = 256 * 1024;
             glyph_capacities_[i] = 512 * 1024;
             quad_buffers_[i] = [device_ newBufferWithLength:quad_capacities_[i]
@@ -319,9 +322,9 @@ public:
         quad_pipeline_ = nil;
         glyph_pipeline_ = nil;
         sampler_ = nil;
-        uniform_buffer_ = nil;
         atlas_texture_ = nil;
         for (int i = 0; i < 2; ++i) {
+            uniform_buffers_[i] = nil;
             quad_buffers_[i] = nil;
             glyph_buffers_[i] = nil;
         }
@@ -353,8 +356,15 @@ public:
         is_dark_ = is_dark;
         if (!valid() || viewport.w <= 0.f || viewport.h <= 0.f) return false;
         @autoreleasepool {
+            // Wait for an in-flight GPU buffer slot (bounded timeout to never deadlock on teardown)
+            if (dispatch_semaphore_wait(frame_sem_, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC)) != 0) {
+                return false;
+            }
             id<CAMetalDrawable> drawable = [layer_ nextDrawable];
-            if (!drawable) return false;
+            if (!drawable) {
+                dispatch_semaphore_signal(frame_sem_);
+                return false;
+            }
 
             const uint32_t index = buffer_index_;
             buffer_index_ = 1 - buffer_index_;
@@ -387,7 +397,7 @@ public:
                 scale_factor,
                 0.f,
             };
-            std::memcpy(uniform_buffer_.contents, &uniforms, sizeof(uniforms));
+            std::memcpy(uniform_buffers_[index].contents, &uniforms, sizeof(uniforms));
             update_atlas(atlas);
 
             MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -407,7 +417,7 @@ public:
                     if (!bound_quads) {
                         [encoder setRenderPipelineState:quad_pipeline_];
                         [encoder setVertexBuffer:quad_buffers_[index] offset:0 atIndex:0];
-                        [encoder setVertexBuffer:uniform_buffer_ offset:0 atIndex:1];
+                        [encoder setVertexBuffer:uniform_buffers_[index] offset:0 atIndex:1];
                         bound_quads = true;
                         bound_glyphs = false;
                     }
@@ -420,7 +430,7 @@ public:
                     if (!bound_glyphs) {
                         [encoder setRenderPipelineState:glyph_pipeline_];
                         [encoder setVertexBuffer:glyph_buffers_[index] offset:0 atIndex:0];
-                        [encoder setVertexBuffer:uniform_buffer_ offset:0 atIndex:1];
+                        [encoder setVertexBuffer:uniform_buffers_[index] offset:0 atIndex:1];
                         [encoder setFragmentTexture:atlas_texture_ atIndex:0];
                         [encoder setFragmentSamplerState:sampler_ atIndex:0];
                         bound_glyphs = true;
@@ -465,7 +475,7 @@ public:
                             if (!obq) {
                                 [off_enc setRenderPipelineState:quad_pipeline_];
                                 [off_enc setVertexBuffer:quad_buffers_[index] offset:0 atIndex:0];
-                                [off_enc setVertexBuffer:uniform_buffer_ offset:0 atIndex:1];
+                                [off_enc setVertexBuffer:uniform_buffers_[index] offset:0 atIndex:1];
                                 obq = true;
                                 obg = false;
                             }
@@ -478,7 +488,7 @@ public:
                             if (!obg) {
                                 [off_enc setRenderPipelineState:glyph_pipeline_];
                                 [off_enc setVertexBuffer:glyph_buffers_[index] offset:0 atIndex:0];
-                                [off_enc setVertexBuffer:uniform_buffer_ offset:0 atIndex:1];
+                                [off_enc setVertexBuffer:uniform_buffers_[index] offset:0 atIndex:1];
                                 [off_enc setFragmentTexture:atlas_texture_ atIndex:0];
                                 [off_enc setFragmentSamplerState:sampler_ atIndex:0];
                                 obg = true;
@@ -494,6 +504,10 @@ public:
                     [off_enc endEncoding];
                 }
             }
+            dispatch_semaphore_t sem = frame_sem_;
+            [command_buffer addCompletedHandler:^(id<MTLCommandBuffer>) {
+                dispatch_semaphore_signal(sem);
+            }];
             [command_buffer presentDrawable:drawable];
             [command_buffer commit];
             if (readback_texture) {
@@ -567,7 +581,8 @@ private:
     id<MTLRenderPipelineState> quad_pipeline_ = nil;
     id<MTLRenderPipelineState> glyph_pipeline_ = nil;
     id<MTLSamplerState> sampler_ = nil;
-    id<MTLBuffer> uniform_buffer_ = nil;
+    id<MTLBuffer> uniform_buffers_[2] = {nil, nil};
+    dispatch_semaphore_t frame_sem_ = nil;
     id<MTLBuffer> quad_buffers_[2] = {nil, nil};
     id<MTLBuffer> glyph_buffers_[2] = {nil, nil};
     size_t quad_capacities_[2] = {0, 0};
@@ -603,6 +618,8 @@ public:
     bool system_is_dark() const override;
     std::string clipboard_get() const override;
     void clipboard_set(std::string_view utf8) override;
+    std::optional<ImageAttachment> clipboard_image_get() override;
+    std::optional<ImageAttachment> load_image_file(const std::filesystem::path& path) override;
     std::optional<std::string> open_folder_dialog() override;
     std::optional<std::string> open_file_dialog() override;
     void open_url_external(std::string_view url) override;
@@ -699,6 +716,74 @@ NSString* string_from_view(std::string_view text) {
 std::string string_from_ns(NSString* string) {
     const char* utf8 = string ? string.UTF8String : nullptr;
     return utf8 ? std::string(utf8) : std::string();
+}
+
+// Shared image normalization for clipboard paste and file attach: decode,
+// downscale to at most 2048px on the long edge, emit PNG (or JPEG when the
+// PNG would exceed ~3.5MB), and base64-encode for Block::Kind::Image.
+constexpr size_t kMaxAttachmentBytes = 3500000;
+constexpr double kMaxAttachmentDimension = 2048.0;
+
+std::optional<ImageAttachment> encode_image_attachment(NSImage* image, std::string name) {
+    if (!image) return std::nullopt;
+    CGImageRef cg_image = [image CGImageForProposedRect:nil context:nil hints:nil];
+    if (!cg_image) return std::nullopt;
+
+    const size_t width = CGImageGetWidth(cg_image);
+    const size_t height = CGImageGetHeight(cg_image);
+    if (width == 0 || height == 0) return std::nullopt;
+
+    NSBitmapImageRep* rep = nil;
+    const size_t long_edge = std::max(width, height);
+    if (static_cast<double>(long_edge) > kMaxAttachmentDimension) {
+        const double scale = kMaxAttachmentDimension / static_cast<double>(long_edge);
+        const size_t out_w = std::max<size_t>(1, static_cast<size_t>(std::llround(width * scale)));
+        const size_t out_h = std::max<size_t>(1, static_cast<size_t>(std::llround(height * scale)));
+        rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nullptr
+                                                      pixelsWide:out_w
+                                                      pixelsHigh:out_h
+                                                   bitsPerSample:8
+                                                 samplesPerPixel:4
+                                                        hasAlpha:YES
+                                                        isPlanar:NO
+                                                  colorSpaceName:NSCalibratedRGBColorSpace
+                                                     bytesPerRow:0
+                                                    bitsPerPixel:0];
+        if (!rep) return std::nullopt;
+        [NSGraphicsContext saveGraphicsState];
+        [NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithBitmapImageRep:rep]];
+        [[NSColor clearColor] setFill];
+        NSRectFill(NSMakeRect(0, 0, static_cast<CGFloat>(out_w), static_cast<CGFloat>(out_h)));
+        [image drawInRect:NSMakeRect(0, 0, static_cast<CGFloat>(out_w), static_cast<CGFloat>(out_h))
+                 fromRect:NSZeroRect
+                operation:NSCompositingOperationSourceOver
+                 fraction:1.0];
+        [NSGraphicsContext restoreGraphicsState];
+    } else {
+        rep = [[NSBitmapImageRep alloc] initWithCGImage:cg_image];
+        if (!rep) return std::nullopt;
+    }
+
+    NSData* png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    if (!png || png.length == 0) return std::nullopt;
+
+    NSData* payload = png;
+    std::string mime = "image/png";
+    if (png.length > kMaxAttachmentBytes) {
+        NSData* jpeg = [rep representationUsingType:NSBitmapImageFileTypeJPEG
+                                         properties:@{NSImageCompressionFactor: @0.82}];
+        if (jpeg && jpeg.length > 0 && jpeg.length < png.length) {
+            payload = jpeg;
+            mime = "image/jpeg";
+        }
+    }
+
+    ImageAttachment attachment;
+    attachment.mime_type = std::move(mime);
+    attachment.data_base64 = crypto::base64_encode(
+        std::span<const uint8_t>(static_cast<const uint8_t*>(payload.bytes), payload.length));
+    attachment.name = std::move(name);
+    return attachment;
 }
 
 uint32_t first_codepoint(NSString* string) {
@@ -1552,7 +1637,9 @@ bool MacPlatformWindow::handle_event(const InputEvent& event) {
         last_mouse_position_ = event.pos;
     }
     const bool handled = on_event_ ? on_event_(event) : false;
-    request_redraw();
+    if (handled || event.type != InputEvent::Type::MouseMove) {
+        request_redraw();
+    }
     return handled;
 }
 
@@ -1671,6 +1758,24 @@ void MacPlatformWindow::clipboard_set(std::string_view utf8) {
     [NSPasteboard.generalPasteboard declareTypes:@[NSPasteboardTypeString] owner:nil];
     [NSPasteboard.generalPasteboard setString:string_from_view(utf8)
                                      forType:NSPasteboardTypeString];
+}
+
+std::optional<ImageAttachment> MacPlatformWindow::clipboard_image_get() {
+    NSPasteboard* pasteboard = NSPasteboard.generalPasteboard;
+    NSData* data = [pasteboard dataForType:NSPasteboardTypePNG];
+    if (!data) data = [pasteboard dataForType:NSPasteboardTypeTIFF];
+    if (!data || data.length == 0) return std::nullopt;
+    NSImage* image = [[NSImage alloc] initWithData:data];
+    if (!image) return std::nullopt;
+    return encode_image_attachment(image, "Pasted image");
+}
+
+std::optional<ImageAttachment> MacPlatformWindow::load_image_file(const std::filesystem::path& path) {
+    NSData* data = [NSData dataWithContentsOfFile:string_from_view(path.string())];
+    if (!data || data.length == 0) return std::nullopt;
+    NSImage* image = [[NSImage alloc] initWithData:data];
+    if (!image) return std::nullopt;
+    return encode_image_attachment(image, path.filename().string());
 }
 
 std::optional<std::string> MacPlatformWindow::open_folder_dialog() {
