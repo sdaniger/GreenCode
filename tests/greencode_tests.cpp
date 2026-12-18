@@ -4424,7 +4424,7 @@ TEST(slash_help_lists_commands_without_touching_transcript) {
     AgentSession session(Config::defaults(), meta, store);
 
     auto evs = run_prompt_events(session, "/help");
-    const std::string out = events_text_of(evs, Event::Kind::Notify);
+    const std::string out = events_text_of(evs, Event::Kind::CommandResult);
     ASSERT_TRUE(out.find("/model") != std::string::npos);
     ASSERT_TRUE(out.find("/compact") != std::string::npos);
     ASSERT_TRUE(events_have_kind(evs, Event::Kind::Done));
@@ -4436,6 +4436,22 @@ TEST(slash_help_lists_commands_without_touching_transcript) {
     ASSERT_EQ(session.meta().title, "slash test");
 }
 
+TEST(slash_command_output_uses_command_result_event_kind) {
+    TestHomeGuard home("gc_slash_kind");
+    auto store = std::make_shared<SessionStore>();
+    const fs::path cwd = make_temp_dir("gc_slash_cwd");
+    SessionMeta meta = make_slash_meta(cwd);
+    ASSERT_OK(store->save_meta(meta));
+    AgentSession session(Config::defaults(), meta, store);
+
+    auto evs = run_prompt_events(session, "/model");
+    // Command output is a first-class CommandResult event so frontends can
+    // render it durably; it must not arrive as a transient Notify.
+    ASSERT_TRUE(events_have_kind(evs, Event::Kind::CommandResult));
+    ASSERT_FALSE(events_have_kind(evs, Event::Kind::Notify));
+    ASSERT_TRUE(events_text_of(evs, Event::Kind::CommandResult).find("model:") != std::string::npos);
+}
+
 TEST(slash_model_show_set_and_persist) {
     TestHomeGuard home("gc_slash_model");
     auto store = std::make_shared<SessionStore>();
@@ -4445,11 +4461,11 @@ TEST(slash_model_show_set_and_persist) {
     AgentSession session(Config::defaults(), meta, store);
 
     auto shown = run_prompt_events(session, "/model");
-    ASSERT_TRUE(events_text_of(shown, Event::Kind::Notify).find("anthropic/claude-sonnet-5-5") !=
+    ASSERT_TRUE(events_text_of(shown, Event::Kind::CommandResult).find("anthropic/claude-sonnet-5-5") !=
                 std::string::npos);
 
     auto set = run_prompt_events(session, "/model openai/gpt-test");
-    ASSERT_TRUE(events_text_of(set, Event::Kind::Notify).find("openai/gpt-test") != std::string::npos);
+    ASSERT_TRUE(events_text_of(set, Event::Kind::CommandResult).find("openai/gpt-test") != std::string::npos);
     ASSERT_EQ(session.meta().model, "openai/gpt-test");
     auto persisted = store->load_meta(meta.id);
     ASSERT_OK(persisted);
@@ -4469,7 +4485,7 @@ TEST(slash_mode_set_invalid_and_persist) {
     AgentSession session(Config::defaults(), meta, store);
 
     auto set = run_prompt_events(session, "/mode readonly");
-    ASSERT_TRUE(events_text_of(set, Event::Kind::Notify).find("readonly") != std::string::npos);
+    ASSERT_TRUE(events_text_of(set, Event::Kind::CommandResult).find("readonly") != std::string::npos);
     ASSERT_TRUE(session.meta().mode == PermissionMode::ReadOnly);
     auto persisted = store->load_meta(meta.id);
     ASSERT_OK(persisted);
@@ -4480,7 +4496,7 @@ TEST(slash_mode_set_invalid_and_persist) {
     ASSERT_TRUE(session.meta().mode == PermissionMode::ReadOnly);
 
     auto show = run_prompt_events(session, "/mode");
-    ASSERT_TRUE(events_text_of(show, Event::Kind::Notify).find("readonly") != std::string::npos);
+    ASSERT_TRUE(events_text_of(show, Event::Kind::CommandResult).find("readonly") != std::string::npos);
 }
 
 TEST(slash_plan_toggles_and_restores_previous_mode) {
@@ -4502,8 +4518,8 @@ TEST(slash_plan_toggles_and_restores_previous_mode) {
     ASSERT_TRUE(session.meta().mode == PermissionMode::Plan);
     (void)run_prompt_events(session, "/plan");
     ASSERT_TRUE(session.meta().mode == PermissionMode::ReadOnly);
-    ASSERT_TRUE(events_text_of(on, Event::Kind::Notify).find("plan") != std::string::npos);
-    ASSERT_TRUE(events_text_of(off, Event::Kind::Notify).find("ask") != std::string::npos);
+    ASSERT_TRUE(events_text_of(on, Event::Kind::CommandResult).find("plan") != std::string::npos);
+    ASSERT_TRUE(events_text_of(off, Event::Kind::CommandResult).find("ask") != std::string::npos);
 }
 
 TEST(slash_thinking_set_show_off_and_invalid) {
@@ -4515,11 +4531,11 @@ TEST(slash_thinking_set_show_off_and_invalid) {
     AgentSession session(Config::defaults(), meta, store);
 
     auto set = run_prompt_events(session, "/thinking high");
-    ASSERT_TRUE(events_text_of(set, Event::Kind::Notify).find("thinking: high") != std::string::npos);
+    ASSERT_TRUE(events_text_of(set, Event::Kind::CommandResult).find("thinking: high") != std::string::npos);
     auto show = run_prompt_events(session, "/thinking");
-    ASSERT_TRUE(events_text_of(show, Event::Kind::Notify).find("thinking: high") != std::string::npos);
+    ASSERT_TRUE(events_text_of(show, Event::Kind::CommandResult).find("thinking: high") != std::string::npos);
     auto off = run_prompt_events(session, "/thinking off");
-    ASSERT_TRUE(events_text_of(off, Event::Kind::Notify).find("thinking: default") != std::string::npos);
+    ASSERT_TRUE(events_text_of(off, Event::Kind::CommandResult).find("thinking: default") != std::string::npos);
     auto bad = run_prompt_events(session, "/thinking bogus");
     ASSERT_TRUE(events_have_kind(bad, Event::Kind::Error));
 }
@@ -4536,7 +4552,7 @@ TEST(slash_usage_reports_session_totals) {
     AgentSession session(Config::defaults(), meta, store);
 
     auto evs = run_prompt_events(session, "/usage");
-    const std::string out = events_text_of(evs, Event::Kind::Notify);
+    const std::string out = events_text_of(evs, Event::Kind::CommandResult);
     ASSERT_TRUE(out.find("123 in / 45 out") != std::string::npos);
     ASSERT_TRUE(out.find("67 cache read") != std::string::npos);
 }
@@ -4562,7 +4578,7 @@ TEST(slash_export_writes_markdown_and_never_overwrites) {
     AgentSession session(Config::defaults(), meta, store);
     const fs::path out_path = cwd / "export.md";
     auto evs = run_prompt_events(session, "/export " + out_path.string());
-    const std::string out = events_text_of(evs, Event::Kind::Notify);
+    const std::string out = events_text_of(evs, Event::Kind::CommandResult);
     ASSERT_TRUE(out.find("exported 2 messages") != std::string::npos);
     const std::string md = read_file(out_path);
     ASSERT_TRUE(md.find("# slash test") != std::string::npos);
@@ -4604,7 +4620,7 @@ TEST(slash_export_html_escapes_content_and_renders_tools) {
     AgentSession session(Config::defaults(), meta, store);
     const fs::path html_path = cwd / "export.html";
     auto evs = run_prompt_events(session, "/export " + html_path.string());
-    ASSERT_TRUE(events_text_of(evs, Event::Kind::Notify).find("exported 3 messages") != std::string::npos);
+    ASSERT_TRUE(events_text_of(evs, Event::Kind::CommandResult).find("exported 3 messages") != std::string::npos);
     const std::string html = read_file(html_path);
     ASSERT_TRUE(html.find("<!DOCTYPE html>") != std::string::npos);
     ASSERT_TRUE(html.find("&lt;script&gt;alert(1)&lt;/script&gt;") != std::string::npos);
@@ -4652,7 +4668,7 @@ TEST(slash_compact_snap_truncates_old_tool_outputs_in_place) {
     cfg.compaction_method = "snap";
     AgentSession session(cfg, meta, store);
     auto evs = run_prompt_events(session, "/compact");
-    const std::string out = events_text_of(evs, Event::Kind::Notify);
+    const std::string out = events_text_of(evs, Event::Kind::CommandResult);
     ASSERT_TRUE(out.find("compacted") != std::string::npos);
     ASSERT_FALSE(events_have_kind(evs, Event::Kind::Error));
 
@@ -4675,7 +4691,7 @@ TEST(slash_compact_small_history_and_external_backend) {
     cfg.compaction_method = "snap";
     AgentSession session(cfg, meta, store);
     auto evs = run_prompt_events(session, "/compact");
-    ASSERT_TRUE(events_text_of(evs, Event::Kind::Notify).find("nothing to compact") != std::string::npos);
+    ASSERT_TRUE(events_text_of(evs, Event::Kind::CommandResult).find("nothing to compact") != std::string::npos);
 
     SessionMeta external = make_slash_meta(cwd);
     external.backend = "acp";
@@ -4709,7 +4725,7 @@ TEST(slash_clear_empties_context_and_keeps_transcript_as_fork) {
 
     AgentSession session(Config::defaults(), meta, store);
     auto evs = run_prompt_events(session, "/clear");
-    const std::string out = events_text_of(evs, Event::Kind::Notify);
+    const std::string out = events_text_of(evs, Event::Kind::CommandResult);
     ASSERT_TRUE(out.find("context cleared") != std::string::npos);
 
     // Current session is empty...
@@ -4734,7 +4750,7 @@ TEST(slash_clear_empties_context_and_keeps_transcript_as_fork) {
 
     // Clearing an empty context is a no-op notice.
     auto again = run_prompt_events(session, "/clear");
-    ASSERT_TRUE(events_text_of(again, Event::Kind::Notify).find("already empty") != std::string::npos);
+    ASSERT_TRUE(events_text_of(again, Event::Kind::CommandResult).find("already empty") != std::string::npos);
 }
 
 TEST(slash_unknown_command_still_runs_a_turn) {

@@ -11,9 +11,9 @@ namespace fs = std::filesystem;
 namespace greencode {
 namespace {
 
-void emit_notify(EventQueue& events, const std::string& text) {
+void emit_command(EventQueue& events, const std::string& text) {
     Event event;
-    event.kind = Event::Kind::Notify;
+    event.kind = Event::Kind::CommandResult;
     event.text = text;
     events.push(std::move(event));
 }
@@ -98,13 +98,13 @@ bool AgentSession::try_run_slash_command(const std::string& text, SessionMeta& m
             out += "\n  " + info.usage;
             out += " - " + info.description;
         }
-        emit_notify(events_, out);
+        emit_command(events_, out);
         return true;
     }
 
     if (name == "model") {
         if (arg.empty()) {
-            emit_notify(events_, "model: " + meta.model);
+            emit_command(events_, "model: " + meta.model);
             return true;
         }
         if (arg.find_first_of(" \t\n") != std::string::npos) {
@@ -123,7 +123,7 @@ bool AgentSession::try_run_slash_command(const std::string& text, SessionMeta& m
         }
         meta.model = arg;
         persist();
-        emit_notify(events_, "model: " + arg);
+        emit_command(events_, "model: " + arg);
         return true;
     }
 
@@ -131,7 +131,7 @@ bool AgentSession::try_run_slash_command(const std::string& text, SessionMeta& m
         std::vector<std::string> models = cfg.all_picker_models();
         if (models.empty()) models = cfg.models;
         if (models.empty()) {
-            emit_notify(events_, "no models configured");
+            emit_command(events_, "no models configured");
             return true;
         }
         std::string out = "models:";
@@ -146,13 +146,13 @@ bool AgentSession::try_run_slash_command(const std::string& text, SessionMeta& m
             out += m;
             ++shown;
         }
-        emit_notify(events_, out);
+        emit_command(events_, out);
         return true;
     }
 
     if (name == "mode") {
         if (arg.empty()) {
-            emit_notify(events_, std::string("mode: ") + permission_mode_to_str(permissions->mode()));
+            emit_command(events_, std::string("mode: ") + permission_mode_to_str(permissions->mode()));
             return true;
         }
         const auto parsed = parse_mode_strict(arg);
@@ -168,7 +168,7 @@ bool AgentSession::try_run_slash_command(const std::string& text, SessionMeta& m
         }
         meta.mode = *parsed;
         persist();
-        emit_notify(events_, std::string("mode: ") + permission_mode_to_str(*parsed));
+        emit_command(events_, std::string("mode: ") + permission_mode_to_str(*parsed));
         return true;
     }
 
@@ -188,7 +188,7 @@ bool AgentSession::try_run_slash_command(const std::string& text, SessionMeta& m
         }
         meta.mode = next;
         persist();
-        emit_notify(events_, std::string("mode: ") + permission_mode_to_str(next));
+        emit_command(events_, std::string("mode: ") + permission_mode_to_str(next));
         return true;
     }
 
@@ -199,7 +199,7 @@ bool AgentSession::try_run_slash_command(const std::string& text, SessionMeta& m
             current = cfg_.effort;
         }
         if (arg.empty()) {
-            emit_notify(events_, current.has_value() ? "thinking: " + *current : "thinking: default");
+            emit_command(events_, current.has_value() ? "thinking: " + *current : "thinking: default");
             return true;
         }
         std::optional<std::string> next;
@@ -216,7 +216,7 @@ bool AgentSession::try_run_slash_command(const std::string& text, SessionMeta& m
             std::lock_guard<std::mutex> lock(state_mu_);
             cfg_.effort = next;
         }
-        emit_notify(events_, next.has_value() ? "thinking: " + *next : "thinking: default");
+        emit_command(events_, next.has_value() ? "thinking: " + *next : "thinking: default");
         return true;
     }
 
@@ -230,7 +230,7 @@ bool AgentSession::try_run_slash_command(const std::string& text, SessionMeta& m
         }
         auto loaded = store ? store->load_full(meta.id) : Result<SessionRecord>::failure("no store");
         if (loaded) out << " across " << loaded.value().messages.size() << " messages";
-        emit_notify(events_, out.str());
+        emit_command(events_, out.str());
         return true;
     }
 
@@ -256,7 +256,7 @@ bool AgentSession::try_run_slash_command(const std::string& text, SessionMeta& m
             emit_error(events_, "export failed: " + exported.err);
             return true;
         }
-        emit_notify(events_, "exported " + std::to_string(loaded.value().messages.size()) +
+        emit_command(events_, "exported " + std::to_string(loaded.value().messages.size()) +
                                  " messages to " + path.string());
         return true;
     }
@@ -277,7 +277,7 @@ bool AgentSession::try_run_slash_command(const std::string& text, SessionMeta& m
         }
         std::vector<Message> history = std::move(loaded.value().messages);
         if (history.size() < 2) {
-            emit_notify(events_, "nothing to compact");
+            emit_command(events_, "nothing to compact");
             return true;
         }
         const std::string model = meta.model.empty() ? cfg.model : meta.model;
@@ -305,7 +305,7 @@ bool AgentSession::try_run_slash_command(const std::string& text, SessionMeta& m
         // so success is fewer messages or a smaller token estimate.
         const bool changed = compacted.value().size() < history.size() || after < before;
         if (!changed) {
-            emit_notify(events_, "context is already compact (" + std::to_string(history.size()) +
+            emit_command(events_, "context is already compact (" + std::to_string(history.size()) +
                                      " messages, ~" + std::to_string(before) + " tokens)");
             return true;
         }
@@ -322,7 +322,7 @@ bool AgentSession::try_run_slash_command(const std::string& text, SessionMeta& m
             report = "compacted context (" + std::to_string(history.size()) + " messages)";
         }
         report += " (~" + std::to_string(before) + " -> ~" + std::to_string(after) + " tokens)";
-        emit_notify(events_, report);
+        emit_command(events_, report);
         return true;
     }
 
@@ -337,7 +337,7 @@ bool AgentSession::try_run_slash_command(const std::string& text, SessionMeta& m
             return true;
         }
         if (loaded.value().messages.empty()) {
-            emit_notify(events_, "context is already empty");
+            emit_command(events_, "context is already empty");
             return true;
         }
         // Keep the transcript reachable: fork first, then empty this session.
@@ -358,7 +358,7 @@ bool AgentSession::try_run_slash_command(const std::string& text, SessionMeta& m
             meta_.backend_session.clear();
         }
         persist();
-        emit_notify(events_, "context cleared; previous transcript kept as " + short_id(forked.value().id));
+        emit_command(events_, "context cleared; previous transcript kept as " + short_id(forked.value().id));
         return true;
     }
 

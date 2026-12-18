@@ -163,6 +163,7 @@ void handle_session_event(AcpServer& srv, const std::string& session_id, AcpSess
         case Event::Kind::UsageUpdate:
         case Event::Kind::UsageAux:
         case Event::Kind::Notify:
+        case Event::Kind::CommandResult:
         case Event::Kind::UserMessageCommitted:
             break;
     }

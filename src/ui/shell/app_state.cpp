@@ -1096,6 +1096,16 @@ bool AppState::poll_agent_events() {
                 case Event::Kind::Notify:
                     push_toast("Notice", ev.text, false);
                     break;
+                case Event::Kind::CommandResult: {
+                    // Core slash-command output belongs in the transcript, not
+                    // just a transient toast, so it stays readable afterwards.
+                    TranscriptTurn turn;
+                    turn.kind = TranscriptTurn::Kind::Assistant;
+                    turn.text = ev.text;
+                    rt->turns.push_back(std::move(turn));
+                    if (sid != active_session_id) push_toast("Command", ev.text, false);
+                    break;
+                }
                 case Event::Kind::Error: {
                     // Inline in the thread, where the reply would have been; a toast only
                     // when the failing thread is not on screen.

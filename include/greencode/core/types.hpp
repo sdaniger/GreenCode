@@ -237,6 +237,10 @@ struct Event {
         Error,
         UserMessageCommitted,
         Done,
+        // Output of a core slash command (e.g. /help, /usage). Frontends render
+        // it as command output (stdout in headless, a transcript entry on the
+        // desktop) rather than a transient toast.
+        CommandResult,
     };
 
     Kind kind = Kind::Notify;

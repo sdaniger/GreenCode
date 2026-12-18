@@ -990,6 +990,9 @@ void process_events(TuiState& st) {
             case Event::Kind::Notify:
                 push_line(st, LineKind::Info, ev.text);
                 break;
+            case Event::Kind::CommandResult:
+                push_line(st, LineKind::Info, ev.text);
+                break;
             case Event::Kind::Error:
                 push_line(st, LineKind::Error, ev.text);
                 break;

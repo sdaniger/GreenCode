@@ -9,7 +9,6 @@ namespace {
 struct TurnStats {
     bool wrote_text = false;
     bool had_error = false;
-    bool command_mode = false;  // the prompt is a core slash command: Notify goes to stdout
     std::string error_text;
     Usage usage;
 };
@@ -61,6 +60,9 @@ void emit_json_event(const Event& ev, const std::string& decision) {
         case Event::Kind::Done:
             j = json_obj({{"type", "done"}});
             break;
+        case Event::Kind::CommandResult:
+            j = json_obj({{"type", "command"}, {"text", ev.text}});
+            break;
     }
     rpc_send(j);
 }
@@ -100,11 +102,14 @@ void handle_event(const CliOptions& opts, const Config& cfg, const Event& ev, Tu
         case Event::Kind::ToolEnd:
         case Event::Kind::Notify:
             if (opts.json) emit_json_event(ev, "");
-            if (st.command_mode) {
-                // Slash-command output is the point of the invocation: stdout, not stderr.
-                std::fprintf(stdout, "%s\n", ev.text.c_str());
+            log_event_stderr(ev, false);
+            break;
+        case Event::Kind::CommandResult:
+            if (opts.json) {
+                emit_json_event(ev, "");
             } else {
-                log_event_stderr(ev, false);
+                // Slash-command output is the point of the invocation: stdout.
+                std::fprintf(stdout, "%s\n", ev.text.c_str());
             }
             break;
         case Event::Kind::Error:
@@ -138,7 +143,6 @@ void handle_event(const CliOptions& opts, const Config& cfg, const Event& ev, Tu
 
 int run_turn(AgentSession& session, const std::string& prompt, const CliOptions& opts, const Config& cfg,
              TurnStats& st) {
-    st.command_mode = AgentSession::is_slash_command(prompt);
     auto res = session.send_prompt(prompt);
     if (!res.ok) {
         std::fprintf(stderr, "greencode-cli: %s\n", res.err.c_str());
