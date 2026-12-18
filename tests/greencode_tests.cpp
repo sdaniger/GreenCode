@@ -65,6 +65,9 @@
 #include "../src/ui/routes/settings_logic.hpp"
 #include "../src/ui/routes/settings_view.cpp"
 
+// CLI service helpers (header-only, side-effect free).
+#include "../src/cli/service_shared.hpp"
+
 namespace fs = std::filesystem;
 using namespace greencode;
 
@@ -5278,6 +5281,47 @@ TEST(cancel_request_file_consume_on_read_and_reset_on_turn_start) {
     write_turn_marker(id);
     ASSERT_FALSE(fs::exists(cancel_request_path(id)));
     clear_turn_marker(id);
+}
+
+TEST(service_plist_and_unit_content) {
+    namespace svc = greencode::cli::service;
+    const std::string plist = svc::plist_content("/usr/local/bin/greencode-cli", 47831);
+    ASSERT_TRUE(plist.find("<string>dev.greencode.serve</string>") != std::string::npos);
+    ASSERT_TRUE(plist.find("<string>/usr/local/bin/greencode-cli</string>") != std::string::npos);
+    ASSERT_TRUE(plist.find("<string>serve</string>") != std::string::npos);
+    ASSERT_TRUE(plist.find("<string>--port</string>") != std::string::npos);
+    ASSERT_TRUE(plist.find("<string>47831</string>") != std::string::npos);
+    ASSERT_TRUE(plist.find("<key>RunAtLoad</key>") != std::string::npos);
+    ASSERT_TRUE(plist.find("<key>KeepAlive</key>") != std::string::npos);
+
+    // Paths are XML-escaped.
+    const std::string escaped = svc::plist_content("/tmp/a&b/greencode-cli", 1);
+    ASSERT_TRUE(escaped.find("/tmp/a&amp;b/greencode-cli") != std::string::npos);
+    ASSERT_TRUE(escaped.find("/tmp/a&b/") == std::string::npos);
+
+    const std::string unit = svc::unit_content("/opt/greencode-cli", 9999);
+    ASSERT_TRUE(unit.find("ExecStart=/opt/greencode-cli serve --port 9999") != std::string::npos);
+    ASSERT_TRUE(unit.find("Restart=always") != std::string::npos);
+    ASSERT_TRUE(unit.find("WantedBy=default.target") != std::string::npos);
+}
+
+TEST(service_paths_respect_isolated_home) {
+    namespace svc = greencode::cli::service;
+    // With GREENCODE_HOME set, nothing touches the real user session.
+    EnvGuard env("GREENCODE_HOME");
+    env.set("/tmp/gc-svc-isolated");
+    ASSERT_EQ(svc::plist_path().string(),
+              "/tmp/gc-svc-isolated/Library/LaunchAgents/dev.greencode.serve.plist");
+    ASSERT_EQ(svc::unit_path().string(),
+              "/tmp/gc-svc-isolated/.config/systemd/user/dev.greencode.serve.service");
+    env.clear();
+
+    // Without it, paths derive from the (possibly overridden) home dir.
+    TestHomeGuard home("gc_svc_paths");
+    const fs::path expected_plist = home.dir.parent_path() / "Library" / "LaunchAgents" /
+                                    "dev.greencode.serve.plist";
+    ASSERT_EQ(svc::plist_path(), expected_plist);
+    ASSERT_EQ(svc::log_path(), home.dir / "serve.log");
 }
 
 // ===========================================================================

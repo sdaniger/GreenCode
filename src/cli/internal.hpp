@@ -50,8 +50,9 @@ struct CliOptions {
     bool continue_latest = false;          // --continue
     std::optional<std::string> resume_id;  // --resume <id>
     std::optional<std::string> export_path;  // --export <path>: export the resolved transcript and exit
-    uint16_t serve_port = 47831;             // --port <n> (serve)
+    uint16_t serve_port = 47831;             // --port <n> (serve/service)
     bool serve_rotate = false;                // --rotate (serve): regenerate the API token
+    bool dry_run = false;                     // --dry-run (service install): print without writing
     std::optional<std::string> model;      // --model <spec>
     std::optional<std::string> backend;    // --backend <name>
     std::optional<PermissionMode> mode;    // --mode <ask|full|plan|readonly>
@@ -65,6 +66,7 @@ struct CliOptions {
 int run_headless(const CliOptions& opts, const Config& cfg);
 int run_tui(const CliOptions& opts, const Config& cfg);
 int run_serve(const CliOptions& opts, const Config& cfg);
+int run_service(const CliOptions& opts, const Config& cfg);
 int run_acp_server(const CliOptions& opts, const Config& cfg);
 int run_mcp_server(const CliOptions& opts, const Config& cfg);
 int run_mcp_computer_server(const CliOptions& opts, const Config& cfg);

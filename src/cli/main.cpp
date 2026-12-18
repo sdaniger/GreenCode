@@ -132,6 +132,7 @@ void print_usage() {
         "  config path | list | get <key> | set <key> <value> | reset <key>\n"
         "  triage [symptom...]       open a scratch investigation thread (read-only until confirmed)\n"
         "  serve [--port N] [--rotate]  token-authenticated JSON API on 127.0.0.1\n"
+        "  service install [--dry-run] | status | restart | uninstall   (launchd/systemd user)\n"
         "  workflow run <file.json|toml>\n"
         "  acp                       run the ACP JSON-RPC stdio server\n"
         "  mcp                       run the MCP JSON-RPC stdio server\n"
@@ -210,6 +211,8 @@ int main(int argc, char** argv) {
                 opts.serve_port = static_cast<uint16_t>(std::atoi(v->c_str()));
             } else if (a == "--rotate") {
                 opts.serve_rotate = true;
+            } else if (a == "--dry-run") {
+                opts.dry_run = true;
             } else if (a == "--model") {
                 auto v = need_value("--model");
                 if (!v.has_value()) return 2;
@@ -242,7 +245,7 @@ int main(int argc, char** argv) {
     }
 
     if (!positionals.empty()) {
-        static const char* kKnown[] = {"auth", "thread", "config", "triage", "serve", "workflow", "update", "acp", "mcp", "mcp-computer"};
+        static const char* kKnown[] = {"auth", "thread", "config", "triage", "serve", "service", "workflow", "update", "acp", "mcp", "mcp-computer"};
         bool known = false;
         for (const char* k : kKnown) {
             if (positionals[0] == k) {
@@ -333,6 +336,7 @@ int main(int argc, char** argv) {
         if (opts.subcommand == "mcp") return run_mcp_server(opts, cfg);
         if (opts.subcommand == "mcp-computer") return run_mcp_computer_server(opts, cfg);
         if (opts.subcommand == "serve") return run_serve(opts, cfg);
+        if (opts.subcommand == "service") return run_service(opts, cfg);
         return run_subcommand(opts, cfg);
     }
 
