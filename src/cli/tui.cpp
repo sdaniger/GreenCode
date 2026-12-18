@@ -349,7 +349,7 @@ std::string build_hint(const TuiState& st) {
 // Input parsing: bytes -> key events (arrows, paste, UTF-8, standalone Esc)
 // ---------------------------------------------------------------------------
 
-enum class Key { Char, Enter, Newline, Backspace, Delete, Left, Right, Up, Down, Home, End, Esc, CtrlC, CtrlD, Paste, Unknown };
+enum class Key { Char, Enter, Newline, Backspace, Delete, Left, Right, Up, Down, Home, End, Esc, CtrlC, CtrlD, Paste, AltUp, Unknown };
 
 struct KeyEvent {
     Key key;
@@ -391,6 +391,7 @@ private:
     }
 
     static Key map_csi(const std::string& seq) {
+        if (seq == "\x1b[1;3A") return Key::AltUp;  // xterm Alt+Up
         if (seq.size() >= 3 && (seq[1] == '[' || seq[1] == 'O')) {
             switch (seq.back()) {
                 case 'A': return Key::Up;
@@ -612,7 +613,7 @@ void slash_help(TuiState& st) {
         "/fork - fork the current session",
         "/quit, /exit - leave the TUI",
         "/queue | /queue clear - list or clear follow-ups queued while a turn runs",
-        "keys: Enter send (queues while a turn runs) | Alt+Enter or Ctrl+J newline | Up/Down history | Esc cancel turn | Ctrl+C clear draft (twice to quit)",
+        "keys: Enter send (queues while a turn runs) | Alt+Enter or Ctrl+J newline | Alt+Up recall last queued into draft | Up/Down history | Esc cancel turn | Ctrl+C clear draft (twice to quit)",
     };
     for (const char* line : kLines) push_line(st, LineKind::Info, line);
     // Commands only the core handles (this TUI does not intercept them).
@@ -948,6 +949,22 @@ void handle_key(TuiState& st, const KeyEvent& kev) {
         case Key::Up:
             history_prev(st);
             break;
+        case Key::AltUp: {
+            // Recall the last queued follow-up into the draft for editing
+            // (t3code's edit-last-queued shortcut).
+            const auto queued = st.session->queued_turns();
+            if (queued.empty()) {
+                push_line(st, LineKind::Info, "queue is empty");
+                break;
+            }
+            std::string text = queued.back();
+            st.session->remove_queued_turn(queued.size() - 1);
+            st.draft = text;
+            st.cursor = text.size();
+            push_line(st, LineKind::Info, "recalled last queued message into the draft");
+            st.dirty = true;
+            break;
+        }
         case Key::Down:
             history_next(st);
             break;
