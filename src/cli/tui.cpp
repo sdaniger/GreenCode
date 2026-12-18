@@ -330,6 +330,10 @@ std::string build_hint(const TuiState& st) {
         hint = "\x1b[33mpress Ctrl+C again to quit\x1b[0m";
     } else if (st.running) {
         hint = "\x1b[2mworking... (Esc to cancel)\x1b[0m";
+        const size_t queued = st.session ? st.session->queued_turns().size() : 0;
+        if (queued > 0) {
+            hint += "\x1b[2m  " + std::to_string(queued) + " queued\x1b[0m";
+        }
     } else {
         hint = "\x1b[2m/help for commands | mode: ";
         hint += permission_mode_to_str(st.mode);
@@ -607,7 +611,8 @@ void slash_help(TuiState& st) {
         "/resume [id] - list recent sessions or resume one",
         "/fork - fork the current session",
         "/quit, /exit - leave the TUI",
-        "keys: Enter send | Alt+Enter or Ctrl+J newline | Up/Down history | Esc cancel turn | Ctrl+C clear draft (twice to quit)",
+        "/queue | /queue clear - list or clear follow-ups queued while a turn runs",
+        "keys: Enter send (queues while a turn runs) | Alt+Enter or Ctrl+J newline | Up/Down history | Esc cancel turn | Ctrl+C clear draft (twice to quit)",
     };
     for (const char* line : kLines) push_line(st, LineKind::Info, line);
     // Commands only the core handles (this TUI does not intercept them).
@@ -832,6 +837,22 @@ void handle_slash(TuiState& st, const std::string& text) {
         slash_fork(st);
     } else if (cmd == "quit" || cmd == "exit") {
         st.quit = true;
+    } else if (cmd == "queue") {
+        if (arg == "clear") {
+            st.session->clear_queued_turns();
+            push_line(st, LineKind::Info, "queue cleared");
+            return;
+        }
+        const auto queued = st.session->queued_turns();
+        if (queued.empty()) {
+            push_line(st, LineKind::Info, "queue is empty");
+            return;
+        }
+        for (size_t i = 0; i < queued.size(); ++i) {
+            push_line(st, LineKind::Info,
+                      std::to_string(i + 1) + ". " + truncate_text(queued[i], 80));
+        }
+        push_line(st, LineKind::Info, "usage: /queue | /queue clear");
     } else if (AgentSession::is_slash_command(text)) {
         // Core-handled command (e.g. /usage, /export): run it through the session;
         // the event pump renders the Notify/Error output as lines.
@@ -856,15 +877,26 @@ void submit_draft(TuiState& st) {
         st.cursor = 0;
         return;
     }
-    if (st.running) {
-        push_line(st, LineKind::Info, "turn in progress - Esc to cancel");
-        return;  // keep the draft intact
-    }
     st.draft.clear();
     st.cursor = 0;
     st.hist_pos = std::string::npos;
     st.saved_draft.clear();
     push_history(st, text);
+    if (st.running) {
+        // t3code-style follow-up queue: the text runs as the next turn once
+        // the current one finishes. Commands are rejected (they need an idle
+        // session) rather than silently queued.
+        if (text[0] == '/') {
+            push_line(st, LineKind::Error, "commands cannot be queued - wait for the turn to finish");
+            st.dirty = true;
+            return;
+        }
+        st.session->enqueue_turn(text);
+        push_line(st, LineKind::Info,
+                  "queued (" + std::to_string(st.session->queued_turns().size()) + " waiting)");
+        st.dirty = true;
+        return;
+    }
     if (text[0] == '/') {
         handle_slash(st, text);
         return;
@@ -998,12 +1030,24 @@ void process_events(TuiState& st) {
                 break;
             case Event::Kind::UserMessageCommitted:
                 break;
-            case Event::Kind::Done:
+            case Event::Kind::Done: {
                 st.running = false;
                 st.stream_assistant = false;
                 st.stream_thinking = false;
                 st.branch = git::current_branch(st.cwd);
+                // Follow-up queue: send the next waiting turn, if any.
+                if (auto next = st.session->pop_next_queued_turn()) {
+                    push_line(st, LineKind::User, *next);
+                    auto res = st.session->send_prompt(*next);
+                    if (res.ok) {
+                        st.running = true;
+                        push_line(st, LineKind::Info, "sending queued turn");
+                    } else {
+                        push_line(st, LineKind::Error, "queued turn failed to send: " + res.err);
+                    }
+                }
                 break;
+            }
         }
         st.dirty = true;
     }

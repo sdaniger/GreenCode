@@ -147,7 +147,7 @@ Any other `/…` text is sent to the model as an ordinary prompt.
 
 | Key | Action |
 |---|---|
-| `Enter` | send the prompt |
+| `Enter` | send the prompt (queues as a follow-up while a turn runs) |
 | `Alt+Enter` or `Ctrl+J` | insert a newline |
 | `Up` / `Down` | recall prompt history |
 | `Esc` | cancel the running turn (deny a pending permission request) |
