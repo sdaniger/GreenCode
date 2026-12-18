@@ -143,7 +143,8 @@ std::vector<fs::path> instruction_directories(const fs::path& cwd) {
 }  // namespace
 
 std::string build_system_prompt(const Config& cfg, const std::filesystem::path& cwd) {
-    const fs::path absolute_cwd = cwd.empty() ? fs::current_path() : cwd;
+    std::error_code cwd_ec;
+    const fs::path absolute_cwd = cwd.empty() ? fs::current_path(cwd_ec) : cwd;
     std::string prompt = cfg.system_prompt ? *cfg.system_prompt : base_prompt(absolute_cwd);
     std::string context;
 

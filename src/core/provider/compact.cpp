@@ -15,12 +15,13 @@ namespace greencode {
 uint64_t ContextCompactor::estimate_tokens(
     const std::string& system,
     const std::vector<Message>& messages) {
-    // Fast heuristic: ~3.5 characters per token for English/code mix.
-    // This is intentionally conservative (overestimates) to trigger
-    // compaction early rather than risk context overflow.
+    // Fast heuristic: ~3.5 characters per token for English/code mix,
+    // plus ~1600 tokens per image attachment (instead of raw base64 length).
     constexpr double kCharsPerToken = 3.5;
+    constexpr uint64_t kTokensPerImage = 1600;
 
     uint64_t total_chars = system.size();
+    uint64_t image_tokens = 0;
 
     for (const auto& msg : messages) {
         // Role overhead (~4 tokens per message for role markers, etc.)
@@ -31,15 +32,19 @@ uint64_t ContextCompactor::estimate_tokens(
             if (blk.kind == Block::Kind::ToolUse && !blk.input.is_null()) {
                 total_chars += blk.input.dump().size();
             }
-            // Tool result content is already in blk.text
-            // Image data
-            total_chars += blk.data_base64.size();
+            // Count standalone and embedded tool-result images accurately
+            if (blk.kind == Block::Kind::Image && !blk.data_base64.empty()) {
+                image_tokens += kTokensPerImage;
+            }
+            if (!blk.images.empty()) {
+                image_tokens += static_cast<uint64_t>(blk.images.size()) * kTokensPerImage;
+            }
             // Block overhead
             total_chars += 8;
         }
     }
 
-    return static_cast<uint64_t>(static_cast<double>(total_chars) / kCharsPerToken);
+    return static_cast<uint64_t>(static_cast<double>(total_chars) / kCharsPerToken) + image_tokens;
 }
 
 // ---------------------------------------------------------------------------
@@ -48,20 +53,53 @@ uint64_t ContextCompactor::estimate_tokens(
 
 namespace {
 
-// Truncate a tool result to a preview, keeping head and tail
+size_t utf8_floor_boundary(std::string_view s, size_t idx) {
+    if (idx >= s.size()) return s.size();
+    while (idx > 0 && (static_cast<unsigned char>(s[idx]) & 0xC0) == 0x80) {
+        --idx;
+    }
+    return idx;
+}
+
+size_t utf8_ceil_boundary(std::string_view s, size_t idx) {
+    if (idx >= s.size()) return s.size();
+    while (idx < s.size() && (static_cast<unsigned char>(s[idx]) & 0xC0) == 0x80) {
+        ++idx;
+    }
+    return idx;
+}
+
+// Truncate a tool result to a preview, keeping head and tail on UTF-8 boundaries
 std::string truncate_tool_output(const std::string& content, size_t max_chars) {
     if (content.size() <= max_chars) return content;
+    if (max_chars <= 96) {
+        return content.substr(0, utf8_floor_boundary(content, max_chars));
+    }
 
-    const size_t head_size = max_chars * 2 / 3;
-    const size_t tail_size = max_chars - head_size - 64;  // reserve for marker
+    const size_t raw_head = max_chars * 2 / 3;
+    const size_t raw_tail = (max_chars > raw_head + 64) ? (max_chars - raw_head - 64) : 0;
+    const size_t head_size = utf8_floor_boundary(content, raw_head);
+    const size_t tail_start = (raw_tail > 0 && raw_tail < content.size())
+                                  ? utf8_ceil_boundary(content, content.size() - raw_tail)
+                                  : content.size();
+    if (tail_start <= head_size) {
+        return content.substr(0, head_size);
+    }
 
+    const size_t omitted = tail_start - head_size;
     std::string result;
     result.reserve(max_chars + 128);
     result = content.substr(0, head_size);
-    result += "\n... [" + std::to_string(content.size() - head_size - tail_size) +
-              " chars truncated] ...\n";
-    result += content.substr(content.size() - tail_size);
+    result += "\n... [" + std::to_string(omitted) + " chars truncated] ...\n";
+    result += content.substr(tail_start);
     return result;
+}
+
+bool is_tool_result_message(const Message& msg) {
+    for (const auto& blk : msg.content) {
+        if (blk.kind == Block::Kind::ToolResult) return true;
+    }
+    return false;
 }
 
 // Build a summary prompt from messages
@@ -139,12 +177,21 @@ Result<std::vector<Message>> ContextCompactor::compact(
         const size_t keep_from =
             messages.size() > kRecentTurnsToKeep ? messages.size() - kRecentTurnsToKeep : 0;
 
-        // Find a clean cut point: prefer cutting before a user message
-        size_t cut_at = keep_from;
+        // Find a clean cut point: cut before a real user prompt (never before a
+        // ToolResult message, which would orphan tool_result without tool_use).
+        size_t cut_at = 0;
         for (size_t i = keep_from; i < messages.size(); ++i) {
-            if (messages[i].role == Role::User) {
+            if (messages[i].role == Role::User && !is_tool_result_message(messages[i])) {
                 cut_at = i;
                 break;
+            }
+        }
+        if (cut_at == 0) {
+            for (size_t i = keep_from; i-- > 1;) {
+                if (messages[i].role == Role::User && !is_tool_result_message(messages[i])) {
+                    cut_at = i;
+                    break;
+                }
             }
         }
 

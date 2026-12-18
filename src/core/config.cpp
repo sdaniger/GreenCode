@@ -267,6 +267,41 @@ Result<Config> Config::load_from(const std::filesystem::path& path) {
         }
     }
 
+    // favorite_models
+    if (root.contains("favorite_models")) {
+        const Json& favs = root["favorite_models"];
+        if (favs.is_array()) {
+            cfg.favorite_models.clear();
+            for (const auto& f : favs.as_array()) {
+                if (f.is_string() && !f.as_string().empty()) {
+                    cfg.favorite_models.push_back(f.as_string());
+                }
+            }
+        }
+    }
+
+    // per-harness settings ([harness_settings.<id>])
+    if (root.contains("harness_settings")) {
+        const Json& hs_obj = root["harness_settings"];
+        if (hs_obj.is_object()) {
+            for (const auto& [hid, hj] : hs_obj.as_object()) {
+                if (!hj.is_object()) continue;
+                HarnessSettings hs = Config::default_harness_settings(hid);
+                if (hj.contains("effort") && hj["effort"].is_string() && !hj["effort"].as_string().empty()) {
+                    hs.effort = hj["effort"].as_string();
+                } else if (hj.contains("effort")) {
+                    hs.effort = std::nullopt;
+                }
+                hs.max_tokens = static_cast<uint32_t>(hj.get_int("max_tokens", hs.max_tokens));
+                hs.context_window = static_cast<uint64_t>(hj.get_int("context_window", static_cast<int64_t>(hs.context_window)));
+                hs.compact_at = static_cast<uint64_t>(hj.get_int("compact_at", static_cast<int64_t>(hs.compact_at)));
+                hs.compaction_enabled = hj.get_bool("compaction_enabled", hs.compaction_enabled);
+                hs.auto_compact_mode = hj.get_bool("auto_compact_mode", hs.auto_compact_mode);
+                cfg.harness_settings[hid] = std::move(hs);
+            }
+        }
+    }
+
     // projects
     if (root.contains("projects")) {
         const Json& projects = root["projects"];
@@ -367,6 +402,9 @@ Result<Config> Config::load_from(const std::filesystem::path& path) {
     // Store any unknown keys in raw_extra
     cfg.raw_extra = root;
 
+    // Load cached per-backend model lists (~/.greencode/backend-models.json)
+    cfg.load_backend_models(path.parent_path());
+
     return Result<Config>::success(std::move(cfg));
 }
 
@@ -415,6 +453,25 @@ Result<void> Config::save_to(const std::filesystem::path& path) const {
         Json obj = Json::object();
         for (const auto& [k, v] : model_roles) obj[k] = v;
         root["model_roles"] = std::move(obj);
+    }
+    if (!favorite_models.empty()) {
+        Json arr = Json::array();
+        for (const auto& f : favorite_models) arr.push_back(f);
+        root["favorite_models"] = std::move(arr);
+    }
+    if (!harness_settings.empty()) {
+        Json hs_obj = Json::object();
+        for (const auto& [hid, hs] : harness_settings) {
+            Json hj = Json::object();
+            if (hs.effort && !hs.effort->empty()) hj["effort"] = *hs.effort;
+            hj["max_tokens"] = static_cast<int64_t>(hs.max_tokens);
+            hj["context_window"] = static_cast<int64_t>(hs.context_window);
+            hj["compact_at"] = static_cast<int64_t>(hs.compact_at);
+            hj["compaction_enabled"] = hs.compaction_enabled;
+            hj["auto_compact_mode"] = hs.auto_compact_mode;
+            hs_obj[hid] = std::move(hj);
+        }
+        root["harness_settings"] = std::move(hs_obj);
     }
     if (!projects.empty()) {
         Json arr = Json::array();
@@ -746,6 +803,362 @@ void Config::detect_installed_backends() {
             }
         }
     }
+}
+
+HarnessSettings Config::default_harness_settings(std::string_view harness_id) {
+    HarnessSettings hs;
+    hs.compaction_enabled = true;
+    hs.auto_compact_mode = true;
+    hs.compact_at = 0;  // 0 = Auto (delegate to harness native auto-compact)
+    hs.effort = "high";
+
+    if (harness_id == "claude" || harness_id == "anthropic") {
+        hs.context_window = 1000000;
+        hs.max_tokens = 32768;
+    } else if (harness_id == "codex" || harness_id == "openai") {
+        hs.context_window = 400000;
+        hs.max_tokens = 32768;
+    } else if (harness_id == "gemini" || harness_id == "google" || harness_id == "antigravity") {
+        hs.context_window = 1000000;
+        hs.max_tokens = 65536;
+    } else if (harness_id == "cursor") {
+        hs.context_window = 200000;
+        hs.max_tokens = 16384;
+    } else if (harness_id == "grok" || harness_id == "xai") {
+        hs.context_window = 256000;
+        hs.max_tokens = 16384;
+    } else if (harness_id == "opencode" || harness_id == "pi" || harness_id == "omp" ||
+               harness_id == "droid" || harness_id == "devin") {
+        hs.context_window = 256000;
+        hs.max_tokens = 16384;
+        hs.effort = "medium";
+    } else if (harness_id == "vibe" || harness_id == "mistral") {
+        hs.context_window = 256000;
+        hs.max_tokens = 16384;
+        hs.effort = "medium";
+    } else if (harness_id == "hermes") {
+        hs.context_window = 256000;
+        hs.max_tokens = 16384;
+        hs.effort = "medium";
+    } else if (harness_id == "deepseek") {
+        hs.context_window = 128000;
+        hs.max_tokens = 8192;
+        hs.effort = "medium";
+    } else if (harness_id == "ollama") {
+        hs.context_window = 32768;
+        hs.max_tokens = 8192;
+        hs.effort = "medium";
+    } else {
+        // "native" / unknown
+        hs.context_window = 200000;
+        hs.max_tokens = 16384;
+    }
+    return hs;
+}
+
+uint64_t Config::default_context_window_for(std::string_view harness_id, std::string_view model_id) {
+    if (!model_id.empty()) {
+        std::string lo(model_id);
+        for (char& c : lo) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+        if (lo.find("900k") != std::string::npos) return 900000;
+
+        if (lo.find("ollama") != std::string::npos || lo.find("llamacpp") != std::string::npos ||
+            lo.find("llama.cpp") != std::string::npos || lo.find("q4_k") != std::string::npos) {
+            return 32768;
+        }
+
+        if (lo.find("gemini") != std::string::npos || lo.find("orchestrator") != std::string::npos) {
+            return 1000000;
+        }
+
+        if (lo.find("claude") != std::string::npos || lo == "opus" || lo == "sonnet" ||
+            lo == "fable" || lo == "haiku" || lo == "default") {
+            if (lo.find("4-5") != std::string::npos || lo.find("4.5") != std::string::npos ||
+                lo.find("20250514") != std::string::npos || lo.find("20250929") != std::string::npos ||
+                lo.find("20251001") != std::string::npos || lo.find("20251101") != std::string::npos) {
+                return 200000;
+            }
+            return 1000000;
+        }
+
+        if (lo.find("gpt-6") != std::string::npos || lo.find("gpt-5.6") != std::string::npos ||
+            lo.find("gpt-5.5") != std::string::npos) {
+            return 400000;
+        }
+        if (lo.find("gpt-5") != std::string::npos || lo.find("gpt-4") != std::string::npos ||
+            lo.find("o3") != std::string::npos || lo.find("o4") != std::string::npos) {
+            return 200000;
+        }
+
+        if (lo.find("grok") != std::string::npos) return 256000;
+
+        if (lo.find("mistral") != std::string::npos || lo.find("devstral") != std::string::npos ||
+            lo.find("codestral") != std::string::npos) {
+            return 256000;
+        }
+
+        if (lo.find("deepseek") != std::string::npos || lo.find("qwen") != std::string::npos ||
+            lo.find("kimi") != std::string::npos || lo.find("glm-") != std::string::npos ||
+            lo.find("minimax") != std::string::npos) {
+            return 128000;
+        }
+    }
+    return default_harness_settings(harness_id).context_window;
+}
+
+uint64_t Config::default_compact_at_for(std::string_view harness_id, std::string_view model_id) {
+    // Synara-style: context capacity and auto-compaction threshold are distinct.
+    // External harnesses handle auto-compact natively in Auto mode; for native API
+    // fallback, keep the automatic compaction threshold conservative (never 800K/900K).
+    const uint64_t win = default_context_window_for(harness_id, model_id);
+    if (win <= 32768) return 28000;
+    if (win <= 128000) return 110000;
+    return 160000;
+}
+
+std::string Config::harness_display_name(std::string_view harness_id) {
+    if (harness_id.empty() || harness_id == "native") return "GreenCode";
+    if (const auto* h = find_harness(harness_id)) return h->label;
+    if (const auto* p = find_api_provider(harness_id)) return p->label;
+    std::string out(harness_id);
+    if (!out.empty()) out[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(out[0])));
+    return out;
+}
+
+void Config::load_backend_models(const std::filesystem::path& dir) {
+    discovered_backend_models.clear();
+    discovered_model_labels.clear();
+    if (dir.empty()) return;
+
+    auto normalize_key = [](std::string_view k) -> std::string {
+        if (k == "claude-code" || k == "claude_code") return "claude";
+        return std::string(k);
+    };
+
+    std::error_code ec;
+
+    // 1. Load official per-model display names from backend-options.json
+    std::filesystem::path opt_path = dir / "backend-options.json";
+    if (std::filesystem::exists(opt_path, ec) && !ec) {
+        std::ifstream ifs(opt_path);
+        if (ifs.is_open()) {
+            std::ostringstream ss;
+            ss << ifs.rdbuf();
+            std::string err;
+            auto parsed = Json::parse(ss.str(), &err);
+            if (parsed && parsed->is_object()) {
+                for (const auto& [raw_k, arr] : parsed->as_object()) {
+                    if (!arr.is_array()) continue;
+                    std::string key = normalize_key(raw_k);
+                    for (const auto& opt_group : arr.as_array()) {
+                        if (!opt_group.is_object()) continue;
+                        std::string gid = opt_group.get_str("id");
+                        std::string gcat = opt_group.get_str("category");
+                        if (gid != "model" && gcat != "model") continue;
+                        if (!opt_group.contains("options") || !opt_group["options"].is_array()) continue;
+                        for (const auto& opt : opt_group["options"].as_array()) {
+                            if (!opt.is_object()) continue;
+                            std::string val = opt.get_str("value");
+                            std::string nm = opt.get_str("name");
+                            std::string desc = opt.get_str("description");
+                            if (val.empty() || nm.empty()) continue;
+                            if (val == "default" && !desc.empty()) {
+                                nm = "Default (" + desc + ")";
+                            }
+                            discovered_model_labels[key + "/" + val] = nm;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Load discovered model lists from backend-models.json
+    std::filesystem::path bm_path = dir / "backend-models.json";
+    if (!std::filesystem::exists(bm_path, ec) || ec) return;
+
+    std::ifstream ifs(bm_path);
+    if (!ifs.is_open()) return;
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    std::string err;
+    auto parsed = Json::parse(ss.str(), &err);
+    if (!parsed || !parsed->is_object()) return;
+
+    auto add_list = [&](const std::string& raw_key, const Json& arr) {
+        if (!arr.is_array()) return;
+        std::string key = normalize_key(raw_key);
+        auto& dst = discovered_backend_models[key];
+        for (const auto& item : arr.as_array()) {
+            if (!item.is_string() || item.as_string().empty()) continue;
+            const std::string& m = item.as_string();
+            // Skip redundant bare "default" alias when concrete models exist
+            if (m == "default" && arr.as_array().size() > 1) continue;
+            if (std::find(dst.begin(), dst.end(), m) == dst.end()) {
+                dst.push_back(m);
+            }
+        }
+    };
+
+    for (const auto& [k, v] : parsed->as_object()) {
+        if (k == "_projects") continue;
+        add_list(k, v);
+    }
+    if (parsed->contains("_projects") && (*parsed)["_projects"].is_object()) {
+        for (const auto& [proj, pval] : (*parsed)["_projects"].as_object()) {
+            (void)proj;
+            if (!pval.is_object()) continue;
+            for (const auto& [k, v] : pval.as_object()) {
+                std::string nk = normalize_key(k);
+                if (discovered_backend_models[nk].empty()) {
+                    add_list(k, v);
+                }
+            }
+        }
+    }
+}
+
+std::string Config::model_display_name(std::string_view backend_id, std::string_view model_id) const {
+    if (backend_id.empty() || model_id.empty()) return {};
+    std::string key = std::string(backend_id) + "/" + std::string(model_id);
+    auto it = discovered_model_labels.find(key);
+    if (it != discovered_model_labels.end()) return it->second;
+    return {};
+}
+
+std::vector<std::string> Config::harness_effort_levels(std::string_view /*harness_id*/) {
+    // Allow selecting up to Max across all harnesses.
+    return {"off", "low", "medium", "high", "xhigh", "max"};
+}
+
+HarnessSettings Config::effective_harness(std::string_view harness_id) const {
+    std::string key = harness_id.empty() ? "native" : std::string(harness_id);
+    HarnessSettings base = default_harness_settings(key);
+    auto it = harness_settings.find(key);
+    if (it != harness_settings.end()) {
+        const HarnessSettings& ov = it->second;
+        if (ov.effort.has_value()) base.effort = ov.effort;
+        if (ov.max_tokens > 0) base.max_tokens = ov.max_tokens;
+        if (ov.context_window > 0) base.context_window = ov.context_window;
+        base.compaction_enabled = ov.compaction_enabled;
+        base.auto_compact_mode = ov.auto_compact_mode;
+        if (!ov.auto_compact_mode && ov.compact_at > 0) {
+            base.compact_at = ov.compact_at;
+        }
+    }
+    return base;
+}
+
+uint64_t Config::effective_context_window(std::string_view harness_id, std::string_view model_id) const {
+    HarnessSettings hs = effective_harness(harness_id);
+    if (hs.compaction_enabled && !hs.auto_compact_mode && hs.compact_at > 0) {
+        return hs.compact_at;
+    }
+    return default_context_window_for(harness_id, model_id);
+}
+
+uint64_t Config::effective_compact_at(std::string_view harness_id, std::string_view model_id) const {
+    HarnessSettings hs = effective_harness(harness_id);
+    if (!hs.compaction_enabled) return 0;
+    if (hs.auto_compact_mode || hs.compact_at == 0) {
+        return default_compact_at_for(harness_id, model_id);
+    }
+    return hs.compact_at;
+}
+
+uint32_t Config::effective_max_tokens(std::string_view harness_id) const {
+    HarnessSettings hs = effective_harness(harness_id);
+    return hs.max_tokens > 0 ? hs.max_tokens : max_tokens;
+}
+
+std::optional<std::string> Config::effective_effort(std::string_view harness_id) const {
+    auto it = harness_settings.find(std::string(harness_id));
+    if (it != harness_settings.end() && it->second.effort.has_value()) {
+        return it->second.effort;
+    }
+    if (effort.has_value()) return effort;
+    return default_harness_settings(harness_id).effort;
+}
+
+std::vector<std::string> Config::models_for_harness(std::string_view harness_id) const {
+    std::vector<std::string> all = all_picker_models();
+    auto append_unique = [](std::vector<std::string>& dst, const std::string& v) {
+        if (std::find(dst.begin(), dst.end(), v) == dst.end()) dst.push_back(v);
+    };
+
+    auto append_backend_models = [&](std::vector<std::string>& dst, const std::string& bname) {
+        size_t before = dst.size();
+        auto dit = discovered_backend_models.find(bname);
+        if (dit != discovered_backend_models.end()) {
+            for (const auto& m : dit->second) {
+                append_unique(dst, bname + "/" + m);
+            }
+        }
+        for (const auto& b : backends) {
+            if (b.name == bname && b.available && b.enabled) {
+                for (const auto& m : b.extra_models) {
+                    append_unique(dst, bname + "/" + m);
+                }
+                if (dst.size() == before) {
+                    append_unique(dst, bname);
+                }
+                break;
+            }
+        }
+    };
+
+    if (harness_id == "favorites") {
+        std::vector<std::string> out;
+        for (const auto& fav : favorite_models) append_unique(out, fav);
+        return out;
+    }
+
+    if (harness_id.empty() || harness_id == "all" || harness_id == "native") {
+        std::vector<std::string> out = all;
+        for (const auto& b : backends) {
+            if (b.available && b.enabled) {
+                append_backend_models(out, b.name);
+            }
+        }
+        return out;
+    }
+
+    auto matches_prefix = [](std::string_view spec, std::string_view prefix) {
+        auto slash = spec.find('/');
+        if (slash == std::string_view::npos) return spec == prefix;
+        return spec.substr(0, slash) == prefix;
+    };
+
+    std::vector<std::string> out;
+    // Include this backend's own discovered/extra models (or bare backend if none)
+    std::string backend_key(harness_id);
+    if (backend_key == "google") backend_key = "gemini";
+    for (const auto& b : backends) {
+        if (b.name == backend_key && b.available && b.enabled) {
+            append_backend_models(out, b.name);
+            break;
+        }
+    }
+
+    for (const auto& m : all) {
+        bool match = matches_prefix(m, harness_id);
+        if (!match && (harness_id == "claude" || harness_id == "anthropic")) {
+            match = matches_prefix(m, "anthropic") || matches_prefix(m, "claude");
+        } else if (!match && (harness_id == "codex" || harness_id == "openai")) {
+            match = matches_prefix(m, "openai") || matches_prefix(m, "codex");
+        } else if (!match && (harness_id == "google" || harness_id == "gemini")) {
+            match = matches_prefix(m, "google") || matches_prefix(m, "gemini");
+        } else if (!match && (harness_id == "vibe" || harness_id == "mistral")) {
+            match = matches_prefix(m, "mistral") || matches_prefix(m, "vibe");
+        } else if (!match && (harness_id == "grok" || harness_id == "xai")) {
+            match = matches_prefix(m, "xai") || matches_prefix(m, "grok");
+        }
+        // Note: "antigravity" is an independent ACP harness — do NOT hijack "google/*" direct API models.
+        if (match) append_unique(out, m);
+    }
+
+    return out;
 }
 
 }  // namespace greencode

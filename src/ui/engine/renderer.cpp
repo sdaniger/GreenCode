@@ -381,15 +381,55 @@ void ArenaRenderer::draw_provider_badge(
         return;
     }
 
-    if (is_any(provider_id, {"google", "gemini", "antigravity"})) {
+    if (is_any(provider_id, {"antigravity"})) {
+        // Antigravity smooth arch logo (blue -> warm apex -> blue)
         const Color blue = Color::hex(0x4285f4);
-        const Color emerald = Color::hex(0x34d399);
-        const Color gold = Color::hex(0xf5b44a);
-        pen.line(0.20f, 0.82f, 0.50f, 0.17f, 0.12f, blue);
-        pen.line(0.50f, 0.17f, 0.80f, 0.82f, 0.12f, emerald);
-        pen.line(0.32f, 0.65f, 0.68f, 0.65f, 0.075f, gold);
-        pen.line(0.28f, 0.69f, 0.47f, 0.30f, 0.030f, Color::hex(0x8ab4f8));
-        pen.line(0.53f, 0.30f, 0.72f, 0.69f, 0.030f, Color::hex(0x6ee7b7));
+        const Color cyan = Color::hex(0x38bdf8);
+        const Color warm = Color::hex(0xf59e0b);
+        pen.line(0.18f, 0.84f, 0.45f, 0.22f, 0.13f, blue);
+        pen.line(0.45f, 0.22f, 0.55f, 0.22f, 0.13f, warm);
+        pen.line(0.55f, 0.22f, 0.82f, 0.84f, 0.13f, cyan);
+        return;
+    }
+
+    if (is_any(provider_id, {"google", "gemini"})) {
+        // Gemini 4-point star sparkle
+        const Color blue = Color::hex(0x4285f4);
+        const Color violet = Color::hex(0x8b5cf6);
+        pen.line(0.50f, 0.10f, 0.50f, 0.90f, 0.10f, blue);
+        pen.line(0.10f, 0.50f, 0.90f, 0.50f, 0.10f, violet);
+        pen.circle(0.50f, 0.50f, 0.16f, blue);
+        return;
+    }
+
+    if (is_any(provider_id, {"cursor"})) {
+        const Color fg = Color::hex(0xd4d4d8);
+        pen.quad(0.18f, 0.14f, 0.64f, 0.72f, fg, 0.06f);
+        pen.quad(0.36f, 0.30f, 0.28f, 0.40f, Color::hex(0x18181b), 0.03f);
+        return;
+    }
+
+    if (is_any(provider_id, {"opencode"})) {
+        const Color fg = Color::hex(0xe4e4e7);
+        pen.quad(0.18f, 0.18f, 0.22f, 0.64f, fg, 0.02f);
+        pen.quad(0.40f, 0.18f, 0.24f, 0.22f, fg, 0.02f);
+        pen.quad(0.40f, 0.42f, 0.20f, 0.18f, fg, 0.02f);
+        pen.quad(0.62f, 0.56f, 0.20f, 0.26f, fg, 0.02f);
+        return;
+    }
+
+    if (is_any(provider_id, {"pi"})) {
+        const Color purple = Color::hex(0xa855f7);
+        pen.line(0.20f, 0.24f, 0.80f, 0.24f, 0.11f, purple);
+        pen.line(0.36f, 0.24f, 0.36f, 0.82f, 0.11f, purple);
+        pen.line(0.64f, 0.24f, 0.64f, 0.82f, 0.11f, purple);
+        return;
+    }
+
+    if (is_any(provider_id, {"omp", "hermes"})) {
+        const Color teal = is_any(provider_id, {"omp"}) ? Color::hex(0x2dd4bf) : Color::hex(0xf97316);
+        pen.circle_outline(0.50f, 0.50f, 0.34f, 0.09f, teal);
+        pen.circle(0.50f, 0.50f, 0.11f, teal);
         return;
     }
 

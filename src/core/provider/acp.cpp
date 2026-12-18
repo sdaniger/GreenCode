@@ -63,13 +63,17 @@ struct PipePair {
 };
 
 bool write_all(int fd, std::string_view data) {
+    // An agent that stops reading must not hold the write lock (and the UI) forever.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     size_t off = 0;
     while (off < data.size()) {
         const ssize_t n = write(fd, data.data() + off, data.size() - off);
         if (n < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                if (std::chrono::steady_clock::now() >= deadline) return false;
+                pollfd pfd{fd, POLLOUT, 0};
+                if (poll(&pfd, 1, 100) > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) return false;
                 continue;
             }
             return false;

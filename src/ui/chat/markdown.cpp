@@ -527,7 +527,9 @@ std::string format_duration_ms(uint64_t ms) {
 
 std::string format_count(uint64_t n) {
     char buf[32];
-    if (n >= 10000000) {
+    if (n >= 1000000 && (n % 1000000) == 0) {
+        std::snprintf(buf, sizeof buf, "%lluM", static_cast<unsigned long long>(n / 1000000));
+    } else if (n >= 10000000) {
         std::snprintf(buf, sizeof buf, "%.0fM", static_cast<double>(n) / 1000000.0);
     } else if (n >= 1000000) {
         std::snprintf(buf, sizeof buf, "%.1fM", static_cast<double>(n) / 1000000.0);

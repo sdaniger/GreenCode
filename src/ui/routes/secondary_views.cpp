@@ -1,6 +1,10 @@
 #include "internal.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <map>
+#include <mutex>
+#include <thread>
 
 #include "greencode/core/git.hpp"
 #include "greencode/core/workspace_meta.hpp"
@@ -14,6 +18,63 @@ constexpr float kHeaderHeight = 52.f;
 constexpr float kCardGap = 12.f;
 constexpr float kCardPadding = 16.f;
 constexpr float kRowHeight = 36.f;
+
+// Non-blocking async git snapshot cache so render_*() never blocks the UI thread.
+struct AsyncGitCache {
+    struct Entry {
+        git::GitStatus status;
+        bool has_status = false;
+        std::vector<git::GitCommitInfo> log;
+        uint64_t fetched_ms = 0;
+        bool fetching = false;
+    };
+    std::mutex mu;
+    std::map<std::string, Entry> entries;
+
+    Entry snapshot_or_fetch(const std::filesystem::path& cwd, bool want_log, PlatformWindow* win) {
+        const std::string key = cwd.string();
+        const uint64_t now = unix_time_ms();
+        Entry snap;
+        bool launch = false;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            auto& e = entries[key];
+            snap = e;
+            if (!e.fetching && (e.fetched_ms == 0 || now - e.fetched_ms > 5000)) {
+                e.fetching = true;
+                launch = true;
+            }
+        }
+        if (launch) {
+            std::thread([this, key, cwd, want_log, win]() {
+                auto st = git::status(cwd);
+                std::vector<git::GitCommitInfo> lg;
+                if (want_log && st.ok && st.value().is_repo) {
+                    auto l = git::log(cwd, 10);
+                    if (l.ok) lg = std::move(l.value());
+                }
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    auto& e = entries[key];
+                    if (st.ok) {
+                        e.status = std::move(st.value());
+                        e.has_status = true;
+                    }
+                    if (want_log) e.log = std::move(lg);
+                    e.fetched_ms = unix_time_ms();
+                    e.fetching = false;
+                }
+                if (win) win->request_redraw();
+            }).detach();
+        }
+        return snap;
+    }
+};
+
+AsyncGitCache& git_cache() {
+    static AsyncGitCache c;
+    return c;
+}
 
 void draw_page_header(IRenderer& r, Rect bounds, std::string_view title,
                       std::string_view subtitle, const Theme& th) {
@@ -95,13 +156,13 @@ void render_projects(IRenderer& r, Rect bounds, AppState& state) {
         r.push_text(name, {card.x + kCardPadding, card.y + 12.f},
                     metrics::TEXT_UI_SM, th.foreground, FontStyle::UiSemiBold);
 
-        // Git info.
-        auto status = git::status(proj);
-        std::string branch = "not a repo";
+        // Git info (async cached so render never blocks the UI thread).
+        auto entry = git_cache().snapshot_or_fetch(proj, false, state.window);
+        std::string branch = entry.has_status ? "not a repo" : "loading...";
         std::string changes;
-        if (status.ok && status.value().is_repo) {
-            branch = status.value().branch;
-            size_t n = status.value().files.size();
+        if (entry.has_status && entry.status.is_repo) {
+            branch = entry.status.branch;
+            size_t n = entry.status.files.size();
             changes = std::to_string(n) + " changed";
         }
         r.draw_icon(IconId::GitBranch,
@@ -197,60 +258,156 @@ void render_tasks(IRenderer& r, Rect bounds, AppState& state) {
     r.pop_clip();
 }
 
-// ---- Workflows -----------------------------------------------------------
+// ---- Workflows & Orchestration Board -------------------------------------
+
+static Color orch_status_color(TaskStatus s, const Theme& th) {
+    switch (s) {
+        case TaskStatus::Running: return th.accent;
+        case TaskStatus::Completed: return th.success;
+        case TaskStatus::Failed: return th.destructive;
+        case TaskStatus::Cancelled: return th.text_tertiary;
+        case TaskStatus::Skipped: return th.warning;
+        case TaskStatus::Pending: return th.text_secondary;
+    }
+    return th.text_secondary;
+}
 
 void render_workflows(IRenderer& r, Rect bounds, AppState& state) {
     auto& th = r.theme();
-    draw_page_header(r, bounds, "Workflows", "Multi-step agent pipelines", th);
+    draw_page_header(r, bounds, "Orchestration & Workflows",
+                     "Multi-agent DAG pipelines, fan-out & isolated Git worktrees", th);
 
     Rect content = {bounds.x + 24.f, bounds.y + kHeaderHeight,
                     bounds.w - 48.f, bounds.h - kHeaderHeight - 24.f};
+    r.push_clip(content);
 
-    // File picker button.
-    Rect pick_btn = {content.x, content.y, 160.f, 32.f};
-    r.push_quad(pick_btn, th.btn_primary_bg, metrics::RADIUS_MD);
-    r.draw_icon(IconId::FolderOpen,
-                {pick_btn.x + 8.f, pick_btn.y + 8.f, 16.f, 16.f},
-                th.btn_primary_fg);
+    // Top Action Bar: 4 buttons (Pipeline, Fan-Out, New Worktree Thread, Open Workflow File)
+    const float btn_h = 32.f;
+    const float btn_gap = 8.f;
+    float bx = content.x;
+
+    Rect pipe_btn = {bx, content.y, 195.f, btn_h};
+    r.push_quad(pipe_btn, th.btn_primary_bg, metrics::RADIUS_MD);
+    r.draw_icon(IconId::Workflows, {pipe_btn.x + 8.f, pipe_btn.y + 8.f, 16.f, 16.f}, th.btn_primary_fg);
+    r.push_clipped_text("Planner → Worker → Reviewer",
+                        {pipe_btn.x + 28.f, pipe_btn.y, pipe_btn.w - 32.f, btn_h},
+                        metrics::TEXT_UI_XS, th.btn_primary_fg, FontStyle::UiMedium, true);
+    bx += pipe_btn.w + btn_gap;
+
+    Rect fan_btn = {bx, content.y, 155.f, btn_h};
+    r.push_quad(fan_btn, th.card_bg, metrics::RADIUS_MD, 1.f, th.border);
+    r.draw_icon(IconId::Sparkles, {fan_btn.x + 8.f, fan_btn.y + 8.f, 16.f, 16.f}, th.accent);
+    r.push_clipped_text("Multi-Agent Fan-Out",
+                        {fan_btn.x + 28.f, fan_btn.y, fan_btn.w - 32.f, btn_h},
+                        metrics::TEXT_UI_XS, th.foreground, FontStyle::UiMedium, true);
+    bx += fan_btn.w + btn_gap;
+
+    Rect wt_btn = {bx, content.y, 155.f, btn_h};
+    r.push_quad(wt_btn, th.card_bg, metrics::RADIUS_MD, 1.f, th.border);
+    r.draw_icon(IconId::GitBranch, {wt_btn.x + 8.f, wt_btn.y + 8.f, 16.f, 16.f}, th.accent);
+    r.push_clipped_text("New Worktree Thread",
+                        {wt_btn.x + 28.f, wt_btn.y, wt_btn.w - 32.f, btn_h},
+                        metrics::TEXT_UI_XS, th.foreground, FontStyle::UiMedium, true);
+    bx += wt_btn.w + btn_gap;
+
+    Rect pick_btn = {bx, content.y, 150.f, btn_h};
+    r.push_quad(pick_btn, th.card_bg, metrics::RADIUS_MD, 1.f, th.border);
+    r.draw_icon(IconId::FolderOpen, {pick_btn.x + 8.f, pick_btn.y + 8.f, 16.f, 16.f}, th.text_secondary);
     r.push_clipped_text("Open Workflow File",
-                        {pick_btn.x + 30.f, pick_btn.y, pick_btn.w - 34.f, pick_btn.h},
-                        metrics::TEXT_UI_SM, th.btn_primary_fg,
-                        FontStyle::UiMedium, true);
+                        {pick_btn.x + 28.f, pick_btn.y, pick_btn.w - 32.f, btn_h},
+                        metrics::TEXT_UI_XS, th.foreground, FontStyle::UiMedium, true);
 
-    // Hint text.
-    r.push_text("Workflows are YAML/JSON/TOML files defining multi-step agent runs.",
-                {content.x, content.y + 48.f},
-                metrics::TEXT_UI_SM, th.text_tertiary);
-    r.push_text("Steps run serially or in parallel with per-step model overrides.",
-                {content.x, content.y + 68.f},
-                metrics::TEXT_UI_SM, th.text_tertiary);
+    float y = content.y + btn_h + 20.f;
 
-    // Look for workflow files in active cwd.
-    float y = content.y + 100.f;
+    // Active & Recent Orchestration Runs
+    r.push_text("ORCHESTRATION RUNS", {content.x, y}, metrics::TEXT_UI_XS, th.text_tertiary,
+                FontStyle::UiSemiBold);
+    y += 22.f;
+
+    auto orch = state.ensure_orchestrator();
+    auto runs = orch ? orch->list_runs() : std::vector<OrchestrationRun>{};
+    if (runs.empty()) {
+        Rect empty_card = {content.x, y, content.w, 54.f};
+        r.push_quad(empty_card, th.card_bg, metrics::RADIUS_MD, 1.f, th.border);
+        r.push_text("No orchestration runs yet. Launch a Planner → Worker → Reviewer pipeline or Multi-Agent Fan-Out above.",
+                    {empty_card.x + 14.f, empty_card.y + 19.f}, metrics::TEXT_UI_SM, th.text_tertiary);
+        y += 66.f;
+    } else {
+        size_t shown = 0;
+        for (const auto& run : runs) {
+            if (shown >= 6 || y > content.y + content.h - 40.f) break;
+            ++shown;
+            const float card_h = 84.f;
+            Rect card = {content.x, y, content.w, card_h};
+            r.push_quad(card, th.card_bg, metrics::RADIUS_MD, 1.f, th.border);
+
+            Color sc = orch_status_color(run.status, th);
+            r.push_quad({card.x + 12.f, card.y + 14.f, 8.f, 8.f}, sc, 4.f);
+            r.push_text(run.name + "  (" + run.run_id + ")", {card.x + 28.f, card.y + 10.f},
+                        metrics::TEXT_UI_SM, th.foreground, FontStyle::UiSemiBold);
+            r.push_text(task_status_to_str(run.status), {card.x + card.w - 170.f, card.y + 10.f},
+                        metrics::TEXT_UI_XS, sc, FontStyle::UiMedium);
+
+            // Action button on right: Cancel if running, Cleanup Worktrees if finished
+            Rect act_btn = {card.x + card.w - 92.f, card.y + 8.f, 82.f, 24.f};
+            r.push_quad(act_btn, th.btn_secondary_bg, metrics::RADIUS_SM, 1.f, th.border);
+            const char* act_lbl = (run.status == TaskStatus::Running) ? "Cancel" : "Cleanup";
+            r.push_clipped_text(act_lbl, act_btn, metrics::TEXT_UI_XS, th.text_secondary,
+                                FontStyle::UiMedium, true);
+
+            // Step chips row
+            float sx = card.x + 12.f;
+            const float sy = card.y + 42.f;
+            for (const auto& t : run.tasks) {
+                if (sx > card.x + card.w - 110.f) break;
+                std::string chip_txt = t.title + " · " + task_status_to_str(t.status);
+                float cw = std::min(190.f, r.measure_text(chip_txt, metrics::TEXT_UI_2XS, FontStyle::Ui).w + 20.f);
+                Rect chip = {sx, sy, cw, 26.f};
+                Color tsc = orch_status_color(t.status, th);
+                r.push_quad(chip, th.btn_secondary_bg, 6.f, 1.f, tsc.with_alpha(0.55f));
+                r.push_clipped_text(chip_txt, {chip.x + 8.f, chip.y, chip.w - 16.f, chip.h},
+                                    metrics::TEXT_UI_2XS, th.foreground, FontStyle::Ui, true);
+                sx += cw + 8.f;
+            }
+            y += card_h + 10.f;
+        }
+    }
+
+    // Workflow files discovered in active workspace
+    y += 6.f;
+    r.push_text("WORKSPACE WORKFLOW FILES", {content.x, y}, metrics::TEXT_UI_XS, th.text_tertiary,
+                FontStyle::UiSemiBold);
+    y += 22.f;
     if (!state.active_cwd.empty()) {
         std::error_code ec;
+        bool any_wf = false;
         for (auto it = std::filesystem::directory_iterator(state.active_cwd, ec);
              !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+            if (y > content.y + content.h - 48.f) break;
             auto ext = it->path().extension().string();
             if (ext == ".yaml" || ext == ".yml" || ext == ".json" || ext == ".toml") {
                 auto wf = load_workflow_file(it->path());
                 if (wf.ok) {
-                    Rect row = {content.x, y, content.w, 48.f};
-                    r.push_quad(row, th.card_bg, metrics::RADIUS_MD);
-                    r.draw_icon(IconId::Workflows,
-                                {row.x + 12.f, row.y + 14.f, 20.f, 20.f},
-                                th.accent);
-                    r.push_text(wf.value().name, {row.x + 40.f, row.y + 8.f},
-                                metrics::TEXT_UI_SM, th.foreground,
-                                FontStyle::UiMedium);
+                    any_wf = true;
+                    Rect row = {content.x, y, content.w, 46.f};
+                    r.push_quad(row, th.card_bg, metrics::RADIUS_MD, 1.f, th.border);
+                    r.draw_icon(IconId::Workflows, {row.x + 12.f, row.y + 13.f, 20.f, 20.f}, th.accent);
+                    r.push_text(wf.value().name, {row.x + 40.f, row.y + 7.f},
+                                metrics::TEXT_UI_SM, th.foreground, FontStyle::UiMedium);
                     std::string steps = std::to_string(wf.value().steps.size()) + " steps";
-                    r.push_text(steps, {row.x + 40.f, row.y + 26.f},
+                    r.push_text(steps, {row.x + 40.f, row.y + 25.f},
                                 metrics::TEXT_UI_XS, th.text_tertiary);
-                    y += 48.f + 8.f;
+                    y += 54.f;
                 }
             }
         }
+        if (!any_wf) {
+            r.push_text("Place YAML/JSON/TOML workflow files in the project root to see them here.",
+                        {content.x, y}, metrics::TEXT_UI_SM, th.text_tertiary);
+        }
     }
+
+    r.pop_clip();
 }
 
 // ---- Pull Requests -------------------------------------------------------
@@ -272,8 +429,14 @@ void render_pull_requests(IRenderer& r, Rect bounds, AppState& state) {
         return;
     }
 
-    auto status = git::status(state.active_cwd);
-    if (!status.ok || !status.value().is_repo) {
+    auto entry = git_cache().snapshot_or_fetch(state.active_cwd, true, state.window);
+    if (!entry.has_status) {
+        r.push_text("Loading git status...", {content.x, y},
+                    metrics::TEXT_UI_SM, th.text_tertiary);
+        r.pop_clip();
+        return;
+    }
+    if (!entry.status.is_repo) {
         r.push_text("Not a git repository", {content.x, y},
                     metrics::TEXT_UI_SM, th.text_tertiary);
         r.pop_clip();
@@ -286,17 +449,17 @@ void render_pull_requests(IRenderer& r, Rect bounds, AppState& state) {
     r.draw_icon(IconId::GitBranch,
                 {branch_card.x + kCardPadding, branch_card.y + 12.f, 18.f, 18.f},
                 th.accent);
-    r.push_text(status.value().branch, {branch_card.x + kCardPadding + 26.f, branch_card.y + 12.f},
+    r.push_text(entry.status.branch, {branch_card.x + kCardPadding + 26.f, branch_card.y + 12.f},
                 metrics::TEXT_UI_LG, th.foreground, FontStyle::UiSemiBold);
 
     std::string sync;
-    if (status.value().ahead > 0) sync += "↑" + std::to_string(status.value().ahead);
-    if (status.value().behind > 0) sync += " ↓" + std::to_string(status.value().behind);
+    if (entry.status.ahead > 0) sync += "↑" + std::to_string(entry.status.ahead);
+    if (entry.status.behind > 0) sync += " ↓" + std::to_string(entry.status.behind);
     if (sync.empty()) sync = "up to date";
     r.push_text(sync, {branch_card.x + kCardPadding, branch_card.y + 40.f},
                 metrics::TEXT_UI_SM, th.text_secondary);
 
-    std::string changes = std::to_string(status.value().files.size()) + " files changed";
+    std::string changes = std::to_string(entry.status.files.size()) + " files changed";
     r.push_text(changes, {branch_card.x + kCardPadding, branch_card.y + 56.f},
                 metrics::TEXT_UI_XS, th.warning);
 
@@ -307,22 +470,19 @@ void render_pull_requests(IRenderer& r, Rect bounds, AppState& state) {
                 metrics::TEXT_UI_SM, th.text_tertiary, FontStyle::UiSemiBold);
     y += 24.f;
 
-    auto log = git::log(state.active_cwd, 10);
-    if (log.ok) {
-        for (const auto& commit : log.value()) {
-            Rect row = {content.x, y, content.w, 40.f};
-            r.push_quad(row, th.card_bg, metrics::RADIUS_SM);
-            r.push_text(commit.short_hash, {row.x + 10.f, row.y + 10.f},
-                        metrics::TEXT_UI_XS, th.accent, FontStyle::Mono);
-            r.push_clipped_text(commit.subject,
-                                {row.x + 70.f, row.y, row.w - 180.f, row.h},
-                                metrics::TEXT_UI_SM, th.foreground,
-                                FontStyle::Ui, true);
-            r.push_text(commit.relative_time,
-                        {row.right() - 100.f, row.y + 10.f},
-                        metrics::TEXT_UI_XS, th.text_tertiary);
-            y += 40.f + 4.f;
-        }
+    for (const auto& commit : entry.log) {
+        Rect row = {content.x, y, content.w, 40.f};
+        r.push_quad(row, th.card_bg, metrics::RADIUS_SM);
+        r.push_text(commit.short_hash, {row.x + 10.f, row.y + 10.f},
+                    metrics::TEXT_UI_XS, th.accent, FontStyle::Mono);
+        r.push_clipped_text(commit.subject,
+                            {row.x + 70.f, row.y, row.w - 180.f, row.h},
+                            metrics::TEXT_UI_SM, th.foreground,
+                            FontStyle::Ui, true);
+        r.push_text(commit.relative_time,
+                    {row.right() - 100.f, row.y + 10.f},
+                    metrics::TEXT_UI_XS, th.text_tertiary);
+        y += 40.f + 4.f;
     }
 
     r.pop_clip();
@@ -489,7 +649,29 @@ bool RoutesView::handle_event(const InputEvent& ev, Rect bounds) {
             if (ev.type == InputEvent::Type::MouseDown) {
                 Rect content = {bounds.x + 24.f, bounds.y + kHeaderHeight,
                                 bounds.w - 48.f, bounds.h - kHeaderHeight - 24.f};
-                Rect pick_btn = {content.x, content.y, 160.f, 32.f};
+                const float btn_h = 32.f;
+                const float btn_gap = 8.f;
+                float bx = content.x;
+                Rect pipe_btn = {bx, content.y, 195.f, btn_h};
+                bx += pipe_btn.w + btn_gap;
+                Rect fan_btn = {bx, content.y, 155.f, btn_h};
+                bx += fan_btn.w + btn_gap;
+                Rect wt_btn = {bx, content.y, 155.f, btn_h};
+                bx += wt_btn.w + btn_gap;
+                Rect pick_btn = {bx, content.y, 150.f, btn_h};
+
+                if (pipe_btn.contains(ev.pos)) {
+                    (void)state.launch_pipeline_orchestration("");
+                    return true;
+                }
+                if (fan_btn.contains(ev.pos)) {
+                    (void)state.launch_fanout_orchestration("");
+                    return true;
+                }
+                if (wt_btn.contains(ev.pos)) {
+                    (void)state.create_worktree_thread(state.active_cwd);
+                    return true;
+                }
                 if (pick_btn.contains(ev.pos)) {
                     if (auto file = state.window->open_file_dialog()) {
                         auto wf = load_workflow_file(*file);
@@ -500,6 +682,26 @@ bool RoutesView::handle_event(const InputEvent& ev, Rect bounds) {
                         }
                     }
                     return true;
+                }
+
+                // Check Cancel / Cleanup button on orchestration run cards
+                auto orch = state.ensure_orchestrator();
+                auto runs = orch ? orch->list_runs() : std::vector<OrchestrationRun>{};
+                float y = content.y + btn_h + 20.f + 22.f;
+                for (size_t i = 0; i < runs.size() && i < 6; ++i) {
+                    Rect act_btn = {content.x + content.w - 92.f, y + 8.f, 82.f, 24.f};
+                    if (act_btn.contains(ev.pos)) {
+                        if (runs[i].status == TaskStatus::Running) {
+                            orch->cancel_run(runs[i].run_id);
+                            state.push_toast("Orchestration cancelled", runs[i].run_id);
+                        } else {
+                            auto res = orch->cleanup_run_worktrees(runs[i].run_id, true);
+                            if (res) state.push_toast("Worktrees cleaned up", runs[i].run_id);
+                            else state.push_toast("Cleanup notice", res.err, true);
+                        }
+                        return true;
+                    }
+                    y += 84.f + 10.f;
                 }
             }
             return false;

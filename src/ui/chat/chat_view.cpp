@@ -62,17 +62,15 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             if (st.window) {
                 std::optional<std::string> picked = st.window->open_file_dialog();
                 if (picked && !picked->empty()) {
-                    // Prefer a cwd-relative path for the @ mention.
-                    std::string path = *picked;
-                    std::error_code ec;
-                    std::filesystem::path rel =
-                        std::filesystem::path(*picked).lexically_relative(st.active_cwd);
-                    if (!rel.empty()) {
-                        std::string rs = rel.string();
-                        if (rs.rfind("..", 0) != 0) path = rs;
-                    }
-                    chat::composer_insert_text(ctx, "@" + path + " ");
+                    chat::composer_attach_file(ctx, *picked);
                 }
+            }
+            return true;
+        }
+        case HitKind::ComposerImageRemove: {
+            auto& images = ctx.composer.images;
+            if (hit.a < images.size()) {
+                images.erase(images.begin() + static_cast<std::ptrdiff_t>(hit.a));
             }
             return true;
         }
@@ -120,10 +118,22 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             if (!st.model_picker_open) return false;
             chat::model_picker_select_tab(ctx, hit.payload);
             return true;
-        case HitKind::EffortSelect:
+        case HitKind::EffortSelect: {
             if (!st.model_picker_open) return false;
-            st.set_active_effort(hit.payload);
-            return true;  // popover stays open so the pill update is visible
+            std::string harness = "native";
+            std::string level = hit.payload;
+            auto colon = hit.payload.find(':');
+            if (colon != std::string::npos) {
+                harness = hit.payload.substr(0, colon);
+                level = hit.payload.substr(colon + 1);
+            }
+            HarnessSettings& hs = st.cfg.harness_settings[harness];
+            if (hs.context_window == 0) hs = Config::default_harness_settings(harness);
+            hs.effort = level;
+            st.set_active_effort(level);
+            (void)st.cfg.save();
+            return true;
+        }
         case HitKind::EffortBarClick: {
             // Direct click on the 4-bar meter in the control bar.
             static const char* kEffortValues[] = {"low", "medium", "high", "max"};

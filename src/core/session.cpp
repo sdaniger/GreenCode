@@ -39,6 +39,16 @@ Json SessionMeta::to_json() const {
     j["updated"] = static_cast<int64_t>(updated);
     if (repo) j["repo"] = repo->string();
     if (parent) j["parent"] = *parent;
+    if (worktree) {
+        Json wt = Json::object();
+        wt["repo_root"] = worktree->repo_root.string();
+        wt["worktree_path"] = worktree->worktree_path.string();
+        wt["branch"] = worktree->branch;
+        wt["base_branch"] = worktree->base_branch;
+        wt["auto_cleanup"] = worktree->auto_cleanup;
+        j["worktree"] = std::move(wt);
+    }
+    if (orchestration_run_id) j["orchestration_run_id"] = *orchestration_run_id;
     j["draft"] = draft;
     if (!queue.empty()) {
         Json arr = Json::array();
@@ -85,6 +95,20 @@ SessionMeta SessionMeta::from_json(const Json& j) {
         if (!r.empty()) meta.repo = std::filesystem::path(r);
     }
     if (j.contains("parent")) meta.parent = j.get_str("parent");
+    if (j.contains("worktree") && j["worktree"].is_object()) {
+        const Json& wt = j["worktree"];
+        WorktreeBinding wb;
+        wb.repo_root = wt.get_str("repo_root");
+        wb.worktree_path = wt.get_str("worktree_path");
+        wb.branch = wt.get_str("branch");
+        wb.base_branch = wt.get_str("base_branch");
+        wb.auto_cleanup = wt.get_bool("auto_cleanup", false);
+        if (!wb.worktree_path.empty()) meta.worktree = std::move(wb);
+    }
+    if (j.contains("orchestration_run_id")) {
+        std::string rid = j.get_str("orchestration_run_id");
+        if (!rid.empty()) meta.orchestration_run_id = std::move(rid);
+    }
     meta.draft = j.get_str("draft");
     if (j.contains("queue")) {
         const Json& q = j["queue"];
@@ -434,17 +458,27 @@ Result<void> SessionStore::rewrite_messages(std::string_view id, const std::vect
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
 
-    std::ofstream file(path, std::ios::trunc);
-    if (!file) {
-        return Result<void>::failure("failed to open session jsonl: " + id_str);
+    auto tmp_path = path;
+    tmp_path += ".tmp";
+    {
+        std::ofstream file(tmp_path, std::ios::trunc);
+        if (!file) {
+            return Result<void>::failure("failed to open temp session jsonl: " + id_str);
+        }
+        for (const auto& msg : messages) {
+            file << msg.to_json().dump() << '\n';
+        }
+        if (!file.good()) {
+            file.close();
+            std::filesystem::remove(tmp_path, ec);
+            return Result<void>::failure("failed to write temp session jsonl: " + id_str);
+        }
     }
-    for (const auto& msg : messages) {
-        file << msg.to_json().dump() << '\n';
+    std::filesystem::rename(tmp_path, path, ec);
+    if (ec) {
+        std::filesystem::remove(tmp_path, ec);
+        return Result<void>::failure("failed to commit session jsonl: " + id_str);
     }
-    if (!file.good()) {
-        return Result<void>::failure("failed to write session jsonl: " + id_str);
-    }
-    file.close();
 
     // Update cache
     {

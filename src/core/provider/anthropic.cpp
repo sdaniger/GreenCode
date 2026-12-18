@@ -222,8 +222,12 @@ void handle_content_block_start(AnthropicStreamState& st, const Json& block) {
     } else if (type == "tool_use") {
         st.current_kind = Block::Kind::ToolUse;
         st.current_text.clear();
-        st.current_json_buf = block["input"].dump();
-        if (st.current_json_buf == "null") st.current_json_buf.clear();
+        const Json& inp = block["input"];
+        if (inp.is_null() || (inp.is_object() && inp.empty())) {
+            st.current_json_buf.clear();
+        } else {
+            st.current_json_buf = inp.dump();
+        }
     } else {
         st.current_kind = Block::Kind::Other;
     }
@@ -370,9 +374,11 @@ std::unique_ptr<IProvider> make_anthropic_provider(const ProviderCfg& cfg) {
 }
 
 uint32_t anthropic_thinking_budget(std::string_view effort, uint32_t max_tokens) {
+    if (effort == "off") return 0;
     if (effort == "low") return 2048;
     if (effort == "medium") return 8192;
     if (effort == "high") return 16384;
+    if (effort == "xhigh") return max_tokens > 24576 ? 24576 : max_tokens;
     if (effort == "max") return max_tokens > 32000 ? 32000 : max_tokens;
     return 0;
 }

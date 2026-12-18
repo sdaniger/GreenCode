@@ -392,6 +392,7 @@ public:
         }
 
         if (pid == 0) {
+            setpgid(0, 0);
             dup2(stdout_pipe.write_fd, STDOUT_FILENO);
             dup2(stderr_pipe.write_fd, STDERR_FILENO);
 
@@ -422,6 +423,7 @@ public:
         }
 
         pid_ = pid;
+        setpgid(pid, pid);
         stdout_pipe.close_write();
         stderr_pipe.close_write();
         stdout_fd_ = stdout_pipe.read_fd;
@@ -475,7 +477,11 @@ public:
                 }
                 if (n == 0) break;
                 read_any = true;
-                stderr_buf.append(chunk, static_cast<size_t>(n));
+                constexpr size_t kMaxStderrBytes = 64 * 1024;
+                if (stderr_buf.size() < kMaxStderrBytes) {
+                    const size_t take = std::min(static_cast<size_t>(n), kMaxStderrBytes - stderr_buf.size());
+                    stderr_buf.append(chunk, take);
+                }
             }
 
             size_t pos = 0;
@@ -492,6 +498,30 @@ public:
             int status = 0;
             const pid_t result = waitpid(pid_, &status, WNOHANG);
             if (result == pid_) {
+                // Drain any remaining bytes written before exit
+                while (true) {
+                    const ssize_t n = read(stdout_fd_, chunk, sizeof(chunk));
+                    if (n > 0) stdout_buf.append(chunk, static_cast<size_t>(n));
+                    else if (n < 0 && errno == EINTR) continue;
+                    else break;
+                }
+                while (true) {
+                    const ssize_t n = read(stderr_fd_, chunk, sizeof(chunk));
+                    if (n > 0 && stderr_buf.size() < 64 * 1024) {
+                        stderr_buf.append(chunk, std::min(static_cast<size_t>(n), 64 * 1024 - stderr_buf.size()));
+                    } else if (n < 0 && errno == EINTR) continue;
+                    else break;
+                }
+                size_t dpos = 0;
+                while (true) {
+                    const auto nl = stdout_buf.find('\n', dpos);
+                    if (nl == std::string::npos) break;
+                    std::string_view line(stdout_buf.data() + dpos, nl - dpos);
+                    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+                    parse_stream_line(st, line);
+                    dpos = nl + 1;
+                }
+                if (dpos > 0) stdout_buf.erase(0, dpos);
                 if (!stdout_buf.empty()) {
                     parse_stream_line(st, stdout_buf);
                     stdout_buf.clear();
@@ -501,7 +531,11 @@ public:
                         std::string err_msg = "CLI exited with code " +
                                               std::to_string(WEXITSTATUS(status));
                         if (!stderr_buf.empty()) {
-                            err_msg += ": " + stderr_buf.substr(0, 500);
+                            size_t cap = std::min<size_t>(stderr_buf.size(), 500);
+                            while (cap > 0 && (static_cast<unsigned char>(stderr_buf[cap]) & 0xC0) == 0x80) {
+                                --cap;
+                            }
+                            err_msg += ": " + stderr_buf.substr(0, cap);
                         }
                         st.emit_error(err_msg);
                     }
@@ -511,7 +545,7 @@ public:
                 pid_ = -1;
                 break;
             }
-            if (result < 0) {
+            if (result < 0 && errno != EINTR) {
                 if (!done_sent) {
                     st.emit_done();
                     done_sent = true;
@@ -551,18 +585,19 @@ private:
 
     void terminate_process() {
         if (pid_ <= 0) return;
-        kill(pid_, SIGTERM);
+        kill(-pid_, SIGTERM);
         for (int i = 0; i < 20; ++i) {
             int status = 0;
-            if (waitpid(pid_, &status, WNOHANG) == pid_) {
+            const pid_t r = waitpid(pid_, &status, WNOHANG);
+            if (r == pid_ || (r < 0 && errno != EINTR)) {
                 pid_ = -1;
                 return;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
-        kill(pid_, SIGKILL);
+        kill(-pid_, SIGKILL);
         int status = 0;
-        waitpid(pid_, &status, 0);
+        while (waitpid(pid_, &status, 0) < 0 && errno == EINTR) {}
         pid_ = -1;
     }
 

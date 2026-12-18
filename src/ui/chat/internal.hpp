@@ -225,6 +225,7 @@ enum class HitKind : uint8_t {
     ComposerSend,
     ComposerStop,
     ComposerAttach,
+    ComposerImageRemove,  // a = index into ComposerState::images
     ComposerMic,
     PermAllow,
     PermAlways,
@@ -257,6 +258,12 @@ struct ComposerState {
     size_t sel_anchor = 0;    // selection anchor byte offset
     bool has_selection = false;
     bool focused = false;
+
+    // Images attached to the outgoing prompt (clipboard paste / attach
+    // button). Rendered as removable chips above the bottom button row.
+    std::vector<ImageAttachment> images;
+    float chips_y = 0.f;      // chips row top (screen coords, set by layout)
+    float chips_h = 0.f;      // chips row height (0 when no images)
 
     // IME composition (marked text lives outside `text` until committed)
     std::string marked;
@@ -382,6 +389,7 @@ struct TurnLayout {
     std::vector<LineGeom> user_lines;
     float user_line_h = 0.f;
     float user_card_w = 0.f;
+    float user_images_h = 0.f;  // attached-image chip row (0 when none)
 
     // assistant turn
     MdParseCache text_cache;
@@ -529,6 +537,10 @@ bool composer_handle_text(ChatCtx& ctx, const InputEvent& ev);
 void composer_insert_text(ChatCtx& ctx, std::string_view text);
 void composer_send(ChatCtx& ctx);
 void run_slash_command(ChatCtx& ctx, const std::string& cmd);
+// Adds an image to the outgoing prompt (no-op when the cap is reached).
+void composer_add_image(ChatCtx& ctx, ImageAttachment image);
+// Attach-button file pick: images become chips, other files insert an @mention.
+void composer_attach_file(ChatCtx& ctx, const std::string& path);
 // Click inside the composer: focuses and positions the caret from `pos`.
 void composer_focus_click(ChatCtx& ctx, Point pos);
 // Popup acceptance (dispatched from hit regions).

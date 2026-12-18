@@ -595,20 +595,22 @@ void Vt100Screen::feed(const char* data, size_t len) {
             }
         } else if (state_ == ParseState::Csi) {
             if (byte >= '0' && byte <= '9') {
+                if (csi_params_.empty()) csi_params_.push_back(0);
                 if (csi_params_.size() == 1 && csi_params_[0] == 0) {
                     csi_params_[0] = byte - '0';
-                } else {
+                } else if (csi_params_.back() < 1000000) {
                     csi_params_.back() = csi_params_.back() * 10 + (byte - '0');
                 }
             } else if (byte == ';') {
-                if (csi_params_.size() == 1 && csi_params_[0] == 0) {
-                    csi_params_[0] = 0;
+                if (csi_params_.size() < 32) {
+                    csi_params_.push_back(0);
                 }
-                csi_params_.push_back(0);
             } else if (byte == '?') {
                 csi_private_ = true;
             } else if (byte >= 0x20 && byte <= 0x2F) {
-                csi_intermediates_.push_back(byte);
+                if (csi_intermediates_.size() < 16) {
+                    csi_intermediates_.push_back(byte);
+                }
             } else if (byte >= 0x40 && byte <= 0x7E) {
                 // Final byte.
                 // Remove sentinel if it's the only param and still 0.

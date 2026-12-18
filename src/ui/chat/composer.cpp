@@ -21,6 +21,9 @@ constexpr float kMaxVisualLines = 7.f;
 constexpr float kBannerH = 44.f;
 constexpr float kGap = 8.f;
 constexpr size_t kAtMaxRows = 12;
+constexpr float kImageChipH = 28.f;    // attached-image chip height
+constexpr float kImageChipGap = 8.f;   // gap between text area and chips row
+constexpr size_t kMaxAttachments = 8;
 
 // 4-bar effort meter geometry (Synara clickable signal bars).
 constexpr float kEffortBarW = 3.f;
@@ -217,6 +220,54 @@ void refresh_at_candidates(ChatCtx& ctx) {
     const uint64_t now = unix_time_ms();
     const std::string dir = ctx.state.active_cwd.string();
     if (dir == c.at_scan_dir && c.at_query == c.at_scan_query && now - c.at_scan_ms < 700) return;
+
+    // Cache full relative file list per cwd for 5s so typing characters after '@'
+    // filters in memory without re-walking the filesystem on every keystroke.
+    static std::string s_cached_dir;
+    static uint64_t s_cached_ms = 0;
+    static std::vector<std::string> s_cached_files;
+
+    if (dir != s_cached_dir || now - s_cached_ms > 5000) {
+        s_cached_dir = dir;
+        s_cached_ms = now;
+        s_cached_files.clear();
+        if (!dir.empty()) {
+            namespace fs = std::filesystem;
+            const fs::path root(dir);
+            std::error_code ec;
+            struct Frame {
+                fs::path dir;
+                int depth;
+            };
+            std::vector<Frame> stack;
+            stack.push_back(Frame{root, 0});
+            size_t scanned = 0;
+            while (!stack.empty() && scanned < 4000) {
+                Frame fr = std::move(stack.back());
+                stack.pop_back();
+                fs::directory_iterator it(fr.dir, ec);
+                const fs::directory_iterator end;
+                if (ec) continue;
+                for (; it != end && scanned < 4000; it.increment(ec)) {
+                    if (ec) break;
+                    ++scanned;
+                    const fs::path p = it->path();
+                    std::string name = p.filename().string();
+                    if (name.empty() || name[0] == '.') continue;
+                    bool is_dir = it->is_directory(ec);
+                    if (ec) continue;
+                    if (is_dir) {
+                        if (fr.depth < 3 && !heavy_dir(name)) stack.push_back(Frame{p, fr.depth + 1});
+                        continue;
+                    }
+                    if (!it->is_regular_file(ec)) continue;
+                    std::string rel = p.lexically_relative(root).string();
+                    if (!rel.empty()) s_cached_files.push_back(std::move(rel));
+                }
+            }
+        }
+    }
+
     c.at_scan_dir = dir;
     c.at_scan_query = c.at_query;
     c.at_scan_ms = now;
@@ -225,42 +276,10 @@ void refresh_at_candidates(ChatCtx& ctx) {
 
     namespace fs = std::filesystem;
     const std::string qlower = lower_copy(c.at_query);
-    const fs::path root(dir);
-    std::error_code ec;
-
-    struct Frame {
-        fs::path dir;
-        int depth;
-    };
-    std::vector<Frame> stack;
-    stack.push_back(Frame{root, 0});
-    size_t scanned = 0;
-    while (!stack.empty() && scanned < 4000 && c.at_candidates.size() < 60) {
-        Frame fr = std::move(stack.back());
-        stack.pop_back();
-        fs::directory_iterator it(fr.dir, ec);
-        const fs::directory_iterator end;
-        if (ec) continue;
-        for (; it != end && scanned < 4000; it.increment(ec)) {
-            if (ec) break;
-            ++scanned;
-            const fs::path p = it->path();
-            std::string name = p.filename().string();
-            if (name.empty() || name[0] == '.') continue;
-            bool is_dir = it->is_directory(ec);
-            if (ec) continue;
-            if (is_dir) {
-                if (fr.depth < 3 && !heavy_dir(name)) stack.push_back(Frame{p, fr.depth + 1});
-                continue;
-            }
-            if (!it->is_regular_file(ec)) continue;
-            std::string rel = p.lexically_relative(root).string();
-            if (rel.empty()) continue;
-            if (qlower.empty() || lower_copy(rel).find(qlower) != std::string::npos ||
-                lower_copy(name).find(qlower) != std::string::npos) {
-                c.at_candidates.push_back(std::move(rel));
-                if (c.at_candidates.size() >= 60) break;
-            }
+    for (const auto& rel : s_cached_files) {
+        if (qlower.empty() || lower_copy(rel).find(qlower) != std::string::npos) {
+            c.at_candidates.push_back(rel);
+            if (c.at_candidates.size() >= 60) break;
         }
     }
 
@@ -461,15 +480,34 @@ void render_control_strip(IRenderer& r, ChatCtx& ctx) {
     // --- Right side: model pill + effort bars + context ring (right-aligned) ---
     // Compute widths right-to-left so everything hugs the right edge.
     const std::string spec = current_model_spec(ctx);
-    std::string provider = current_backend(ctx);
-    if (provider == "native") provider = model_provider(spec);
-    const std::string name = humanize_model(spec);
+    const std::string cur_backend = current_backend(ctx);
+    std::string provider;
+    std::string name;
+    if (!cur_backend.empty() && cur_backend != "native") {
+        provider = cur_backend;
+        if (spec.empty()) {
+            name = Config::harness_display_name(cur_backend);
+        } else {
+            name = ctx.state.cfg.model_display_name(cur_backend, spec);
+            if (name.empty()) name = humanize_model(spec);
+        }
+    } else {
+        provider = model_provider(spec);
+        if (provider.empty()) provider = cur_backend;
+        name = humanize_model(spec);
+    }
     const std::string eff = effort_label(current_effort(ctx));
 
-    // Context ring (16x16, rightmost).
+    // Context ring (16x16, rightmost) — Synara-style: shows explicit override if set,
+    // otherwise the model's context window capacity.
     const uint64_t used = rt ? rt->usage.context() : 0;
-    uint64_t limit = ctx.state.cfg.compact_at;
-    if (limit == 0) limit = 250000;
+    std::string active_h = current_backend(ctx);
+    if (active_h.empty() || active_h == "native") {
+        std::string prov = model_provider(current_model_spec(ctx));
+        if (!prov.empty()) active_h = prov;
+    }
+    uint64_t limit = ctx.state.cfg.effective_context_window(active_h, spec);
+    if (limit == 0) limit = 200000;
     const float ratio = clampf(static_cast<float>(used) / static_cast<float>(limit), 0.f, 1.f);
     const float ring_d = 16.f;
     Rect ring{strip.x + strip.w - kControlPadX - ring_d, cy - ring_d * 0.5f, ring_d, ring_d};
@@ -631,32 +669,104 @@ void run_compact(ChatCtx& ctx) {
         st.push_toast("Wait for the turn to finish", "", true);
         return;
     }
-    rt->agent->wait_idle();
-    std::vector<Message> msgs = rt->agent->messages();
-    if (msgs.size() < 2) {
-        st.push_toast("Nothing to compact");
+    static std::atomic<bool> s_compacting{false};
+    if (s_compacting.exchange(true)) {
+        st.push_toast("Compaction already in progress");
         return;
     }
-    const std::string model = rt->agent->meta().model;
-    auto prov = ProviderRegistry::create_provider(st.cfg, model);
-    if (!prov.ok) {
-        st.push_toast("Compact failed", prov.err, true);
-        return;
+    const std::string session_id = rt->session_id;
+    const Config cfg_copy = st.cfg;
+    auto store = st.store;
+    auto agent = rt->agent;
+    st.push_toast("Compacting context...");
+    // Run LLM summarization off the UI thread so the macOS runloop never freezes.
+    std::thread([agent, store, cfg_copy, session_id]() {
+        struct Guard {
+            ~Guard() { s_compacting.store(false); }
+        } guard;
+        agent->wait_idle();
+        std::vector<Message> msgs = agent->messages();
+        if (msgs.size() < 2) {
+            Event ev;
+            ev.kind = Event::Kind::Notify;
+            ev.text = "Nothing to compact";
+            agent->events().push(std::move(ev));
+            return;
+        }
+        const std::string model = agent->meta().model;
+        auto prov = ProviderRegistry::create_provider(cfg_copy, model);
+        if (!prov.ok) {
+            Event ev;
+            ev.kind = Event::Kind::Error;
+            ev.text = "Compact failed: " + prov.err;
+            agent->events().push(std::move(ev));
+            return;
+        }
+        auto out = ContextCompactor::compact(prov.value().get(), model, msgs, cfg_copy.compaction_method);
+        if (!out.ok) {
+            Event ev;
+            ev.kind = Event::Kind::Error;
+            ev.text = "Compact failed: " + out.err;
+            agent->events().push(std::move(ev));
+            return;
+        }
+        auto saved = store->rewrite_messages(session_id, out.value());
+        Event ev;
+        if (!saved.ok) {
+            ev.kind = Event::Kind::Error;
+            ev.text = "Compact failed: " + saved.err;
+        } else {
+            ev.kind = Event::Kind::Notify;
+            ev.text = "Context compacted (" + std::to_string(out.value().size()) + " messages kept)";
+        }
+        agent->events().push(std::move(ev));
+    }).detach();
+}
+
+// ---------------------------------------------------------------------------
+// Attached-image chips (rendered inside the inner card, above the bottom row)
+// ---------------------------------------------------------------------------
+
+void render_image_chips(IRenderer& r, ChatCtx& ctx) {
+    ComposerState& c = ctx.composer;
+    const Theme& tk = r.theme();
+    const Rect card = ctx.composer_rect;
+    const float max_x = card.x + card.w - kInnerPadX;
+    const float y = c.chips_y;
+    const float size = metrics::TEXT_UI_SM;
+    const float nat = nat_line_h(r, size, FontStyle::UiMedium);
+    float x = c.text_x;
+
+    for (size_t i = 0; i < c.images.size(); ++i) {
+        const ImageAttachment& img = c.images[i];
+        std::string label = img.name.empty() ? std::string("image") : img.name;
+        label = truncate_to_width(r, label, size, FontStyle::UiMedium, 132.f);
+        const float label_w = text_width(r, label, size, FontStyle::UiMedium);
+        const float chip_w = 8.f + 13.f + 6.f + label_w + 8.f + 11.f + 7.f;
+        if (x + chip_w > max_x) {
+            // Overflow: collapse the remaining chips into a "+N" indicator.
+            const std::string more = "+" + std::to_string(c.images.size() - i);
+            const float more_w = text_width(r, more, size, FontStyle::UiMedium) + 16.f;
+            if (x + more_w <= max_x) {
+                Rect chip{x, y, more_w, kImageChipH};
+                r.push_quad(chip, tk.card_bg, kImageChipH * 0.5f, 1.f, tk.border_light);
+                draw_text(r, more, x + 8.f, y + (kImageChipH - nat) * 0.5f, size,
+                          tk.text_secondary, FontStyle::UiMedium);
+            }
+            return;
+        }
+        Rect chip{x, y, chip_w, kImageChipH};
+        r.push_quad(chip, tk.card_bg, kImageChipH * 0.5f, 1.f, tk.border_light);
+        r.draw_icon(IconId::Image, Rect{x + 8.f, y + (kImageChipH - 13.f) * 0.5f, 13.f, 13.f},
+                    tk.text_secondary);
+        draw_text(r, label, x + 8.f + 13.f + 6.f, y + (kImageChipH - nat) * 0.5f, size,
+                  tk.text_secondary, FontStyle::UiMedium);
+        Rect remove{x + chip_w - 7.f - 11.f, y + (kImageChipH - 11.f) * 0.5f, 11.f, 11.f};
+        r.draw_icon(IconId::Close, remove, tk.text_tertiary);
+        ctx.add_hit(Rect{remove.x - 4.f, remove.y - 4.f, remove.w + 8.f, remove.h + 8.f},
+                    HitKind::ComposerImageRemove, static_cast<uint32_t>(i));
+        x += chip_w + 6.f;
     }
-    auto out = ContextCompactor::compact(prov.value().get(), model, msgs, st.cfg.compaction_method);
-    if (!out.ok) {
-        st.push_toast("Compact failed", out.err, true);
-        return;
-    }
-    auto saved = st.store->rewrite_messages(rt->session_id, out.value());
-    if (!saved.ok) {
-        st.push_toast("Compact failed", saved.err, true);
-        return;
-    }
-    rt->turns.clear();
-    ctx.turn_layouts.clear();
-    st.push_toast("Context compacted",
-                  std::to_string(out.value().size()) + " messages kept");
 }
 
 }  // namespace
@@ -688,11 +798,16 @@ std::string current_backend(const ChatCtx& ctx) {
     if (auto p = pending_backend(ctx)) return p->first;
     auto rt = ctx.state.active_runtime();
     if (rt && rt->agent) return rt->agent->meta().backend;
-    return "native";
+    return ctx.state.active_backend.empty() ? "native" : ctx.state.active_backend;
 }
 
 std::optional<std::string> current_effort(const ChatCtx& ctx) {
-    return ctx.state.cfg.effort;
+    std::string active_h = current_backend(ctx);
+    if (active_h.empty() || active_h == "native") {
+        std::string prov = model_provider(current_model_spec(ctx));
+        if (!prov.empty()) active_h = prov;
+    }
+    return ctx.state.cfg.effective_effort(active_h);
 }
 
 // ---------------------------------------------------------------------------
@@ -713,39 +828,53 @@ void layout_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     const float inner_x = tray_x + kTrayPad;
 
     // Text layout cache (also used by handle_event, which has no renderer).
-    c.text_w = inner_w - 2.f * kInnerPadX;
-    c.line_h = nat_line_h(r, metrics::TEXT_CHAT, FontStyle::Ui) + 4.f;
-    c.visual_lines.clear();
-    c.line_cp_off.clear();
-    c.line_cp_x.clear();
-    wrap_text_block(r, c.text, c.text_w, metrics::TEXT_CHAT, FontStyle::Ui, c.line_h, 0.f,
-                    c.visual_lines);
-    c.content_h = c.visual_lines.empty() ? c.line_h : c.visual_lines.back().y + c.line_h;
-    c.view_h = std::min(c.content_h, kMaxVisualLines * c.line_h);
-    if (c.view_h < c.line_h) c.view_h = c.line_h;
+    const float new_text_w = inner_w - 2.f * kInnerPadX;
+    const float new_line_h = nat_line_h(r, metrics::TEXT_CHAT, FontStyle::Ui) + 4.f;
+    static std::string s_last_layout_text;
+    static float s_last_layout_w = -1.f;
+    static float s_last_layout_lh = -1.f;
+    const bool layout_dirty = (c.text != s_last_layout_text) ||
+                              (std::fabs(new_text_w - s_last_layout_w) > 0.5f) ||
+                              (std::fabs(new_line_h - s_last_layout_lh) > 0.5f) ||
+                              c.visual_lines.empty();
+    c.text_w = new_text_w;
+    c.line_h = new_line_h;
+    if (layout_dirty) {
+        s_last_layout_text = c.text;
+        s_last_layout_w = new_text_w;
+        s_last_layout_lh = new_line_h;
+        c.visual_lines.clear();
+        c.line_cp_off.clear();
+        c.line_cp_x.clear();
+        wrap_text_block(r, c.text, c.text_w, metrics::TEXT_CHAT, FontStyle::Ui, c.line_h, 0.f,
+                        c.visual_lines);
+        c.content_h = c.visual_lines.empty() ? c.line_h : c.visual_lines.back().y + c.line_h;
+        c.view_h = std::min(c.content_h, kMaxVisualLines * c.line_h);
+        if (c.view_h < c.line_h) c.view_h = c.line_h;
 
-    // Codepoint boundary x tables for vertical navigation and click positioning.
-    size_t cp_budget = 4000;
-    for (size_t li = 0; li < c.visual_lines.size() && cp_budget > 0; ++li) {
-        const LineGeom& ln = c.visual_lines[li];
-        std::vector<size_t> offs;
-        std::vector<float> xs;
-        offs.push_back(ln.start);
-        xs.push_back(0.f);
-        float x = 0.f;
-        size_t i = ln.start;
-        while (i < ln.end && cp_budget > 0) {
-            size_t nx = utf8_next(c.text, i);
-            if (nx > ln.end) nx = ln.end;
-            x += text_width(r, std::string_view(c.text.data() + i, nx - i), metrics::TEXT_CHAT,
-                            FontStyle::Ui);
-            i = nx;
-            offs.push_back(i);
-            xs.push_back(x);
-            --cp_budget;
+        // Codepoint boundary x tables for vertical navigation and click positioning.
+        size_t cp_budget = 4000;
+        for (size_t li = 0; li < c.visual_lines.size() && cp_budget > 0; ++li) {
+            const LineGeom& ln = c.visual_lines[li];
+            std::vector<size_t> offs;
+            std::vector<float> xs;
+            offs.push_back(ln.start);
+            xs.push_back(0.f);
+            float x = 0.f;
+            size_t i = ln.start;
+            while (i < ln.end && cp_budget > 0) {
+                size_t nx = utf8_next(c.text, i);
+                if (nx > ln.end) nx = ln.end;
+                x += text_width(r, std::string_view(c.text.data() + i, nx - i), metrics::TEXT_CHAT,
+                                FontStyle::Ui);
+                i = nx;
+                offs.push_back(i);
+                xs.push_back(x);
+                --cp_budget;
+            }
+            c.line_cp_off.push_back(std::move(offs));
+            c.line_cp_x.push_back(std::move(xs));
         }
-        c.line_cp_off.push_back(std::move(offs));
-        c.line_cp_x.push_back(std::move(xs));
     }
 
     // Keep the caret visible when the draft overflows the max height.
@@ -757,8 +886,12 @@ void layout_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     else if (caret_top + c.line_h > c.scroll + c.view_h) c.scroll = caret_top + c.line_h - c.view_h;
     c.scroll = clampf(c.scroll, 0.f, max_scroll);
 
-    // Inner composer surface height: pad + text + gap + bottom row + pad.
-    const float inner_h = kInnerPadY + c.view_h + kBottomRowGap + kBottomRowH + kInnerPadY;
+    // Attached-image chips row sits between the text area and the bottom row.
+    c.chips_h = c.images.empty() ? 0.f : kImageChipH;
+    const float chips_block = c.chips_h > 0.f ? kImageChipGap + c.chips_h : 0.f;
+
+    // Inner composer surface height: pad + text + chips + gap + bottom row + pad.
+    const float inner_h = kInnerPadY + c.view_h + chips_block + kBottomRowGap + kBottomRowH + kInnerPadY;
 
     // Tray height: pad + inner surface + control bar + pad.
     const float tray_h = kTrayPad + inner_h + kControlH + kTrayPad;
@@ -772,6 +905,7 @@ void layout_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     ctx.composer_rect = inner;
     c.text_x = inner.x + kInnerPadX;
     c.text_y = inner.y + kInnerPadY;
+    c.chips_y = c.text_y + c.view_h + kImageChipGap;
 
     // Control bar sits below the inner surface, inside the tray.
     Rect control{inner_x, inner.y + inner_h, inner_w, kControlH};
@@ -920,8 +1054,14 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
                   tk.text_tertiary, FontStyle::UiMedium);
     }
 
+    // --- Attached-image chips row (between text area and bottom row) ---
+    if (c.chips_h > 0.f) {
+        render_image_chips(r, ctx);
+    }
+
     // --- Bottom row inside inner card: attach (left), mic + send/stop (right) ---
-    const float row_y = card.y + kInnerPadY + c.view_h + kBottomRowGap;
+    const float row_y = card.y + kInnerPadY + c.view_h +
+                        (c.chips_h > 0.f ? kImageChipGap + c.chips_h : 0.f) + kBottomRowGap;
     Rect attach_btn{card.x + kInnerPadX - 4.f, row_y, kBottomRowH, kBottomRowH};
     r.draw_icon(IconId::Plus, attach_btn.inset(8.f), tk.text_tertiary);
     ctx.add_hit(attach_btn, HitKind::ComposerAttach);
@@ -937,7 +1077,7 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
         r.draw_icon(IconId::StopSquare, send_btn.inset(9.f), Color::rgba(1.f, 1.f, 1.f, 0.95f));
         ctx.add_hit(send_btn, HitKind::ComposerStop);
     } else {
-        const bool has_text = !trim_copy(c.text).empty();
+        const bool has_text = !trim_copy(c.text).empty() || !c.images.empty();
         if (has_text) {
             // Ready: #fcfcfc fill with dark arrow.
             r.push_quad(send_btn, tk.btn_primary_bg, kBottomRowH * 0.5f);
@@ -987,6 +1127,53 @@ void composer_insert_text(ChatCtx& ctx, std::string_view text) {
     }
     c.hist_pos = std::string::npos;
     update_popups(ctx);
+}
+
+void composer_add_image(ChatCtx& ctx, ImageAttachment image) {
+    ComposerState& c = ctx.composer;
+    if (c.images.size() >= kMaxAttachments) {
+        ctx.state.push_toast("Attachment limit",
+                             "Up to " + std::to_string(kMaxAttachments) + " images per message", true);
+        return;
+    }
+    c.images.push_back(std::move(image));
+    c.focused = true;
+}
+
+static bool is_image_file_path(const std::filesystem::path& path) {
+    std::string ext = lower_copy(path.extension().string());
+    if (!ext.empty() && ext[0] == '.') ext.erase(ext.begin());
+    static const char* kExts[] = {"png", "jpg", "jpeg", "gif", "webp",
+                                  "tif", "tiff", "bmp", "heic", "heif"};
+    for (const char* e : kExts) {
+        if (ext == e) return true;
+    }
+    return false;
+}
+
+void composer_attach_file(ChatCtx& ctx, const std::string& path) {
+    ComposerState& c = ctx.composer;
+    c.focused = true;
+    if (path.empty()) return;
+    const std::filesystem::path p(path);
+    if (is_image_file_path(p)) {
+        if (ctx.state.window) {
+            if (auto image = ctx.state.window->load_image_file(p)) {
+                composer_add_image(ctx, std::move(*image));
+                return;
+            }
+        }
+        ctx.state.push_toast("Unable to load image", path, true);
+        return;
+    }
+    // Non-image file: prefer a cwd-relative path for the @ mention.
+    std::string mention = path;
+    std::filesystem::path rel = p.lexically_relative(ctx.state.active_cwd);
+    if (!rel.empty()) {
+        std::string rs = rel.string();
+        if (rs.rfind("..", 0) != 0) mention = rs;
+    }
+    composer_insert_text(ctx, "@" + mention + " ");
 }
 
 bool composer_handle_text(ChatCtx& ctx, const InputEvent& ev) {
@@ -1104,6 +1291,12 @@ bool composer_handle_key(ChatCtx& ctx, const InputEvent& ev) {
                     }
                     case 'v': {
                         if (ctx.state.window) {
+                            // Image-first paste: an image on the clipboard becomes
+                            // an attachment chip; otherwise fall back to text.
+                            if (auto image = ctx.state.window->clipboard_image_get()) {
+                                composer_add_image(ctx, std::move(*image));
+                                return true;
+                            }
                             std::string clip = ctx.state.window->clipboard_get();
                             if (!clip.empty()) composer_insert_text(ctx, clip);
                         }
@@ -1148,6 +1341,8 @@ bool composer_handle_key(ChatCtx& ctx, const InputEvent& ev) {
                 delete_range(ctx, sel.first, sel.second);
             } else if (c.cursor > 0) {
                 delete_range(ctx, utf8_prev(c.text, c.cursor), c.cursor);
+            } else if (!c.images.empty()) {
+                c.images.pop_back();
             }
             return true;
         }
@@ -1215,9 +1410,22 @@ bool composer_handle_key(ChatCtx& ctx, const InputEvent& ev) {
 void composer_send(ChatCtx& ctx) {
     ComposerState& c = ctx.composer;
     std::string text = trim_copy(c.text);
-    if (text.empty()) return;
-    if (c.history.empty() || c.history.back() != text) c.history.push_back(text);
-    if (c.history.size() > 100) c.history.erase(c.history.begin());
+    if (text.empty() && c.images.empty()) return;
+    // Steering is text-only: keep the draft when images are attached mid-turn
+    // (send_user_prompt rejects this combination on the active thread).
+    if (!c.images.empty() && ctx.state.route == RouteKind::Thread) {
+        if (auto rt = ctx.state.active_runtime(); rt && rt->running) {
+            ctx.state.push_toast("Turn in progress",
+                                 "Wait for the current turn to finish before sending images", true);
+            return;
+        }
+    }
+    if (!text.empty()) {
+        if (c.history.empty() || c.history.back() != text) c.history.push_back(text);
+        if (c.history.size() > 100) c.history.erase(c.history.begin());
+    }
+    std::vector<ImageAttachment> images = std::move(c.images);
+    c.images.clear();
     c.text.clear();
     c.cursor = 0;
     c.clear_selection();
@@ -1233,7 +1441,7 @@ void composer_send(ChatCtx& ctx) {
         st.set_active_model(ctx.model_picker.pending);
     }
     ctx.model_picker.pending.clear();
-    st.send_user_prompt(text);
+    st.send_user_prompt(text, std::move(images));
 }
 
 void run_slash_command(ChatCtx& ctx, const std::string& cmd) {

@@ -60,8 +60,28 @@ Result<std::string> commit(const std::filesystem::path& dir, std::string_view me
 Result<std::string> push(const std::filesystem::path& dir);
 Result<void> checkout(const std::filesystem::path& dir, std::string_view branch, bool create = false);
 
+struct WorktreeCreateOptions {
+    std::string branch;
+    std::string base_ref = "HEAD";
+    std::filesystem::path base_dir;
+    bool create_branch = true;
+};
+
+struct MergeResult {
+    bool merged = false;
+    bool had_conflicts = false;
+    std::string commit_hash;
+    std::string output;
+};
+
 Result<std::vector<WorktreeInfo>> list_worktrees(const std::filesystem::path& repo);
 Result<WorktreeInfo> create_worktree(const std::filesystem::path& repo, const std::string& name, const std::filesystem::path& base_dir = {});
+Result<WorktreeInfo> create_worktree_ex(const std::filesystem::path& repo, const WorktreeCreateOptions& opts);
 Result<void> remove_worktree(const std::filesystem::path& repo, const std::filesystem::path& worktree_path, bool force = false);
+Result<void> prune_worktrees(const std::filesystem::path& repo);
+
+Result<std::string> diff_range(const std::filesystem::path& dir, std::string_view base_ref, std::string_view head_ref = "HEAD");
+Result<MergeResult> merge_branch(const std::filesystem::path& dir, std::string_view source_branch, bool squash = false, std::string_view message = {});
+Result<void> delete_branch(const std::filesystem::path& dir, std::string_view branch, bool force = false);
 
 }  // namespace greencode::git

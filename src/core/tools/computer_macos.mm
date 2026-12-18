@@ -1212,11 +1212,17 @@ private:
             return tools_internal::tool_error(
                 "no target app on this display yet: launch_app or click a window first");
         }
-        // Type in chunks to avoid overwhelming the event queue.
+        // Type in UTF-8-safe chunks to avoid splitting multibyte characters or overwhelming the queue.
         constexpr size_t kChunkSize = 32;
-        for (size_t offset = 0; offset < args.text.size(); offset += kChunkSize) {
-            const size_t len = std::min(kChunkSize, args.text.size() - offset);
+        for (size_t offset = 0; offset < args.text.size();) {
+            size_t len = std::min(kChunkSize, args.text.size() - offset);
+            while (len > 1 && offset + len < args.text.size() &&
+                   (static_cast<unsigned char>(args.text[offset + len]) & 0xC0) == 0x80) {
+                --len;
+            }
+            if (len == 0) len = 1;
             post_unicode_string(pid, std::string_view(args.text).substr(offset, len));
+            offset += len;
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         return tools_internal::tool_ok(

@@ -265,8 +265,13 @@ struct LspClient::Impl {
         message["params"] = params;
         auto written = send(message);
         if (!written) return Result<Json>::failure(written.err);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
         for (;;) {
-            auto incoming = read_message(timeout_ms);
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) return Result<Json>::failure("LSP request timed out: " + std::string(method));
+            const int remaining_ms = static_cast<int>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+            auto incoming = read_message(std::max(1, remaining_ms));
             if (!incoming) return incoming;
             const Json& response = incoming.value();
             if (!response.is_object()) continue;

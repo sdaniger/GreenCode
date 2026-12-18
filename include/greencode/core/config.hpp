@@ -50,6 +50,15 @@ struct BackendCfg {
     bool enabled = true;
 };
 
+struct HarnessSettings {
+    std::optional<std::string> effort;  // harness-scoped effort: off|minimal|low|medium|high|max|xhigh
+    uint32_t max_tokens = 16384;        // max output tokens for this harness
+    uint64_t context_window = 200000;   // native context window for this harness
+    uint64_t compact_at = 0;            // 0 = Auto (harness native default); >0 = custom token threshold
+    bool compaction_enabled = true;
+    bool auto_compact_mode = true;      // true = "Auto (<Harness>)", false = custom threshold
+};
+
 struct WorktreeCfg {
     std::string on_start = "off";  // off, create, ask
     std::string on_exit = "keep";  // keep, remove, ask
@@ -88,6 +97,11 @@ struct Config {
 
     std::map<std::string, ProviderCfg> providers;
     std::vector<BackendCfg> backends;
+    std::map<std::string, HarnessSettings> harness_settings;
+    std::vector<std::string> favorite_models;
+    // Runtime-only cache loaded from ~/.greencode/backend-models.json & backend-options.json (not written to config.toml)
+    std::map<std::string, std::vector<std::string>> discovered_backend_models;
+    std::map<std::string, std::string> discovered_model_labels;
     WorktreeCfg worktree;
     std::vector<std::filesystem::path> projects;
     Json raw_extra = Json::object();
@@ -105,6 +119,21 @@ struct Config {
     // nullopt for native "provider/model" specs (a provider of the same name wins).
     std::optional<std::pair<std::string, std::string>> backend_spec(std::string_view spec) const;
     void detect_installed_backends();
+    void load_backend_models(const std::filesystem::path& dir);
+
+    // Per-harness token limits, effort levels, and model filtering
+    static HarnessSettings default_harness_settings(std::string_view harness_id);
+    static uint64_t default_context_window_for(std::string_view harness_id, std::string_view model_id = {});
+    static uint64_t default_compact_at_for(std::string_view harness_id, std::string_view model_id = {});
+    static std::string harness_display_name(std::string_view harness_id);
+    static std::vector<std::string> harness_effort_levels(std::string_view harness_id);
+    HarnessSettings effective_harness(std::string_view harness_id) const;
+    uint64_t effective_context_window(std::string_view harness_id, std::string_view model_id = {}) const;
+    uint64_t effective_compact_at(std::string_view harness_id, std::string_view model_id = {}) const;
+    uint32_t effective_max_tokens(std::string_view harness_id) const;
+    std::optional<std::string> effective_effort(std::string_view harness_id) const;
+    std::vector<std::string> models_for_harness(std::string_view harness_id) const;
+    std::string model_display_name(std::string_view backend_id, std::string_view model_id) const;
 };
 
 // Coding-agent CLIs GreenCode can drive (Synara/t3code set plus vibe and hermes).

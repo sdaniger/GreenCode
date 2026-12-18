@@ -272,6 +272,37 @@ Result<std::unique_ptr<IBackend>> ProviderRegistry::create_external_backend(
             "backend '" + std::string(backend_name) + "' is disabled");
     }
 
+    // Upgrade stale single-word ACP commands from older config.toml files
+    // (e.g. ["vibe"] -> ["vibe-acp"], ["opencode"] -> ["opencode", "acp"]).
+    if (effective.protocol == ExternalProtocol::Acp) {
+        if (const HarnessDef* def = find_harness(backend_name)) {
+            if (!def->command.empty() && effective.command.size() == 1 &&
+                effective.command[0] == std::string(backend_name) &&
+                def->command != effective.command) {
+                effective.command = def->command;
+            }
+        }
+    }
+
+    // Synara-style Auto-compact delegation:
+    // - In Auto mode: leave compaction completely to the harness's own native setting.
+    // - In explicit override mode (e.g. 200K / 400K / 1M) or Off: pass override env to Claude Code.
+    if (backend_name == "claude") {
+        const HarnessSettings hs = cfg.effective_harness("claude");
+        if (!hs.compaction_enabled) {
+            if (effective.env.find("DISABLE_AUTO_COMPACT") == effective.env.end()) {
+                effective.env["DISABLE_AUTO_COMPACT"] = "1";
+            }
+        } else if (!hs.auto_compact_mode && hs.compact_at > 0 && hs.compact_at < 1000000) {
+            if (effective.env.find("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE") == effective.env.end()) {
+                uint64_t pct = (hs.compact_at * 100) / 1000000;
+                if (pct < 5) pct = 5;
+                if (pct > 95) pct = 95;
+                effective.env["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"] = std::to_string(pct);
+            }
+        }
+    }
+
     std::unique_ptr<IBackend> backend;
     switch (effective.protocol) {
         case ExternalProtocol::Acp:

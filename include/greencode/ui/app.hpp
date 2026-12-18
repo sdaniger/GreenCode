@@ -13,6 +13,7 @@
 #include "greencode/core/agent.hpp"
 #include "greencode/core/config.hpp"
 #include "greencode/core/git.hpp"
+#include "greencode/core/orchestrator.hpp"
 #include "greencode/core/session.hpp"
 #include "greencode/core/workspace_meta.hpp"
 #include "greencode/ui/engine.hpp"
@@ -92,6 +93,7 @@ struct TranscriptTurn {
     bool work_logs_expanded = false;
     uint64_t duration_ms = 0;
     std::string error;  // why the turn failed, shown inline under the reply
+    uint32_t image_count = 0;  // user turn: attached images (display chip)
 };
 
 struct ThreadRuntime {
@@ -117,6 +119,7 @@ public:
     RouteKind route = RouteKind::Home;
     SettingsTab settings_tab = SettingsTab::General;
     std::string active_session_id;
+    std::string active_backend = "native";
     std::vector<TabItem> tabs;
     std::vector<std::string> nav_history;
     size_t nav_cursor = 0;
@@ -148,6 +151,7 @@ public:
 
     // Live Thread Runtimes (bounded; evicts inactive transcripts)
     std::map<std::string, std::shared_ptr<ThreadRuntime>> runtimes;
+    std::shared_ptr<Orchestrator> orchestrator;
     std::vector<ToastItem> toasts;
     uint64_t next_toast_id = 1;
 
@@ -164,12 +168,17 @@ public:
     bool can_go_forward() const noexcept;
 
     std::string create_new_thread(const std::filesystem::path& cwd);
+    std::string create_worktree_thread(const std::filesystem::path& repo_cwd, const std::string& branch = "");
+    std::string fork_active_thread();
+    std::shared_ptr<Orchestrator> ensure_orchestrator();
+    std::string launch_pipeline_orchestration(const std::string& goal);
+    std::string launch_fanout_orchestration(const std::string& goal);
     void open_thread(const std::string& session_id);
     void close_tab(const std::string& session_id);
     std::shared_ptr<ThreadRuntime> active_runtime();
     std::shared_ptr<ThreadRuntime> ensure_runtime(const std::string& session_id);
 
-    void send_user_prompt(const std::string& text);
+    void send_user_prompt(const std::string& text, std::vector<ImageAttachment> images = {});
     void cancel_active_turn();
     void answer_permission(Decision d);
 

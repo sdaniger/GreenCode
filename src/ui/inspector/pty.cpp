@@ -1,8 +1,10 @@
 #include "internal.hpp"
 
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 #include <fcntl.h>
 #include <signal.h>
@@ -76,23 +78,27 @@ void PtySession::close() {
         master_fd_ = -1;
     }
     if (child_pid_ > 0) {
-        // Send SIGHUP to the process group, then SIGKILL if it persists.
-        kill(child_pid_, SIGHUP);
-        int status = 0;
-        pid_t r = waitpid(child_pid_, &status, WNOHANG);
-        if (r == 0) {
-            // Give it a brief moment, then force-kill.
-            for (int i = 0; i < 10; ++i) {
-                usleep(10000);  // 10ms
-                r = waitpid(child_pid_, &status, WNOHANG);
-                if (r != 0) break;
-            }
-            if (r == 0) {
-                kill(child_pid_, SIGKILL);
-                waitpid(child_pid_, &status, 0);
-            }
-        }
+        pid_t pid = child_pid_;
         child_pid_ = -1;
+        // Send SIGHUP immediately and reap non-blockingly; if still alive,
+        // escalate to SIGKILL on a tiny background reaper so UI never freezes.
+        kill(-pid, SIGHUP);
+        kill(pid, SIGHUP);
+        int status = 0;
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == 0) {
+            std::thread([pid]() {
+                int st = 0;
+                for (int i = 0; i < 10; ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                    pid_t res = waitpid(pid, &st, WNOHANG);
+                    if (res == pid || (res < 0 && errno != EINTR)) return;
+                }
+                kill(-pid, SIGKILL);
+                kill(pid, SIGKILL);
+                while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+            }).detach();
+        }
     }
 }
 
