@@ -124,6 +124,14 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             if (!st.model_picker_open) return false;
             st.set_active_effort(hit.payload);
             return true;  // popover stays open so the pill update is visible
+        case HitKind::EffortBarClick: {
+            // Direct click on the 4-bar meter in the control bar.
+            static const char* kEffortValues[] = {"low", "medium", "high", "max"};
+            if (hit.a < 4) {
+                st.set_active_effort(kEffortValues[hit.a]);
+            }
+            return true;
+        }
         case HitKind::AtSelect:
             if (!ctx.composer.at_open) return false;
             chat::composer_accept_at(ctx, hit.payload);
@@ -187,12 +195,20 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
         case InputEvent::Type::MouseMove: {
             if (ctx.state.window && bounds.contains(ev.pos)) {
                 CursorStyle cur = CursorStyle::Arrow;
+                int hovered_bar = -1;
                 for (auto it = ctx.hits.rbegin(); it != ctx.hits.rend(); ++it) {
                     if (it->rect.contains(ev.pos)) {
                         cur = (it->kind == chat::HitKind::ComposerArea) ? CursorStyle::IBeam
                                                                        : CursorStyle::PointingHand;
+                        if (it->kind == chat::HitKind::EffortBarClick) {
+                            hovered_bar = static_cast<int>(it->a);
+                        }
                         break;
                     }
+                }
+                if (hovered_bar != ctx.hovered_effort_bar) {
+                    ctx.hovered_effort_bar = hovered_bar;
+                    if (ctx.state.window) ctx.state.window->request_redraw();
                 }
                 ctx.state.window->set_cursor(cur);
             }

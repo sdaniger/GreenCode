@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <initializer_list>
+#include <utility>
 
 namespace greencode::ui {
 namespace {
@@ -24,6 +26,86 @@ bool is_any(std::string_view value, std::initializer_list<std::string_view> choi
     }
     return false;
 }
+
+class BadgePen {
+public:
+    BadgePen(IRenderer& renderer, Rect bounds)
+        : renderer_(renderer),
+          side_(std::min(bounds.w, bounds.h)),
+          origin_x_(bounds.x + (bounds.w - side_) * 0.5f),
+          origin_y_(bounds.y + (bounds.h - side_) * 0.5f) {}
+
+    bool empty() const noexcept { return side_ <= 0.f; }
+
+    Point p(float x, float y) const noexcept {
+        return {origin_x_ + x * side_, origin_y_ + y * side_};
+    }
+
+    void line(
+        float x1,
+        float y1,
+        float x2,
+        float y2,
+        float width,
+        Color color) {
+        renderer_.push_line(p(x1, y1), p(x2, y2), width * side_, color);
+    }
+
+    void polyline(
+        std::initializer_list<std::pair<float, float>> points,
+        float width,
+        Color color) {
+        if (points.size() < 2) return;
+        auto it = points.begin();
+        Point previous = p(it->first, it->second);
+        ++it;
+        for (; it != points.end(); ++it) {
+            const Point next = p(it->first, it->second);
+            renderer_.push_line(previous, next, width * side_, color);
+            previous = next;
+        }
+    }
+
+    void quad(
+        float x,
+        float y,
+        float w,
+        float h,
+        Color color,
+        float radius = 0.f) {
+        const Point top_left = p(x, y);
+        renderer_.push_quad(
+            {top_left.x, top_left.y, w * side_, h * side_},
+            color,
+            radius * side_);
+    }
+
+    void circle(float cx, float cy, float radius, Color color) {
+        quad(cx - radius, cy - radius, 2.f * radius, 2.f * radius, color, radius);
+    }
+
+    void circle_outline(
+        float cx,
+        float cy,
+        float radius,
+        float width,
+        Color color) {
+        const Point center = p(cx, cy);
+        const float r = radius * side_;
+        renderer_.push_ring(
+            {center.x - r, center.y - r, 2.f * r, 2.f * r},
+            width * side_,
+            color,
+            Color{},
+            0.f);
+    }
+
+private:
+    IRenderer& renderer_;
+    float side_;
+    float origin_x_;
+    float origin_y_;
+};
 
 }  // namespace
 
@@ -257,88 +339,101 @@ void ArenaRenderer::draw_provider_badge(
     std::string_view provider_id,
     Rect bounds,
     Color fallback_accent) {
-    if (bounds.empty()) return;
-    const float side = std::min(bounds.w, bounds.h);
-    if (side <= 0.f) return;
-    const Rect badge = {
-        bounds.x + (bounds.w - side) * 0.5f,
-        bounds.y + (bounds.h - side) * 0.5f,
-        side,
-        side,
-    };
+    (void)fallback_accent;
+    BadgePen pen(*this, bounds);
+    if (pen.empty()) return;
 
-    Color badge_color = fallback_accent;
-    std::string_view letter = "?";
+    constexpr float kPi = 3.14159265358979323846f;
     if (is_any(provider_id, {"anthropic", "claude"})) {
-        badge_color = Color::hex(0xd97757);
-        letter = "A";
-    } else if (is_any(provider_id, {"openai", "gpt"})) {
-        badge_color = Color::hex(0x10a37f);
-        letter = "O";
-    } else if (equals_ignore_case(provider_id, "codex")) {
-        badge_color = Color::hex(0x10a37f);
-        letter = "C";
-    } else if (equals_ignore_case(provider_id, "mistral")) {
-        badge_color = Color::hex(0xf2612d);
-        letter = "M";
-    } else if (is_any(provider_id, {"google", "gemini"})) {
-        badge_color = Color::hex(0x4285f4);
-        letter = "G";
-    } else if (equals_ignore_case(provider_id, "native")) {
-        badge_color = Color::hex(0x00a240);
-        letter = "N";
-    } else if (equals_ignore_case(provider_id, "cursor")) {
-        badge_color = Color::hex(0x60a5fa);
-        letter = "C";
-    } else if (is_any(provider_id, {"grok", "xai"})) {
-        badge_color = Color::hex(0xfcfcfc);
-        letter = "X";
-    } else if (equals_ignore_case(provider_id, "deepseek")) {
-        badge_color = Color::hex(0x4d6bfe);
-        letter = "D";
-    } else if (equals_ignore_case(provider_id, "qwen")) {
-        badge_color = Color::hex(0x7c3aed);
-        letter = "Q";
-    } else if (equals_ignore_case(provider_id, "openrouter")) {
-        badge_color = Color::hex(0x8b5cf6);
-        letter = "R";
-    } else if (equals_ignore_case(provider_id, "ollama")) {
-        badge_color = Color::hex(0xf4f4f4);
-        letter = "O";
-    } else if (equals_ignore_case(provider_id, "copilot")) {
-        badge_color = Color::hex(0x6e40c9);
-        letter = "C";
-    } else if (is_any(provider_id, {"amazon", "bedrock"})) {
-        badge_color = Color::hex(0xff9900);
-        letter = "A";
-    } else if (is_any(provider_id, {"azure", "vertex"})) {
-        badge_color = Color::hex(0x3b82f6);
-        letter = "A";
-    } else if (!provider_id.empty()) {
-        letter = provider_id.substr(0, 1);
+        const Color claude = Color::hex(0xd97757);
+        for (int i = 0; i < 12; ++i) {
+            const float angle = -kPi * 0.5f + static_cast<float>(i) * kPi / 6.f;
+            const float c = std::cos(angle);
+            const float s = std::sin(angle);
+            const bool long_ray = i % 2 == 0;
+            const float middle = long_ray ? 0.27f : 0.24f;
+            const float outer = long_ray ? 0.43f : 0.35f;
+            const Color ray_color = long_ray ? claude : claude.with_alpha(0.88f);
+            pen.line(
+                0.50f + c * 0.10f,
+                0.50f + s * 0.10f,
+                0.50f + c * middle,
+                0.50f + s * middle,
+                long_ray ? 0.085f : 0.070f,
+                ray_color);
+            pen.line(
+                0.50f + c * middle,
+                0.50f + s * middle,
+                0.50f + c * outer,
+                0.50f + s * outer,
+                long_ray ? 0.045f : 0.035f,
+                ray_color);
+        }
+        pen.circle(0.50f, 0.50f, 0.045f, claude);
+        return;
     }
 
-    push_quad(
-        badge,
-        badge_color,
-        side * 0.5f,
-        std::max(1.f, side * 0.025f),
-        Color::rgba(1.f, 1.f, 1.f, 0.16f));
+    if (is_any(provider_id, {"mistral", "vibe"})) {
+        const Color yellow = Color::hex(0xf5b44a);
+        const Color orange = Color::hex(0xf2612d);
+        const Color red = Color::hex(0xe02e2a);
+        constexpr float cell = 0.112f;
+        constexpr float gap = 0.018f;
+        constexpr float start = 0.148f;
+        const int top_rows[5] = {0, 1, 2, 1, 0};
+        for (int column = 0; column < 5; ++column) {
+            const float x = start + static_cast<float>(column) * (cell + gap);
+            for (int row = top_rows[column]; row < 5; ++row) {
+                const float y = start + static_cast<float>(row) * (cell + gap);
+                const Color color = row <= 1 ? yellow : (row == 2 ? orange : red);
+                pen.quad(x, y, cell, cell, color, 0.008f);
+            }
+        }
+        return;
+    }
 
-    const float luminance = badge_color.r * 0.2126f + badge_color.g * 0.7152f +
-                            badge_color.b * 0.0722f;
-    const Color foreground = luminance > 0.58f ? Color::hex(0x111111) : Color::hex(0xffffff);
-    const float text_size = side * 0.52f;
-    const Size measured = measure_text(letter, text_size, FontStyle::UiBold);
-    push_text(
-        letter,
-        {
-            badge.x + (side - measured.w) * 0.5f,
-            badge.y + (side - measured.h) * 0.5f,
-        },
-        text_size,
-        foreground,
-        FontStyle::UiBold);
+    if (is_any(provider_id, {"google", "gemini", "antigravity"})) {
+        const Color blue = Color::hex(0x4285f4);
+        const Color emerald = Color::hex(0x34d399);
+        const Color gold = Color::hex(0xf5b44a);
+        pen.line(0.20f, 0.82f, 0.50f, 0.17f, 0.12f, blue);
+        pen.line(0.50f, 0.17f, 0.80f, 0.82f, 0.12f, emerald);
+        pen.line(0.32f, 0.65f, 0.68f, 0.65f, 0.075f, gold);
+        pen.line(0.28f, 0.69f, 0.47f, 0.30f, 0.030f, Color::hex(0x8ab4f8));
+        pen.line(0.53f, 0.30f, 0.72f, 0.69f, 0.030f, Color::hex(0x6ee7b7));
+        return;
+    }
+
+    if (is_any(provider_id, {"openai", "codex", "gpt"})) {
+        const Color emerald = Color::hex(0x10a37f);
+        float xs[6];
+        float ys[6];
+        for (int i = 0; i < 6; ++i) {
+            const float angle = -kPi * 0.5f + static_cast<float>(i) * kPi / 3.f;
+            xs[i] = 0.50f + std::cos(angle) * 0.35f;
+            ys[i] = 0.50f + std::sin(angle) * 0.35f;
+        }
+        for (int i = 0; i < 6; ++i) {
+            const int next = (i + 1) % 6;
+            pen.line(xs[i], ys[i], xs[next], ys[next], 0.065f, emerald);
+        }
+        for (int i = 0; i < 3; ++i) {
+            pen.line(
+                xs[i], ys[i], xs[i + 3], ys[i + 3],
+                0.032f, emerald.with_alpha(0.82f));
+        }
+        pen.circle_outline(0.50f, 0.50f, 0.065f, 0.030f, emerald);
+        return;
+    }
+
+    const Color emerald = Color::hex(0x00a240);
+    pen.polyline(
+        {{0.50f, 0.12f}, {0.86f, 0.50f}, {0.50f, 0.88f}, {0.14f, 0.50f}, {0.50f, 0.12f}},
+        0.055f,
+        emerald);
+    pen.line(0.50f, 0.27f, 0.50f, 0.73f, 0.035f, emerald.with_alpha(0.85f));
+    pen.line(0.27f, 0.50f, 0.73f, 0.50f, 0.035f, emerald.with_alpha(0.85f));
+    pen.circle(0.50f, 0.50f, 0.035f, emerald);
 }
 
 }  // namespace greencode::ui

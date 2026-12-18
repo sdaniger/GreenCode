@@ -12,7 +12,6 @@ namespace {
 constexpr float kRowHeight = 24.f;
 constexpr float kIndentWidth = 14.f;
 constexpr float kIconSize = 14.f;
-constexpr float kBreadcrumbHeight = 28.f;
 
 // Directories to skip during traversal.
 bool should_ignore(const std::filesystem::path& p) {
@@ -133,46 +132,17 @@ void FileExplorer::render(IRenderer& r, Rect bounds) {
 
     if (impl.needs_rebuild) impl.rebuild();
 
-    // Breadcrumb bar.
-    Rect crumb_bar = {bounds.x, bounds.y, bounds.w, kBreadcrumbHeight};
-    r.push_quad(crumb_bar, th.content_bg);
+    // No background fill — blend transparently into the parent's
+    // content_bg surface. The unified 40px sub-header with breadcrumb
+    // is rendered by InspectorDock above this pane.
 
-    // Build breadcrumb segments from cwd relative to root.
-    std::string crumb_text;
-    {
-        std::error_code ec;
-        auto rel = std::filesystem::relative(impl.cwd, impl.cwd.root_path(), ec);
-        // Simple: show last two components.
-        std::string full = impl.cwd.string();
-        size_t last_slash = full.find_last_of('/');
-        if (last_slash != std::string::npos && last_slash > 0) {
-            size_t prev_slash = full.find_last_of('/', last_slash - 1);
-            if (prev_slash != std::string::npos) {
-                crumb_text = full.substr(prev_slash + 1);
-            } else {
-                crumb_text = full.substr(1);
-            }
-        } else {
-            crumb_text = full;
-        }
-        // Replace / with " > " for display.
-        std::string display;
-        size_t pos = 0;
-        while ((pos = crumb_text.find('/')) != std::string::npos) {
-            display += crumb_text.substr(0, pos) + "  >  ";
-            crumb_text = crumb_text.substr(pos + 1);
-        }
-        display += crumb_text;
-        crumb_text = display;
-    }
+    // Tree area fills the entire pane (no internal breadcrumb bar).
+    Rect tree_area = bounds;
+    if (tree_area.empty()) return;
 
-    Rect crumb_rect = crumb_bar.inset(8.f, 0.f);
-    r.push_clipped_text(crumb_text, crumb_rect, metrics::TEXT_UI_XS,
-                        th.text_tertiary, FontStyle::Ui, true);
-
-    // Tree area.
-    Rect tree_area = {bounds.x, bounds.y + kBreadcrumbHeight,
-                      bounds.w, bounds.h - kBreadcrumbHeight};
+    // Top padding for breathing room below the sub-header hairline.
+    tree_area.y += 4.f;
+    tree_area.h -= 4.f;
     if (tree_area.empty()) return;
 
     r.push_clip(tree_area);
@@ -228,8 +198,11 @@ bool FileExplorer::handle_event(const InputEvent& ev, Rect bounds) {
     if (bounds.empty()) return false;
     auto& impl = *impl_;
 
-    Rect tree_area = {bounds.x, bounds.y + kBreadcrumbHeight,
-                      bounds.w, bounds.h - kBreadcrumbHeight};
+    // Tree area matches render: full bounds with 4px top padding.
+    Rect tree_area = bounds;
+    tree_area.y += 4.f;
+    tree_area.h -= 4.f;
+    if (tree_area.empty()) return false;
 
     switch (ev.type) {
         case InputEvent::Type::Scroll: {

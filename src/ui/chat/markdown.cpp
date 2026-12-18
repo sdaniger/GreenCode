@@ -470,9 +470,9 @@ FontStyle heading_font(int level) {
 
 float block_extra_leading(MdBlockKind kind) {
     switch (kind) {
-        case MdBlockKind::Paragraph: return 3.5f;
+        case MdBlockKind::Paragraph: return 5.f;
         case MdBlockKind::BulletItem:
-        case MdBlockKind::NumberedItem: return 3.f;
+        case MdBlockKind::NumberedItem: return 5.f;
         case MdBlockKind::BlockQuote: return 3.f;
         case MdBlockKind::Heading: return 2.5f;
         default: return 0.f;
@@ -957,11 +957,13 @@ void render_text_block(IRenderer& r, ChatCtx& ctx, const MdBlock& b, const Block
         if (sy + ln.h < view.y || sy > view.y + view.h) continue;
         float ty = sy + (ln.h - nat_h) * 0.5f;
 
-        // Bullet / number gutter only on the first wrapped line.
+        // Bullet / number gutter only on the first wrapped line (li == 0).
         if (li == 0) {
             if (b.kind == MdBlockKind::BulletItem) {
                 float bx = origin.x + static_cast<float>(b.level) * 16.f;
-                draw_text(r, "\xE2\x80\xA2", bx + 3.f, ty, base_size,
+                // Level 0: solid dot (• U+2022). Level 1+: hollow circle (◦ U+25E6).
+                const char* bullet = (b.level == 0) ? "\xE2\x80\xA2" : "\xE2\x97\xA6";
+                draw_text(r, bullet, bx + 3.f, ty, base_size,
                           Color::mix(tk.foreground, tk.text_tertiary, 0.35f), base_font);
             } else if (b.kind == MdBlockKind::NumberedItem) {
                 std::string num = std::to_string(b.number) + ".";
@@ -999,9 +1001,11 @@ void render_text_block(IRenderer& r, ChatCtx& ctx, const MdBlock& b, const Block
                                                                             : base_size;
             float w = text_width(r, piece, piece_size, f);
             if (ss_style.chip) {
-                float chip_h = nat_line_h(r, piece_size, f) + 2.f;
-                r.push_quad(Rect{x - 3.5f, sy + (ln.h - chip_h) * 0.5f, w + 7.f, chip_h},
-                            Color::mix(tk.code_block_bg, tk.foreground, 0.10f), 4.5f);
+                // Inline code pill: #272729 background, 4px radius, subtle border.
+                const ChatTokens ct = ChatTokens::from(tk);
+                float chip_h = nat_line_h(r, piece_size, f) + 3.f;
+                Rect chip_rect{x - 4.f, sy + (ln.h - chip_h) * 0.5f, w + 8.f, chip_h};
+                r.push_quad(chip_rect, ct.inline_code_bg, 4.f, 1.f, tk.border_light);
             }
             draw_text(r, piece, x, ty + (nat_h - nat_line_h(r, piece_size, f)) * 0.5f, piece_size, col, f);
             if (ss_style.underline) {

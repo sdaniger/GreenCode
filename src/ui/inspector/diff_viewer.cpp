@@ -133,11 +133,10 @@ void DiffViewer::render(IRenderer& r, Rect bounds) {
     auto& th = r.theme();
     auto& impl = *impl_;
 
-    float y = bounds.y;
+    float y = bounds.y + 4.f;  // Small top padding below sub-header hairline.
 
-    // --- Branch badge bar ---
+    // --- Branch badge bar (transparent, blends into surface) ---
     Rect branch_bar = {bounds.x, y, bounds.w, kBranchBarHeight};
-    r.push_quad(branch_bar, th.content_bg);
     y += kBranchBarHeight;
 
     if (impl.has_status) {
@@ -165,27 +164,16 @@ void DiffViewer::render(IRenderer& r, Rect bounds) {
             std::string behind = "-" + std::to_string(impl.status.behind);
             r.push_text(behind, {ax, branch_bar.y + 6.f}, metrics::TEXT_UI_XS, th.destructive);
         }
-
-        // Refresh button (right-aligned).
-        Rect refresh_btn = {bounds.right() - 68.f, branch_bar.y + 4.f, 60.f, kBranchBarHeight - 8.f};
-        r.push_quad(refresh_btn, th.btn_secondary_bg, metrics::RADIUS_SM);
-        r.draw_icon(IconId::Refresh,
-                    {refresh_btn.x + 4.f, refresh_btn.y + 3.f, 14.f, 14.f},
-                    th.text_secondary);
-        r.push_clipped_text("Refresh",
-                            {refresh_btn.x + 20.f, refresh_btn.y, refresh_btn.w - 22.f, refresh_btn.h},
-                            metrics::TEXT_UI_XS, th.text_secondary, FontStyle::Ui, true);
     }
 
-    // --- Commit bar ---
+    // --- Commit bar (transparent, blends into surface) ---
     Rect commit_bar = {bounds.x, y, bounds.w, kCommitBarHeight};
-    r.push_quad(commit_bar, th.content_bg);
     y += kCommitBarHeight;
 
     float cx = bounds.x + 8.f;
     float input_w = bounds.w - 16.f - 64.f - 48.f - 16.f;
     Rect input_rect = {cx, commit_bar.y + 6.f, input_w, kCommitBarHeight - 12.f};
-    r.push_quad(input_rect, impl.commit_focused ? th.editor_bg : th.card_bg,
+    r.push_quad(input_rect, impl.commit_focused ? th.editor_bg : th.code_block_bg,
                 metrics::RADIUS_SM, 1.f,
                 impl.commit_focused ? th.border_focus : th.border);
     if (impl.commit_message.empty() && !impl.commit_focused) {
@@ -244,7 +232,7 @@ void DiffViewer::render(IRenderer& r, Rect bounds) {
 
         bool selected = (f.path == impl.selected_file);
         if (selected) {
-            r.push_quad(row, th.list_active);
+            r.push_quad(row, th.list_active, metrics::RADIUS_SM);
         }
 
         // Status pill.
@@ -291,10 +279,11 @@ void DiffViewer::render(IRenderer& r, Rect bounds) {
     Rect divider = {body.x, file_list.bottom(), body.w, 1.f};
     r.push_quad(divider, th.border);
 
-    // Diff area.
+    // Diff area — uses code_block_bg for the inner viewport.
     Rect diff_area = {body.x, divider.bottom(), body.w, body.bottom() - divider.bottom()};
     if (diff_area.empty()) return;
 
+    r.push_quad(diff_area, th.code_block_bg, metrics::RADIUS_SM);
     r.push_clip(diff_area);
 
     float dy = diff_area.y - impl.diff_scroll;
@@ -363,8 +352,7 @@ bool DiffViewer::handle_event(const InputEvent& ev, Rect bounds) {
     auto& impl = *impl_;
     auto& th_state = impl.state;
 
-    float y = bounds.y;
-    Rect branch_bar = {bounds.x, y, bounds.w, kBranchBarHeight};
+    float y = bounds.y + 4.f;
     y += kBranchBarHeight;
     Rect commit_bar = {bounds.x, y, bounds.w, kCommitBarHeight};
     y += kCommitBarHeight;
@@ -372,16 +360,6 @@ bool DiffViewer::handle_event(const InputEvent& ev, Rect bounds) {
 
     switch (ev.type) {
         case InputEvent::Type::MouseDown: {
-            // Refresh button.
-            if (impl.has_status) {
-                Rect refresh_btn = {bounds.right() - 68.f, branch_bar.y + 4.f,
-                                    60.f, kBranchBarHeight - 8.f};
-                if (refresh_btn.contains(ev.pos)) {
-                    refresh();
-                    return true;
-                }
-            }
-
             // Commit message input.
             float cx = bounds.x + 8.f;
             float input_w = bounds.w - 16.f - 64.f - 48.f - 16.f;

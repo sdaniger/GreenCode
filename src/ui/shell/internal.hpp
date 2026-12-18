@@ -30,33 +30,39 @@ inline constexpr float kTopButtonSize = 28.f;
 inline constexpr float kTopButtonGap = 4.f;
 inline constexpr float kTopStripPadRight = 12.f;
 
-inline constexpr float kTabHeight = 28.f;
-inline constexpr float kTabRadius = 8.f;
-inline constexpr float kTabMaxWidth = 200.f;
-inline constexpr float kTabMinWidth = 120.f;
+// Thread tab pills (Synara: h=30, r=7, w=130..205)
+inline constexpr float kTabHeight = 30.f;
+inline constexpr float kTabRadius = 7.f;
+inline constexpr float kTabMaxWidth = 205.f;
+inline constexpr float kTabMinWidth = 130.f;
 inline constexpr float kTabGap = 4.f;
 
+// Rail buttons (Synara: 36x36, r=8, gap=4)
 inline constexpr float kRailButtonSize = 36.f;
 inline constexpr float kRailButtonRadius = 8.f;
-inline constexpr float kRailStackGap = 10.f;
+inline constexpr float kRailStackGap = 4.f;
 inline constexpr float kRailPadTop = 10.f;
 inline constexpr float kRailPadBottom = 10.f;
 inline constexpr float kRailIconSize = 18.f;
 
-inline constexpr float kUsageRingSize = 28.f;
+// Usage rings (Synara: 30x30, 2.6px stroke)
+inline constexpr float kUsageRingSize = 30.f;
+inline constexpr float kUsageRingStroke = 2.6f;
 inline constexpr float kUsageRingGap = 8.f;
 inline constexpr int kUsageRingMax = 3;
 inline constexpr uint64_t kUsageRefreshMs = 5000;
 
+// Sidebar (Synara proportions)
 inline constexpr float kSidebarPadX = 10.f;
-inline constexpr float kSidebarHeaderHeight = 30.f;
+inline constexpr float kSidebarHeaderHeight = 40.f;
 inline constexpr float kSidebarRowHeight = 28.f;
-inline constexpr float kSidebarThreadRowHeight = 26.f;
+inline constexpr float kSidebarThreadRowHeight = 28.f;
 inline constexpr float kSidebarSectionGap = 14.f;
-inline constexpr float kSidebarResizeSeam = 4.f;
+inline constexpr float kSidebarResizeSeam = 6.f;
 inline constexpr size_t kSidebarThreadPreview = 5;
+inline constexpr float kSidebarThreadIndent = 14.f;
 
-inline constexpr float kInspectorResizeSeam = 4.f;
+inline constexpr float kInspectorResizeSeam = 6.f;
 
 inline constexpr float kPaletteWidth = 540.f;
 inline constexpr float kPaletteRowHeight = 34.f;
@@ -74,6 +80,32 @@ inline constexpr size_t kToastMaxVisible = 4;
 
 inline constexpr uint64_t kToastLifetimeMs = 4000;
 inline constexpr size_t kMaxLiveRuntimes = 6;
+
+// ---------------------------------------------------------------------------
+// Synara chrome surface tokens
+// The Theme struct declares these fields but theme.cpp does not populate them,
+// so we derive the Synara graphite palette here from the theme variant.
+// ---------------------------------------------------------------------------
+
+struct ChromeTokens {
+    Color rail_shell_bg;     // translucent graphite shell backdrop (#202020 dark)
+    Color rail_panel_bg;     // sidebar inset panel surface
+    Color chat_surface_bg;   // unified main+inspector card surface
+    Color tab_active_bg;     // active tab pill fill (#313131 dark)
+    Color chrome_divider;    // vertical hairlines in the top strip
+    Color surface_divider;   // hairline between main and inspector
+
+    static ChromeTokens from(const Theme& tk) noexcept {
+        ChromeTokens c;
+        c.rail_shell_bg = tk.rail_shell_bg;
+        c.rail_panel_bg = tk.rail_panel_bg;
+        c.chat_surface_bg = tk.chat_surface_bg;
+        c.tab_active_bg = tk.tab_active_bg;
+        c.chrome_divider = tk.chrome_divider;
+        c.surface_divider = tk.surface_divider;
+        return c;
+    }
+};
 
 // ---------------------------------------------------------------------------
 // Small utilities
@@ -251,7 +283,15 @@ inline std::string path_basename(const std::filesystem::path& p) {
 }
 
 // ---------------------------------------------------------------------------
-// Frame geometry
+// Frame geometry — Synara flush unified container model
+//
+//   ┌──────────────────────────────────────────────────────────────┐
+//   │  TopStrip (44px)                                             │
+//   ├──────┬───────────────────┬───────────────────────────────────┤
+//   │ Rail │ Sidebar (opt)     │ Unified Main + Inspector Card     │
+//   │ 51px │ Rounded TL+BL only│ Rounded TR+BR (or all when no SB) │
+//   │      │ Flush seam →      │ Zero-gap split + 1px hairline     │
+//   └──────┴───────────────────┴───────────────────────────────────┘
 // ---------------------------------------------------------------------------
 
 struct FrameLayout {
@@ -259,10 +299,11 @@ struct FrameLayout {
     Rect top_strip{};
     Rect rail{};
     Rect sidebar{};         // empty when the sidebar is closed
-    Rect sidebar_seam{};    // 4px drag seam on the sidebar's right edge
-    Rect main{};            // inset card area handed to Chat/Routes views
-    Rect inspector{};       // empty when the inspector dock is closed
-    Rect inspector_seam{};  // 4px drag seam between main and inspector
+    Rect sidebar_seam{};    // 6px drag seam centered on the sidebar/card boundary
+    Rect card{};            // unified main+inspector flush container
+    Rect main{};            // left portion of card handed to Chat/Routes views
+    Rect inspector{};       // right portion of card; empty when dock closed
+    Rect inspector_seam{};  // 6px drag seam centered on the main/inspector split
     bool sidebar_open = false;
     bool inspector_open = false;
 };
@@ -276,37 +317,43 @@ inline FrameLayout compute_layout(const AppState& st, Size viewport) {
     L.sidebar_open = st.sidebar_open;
     L.inspector_open = st.right_dock_open;
 
-    const float bottom = viewport.h - metrics::INSET_GAP;
-    const float column_h = bottom - metrics::TOP_BAR_HEIGHT;
+    const float card_y = metrics::TOP_BAR_HEIGHT;
+    const float card_h = viewport.h - metrics::TOP_BAR_HEIGHT - metrics::INSET_GAP;
 
+    // Sidebar: flush against the rail, rounded TL+BL only, INSET_GAP at bottom.
     float sidebar_w = 0.f;
     if (st.sidebar_open) {
         sidebar_w = std::clamp(st.sidebar_width, metrics::SIDEBAR_MIN_WIDTH,
                                metrics::SIDEBAR_MAX_WIDTH);
-        L.sidebar = {metrics::RAIL_WIDTH, metrics::TOP_BAR_HEIGHT, sidebar_w, column_h};
-        L.sidebar_seam = {metrics::RAIL_WIDTH + sidebar_w - kSidebarResizeSeam * 0.5f,
-                          metrics::TOP_BAR_HEIGHT, kSidebarResizeSeam, column_h};
+        L.sidebar = {metrics::RAIL_WIDTH, card_y, sidebar_w, card_h};
+        // Drag seam centered on the sidebar/card boundary (zero-gap flush seam).
+        L.sidebar_seam = {metrics::RAIL_WIDTH + sidebar_w - kSidebarResizeSeam * 0.5f, card_y,
+                          kSidebarResizeSeam, card_h};
     }
 
-    const float main_x =
-        metrics::RAIL_WIDTH + (st.sidebar_open ? sidebar_w + metrics::INSET_GAP : metrics::INSET_GAP);
-    float main_right = viewport.w - metrics::INSET_GAP;
+    // Unified card: starts exactly where the sidebar ends (zero gap).
+    const float card_x = metrics::RAIL_WIDTH + (st.sidebar_open ? sidebar_w : 0.f);
+    const float card_w = viewport.w - card_x - metrics::INSET_GAP;
+    L.card = {card_x, card_y, std::max(0.f, card_w), card_h};
 
-    if (st.right_dock_open) {
+    // Split card into main + inspector with zero gap (1px hairline drawn at seam).
+    if (st.right_dock_open && card_w > 0.f) {
         float inspector_w = std::clamp(st.right_dock_width, metrics::INSPECTOR_MIN_WIDTH,
                                        metrics::INSPECTOR_MAX_WIDTH);
         // Never squeeze the main column below a usable width when space is tight.
         const float max_inspector =
-            std::max(0.f, viewport.w - metrics::INSET_GAP - main_x - metrics::INSET_GAP - 240.f);
+            std::max(0.f, card_w - metrics::MAIN_CONTENT_MIN_WIDTH);
         inspector_w = std::min(inspector_w, max_inspector);
-        L.inspector = {viewport.w - metrics::INSET_GAP - inspector_w, metrics::TOP_BAR_HEIGHT,
-                       inspector_w, column_h};
-        main_right = L.inspector.x - metrics::INSET_GAP;
-        L.inspector_seam = {L.inspector.x - metrics::INSET_GAP - kInspectorResizeSeam * 0.5f,
-                            metrics::TOP_BAR_HEIGHT, kInspectorResizeSeam, column_h};
+        if (inspector_w > 0.f) {
+            L.inspector = {card_x + card_w - inspector_w, card_y, inspector_w, card_h};
+            L.inspector_seam = {L.inspector.x - kInspectorResizeSeam * 0.5f, card_y,
+                                kInspectorResizeSeam, card_h};
+        }
     }
 
-    L.main = {main_x, metrics::TOP_BAR_HEIGHT, std::max(0.f, main_right - main_x), column_h};
+    const float main_right =
+        L.inspector.empty() ? card_x + card_w : L.inspector.x;
+    L.main = {card_x, card_y, std::max(0.f, main_right - card_x), card_h};
     return L;
 }
 
@@ -317,9 +364,11 @@ inline FrameLayout compute_layout(const AppState& st, Size viewport) {
 struct ShellHits {
     // Top strip
     Rect top_strip{};
+    // Zone A: leading nav cluster
     Rect sidebar_toggle{};
     Rect nav_back{};
     Rect nav_forward{};
+    // Zone B: thread tabs + trailing toolbar
     struct TabHit {
         Rect pill{};
         Rect close{};
@@ -327,11 +376,24 @@ struct ShellHits {
         std::string session_id;
     };
     std::vector<TabHit> tabs{};
+    Rect tab_overflow{};       // ChevronDown overflow button
     Rect new_tab{};
+    Rect toolbar_git{};
+    Rect toolbar_diff{};
+    Rect toolbar_terminal{};
+    Rect toolbar_split_pane{}; // toggle right dock
+    Rect theme_toggle{};
+    // Zone C: right dock tabs (only when right_dock_open)
+    Rect dock_tab_explorer{};
+    Rect dock_tab_diff{};
+    Rect dock_tab_terminal{};
+    Rect dock_tab_preview{};
+    Rect dock_close{};
+    Rect dock_overflow{};
+    // Legacy (kept for over_shell_button compat)
     Rect inspector_explorer{};
     Rect inspector_diff{};
     Rect inspector_terminal{};
-    Rect theme_toggle{};
     Rect top_help{};
 
     // Rail
@@ -340,8 +402,9 @@ struct ShellHits {
         RouteKind route = RouteKind::Home;
     };
     std::vector<RailHit> rail_routes{};
-    Rect rail_help{};
-    Rect rail_settings{};
+    Rect rail_palette{};   // MoreDots → command palette
+    Rect rail_help{};      // HelpCircle → shortcuts modal
+    Rect rail_account{};   // UserCircle → settings general
     std::vector<Rect> usage_rings{};
 
     // Sidebar
@@ -351,6 +414,7 @@ struct ShellHits {
     Rect sidebar_add_folder{};
     Rect sidebar_new_thread{};
     Rect sidebar_filter{};
+    Rect sidebar_header_chevron{};
     struct KeyedHit {
         Rect rect{};
         std::string key;

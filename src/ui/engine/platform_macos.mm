@@ -336,6 +336,17 @@ public:
         const FontAtlas& atlas,
         Size viewport,
         float scale_factor) override {
+        return render(arena, batches, atlas, viewport, scale_factor, is_dark_);
+    }
+
+    bool render(
+        const FrameArena& arena,
+        const std::vector<DrawBatch>& batches,
+        const FontAtlas& atlas,
+        Size viewport,
+        float scale_factor,
+        bool is_dark) {
+        is_dark_ = is_dark;
         if (!valid() || viewport.w <= 0.f || viewport.h <= 0.f) return false;
         @autoreleasepool {
             id<CAMetalDrawable> drawable = [layer_ nextDrawable];
@@ -437,7 +448,9 @@ public:
                     off_pass.colorAttachments[0].texture = readback_texture;
                     off_pass.colorAttachments[0].loadAction = MTLLoadActionClear;
                     off_pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-                    off_pass.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+                    off_pass.colorAttachments[0].clearColor = is_dark
+                        ? MTLClearColorMake(0.125, 0.125, 0.133, 1.0)
+                        : MTLClearColorMake(0.95, 0.95, 0.96, 1.0);
                     id<MTLRenderCommandEncoder> off_enc =
                         [command_buffer renderCommandEncoderWithDescriptor:off_pass];
                     bool obq = false;
@@ -561,6 +574,7 @@ private:
     uint32_t atlas_width_ = 0;
     uint32_t atlas_height_ = 0;
     bool dumped_frame_ = false;
+    bool is_dark_ = true;
 };
 
 }  // namespace
@@ -592,12 +606,14 @@ public:
     void quit() override;
 
     bool handle_event(const InputEvent& event);
+    void update_appearance(bool dark);
     void render_frame();
     void handle_resize(Size size);
     void layout_traffic_lights();
 
 private:
     NSWindow* window_ = nil;
+    NSVisualEffectView* vibrancy_view_ = nil;
     GCMetalView* view_ = nil;
     GCWindowDelegate* window_delegate_ = nil;
     id<MTLDevice> device_ = nil;
@@ -715,6 +731,7 @@ KeyCode key_code_for_event(NSEvent* event) {
     self = [super initWithFrame:frame];
     if (self) {
         self.wantsLayer = YES;
+        self.layer.opaque = NO;
         self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
         _marked_range = NSMakeRange(NSNotFound, 0);
         _selected_range = NSMakeRange(0, 0);
@@ -803,9 +820,11 @@ KeyCode key_code_for_event(NSEvent* event) {
     [super viewDidChangeEffectiveAppearance];
     greencode::ui::MacPlatformWindow* owner = [self owner];
     if (owner) {
+        const bool dark = [self systemIsDark];
+        owner->update_appearance(dark);
         greencode::ui::InputEvent event{};
         event.type = greencode::ui::InputEvent::Type::AppearanceChanged;
-        event.dark_appearance = [self systemIsDark];
+        event.dark_appearance = dark;
         owner->handle_event(event);
     }
 }
@@ -1120,11 +1139,30 @@ MacPlatformWindow::MacPlatformWindow(const WindowConfig& cfg) {
     window_.titleVisibility = NSWindowTitleHidden;
     window_.minSize = NSMakeSize(cfg.min_width, cfg.min_height);
     window_.releasedWhenClosed = NO;
+    window_.opaque = NO;
+    window_.backgroundColor = [NSColor clearColor];
+    NSAppearanceName appearance_name = cfg.dark
+        ? NSAppearanceNameDarkAqua
+        : NSAppearanceNameAqua;
+    window_.appearance = [NSAppearance appearanceNamed:appearance_name];
 
-    view_ = [[GCMetalView alloc] initWithFrame:NSMakeRect(0, 0, cfg.width, cfg.height)];
+    NSView* content_view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, cfg.width, cfg.height)];
+    content_view.wantsLayer = YES;
+    content_view.layer.opaque = NO;
+
+    vibrancy_view_ = [[NSVisualEffectView alloc] initWithFrame:content_view.bounds];
+    vibrancy_view_.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    vibrancy_view_.material = NSVisualEffectMaterialUnderWindowBackground;
+    vibrancy_view_.state = NSVisualEffectStateActive;
+    vibrancy_view_.appearance = window_.appearance;
+    vibrancy_view_.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [content_view addSubview:vibrancy_view_];
+
+    view_ = [[GCMetalView alloc] initWithFrame:content_view.bounds];
     view_.ownerContext = this;
     view_.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    window_.contentView = view_;
+    [content_view addSubview:view_];
+    window_.contentView = content_view;
     window_delegate_ = [GCWindowDelegate new];
     window_delegate_.ownerContext = this;
     window_.delegate = window_delegate_;
@@ -1132,6 +1170,7 @@ MacPlatformWindow::MacPlatformWindow(const WindowConfig& cfg) {
 
     CAMetalLayer* layer = (CAMetalLayer*)view_.layer;
     layer.device = device_;
+    layer.opaque = NO;
     layer.maximumDrawableCount = 2;
     layer.framebufferOnly = YES;
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
@@ -1159,6 +1198,7 @@ MacPlatformWindow::~MacPlatformWindow() {
     metal_renderer_.reset();
     renderer_.reset();
     view_ = nil;
+    vibrancy_view_ = nil;
     window_delegate_ = nil;
     window_ = nil;
     device_ = nil;
@@ -1204,6 +1244,9 @@ void MacPlatformWindow::run(
 }
 
 bool MacPlatformWindow::handle_event(const InputEvent& event) {
+    if (event.type == InputEvent::Type::AppearanceChanged) {
+        update_appearance(event.dark_appearance);
+    }
     if (event.type == InputEvent::Type::MouseMove ||
         event.type == InputEvent::Type::MouseDown ||
         event.type == InputEvent::Type::MouseUp ||
@@ -1213,6 +1256,17 @@ bool MacPlatformWindow::handle_event(const InputEvent& event) {
     const bool handled = on_event_ ? on_event_(event) : false;
     request_redraw();
     return handled;
+}
+
+void MacPlatformWindow::update_appearance(bool dark) {
+    if (!window_) return;
+    NSAppearanceName name = dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua;
+    if (![window_.appearance.name isEqualToString:name]) {
+        window_.appearance = [NSAppearance appearanceNamed:name];
+    }
+    if (vibrancy_view_ && vibrancy_view_.appearance != window_.appearance) {
+        vibrancy_view_.appearance = window_.appearance;
+    }
 }
 
 void MacPlatformWindow::handle_resize(Size size) {
@@ -1239,7 +1293,10 @@ void MacPlatformWindow::render_frame() {
     renderer_->set_animation_time(static_cast<float>(CACurrentMediaTime() - animation_start_));
     renderer_->begin_frame(viewport);
     if (on_render_) on_render_(*renderer_, viewport);
-    metal_renderer_->render(renderer_->arena(), renderer_->batches(), renderer_->atlas(), viewport, scale);
+    const bool is_dark = renderer_->theme().variant == ThemeVariant::Dark;
+    update_appearance(is_dark);
+    metal_renderer_->render(
+        renderer_->arena(), renderer_->batches(), renderer_->atlas(), viewport, scale, is_dark);
 }
 
 void MacPlatformWindow::request_redraw() {

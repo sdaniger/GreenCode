@@ -24,8 +24,8 @@ Theme Theme::dark() {
     t.card_bg = Color::hex(0x131313);
     t.composer_bg = Color::hex(0x171717);
     t.editor_bg = Color::hex(0x212121);
-    t.code_block_bg = Color::hex(0x121212);
-    t.user_msg_bg = white_alpha(0.026f);
+    t.code_block_bg = Color::hex(0x171718, 1.0f);
+    t.user_msg_bg = Color::hex(0x262627, 0.92f);
     t.popover_bg = Color::hex(0x171717);
     t.popover_border = white_alpha(0.072f);
 
@@ -39,7 +39,7 @@ Theme Theme::dark() {
     t.border_heavy = white_alpha(0.118f);
     t.border_focus = Color::hex(0xf58056);
     t.rail_seam = Color::rgba(1.f, 1.f, 1.f, 0.05f);
-    t.rail_inset_border = Color::rgba(1.f, 1.f, 1.f, 0.09f);
+    t.rail_inset_border = Color::rgba8(255, 255, 255, 0.085f);
 
     t.accent = Color::hex(0xf2612d);
     t.full_access = Color::hex(0xfe8549);
@@ -50,14 +50,26 @@ Theme Theme::dark() {
     t.blue = Color::hex(0x3b82f6);
     t.claude_accent = Color::hex(0xd97757);
 
-    t.list_hover = white_alpha(0.039f);
-    t.list_active = white_alpha(0.06f);
+    t.list_hover = Color::rgba8(255, 255, 255, 0.045f);
+    t.list_active = Color::hex(0x2c2c2d, 1.0f);
     t.btn_primary_bg = Color::hex(0xfcfcfc);
     t.btn_primary_fg = Color::hex(0x111111);
     t.btn_secondary_bg = white_alpha(0.03f);
     t.btn_secondary_hover = white_alpha(0.06f);
     t.diff_added_bg = Color::rgba8(0, 162, 64, 0.18f);
     t.diff_deleted_bg = Color::rgba8(224, 46, 42, 0.18f);
+
+    t.rail_shell_bg = Color::rgba8(32, 32, 34, 0.84f);
+    t.rail_panel_bg = Color::rgba8(29, 29, 31, 0.90f);
+    t.chat_surface_bg = Color::rgba8(30, 30, 32, 0.95f);
+    t.tab_active_bg = Color::hex(0x313131, 1.0f);
+    t.composer_tray_bg = Color::hex(0x1c1c1d, 0.96f);
+    t.composer_tray_border = Color::rgba8(255, 255, 255, 0.075f);
+    t.composer_inner_bg = Color::hex(0x171718, 0.98f);
+    t.chrome_divider = Color::rgba8(255, 255, 255, 0.08f);
+    t.surface_divider = Color::rgba8(255, 255, 255, 0.065f);
+    t.open_btn_bg = Color::hex(0x282829, 1.0f);
+    t.open_btn_border = Color::rgba8(255, 255, 255, 0.12f);
     return t;
 }
 
@@ -106,6 +118,18 @@ Theme Theme::light() {
     t.btn_secondary_hover = black_alpha(0.06f);
     t.diff_added_bg = Color::rgba8(0, 162, 64, 0.18f);
     t.diff_deleted_bg = Color::rgba8(224, 46, 42, 0.18f);
+
+    t.rail_shell_bg = Color::rgba8(242, 242, 244, 0.84f);
+    t.rail_panel_bg = Color::rgba8(250, 250, 251, 0.90f);
+    t.chat_surface_bg = Color::rgba8(255, 255, 255, 0.96f);
+    t.tab_active_bg = Color::hex(0xffffff, 1.0f);
+    t.composer_tray_bg = Color::hex(0xf4f4f5, 0.96f);
+    t.composer_tray_border = Color::rgba8(13, 13, 13, 0.07f);
+    t.composer_inner_bg = Color::hex(0xffffff, 1.0f);
+    t.chrome_divider = Color::rgba8(13, 13, 13, 0.08f);
+    t.surface_divider = Color::rgba8(13, 13, 13, 0.07f);
+    t.open_btn_bg = Color::hex(0xffffff, 1.0f);
+    t.open_btn_border = Color::rgba8(13, 13, 13, 0.12f);
     return t;
 }
 

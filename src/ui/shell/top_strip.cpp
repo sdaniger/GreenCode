@@ -1,6 +1,7 @@
 // ShellView orchestration (construction, render_frame, render_overlays,
-// handle_event) plus the TopStrip chrome: leading nav cluster, thread tab
-// pills, trailing inspector/theme/help cluster, and the empty-gap window drag.
+// handle_event) plus the TopStrip chrome: 3-zone Synara layout with leading
+// nav cluster (Zone A), thread tab pills + trailing toolbar (Zone B), and
+// right-dock tabs (Zone C). The flush unified container frame lives here too.
 //
 // ShellView's own methods live here because render_frame composes the whole
 // frame; the per-section render/event methods are defined in rail.cpp,
@@ -17,7 +18,7 @@ namespace {
 void draw_chrome_button(IRenderer& r, const Theme& tk, Rect rc, IconId icon, bool hovered,
                         Color fg, bool fill_active, float icon_size = 15.f) {
     if (fill_active) {
-        r.push_quad(rc, tk.list_active, metrics::RADIUS_SM, 1.f, tk.rail_inset_border);
+        r.push_quad(rc, tk.list_active, metrics::RADIUS_SM, 0.5f, tk.rail_inset_border);
     } else if (hovered) {
         r.push_quad(rc, tk.list_hover, metrics::RADIUS_SM);
     }
@@ -33,6 +34,12 @@ void toggle_right_tab(AppState& st, RightTab tab) {
     }
 }
 
+// Draw a 1px vertical hairline of `height` px centered vertically in the strip.
+void draw_strip_divider(IRenderer& r, float x, const Rect& strip, float height, Color color) {
+    const float y = strip.y + (strip.h - height) * 0.5f;
+    r.push_quad({x, y, 1.f, height}, color);
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -44,7 +51,7 @@ ShellView::ShellView(AppState& state) : impl_(std::make_unique<Impl>(state)) {}
 ShellView::~ShellView() = default;
 
 // ---------------------------------------------------------------------------
-// Frame composition
+// Frame composition — Synara flush unified container
 // ---------------------------------------------------------------------------
 
 void ShellView::render_frame(IRenderer& r, Size viewport, Rect& out_main_rect,
@@ -52,6 +59,7 @@ void ShellView::render_frame(IRenderer& r, Size viewport, Rect& out_main_rect,
     Impl& impl = *impl_;
     AppState& st = impl.state;
     const Theme& tk = r.theme();
+    const shell::ChromeTokens chrome = shell::ChromeTokens::from(tk);
 
     impl.layout = shell::compute_layout(st, viewport);
     impl.hits = shell::ShellHits{};
@@ -60,40 +68,58 @@ void ShellView::render_frame(IRenderer& r, Size viewport, Rect& out_main_rect,
     impl.hits.sidebar_seam = impl.layout.sidebar_seam;
     impl.hits.inspector_seam = impl.layout.inspector_seam;
 
-    // Outer shell background.
-    r.push_quad({0.f, 0.f, viewport.w, viewport.h}, tk.shell_bg);
+    const shell::FrameLayout& L = impl.layout;
+
+    // Outer shell backdrop: translucent graphite behind everything.
+    r.push_quad({0.f, 0.f, viewport.w, viewport.h}, chrome.rail_shell_bg);
+
+    // Sidebar inset panel: rounded TL+BL only, flush against the rail.
+    if (!L.sidebar.empty()) {
+        r.push_quad_radii(L.sidebar, chrome.rail_panel_bg,
+                          Radii{metrics::INSET_RADIUS, 0.f, 0.f, metrics::INSET_RADIUS}, 0.5f,
+                          tk.rail_inset_border);
+    }
+
+    // Unified main+inspector card: rounded TR+BR when sidebar open (flush seam
+    // on the left), all four corners when the sidebar is closed.
+    if (!L.card.empty()) {
+        const Radii card_radii = st.sidebar_open
+                                     ? Radii{0.f, metrics::INSET_RADIUS, metrics::INSET_RADIUS, 0.f}
+                                     : Radii::all(metrics::INSET_RADIUS);
+        r.push_quad_radii(L.card, chrome.chat_surface_bg, card_radii, 0.5f,
+                          tk.rail_inset_border);
+    }
+
+    // Crisp 1px vertical hairline along the sidebar/card flush seam.
+    if (st.sidebar_open && !L.card.empty()) {
+        r.push_quad({L.card.x, L.card.y, 1.f, L.card.h}, chrome.surface_divider);
+    }
+
+    // Crisp 1px vertical hairline along the main/inspector split (zero gap).
+    if (!L.inspector.empty()) {
+        r.push_quad({L.inspector.x, L.card.y, 1.f, L.card.h}, chrome.surface_divider);
+    }
 
     impl.render_top_strip(r);
     impl.render_rail(r);
     if (st.sidebar_open) impl.render_sidebar(r);
 
-    // Inset card backdrops for the main column and the inspector dock. The
-    // shell owns these so routed views render straight into the output rects.
-    if (!impl.layout.main.empty()) {
-        r.push_quad(impl.layout.main, tk.content_bg, metrics::INSET_RADIUS, 1.f,
-                    tk.rail_inset_border);
-    }
-    if (!impl.layout.inspector.empty()) {
-        r.push_quad(impl.layout.inspector, tk.content_bg, metrics::INSET_RADIUS, 1.f,
-                    tk.rail_inset_border);
-    }
-
-    // Resize seam affordances.
-    if (!impl.layout.sidebar.empty() &&
+    // Resize seam affordances (visible while dragging or hovering).
+    if (!L.sidebar.empty() &&
         (impl.dragging_sidebar || impl.hits.sidebar_seam.contains(impl.mouse))) {
-        const Rect s = impl.layout.sidebar;
-        r.push_quad({s.right() - 1.5f, s.y + 10.f, 2.f, std::max(0.f, s.h - 20.f)},
+        const Rect s = L.sidebar;
+        r.push_quad({s.right() - 1.f, s.y + 10.f, 2.f, std::max(0.f, s.h - 20.f)},
                     tk.border_focus.with_alpha(0.6f), 1.f);
     }
-    if (!impl.layout.inspector.empty() &&
+    if (!L.inspector.empty() &&
         (impl.dragging_inspector || impl.hits.inspector_seam.contains(impl.mouse))) {
-        const Rect i = impl.layout.inspector;
-        r.push_quad({i.x - metrics::INSET_GAP - 0.5f, i.y + 10.f, 2.f, std::max(0.f, i.h - 20.f)},
+        const Rect i = L.inspector;
+        r.push_quad({i.x - 1.f, i.y + 10.f, 2.f, std::max(0.f, i.h - 20.f)},
                     tk.border_focus.with_alpha(0.6f), 1.f);
     }
 
-    out_main_rect = impl.layout.main;
-    out_inspector_rect = impl.layout.inspector;
+    out_main_rect = L.main;
+    out_inspector_rect = L.inspector;
 }
 
 void ShellView::render_overlays(IRenderer& r, Size viewport) {
@@ -209,7 +235,7 @@ bool ShellView::handle_event(const InputEvent& ev, Size viewport) {
     // Toast close buttons float above the frame.
     if (impl.event_toasts(ev)) return true;
 
-    // Inspector resize seam.
+    // Inspector resize seam (centered on the main/inspector split).
     if (ev.type == InputEvent::Type::MouseDown && ev.button == 0 &&
         impl.hits.inspector_seam.contains(ev.pos)) {
         if (ev.click_count >= 2) {
@@ -220,7 +246,8 @@ bool ShellView::handle_event(const InputEvent& ev, Size viewport) {
         return true;
     }
     if (ev.type == InputEvent::Type::MouseMove && impl.dragging_inspector) {
-        const float w = impl.layout.viewport.w - metrics::INSET_GAP - ev.pos.x;
+        const float card_right = impl.layout.card.right();
+        const float w = card_right - ev.pos.x;
         st.right_dock_width =
             std::clamp(w, metrics::INSPECTOR_MIN_WIDTH, metrics::INSPECTOR_MAX_WIDTH);
         return true;
@@ -263,12 +290,16 @@ bool ShellView::handle_event(const InputEvent& ev, Size viewport) {
 bool ShellView::Impl::over_shell_button(Point p) const {
     const shell::ShellHits& H = hits;
     if (H.sidebar_toggle.contains(p) || H.nav_back.contains(p) || H.nav_forward.contains(p) ||
-        H.new_tab.contains(p) || H.inspector_explorer.contains(p) ||
-        H.inspector_diff.contains(p) || H.inspector_terminal.contains(p) ||
-        H.theme_toggle.contains(p) || H.top_help.contains(p) || H.rail_help.contains(p) ||
-        H.rail_settings.contains(p) || H.sidebar_search.contains(p) ||
-        H.sidebar_add_folder.contains(p) || H.sidebar_new_thread.contains(p) ||
-        H.sidebar_chats_header.contains(p) || H.settings_back.contains(p)) {
+        H.new_tab.contains(p) || H.tab_overflow.contains(p) || H.toolbar_git.contains(p) ||
+        H.toolbar_diff.contains(p) || H.toolbar_terminal.contains(p) ||
+        H.toolbar_split_pane.contains(p) || H.theme_toggle.contains(p) ||
+        H.dock_tab_explorer.contains(p) || H.dock_tab_diff.contains(p) ||
+        H.dock_tab_terminal.contains(p) || H.dock_tab_preview.contains(p) ||
+        H.dock_close.contains(p) || H.dock_overflow.contains(p) || H.top_help.contains(p) ||
+        H.rail_help.contains(p) || H.rail_account.contains(p) || H.rail_palette.contains(p) ||
+        H.sidebar_search.contains(p) || H.sidebar_add_folder.contains(p) ||
+        H.sidebar_new_thread.contains(p) || H.sidebar_chats_header.contains(p) ||
+        H.sidebar_header_chevron.contains(p) || H.settings_back.contains(p)) {
         return true;
     }
     for (const auto& t : H.tabs) {
@@ -276,6 +307,9 @@ bool ShellView::Impl::over_shell_button(Point p) const {
     }
     for (const auto& h : H.rail_routes) {
         if (h.rect.contains(p)) return true;
+    }
+    for (const auto& rc : H.usage_rings) {
+        if (rc.contains(p)) return true;
     }
     for (const auto& h : H.sidebar_projects) {
         if (h.rect.contains(p)) return true;
@@ -322,19 +356,32 @@ void ShellView::Impl::update_cursor() {
 }
 
 // ---------------------------------------------------------------------------
-// TopStrip
+// TopStrip — 3-zone Synara layout
 // ---------------------------------------------------------------------------
 
 void ShellView::Impl::render_top_strip(IRenderer& r) {
     AppState& st = state;
     const Theme& tk = r.theme();
+    const shell::ChromeTokens chrome = shell::ChromeTokens::from(tk);
     shell::ShellHits& H = hits;
     const Rect strip = layout.top_strip;
     const float cy = strip.y + (strip.h - shell::kTopButtonSize) * 0.5f;
     const Point m = mouse;
 
-    // Leading cluster, after the traffic-light gutter.
-    float x = strip.x + metrics::TRAFFIC_LIGHT_GUTTER;
+    // Zone boundaries.
+    const float zone_a_x = strip.x + metrics::TRAFFIC_LIGHT_GUTTER;
+    float zone_b_x = 0.f;
+    if (st.sidebar_open && !layout.sidebar.empty()) {
+        zone_b_x = layout.sidebar.right();
+    } else {
+        // Sidebar closed: Zone B starts after the nav cluster.
+        zone_b_x = zone_a_x + 3.f * shell::kTopButtonSize + 2.f * 2.f + 14.f;
+    }
+    const float zone_c_x =
+        (st.right_dock_open && !layout.inspector.empty()) ? layout.inspector.x : strip.right();
+
+    // ── Zone A: leading nav cluster ────────────────────────────────────────
+    float x = zone_a_x;
 
     Rect toggle{x, cy, shell::kTopButtonSize, shell::kTopButtonSize};
     {
@@ -352,7 +399,7 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
         const bool hovered = enabled && back.contains(m);
         const Color fg = !enabled ? tk.text_tertiary.with_alpha(0.35f)
                                   : (hovered ? tk.foreground : tk.text_secondary);
-        draw_chrome_button(r, tk, back, IconId::ChevronLeft, hovered, fg, false);
+        draw_chrome_button(r, tk, back, IconId::ArrowLeft, hovered, fg, false);
         H.nav_back = back;
     }
     x += shell::kTopButtonSize + 2.f;
@@ -363,22 +410,138 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
         const bool hovered = enabled && fwd.contains(m);
         const Color fg = !enabled ? tk.text_tertiary.with_alpha(0.35f)
                                   : (hovered ? tk.foreground : tk.text_secondary);
-        draw_chrome_button(r, tk, fwd, IconId::ChevronRight, hovered, fg, false);
+        draw_chrome_button(r, tk, fwd, IconId::ArrowRight, hovered, fg, false);
         H.nav_forward = fwd;
     }
-    x += shell::kTopButtonSize + 10.f;
 
-    // Trailing cluster, right-aligned: help, theme, inspector segmented control.
-    float rx = strip.right() - shell::kTopStripPadRight;
-
-    Rect help{rx - shell::kTopButtonSize, cy, shell::kTopButtonSize, shell::kTopButtonSize};
-    {
-        const bool hovered = help.contains(m);
-        draw_chrome_button(r, tk, help, IconId::Help, hovered,
-                           hovered ? tk.foreground : tk.text_tertiary, false);
-        H.top_help = help;
+    // Divider at the sidebar's right edge when the sidebar is open.
+    if (st.sidebar_open && !layout.sidebar.empty()) {
+        draw_strip_divider(r, zone_b_x, strip, 20.f, chrome.chrome_divider);
     }
-    rx = help.x - 2.f;
+
+    // ── Zone C: right dock tabs (drawn first so Zone B can clamp to it) ────
+    if (st.right_dock_open && !layout.inspector.empty()) {
+        const float zx = layout.inspector.x;
+        const float zw = strip.right() - metrics::INSET_GAP - zx;
+
+        // Divider at the inspector's left edge.
+        draw_strip_divider(r, zx, strip, 20.f, chrome.chrome_divider);
+
+        const float tab_h = shell::kTabHeight;
+        const float tab_y = strip.y + (strip.h - tab_h) * 0.5f;
+        float tx = zx + 10.f;
+
+        auto draw_dock_tab = [&](Rect rc, IconId icon, const char* label, RightTab tab,
+                                 Rect& hit) {
+            const bool active = st.right_tab == tab;
+            const bool hovered = rc.contains(m);
+            if (active) {
+                r.push_quad(rc, chrome.tab_active_bg, shell::kTabRadius, 0.5f,
+                            tk.rail_inset_border);
+            } else if (hovered) {
+                r.push_quad(rc, tk.list_hover, shell::kTabRadius);
+            }
+            const Color fg = active ? tk.foreground
+                                    : (hovered ? tk.foreground : tk.text_secondary);
+            const float icon_x = rc.x + 8.f;
+            r.draw_icon(icon, {icon_x, rc.y + (rc.h - 13.f) * 0.5f, 13.f, 13.f}, fg);
+            const float label_x = icon_x + 13.f + 5.f;
+            const float label_w = rc.right() - 8.f - label_x;
+            if (label_w > 4.f) {
+                r.push_clipped_text(label, {label_x, rc.y, label_w, rc.h}, metrics::TEXT_UI_SM,
+                                    fg, FontStyle::Ui, true);
+            }
+            hit = rc;
+        };
+
+        // Measure and lay out dock tabs left-to-right.
+        struct DockTabDef {
+            IconId icon;
+            const char* label;
+            RightTab tab;
+        };
+        const DockTabDef defs[] = {
+            {IconId::Folder, "Explorer", RightTab::Explorer},
+            {IconId::Diff, "Diff", RightTab::Diff},
+            {IconId::Terminal, "Terminal", RightTab::Terminal},
+        };
+        Rect* hits_arr[] = {&H.dock_tab_explorer, &H.dock_tab_diff, &H.dock_tab_terminal};
+
+        // Reserve trailing buttons: ChevronDown overflow + Close dock.
+        const float close_w = shell::kTopButtonSize;
+        const float overflow_w = 24.f;
+        const float trailing_w = overflow_w + 2.f + close_w + 8.f;
+        const float tabs_max_x = strip.right() - metrics::INSET_GAP - trailing_w;
+
+        for (size_t i = 0; i < 3; ++i) {
+            const float label_w =
+                r.measure_text(defs[i].label, metrics::TEXT_UI_SM, FontStyle::Ui).w;
+            const float w = 8.f + 13.f + 5.f + label_w + 8.f;
+            if (tx + w > tabs_max_x) break;
+            const Rect rc{tx, tab_y, w, tab_h};
+            draw_dock_tab(rc, defs[i].icon, defs[i].label, defs[i].tab, *hits_arr[i]);
+            tx += w + 2.f;
+        }
+
+        // Preview file chip when a preview target is set.
+        if (st.preview_file.has_value()) {
+            const std::string name = shell::path_basename(*st.preview_file);
+            const float label_w =
+                r.measure_text(name, metrics::TEXT_UI_SM, FontStyle::Ui).w;
+            const float w = std::min(8.f + 13.f + 5.f + label_w + 22.f + 8.f, 160.f);
+            if (tx + w <= tabs_max_x) {
+                const Rect rc{tx, tab_y, w, tab_h};
+                const bool active = st.right_tab == RightTab::Preview;
+                const bool hovered = rc.contains(m);
+                r.push_quad(rc, chrome.tab_active_bg, shell::kTabRadius, 0.5f,
+                            tk.rail_inset_border);
+                const Color fg = tk.foreground;
+                r.draw_icon(IconId::File, {rc.x + 8.f, rc.y + (rc.h - 13.f) * 0.5f, 13.f, 13.f},
+                            fg);
+                const float label_x = rc.x + 8.f + 13.f + 5.f;
+                const float label_max = rc.right() - 24.f - label_x;
+                if (label_max > 4.f) {
+                    const std::string shown = shell::ellipsize(r, name, label_max,
+                                                               metrics::TEXT_UI_SM, FontStyle::Ui);
+                    r.push_clipped_text(shown, {label_x, rc.y, label_max, rc.h},
+                                        metrics::TEXT_UI_SM, fg, FontStyle::Ui, true);
+                }
+                const Rect close_rc{rc.right() - 20.f, rc.y + (rc.h - 14.f) * 0.5f, 14.f, 14.f};
+                const bool close_hovered = close_rc.contains(m);
+                r.draw_icon(IconId::Close, close_rc.inset(2.f),
+                            close_hovered ? tk.foreground : tk.text_tertiary);
+                H.dock_tab_preview = rc;
+                tx += w + 2.f;
+                (void)active;
+                (void)hovered;
+            }
+        }
+
+        // Trailing: ChevronDown overflow + Close dock button.
+        const float trail_x = strip.right() - metrics::INSET_GAP - trailing_w;
+        Rect overflow{trail_x, cy, overflow_w, shell::kTopButtonSize};
+        {
+            const bool hovered = overflow.contains(m);
+            draw_chrome_button(r, tk, overflow, IconId::ChevronDown, hovered,
+                               hovered ? tk.foreground : tk.text_tertiary, false, 13.f);
+            H.dock_overflow = overflow;
+        }
+        Rect close_btn{overflow.x + overflow_w + 2.f, cy, close_w, shell::kTopButtonSize};
+        {
+            const bool hovered = close_btn.contains(m);
+            draw_chrome_button(r, tk, close_btn, IconId::Close, hovered,
+                               hovered ? tk.foreground : tk.text_tertiary, false, 13.f);
+            H.dock_close = close_btn;
+        }
+        (void)zw;
+    }
+
+    // ── Zone B: thread tabs + trailing toolbar ─────────────────────────────
+    const float tabs_left = zone_b_x + 14.f;
+
+    // Trailing toolbar, right-aligned before zone_c_x: GitBranch, Diff,
+    // Terminal, SplitPane (toggle dock), Sun/Moon theme.
+    float rx = zone_c_x - 8.f;
 
     Rect theme{rx - shell::kTopButtonSize, cy, shell::kTopButtonSize, shell::kTopButtonSize};
     {
@@ -388,47 +551,74 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
                            hovered ? tk.foreground : tk.text_tertiary, false);
         H.theme_toggle = theme;
     }
-    rx = theme.x - 10.f;
+    rx = theme.x - 2.f;
+
+    Rect split{rx - shell::kTopButtonSize, cy, shell::kTopButtonSize, shell::kTopButtonSize};
+    {
+        const bool hovered = split.contains(m);
+        const Color fg = st.right_dock_open
+                             ? (hovered ? tk.foreground : tk.text_secondary)
+                             : (hovered ? tk.foreground : tk.text_tertiary);
+        draw_chrome_button(r, tk, split, IconId::SplitPane, hovered, fg, st.right_dock_open);
+        H.toolbar_split_pane = split;
+    }
+    rx = split.x - 2.f;
 
     Rect term{rx - shell::kTopButtonSize, cy, shell::kTopButtonSize, shell::kTopButtonSize};
-    Rect diff{term.x - 2.f - shell::kTopButtonSize, cy, shell::kTopButtonSize,
-              shell::kTopButtonSize};
-    Rect expl{diff.x - 2.f - shell::kTopButtonSize, cy, shell::kTopButtonSize,
-              shell::kTopButtonSize};
-    auto draw_inspector_btn = [&](Rect rc, IconId icon, RightTab tab, Rect& hit) {
-        const bool active = st.right_dock_open && st.right_tab == tab;
-        const bool hovered = rc.contains(m);
+    {
+        const bool active = st.right_dock_open && st.right_tab == RightTab::Terminal;
+        const bool hovered = term.contains(m);
         const Color fg =
             active ? tk.foreground : (hovered ? tk.foreground : tk.text_tertiary);
-        draw_chrome_button(r, tk, rc, icon, hovered, fg, active);
-        hit = rc;
-    };
-    draw_inspector_btn(expl, IconId::Folder, RightTab::Explorer, H.inspector_explorer);
-    draw_inspector_btn(diff, IconId::Diff, RightTab::Diff, H.inspector_diff);
-    draw_inspector_btn(term, IconId::Terminal, RightTab::Terminal, H.inspector_terminal);
-    rx = expl.x - 10.f;
+        draw_chrome_button(r, tk, term, IconId::Terminal, hovered, fg, active);
+        H.toolbar_terminal = term;
+    }
+    rx = term.x - 2.f;
 
-    // Thread tab pills.
-    const float tabs_left = x;
-    const float tabs_right = rx;
+    Rect diff{rx - shell::kTopButtonSize, cy, shell::kTopButtonSize, shell::kTopButtonSize};
+    {
+        const bool active = st.right_dock_open && st.right_tab == RightTab::Diff;
+        const bool hovered = diff.contains(m);
+        const Color fg =
+            active ? tk.foreground : (hovered ? tk.foreground : tk.text_tertiary);
+        draw_chrome_button(r, tk, diff, IconId::Diff, hovered, fg, active);
+        H.toolbar_diff = diff;
+    }
+    rx = diff.x - 2.f;
+
+    Rect git{rx - shell::kTopButtonSize, cy, shell::kTopButtonSize, shell::kTopButtonSize};
+    {
+        const bool hovered = git.contains(m);
+        draw_chrome_button(r, tk, git, IconId::GitBranch, hovered,
+                           hovered ? tk.foreground : tk.text_tertiary, false);
+        H.toolbar_git = git;
+    }
+    const float toolbar_left = git.x - 10.f;
+
+    // Thread tab pills between tabs_left and toolbar_left.
+    const float tabs_right = toolbar_left;
     const size_t n = st.tabs.size();
+
+    // Reserve space for overflow chevron + new-tab button after the pills.
+    const float overflow_w = 24.f;
     const float new_tab_w = shell::kTopButtonSize;
-    const float avail = std::max(0.f, tabs_right - tabs_left - new_tab_w - 8.f);
+    const float trailing_tabs_w = overflow_w + 2.f + new_tab_w + 4.f;
+    const float avail = std::max(0.f, tabs_right - tabs_left - trailing_tabs_w);
 
     std::vector<float> widths(n);
     float total = 0.f;
     for (size_t i = 0; i < n; ++i) {
         const TabItem& tab = st.tabs[i];
         const std::string title = tab.title.empty() ? "New thread" : tab.title;
-        const float title_w = r.measure_text(title, metrics::TEXT_UI, FontStyle::Ui).w;
-        const float w = 9.f + 6.f + 6.f + title_w + 6.f + 18.f + 8.f;
+        const float title_w = r.measure_text(title, metrics::TEXT_UI_SM, FontStyle::Ui).w;
+        // badge(14) + gap(6) + title + gap(6) + close(16) + padding(14)
+        const float w = 14.f + 14.f + 6.f + title_w + 6.f + 16.f + 8.f;
         widths[i] = std::clamp(w, shell::kTabMinWidth, shell::kTabMaxWidth);
         total += widths[i];
     }
     if (n > 1) total += shell::kTabGap * static_cast<float>(n - 1);
     if (total > avail && n > 0) {
-        // Shrink the widest pills first until the strip fits (down to a floor).
-        const float floor_w = 46.f;
+        const float floor_w = 48.f;
         for (int iter = 0; iter < 512 && total > avail; ++iter) {
             size_t widest = 0;
             for (size_t i = 1; i < n; ++i) {
@@ -444,57 +634,79 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
     r.push_clip({tabs_left, strip.y, std::max(0.f, tabs_right - tabs_left), strip.h});
     float tx = tabs_left;
     const float pill_y = strip.y + (strip.h - shell::kTabHeight) * 0.5f;
+    bool prev_active = false;
     for (size_t i = 0; i < n; ++i) {
         const TabItem& tab = st.tabs[i];
-        const Rect pill{tx, pill_y, widths[i], shell::kTabHeight};
         const bool active =
             st.route == RouteKind::Thread && st.active_session_id == tab.session_id;
+
+        // 1px x 18px divider between adjacent inactive tabs.
+        if (i > 0 && !prev_active && !active) {
+            const float div_x = tx - shell::kTabGap * 0.5f - 0.5f;
+            const float div_y = strip.y + (strip.h - 18.f) * 0.5f;
+            r.push_quad({div_x, div_y, 1.f, 18.f}, chrome.chrome_divider);
+        }
+
+        const Rect pill{tx, pill_y, widths[i], shell::kTabHeight};
         const bool hovered = pill.contains(m);
 
         if (active) {
-            r.push_quad(pill, tk.card_bg, shell::kTabRadius, 1.f, tk.border);
+            r.push_quad(pill, chrome.tab_active_bg, shell::kTabRadius, 0.5f,
+                        tk.rail_inset_border);
         } else if (hovered) {
             r.push_quad(pill, tk.list_hover, shell::kTabRadius);
         }
 
-        // Provider dot on the left.
-        const Color dot = shell::provider_accent_color(tab.provider_hint, tk);
-        const float dot_cx = pill.x + 12.f;
-        r.push_quad({dot_cx - 3.f, pill.y + pill.h * 0.5f - 3.f, 6.f, 6.f}, dot, 3.f);
+        // Provider badge (14x14) or spinner while running.
+        const Rect badge_rc{pill.x + 7.f, pill.y + (pill.h - 14.f) * 0.5f, 14.f, 14.f};
+        if (tab.running) {
+            r.draw_icon(IconId::Spinner, badge_rc, tk.accent, r.animation_time() * 1.6f);
+        } else {
+            const Color accent = shell::provider_accent_color(tab.provider_hint, tk);
+            r.draw_provider_badge(tab.provider_hint, badge_rc, accent);
+        }
 
-        // Trailing affordance: spinner while running, close on hover/active,
-        // unread dot otherwise.
-        const Rect close_rc{pill.right() - 22.f, pill.y + (pill.h - 16.f) * 0.5f, 16.f, 16.f};
-        if (tab.running && !hovered) {
-            r.draw_icon(IconId::Spinner, close_rc, tk.accent, r.animation_time() * 1.6f);
-        } else if (hovered || active) {
+        // Trailing affordance: close on hover/active, unread dot otherwise.
+        const Rect close_rc{pill.right() - 20.f, pill.y + (pill.h - 14.f) * 0.5f, 14.f, 14.f};
+        if (hovered || active) {
             const bool close_hovered = close_rc.contains(m);
             r.draw_icon(IconId::Close, close_rc.inset(2.f),
                         close_hovered ? tk.foreground : tk.text_tertiary);
         } else if (tab.unread) {
-            r.push_quad({pill.right() - 14.f, pill.y + pill.h * 0.5f - 3.f, 6.f, 6.f}, tk.accent,
+            r.push_quad({pill.right() - 13.f, pill.y + pill.h * 0.5f - 3.f, 6.f, 6.f}, tk.accent,
                         3.f);
         }
 
-        // Truncated title.
-        const float title_x = dot_cx + 9.f;
+        // Truncated title (12px).
+        const float title_x = badge_rc.right() + 6.f;
         const float title_w = std::max(0.f, close_rc.x - 4.f - title_x);
         if (title_w > 4.f) {
             const std::string title = tab.title.empty() ? "New thread" : tab.title;
             const std::string shown =
-                shell::ellipsize(r, title, title_w, metrics::TEXT_UI, FontStyle::Ui);
+                shell::ellipsize(r, title, title_w, metrics::TEXT_UI_SM, FontStyle::Ui);
             const Color title_fg = active ? tk.foreground : tk.text_secondary;
-            r.push_clipped_text(shown, {title_x, pill.y, title_w, pill.h}, metrics::TEXT_UI,
+            r.push_clipped_text(shown, {title_x, pill.y, title_w, pill.h}, metrics::TEXT_UI_SM,
                                 title_fg, FontStyle::Ui, true);
         }
 
         H.tabs.push_back({pill, close_rc, i, tab.session_id});
         tx += widths[i] + shell::kTabGap;
+        prev_active = active;
     }
     r.pop_clip();
 
-    // New tab button.
-    Rect new_tab{tx, cy, new_tab_w, new_tab_w};
+    // Overflow chevron + new-tab button after the pills.
+    const float after_tabs_x = std::min(tx, tabs_right - trailing_tabs_w);
+
+    Rect overflow{after_tabs_x, cy, overflow_w, shell::kTopButtonSize};
+    if (overflow.x + overflow_w <= tabs_right) {
+        const bool hovered = overflow.contains(m);
+        draw_chrome_button(r, tk, overflow, IconId::ChevronDown, hovered,
+                           hovered ? tk.foreground : tk.text_tertiary, false, 13.f);
+        H.tab_overflow = overflow;
+    }
+
+    Rect new_tab{overflow.x + overflow_w + 2.f, cy, new_tab_w, new_tab_w};
     if (n == 0) new_tab.x = tabs_left;
     if (new_tab.x + new_tab_w > tabs_right) {
         new_tab.x = std::max(tabs_left, tabs_right - new_tab_w);
@@ -515,6 +727,7 @@ bool ShellView::Impl::event_top_strip(const InputEvent& ev) {
     const Point p = ev.pos;
 
     if (ev.button == 0) {
+        // Zone A: nav cluster.
         if (H.sidebar_toggle.contains(p)) {
             st.sidebar_open = !st.sidebar_open;
             return true;
@@ -527,6 +740,7 @@ bool ShellView::Impl::event_top_strip(const InputEvent& ev) {
             if (st.can_go_forward()) st.go_forward();
             return true;
         }
+        // Zone B: thread tabs.
         for (const auto& t : H.tabs) {
             if (t.close.contains(p)) {
                 st.close_tab(t.session_id);
@@ -541,20 +755,54 @@ bool ShellView::Impl::event_top_strip(const InputEvent& ev) {
             (void)st.create_new_thread(st.active_cwd);
             return true;
         }
-        if (H.inspector_explorer.contains(p)) {
+        if (H.tab_overflow.contains(p)) {
+            st.command_palette_open = true;
+            return true;
+        }
+        // Zone B: trailing toolbar.
+        if (H.toolbar_git.contains(p)) {
             toggle_right_tab(st, RightTab::Explorer);
             return true;
         }
-        if (H.inspector_diff.contains(p)) {
+        if (H.toolbar_diff.contains(p)) {
             toggle_right_tab(st, RightTab::Diff);
             return true;
         }
-        if (H.inspector_terminal.contains(p)) {
+        if (H.toolbar_terminal.contains(p)) {
             toggle_right_tab(st, RightTab::Terminal);
+            return true;
+        }
+        if (H.toolbar_split_pane.contains(p)) {
+            st.right_dock_open = !st.right_dock_open;
             return true;
         }
         if (H.theme_toggle.contains(p)) {
             st.toggle_theme();
+            return true;
+        }
+        // Zone C: right dock tabs.
+        if (H.dock_tab_explorer.contains(p)) {
+            toggle_right_tab(st, RightTab::Explorer);
+            return true;
+        }
+        if (H.dock_tab_diff.contains(p)) {
+            toggle_right_tab(st, RightTab::Diff);
+            return true;
+        }
+        if (H.dock_tab_terminal.contains(p)) {
+            toggle_right_tab(st, RightTab::Terminal);
+            return true;
+        }
+        if (H.dock_tab_preview.contains(p)) {
+            toggle_right_tab(st, RightTab::Preview);
+            return true;
+        }
+        if (H.dock_close.contains(p)) {
+            st.right_dock_open = false;
+            return true;
+        }
+        if (H.dock_overflow.contains(p)) {
+            st.command_palette_open = true;
             return true;
         }
         if (H.top_help.contains(p)) {

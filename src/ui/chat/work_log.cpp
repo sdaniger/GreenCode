@@ -95,37 +95,34 @@ void render_work_log(IRenderer& r, ChatCtx& ctx, TranscriptTurn& t, size_t turn_
     const bool running = turn_any_running(t);
     const float strip_y = origin.y;
 
-    // --- Summary strip -----------------------------------------------------
+    // --- Summary strip: minimalist Synara row ------------------------------
+    // Collapsed: "Worked for 2m 51s  ›" in muted 12.5px tertiary (no icon clutter).
+    // Running: subtle spinner + "Working..." only.
     const bool strip_visible = !(strip_y + kStripH < view.y || strip_y > view.y + view.h);
     if (strip_visible) {
-        const float icon = 13.f;
+        const float summary_size = 12.5f;
         float x = origin.x + 2.f;
         float cy = strip_y + kStripH * 0.5f;
-        std::string label;
-        Color label_color = tk.text_secondary;
+
         if (running) {
-            r.draw_icon(IconId::Spinner, Rect{x, cy - icon * 0.5f, icon, icon}, tk.accent, ctx.anim_t * 7.f);
+            // Subtle spinner only while actively running.
+            const float icon = 12.f;
+            r.draw_icon(IconId::Spinner, Rect{x, cy - icon * 0.5f, icon, icon}, tk.text_tertiary,
+                        ctx.anim_t * 7.f);
             x += icon + 6.f;
-            label = "Working...";
-            label_color = tk.foreground;
-            size_t n = t.work_logs.size();
-            std::string count = " (" + std::to_string(n) + (n == 1 ? " tool)" : " tools)");
-            float lw = text_width(r, label, metrics::TEXT_CHAT_SM, FontStyle::UiMedium);
-            draw_text(r, label, x, cy - nat_line_h(r, metrics::TEXT_CHAT_SM, FontStyle::UiMedium) * 0.5f,
-                      metrics::TEXT_CHAT_SM, label_color, FontStyle::UiMedium);
-            x += lw;
-            draw_text(r, count, x, cy - nat_line_h(r, metrics::TEXT_CHAT_SM, FontStyle::Ui) * 0.5f,
-                      metrics::TEXT_CHAT_SM, tk.text_tertiary, FontStyle::Ui);
-            x += text_width(r, count, metrics::TEXT_CHAT_SM, FontStyle::Ui);
+            const char* label = "Working...";
+            draw_text(r, label, x, cy - nat_line_h(r, summary_size, FontStyle::Ui) * 0.5f,
+                      summary_size, tk.text_tertiary, FontStyle::Ui);
+            x += text_width(r, label, summary_size, FontStyle::Ui);
         } else {
-            r.draw_icon(IconId::Check, Rect{x, cy - icon * 0.5f, icon, icon}, tk.success);
-            x += icon + 6.f;
-            label = "Worked for " + format_duration_ms(turn_duration_ms(t));
-            draw_text(r, label, x, cy - nat_line_h(r, metrics::TEXT_CHAT_SM, FontStyle::UiMedium) * 0.5f,
-                      metrics::TEXT_CHAT_SM, label_color, FontStyle::UiMedium);
-            x += text_width(r, label, metrics::TEXT_CHAT_SM, FontStyle::UiMedium);
+            // Minimalist: just the duration text + chevron, no checkmark icon.
+            std::string label = "Worked for " + format_duration_ms(turn_duration_ms(t));
+            draw_text(r, label, x, cy - nat_line_h(r, summary_size, FontStyle::Ui) * 0.5f,
+                      summary_size, tk.text_tertiary, FontStyle::Ui);
+            x += text_width(r, label, summary_size, FontStyle::Ui);
         }
-        // Chevron affordance.
+
+        // Chevron affordance (› when collapsed, ⌄ when expanded).
         const float chev = 11.f;
         x += 5.f;
         r.draw_icon(t.work_logs_expanded ? IconId::ChevronDown : IconId::ChevronRightSm,

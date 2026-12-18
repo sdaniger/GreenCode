@@ -6,28 +6,62 @@ namespace greencode::ui {
 
 namespace {
 
-constexpr float kTabStripHeight = 36.f;
-constexpr float kTabWidth = 80.f;
-constexpr float kCloseButtonSize = 24.f;
+constexpr float kSubHeaderHeight = 40.f;
+constexpr float kIconButtonSize = 28.f;
+constexpr float kIconSize = 14.f;
+constexpr float kOpenPillWidth = 86.f;
+constexpr float kOpenPillHeight = 28.f;
+constexpr float kOpenPillRadius = 7.f;
+constexpr float kRightMargin = 10.f;
+constexpr float kButtonGap = 6.f;
 
-const char* tab_label(RightTab tab) {
-    switch (tab) {
-        case RightTab::Explorer: return "Explorer";
-        case RightTab::Diff: return "Diff";
-        case RightTab::Terminal: return "Terminal";
-        case RightTab::Preview: return "Preview";
-    }
-    return "";
-}
+// Build breadcrumb segments for the active tab context.
+// Returns a vector of (text, is_final) pairs.
+std::vector<std::pair<std::string, bool>> build_breadcrumb(const AppState& state,
+                                                            const std::filesystem::path& cwd) {
+    std::vector<std::pair<std::string, bool>> segments;
 
-IconId tab_icon(RightTab tab) {
-    switch (tab) {
-        case RightTab::Explorer: return IconId::Folder;
-        case RightTab::Diff: return IconId::Diff;
-        case RightTab::Terminal: return IconId::Terminal;
-        case RightTab::Preview: return IconId::Eye;
+    std::string repo_name = cwd.filename().string();
+    if (repo_name.empty()) repo_name = cwd.string();
+    std::string parent_name = cwd.parent_path().filename().string();
+
+    switch (state.right_tab) {
+        case RightTab::Preview:
+            if (state.preview_file) {
+                if (!parent_name.empty()) {
+                    segments.emplace_back(parent_name, false);
+                }
+                segments.emplace_back(repo_name, false);
+                segments.emplace_back(state.preview_file->filename().string(), true);
+            } else {
+                if (!parent_name.empty()) {
+                    segments.emplace_back(parent_name, false);
+                }
+                segments.emplace_back(repo_name, true);
+            }
+            break;
+        case RightTab::Diff:
+            if (!parent_name.empty()) {
+                segments.emplace_back(parent_name, false);
+            }
+            segments.emplace_back(repo_name, false);
+            segments.emplace_back("Git Changes", true);
+            break;
+        case RightTab::Terminal:
+            if (!parent_name.empty()) {
+                segments.emplace_back(parent_name, false);
+            }
+            segments.emplace_back(repo_name, false);
+            segments.emplace_back("Terminal", true);
+            break;
+        case RightTab::Explorer:
+            if (!parent_name.empty()) {
+                segments.emplace_back(parent_name, false);
+            }
+            segments.emplace_back(repo_name, true);
+            break;
     }
-    return IconId::File;
+    return segments;
 }
 
 }  // namespace
@@ -46,6 +80,12 @@ struct InspectorDock::Impl {
     inspector::FilePreview file_preview;
 
     std::filesystem::path last_preview_path;
+
+    // Sub-header hit regions (recomputed each frame).
+    Rect hit_refresh{};
+    Rect hit_ellipsis{};
+    Rect hit_open_left{};
+    Rect hit_open_chevron{};
 
     explicit Impl(AppState& s)
         : state(s),
@@ -66,6 +106,38 @@ struct InspectorDock::Impl {
             last_preview_path = *state.preview_file;
             file_preview.open_file(*state.preview_file);
             state.right_tab = RightTab::Preview;
+        }
+    }
+
+    void refresh_active_pane() {
+        switch (state.right_tab) {
+            case RightTab::Explorer:
+                explorer.refresh();
+                break;
+            case RightTab::Diff:
+                diff_viewer.refresh();
+                break;
+            case RightTab::Terminal:
+                terminal.restart();
+                break;
+            case RightTab::Preview:
+                if (state.preview_file) file_preview.open_file(*state.preview_file);
+                break;
+        }
+    }
+
+    void open_in_finder() {
+        if (state.window && !cwd.empty()) {
+            state.window->open_url_external("file://" + cwd.string());
+        }
+    }
+
+    void open_active_target() {
+        if (!state.window) return;
+        if (state.right_tab == RightTab::Preview && state.preview_file) {
+            state.window->open_url_external("file://" + state.preview_file->string());
+        } else if (!cwd.empty()) {
+            state.window->open_url_external("file://" + cwd.string());
         }
     }
 };
@@ -103,72 +175,134 @@ void InspectorDock::render(IRenderer& r, Rect bounds) {
     if (bounds.empty()) return;
     auto& th = r.theme();
     auto& state = impl_->state;
+    auto& impl = *impl_;
 
-    impl_->sync_preview_from_state();
+    impl.sync_preview_from_state();
 
-    // Panel background with inset radius and border.
-    r.push_quad(bounds, th.content_bg, metrics::INSET_RADIUS, 1.f,
-                th.rail_inset_border);
+    // ShellView already draws the unified rounded inset card (content_bg +
+    // rail_inset_border) and the vertical hairline seam. We only render the
+    // 40px sub-header and the active pane content below it — no duplicate
+    // background, no duplicate tab strip.
 
-    Rect inner = bounds.inset(1.f);
-    r.push_clip(inner);
+    r.push_clip(bounds);
 
-    // --- Tab strip ---
-    Rect tab_strip = {inner.x, inner.y, inner.w, kTabStripHeight};
-    r.push_quad(tab_strip, th.card_bg);
+    // --- 40px Synara breadcrumb & action sub-header ---
+    Rect header = {bounds.x, bounds.y, bounds.w, kSubHeaderHeight};
 
-    static constexpr RightTab kTabs[] = {
-        RightTab::Explorer, RightTab::Diff, RightTab::Terminal, RightTab::Preview,
-    };
+    // Subtle fill matching the card surface, with a crisp bottom hairline.
+    r.push_quad(header, th.chat_surface_bg);
+    Rect hairline = {bounds.x, header.bottom() - 1.f, bounds.w, 1.f};
+    r.push_quad(hairline, th.surface_divider);
 
-    float tx = tab_strip.x + 4.f;
-    for (RightTab tab : kTabs) {
-        Rect tab_rect = {tx, tab_strip.y + 4.f, kTabWidth, kTabStripHeight - 8.f};
-        bool active = (state.right_tab == tab);
+    // Left side: breadcrumb segments.
+    auto segments = build_breadcrumb(state, impl.cwd);
+    float bx = bounds.x + 12.f;
+    const float text_y = header.y + (kSubHeaderHeight - metrics::TEXT_UI_SM) * 0.5f - 1.f;
+    const float max_breadcrumb_w = bounds.w - 12.f - kRightMargin -
+                                   (kIconButtonSize * 2.f + kButtonGap * 2.f +
+                                    kOpenPillWidth + kButtonGap) - 8.f;
 
-        if (active) {
-            r.push_quad(tab_rect, th.content_bg, metrics::RADIUS_SM);
+    float consumed = 0.f;
+    for (size_t i = 0; i < segments.size(); ++i) {
+        const auto& [text, is_final] = segments[i];
+        if (consumed > max_breadcrumb_w) break;
+
+        Color seg_color = is_final ? th.foreground : th.text_tertiary;
+        FontStyle seg_style = is_final ? FontStyle::UiMedium : FontStyle::Ui;
+
+        Size seg_size = r.measure_text(text, metrics::TEXT_UI_SM, seg_style);
+        float avail = max_breadcrumb_w - consumed;
+        if (seg_size.w > avail && !is_final) {
+            // Truncate non-final segments aggressively.
+            break;
         }
 
-        Color icon_color = active ? th.accent : th.text_tertiary;
-        Color text_color = active ? th.foreground : th.text_secondary;
+        r.push_text(text, {bx, text_y}, metrics::TEXT_UI_SM, seg_color, seg_style);
+        bx += seg_size.w;
+        consumed += seg_size.w;
 
-        r.draw_icon(tab_icon(tab),
-                    {tab_rect.x + 6.f, tab_rect.y + 5.f, 14.f, 14.f},
-                    icon_color);
-        r.push_clipped_text(tab_label(tab),
-                            {tab_rect.x + 24.f, tab_rect.y, tab_rect.w - 26.f, tab_rect.h},
-                            metrics::TEXT_UI_XS, text_color,
-                            active ? FontStyle::UiMedium : FontStyle::Ui, true);
-
-        tx = tab_rect.right() + 2.f;
+        if (i + 1 < segments.size()) {
+            const char* sep = "  >  ";
+            Size sep_size = r.measure_text(sep, metrics::TEXT_UI_SM, FontStyle::Ui);
+            if (consumed + sep_size.w > max_breadcrumb_w) break;
+            r.push_text(sep, {bx, text_y}, metrics::TEXT_UI_SM, th.text_tertiary,
+                        FontStyle::Ui);
+            bx += sep_size.w;
+            consumed += sep_size.w;
+        }
     }
 
-    // Close button (right-aligned).
-    Rect close_btn = {tab_strip.right() - kCloseButtonSize - 4.f,
-                      tab_strip.y + (kTabStripHeight - kCloseButtonSize) * 0.5f,
-                      kCloseButtonSize, kCloseButtonSize};
-    r.draw_icon(IconId::Close, close_btn.inset(5.f), th.text_tertiary);
+    // Right side: action buttons (right-aligned with 10px margin).
+    float rx = bounds.right() - kRightMargin;
 
-    // Separator under tab strip.
-    Rect sep = {inner.x, tab_strip.bottom(), inner.w, 1.f};
-    r.push_quad(sep, th.border);
+    // Open split pill button [📁 Open | ▾].
+    Rect open_pill = {rx - kOpenPillWidth,
+                      header.y + (kSubHeaderHeight - kOpenPillHeight) * 0.5f,
+                      kOpenPillWidth, kOpenPillHeight};
+    r.push_quad(open_pill, th.open_btn_bg, kOpenPillRadius, 1.f, th.open_btn_border);
 
-    // --- Active view ---
-    Rect view_area = {inner.x, sep.bottom(), inner.w, inner.bottom() - sep.bottom()};
+    // Left portion: folder icon + "Open" label.
+    Rect open_left = {open_pill.x, open_pill.y, open_pill.w - 24.f, open_pill.h};
+    r.draw_icon(IconId::FolderOpen,
+                {open_left.x + 8.f, open_left.y + (open_left.h - 13.f) * 0.5f, 13.f, 13.f},
+                th.foreground);
+    r.push_clipped_text("Open",
+                        {open_left.x + 25.f, open_left.y, open_left.w - 27.f, open_left.h},
+                        metrics::TEXT_UI_SM, th.foreground, FontStyle::UiMedium, true);
+
+    // Faint vertical divider inside the pill.
+    Rect pill_divider = {open_pill.right() - 24.f, open_pill.y + 6.f, 1.f,
+                         open_pill.h - 12.f};
+    r.push_quad(pill_divider, th.surface_divider);
+
+    // Right chevron.
+    Rect chevron_rect = {open_pill.right() - 22.f,
+                         open_pill.y + (open_pill.h - 12.f) * 0.5f, 12.f, 12.f};
+    r.draw_icon(IconId::ChevronDown, chevron_rect, th.text_secondary);
+
+    impl.hit_open_left = open_left;
+    impl.hit_open_chevron = {open_pill.right() - 24.f, open_pill.y, 24.f, open_pill.h};
+    rx = open_pill.x - kButtonGap;
+
+    // Ellipsis icon button (open cwd in Finder).
+    Rect ellipsis_btn = {rx - kIconButtonSize,
+                         header.y + (kSubHeaderHeight - kIconButtonSize) * 0.5f,
+                         kIconButtonSize, kIconButtonSize};
+    r.draw_icon(IconId::Ellipsis,
+                {ellipsis_btn.x + (kIconButtonSize - kIconSize) * 0.5f,
+                 ellipsis_btn.y + (kIconButtonSize - kIconSize) * 0.5f,
+                 kIconSize, kIconSize},
+                th.text_secondary);
+    impl.hit_ellipsis = ellipsis_btn;
+    rx = ellipsis_btn.x - kButtonGap;
+
+    // Refresh icon button.
+    Rect refresh_btn = {rx - kIconButtonSize,
+                        header.y + (kSubHeaderHeight - kIconButtonSize) * 0.5f,
+                        kIconButtonSize, kIconButtonSize};
+    r.draw_icon(IconId::Refresh,
+                {refresh_btn.x + (kIconButtonSize - kIconSize) * 0.5f,
+                 refresh_btn.y + (kIconButtonSize - kIconSize) * 0.5f,
+                 kIconSize, kIconSize},
+                th.text_secondary);
+    impl.hit_refresh = refresh_btn;
+
+    // --- Active pane content below the sub-header ---
+    Rect view_area = {bounds.x, header.bottom(), bounds.w,
+                      bounds.bottom() - header.bottom()};
     if (!view_area.empty()) {
         switch (state.right_tab) {
             case RightTab::Explorer:
-                impl_->explorer.render(r, view_area);
+                impl.explorer.render(r, view_area);
                 break;
             case RightTab::Diff:
-                impl_->diff_viewer.render(r, view_area);
+                impl.diff_viewer.render(r, view_area);
                 break;
             case RightTab::Terminal:
-                impl_->terminal.render(r, view_area);
+                impl.terminal.render(r, view_area);
                 break;
             case RightTab::Preview:
-                impl_->file_preview.render(r, view_area);
+                impl.file_preview.render(r, view_area);
                 break;
         }
     }
@@ -179,64 +313,57 @@ void InspectorDock::render(IRenderer& r, Rect bounds) {
 bool InspectorDock::handle_event(const InputEvent& ev, Rect bounds) {
     if (bounds.empty()) return false;
     auto& state = impl_->state;
+    auto& impl = *impl_;
 
-    Rect inner = bounds.inset(1.f);
-    Rect tab_strip = {inner.x, inner.y, inner.w, kTabStripHeight};
-    Rect sep = {inner.x, tab_strip.bottom(), inner.w, 1.f};
-    Rect view_area = {inner.x, sep.bottom(), inner.w, inner.bottom() - sep.bottom()};
+    Rect header = {bounds.x, bounds.y, bounds.w, kSubHeaderHeight};
+    Rect view_area = {bounds.x, header.bottom(), bounds.w,
+                      bounds.bottom() - header.bottom()};
 
-    // Tab strip interactions.
-    if (tab_strip.contains(ev.pos) &&
-        ev.type == InputEvent::Type::MouseDown) {
-        static constexpr RightTab kTabs[] = {
-            RightTab::Explorer, RightTab::Diff, RightTab::Terminal, RightTab::Preview,
-        };
-        float tx = tab_strip.x + 4.f;
-        for (RightTab tab : kTabs) {
-            Rect tab_rect = {tx, tab_strip.y + 4.f, kTabWidth, kTabStripHeight - 8.f};
-            if (tab_rect.contains(ev.pos)) {
-                state.right_tab = tab;
-                if (tab == RightTab::Terminal) {
-                    impl_->terminal.set_focused(true);
-                } else {
-                    impl_->terminal.set_focused(false);
-                }
+    // Sub-header button interactions — consume clicks so they don't leak
+    // to the active pane below.
+    if (header.contains(ev.pos)) {
+        if (ev.type == InputEvent::Type::MouseDown && ev.button == 0) {
+            if (impl.hit_refresh.contains(ev.pos)) {
+                impl.refresh_active_pane();
                 return true;
             }
-            tx = tab_rect.right() + 2.f;
+            if (impl.hit_ellipsis.contains(ev.pos)) {
+                impl.open_in_finder();
+                return true;
+            }
+            if (impl.hit_open_left.contains(ev.pos)) {
+                impl.open_active_target();
+                return true;
+            }
+            if (impl.hit_open_chevron.contains(ev.pos)) {
+                // Chevron: reveal cwd in Finder (same as ellipsis for now).
+                impl.open_in_finder();
+                return true;
+            }
         }
-
-        // Close button.
-        Rect close_btn = {tab_strip.right() - kCloseButtonSize - 4.f,
-                          tab_strip.y + (kTabStripHeight - kCloseButtonSize) * 0.5f,
-                          kCloseButtonSize, kCloseButtonSize};
-        if (close_btn.contains(ev.pos)) {
-            state.right_dock_open = false;
-            impl_->terminal.set_focused(false);
-            return true;
-        }
-        return true;  // consumed tab strip click.
+        // Consume all events within the header to prevent leaking.
+        return true;
     }
 
     // Dispatch to active view.
     if (!view_area.empty() && view_area.contains(ev.pos)) {
         switch (state.right_tab) {
             case RightTab::Explorer:
-                return impl_->explorer.handle_event(ev, view_area);
+                return impl.explorer.handle_event(ev, view_area);
             case RightTab::Diff:
-                return impl_->diff_viewer.handle_event(ev, view_area);
+                return impl.diff_viewer.handle_event(ev, view_area);
             case RightTab::Terminal:
-                return impl_->terminal.handle_event(ev, view_area);
+                return impl.terminal.handle_event(ev, view_area);
             case RightTab::Preview:
-                return impl_->file_preview.handle_event(ev, view_area);
+                return impl.file_preview.handle_event(ev, view_area);
         }
     }
 
     // Terminal needs keyboard events even when mouse is elsewhere (if focused).
-    if (state.right_tab == RightTab::Terminal && impl_->terminal.focused()) {
+    if (state.right_tab == RightTab::Terminal && impl.terminal.focused()) {
         if (ev.type == InputEvent::Type::KeyDown ||
             ev.type == InputEvent::Type::TextInput) {
-            return impl_->terminal.handle_event(ev, view_area);
+            return impl.terminal.handle_event(ev, view_area);
         }
     }
 

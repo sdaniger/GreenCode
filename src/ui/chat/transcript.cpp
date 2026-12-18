@@ -7,9 +7,11 @@ constexpr float kColumnMax = 760.f;
 constexpr float kTurnGap = 22.f;
 constexpr float kContentPadTop = 20.f;
 constexpr float kContentPadBottom = 28.f;
-constexpr float kUserPadX = 12.f;
-constexpr float kUserPadY = 9.f;
+constexpr float kUserPadX = 14.f;
+constexpr float kUserPadY = 10.f;
 constexpr float kUserMaxWidthRatio = 0.78f;
+constexpr float kUserMaxWidthCap = 520.f;
+constexpr float kUserBubbleRadius = 16.f;
 constexpr float kThinkingStripH = 24.f;
 
 // Hash of everything that affects a turn's layout, so cached layouts are
@@ -57,12 +59,12 @@ void ensure_turn_layout(IRenderer& r, ChatCtx& ctx, size_t idx, float col_w) {
     if (t.kind == TranscriptTurn::Kind::User) {
         L.user_plain = t.text;
         L.user_line_h = nat_line_h(r, metrics::TEXT_CHAT, FontStyle::Ui) + 3.f;
-        float card_max = col_w * kUserMaxWidthRatio;
+        float card_max = std::min(col_w * kUserMaxWidthRatio, kUserMaxWidthCap);
         float text_w = card_max - 2.f * kUserPadX;
         if (text_w < 60.f) text_w = 60.f;
         wrap_text_block(r, L.user_plain, text_w, metrics::TEXT_CHAT, FontStyle::Ui, L.user_line_h, 0.f,
                         L.user_lines);
-        // Bubble hugs its content up to the 78% cap.
+        // Bubble hugs its content up to the cap.
         float max_line_w = 0.f;
         for (const LineGeom& ln : L.user_lines) {
             std::string_view piece(L.user_plain.data() + ln.start, ln.end - ln.start);
@@ -165,7 +167,7 @@ void render_turn(IRenderer& r, ChatCtx& ctx, size_t idx, Point origin, float col
 
     if (t.kind == TranscriptTurn::Kind::User) {
         Rect card{origin.x + col_w - L.user_card_w, origin.y, L.user_card_w, L.height};
-        r.push_quad(card, tk.user_msg_bg, metrics::RADIUS_XL, 1.f, tk.border);
+        r.push_quad(card, tk.user_msg_bg, kUserBubbleRadius, 1.f, tk.border_light);
         const float nat = nat_line_h(r, metrics::TEXT_CHAT, FontStyle::Ui);
         const float base_y = origin.y + kUserPadY;
         for (const LineGeom& ln : L.user_lines) {
@@ -328,13 +330,16 @@ void render_transcript(IRenderer& r, ChatCtx& ctx, Rect area) {
     }
     r.pop_clip();
 
-    // Floating scroll-to-bottom pill, right above the composer.
+    // Floating scroll-to-bottom pill: 32x32 circle, 12px above the outer tray.
     if (!ctx.stick_bottom && max_scroll > 8.f) {
         const Theme& tk = r.theme();
-        const float d = 34.f;
-        Rect pill{area.x + area.w * 0.5f - d * 0.5f, area.y + area.h - d - 14.f, d, d};
-        r.push_quad(pill, tk.popover_bg, d * 0.5f, 1.f, tk.popover_border, 10.f);
-        r.draw_icon(IconId::ArrowDown, pill.inset(9.f), tk.foreground);
+        const ChatTokens ct = ChatTokens::from(tk);
+        const float d = 32.f;
+        // Position 12px above the composer block top (tray or banner).
+        const float pill_y = ctx.composer_block_top - 12.f - d;
+        Rect pill{area.x + area.w * 0.5f - d * 0.5f, pill_y, d, d};
+        r.push_quad(pill, ct.composer_tray_bg, d * 0.5f, 1.f, tk.border_heavy, 12.f);
+        r.draw_icon(IconId::ArrowDown, pill.inset(8.f), tk.text_secondary);
         ctx.add_hit(pill, HitKind::ScrollToBottom);
     }
 }

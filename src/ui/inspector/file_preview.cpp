@@ -13,8 +13,6 @@ namespace {
 constexpr float kFontSize = 12.f;
 constexpr float kLineHeight = 18.f;
 constexpr float kLineNumWidth = 44.f;
-constexpr float kBreadcrumbHeight = 28.f;
-constexpr float kToolbarHeight = 32.f;
 constexpr size_t kMaxFileBytes = 4 * 1024 * 1024;  // 4MB cap
 
 // Very lightweight syntax tinting: returns a color for a line based on simple heuristics.
@@ -136,64 +134,15 @@ void FilePreview::render(IRenderer& r, Rect bounds) {
     Size m = r.measure_text("M", kFontSize, FontStyle::Mono);
     if (m.w > 0.f) impl.char_w = m.w;
 
-    float y = bounds.y;
-
-    // --- Breadcrumb bar ---
-    Rect crumb_bar = {bounds.x, y, bounds.w, kBreadcrumbHeight};
-    r.push_quad(crumb_bar, th.content_bg);
-    y += kBreadcrumbHeight;
-
-    std::string crumb;
-    if (!impl.file_path.empty()) {
-        std::error_code ec;
-        auto rel = std::filesystem::relative(impl.file_path, impl.cwd, ec);
-        crumb = ec ? impl.file_path.filename().string() : rel.string();
-        // Replace / with " > ".
-        std::string display;
-        size_t pos = 0;
-        std::string s = crumb;
-        while ((pos = s.find('/')) != std::string::npos) {
-            display += s.substr(0, pos) + "  >  ";
-            s = s.substr(pos + 1);
-        }
-        display += s;
-        crumb = display;
-    } else {
-        crumb = "No file selected";
-    }
-    r.push_clipped_text(crumb, crumb_bar.inset(8.f, 0.f), metrics::TEXT_UI_XS,
-                        th.text_tertiary, FontStyle::Ui, true);
-
-    // --- Toolbar ---
-    Rect toolbar = {bounds.x, y, bounds.w, kToolbarHeight};
-    r.push_quad(toolbar, th.content_bg);
-    y += kToolbarHeight;
-
-    float bx = toolbar.x + 8.f;
-    float by = toolbar.y + (kToolbarHeight - 20.f) * 0.5f;
-
-    Rect copy_btn = {bx, by, 44.f, 20.f};
-    r.push_quad(copy_btn, th.btn_secondary_bg, metrics::RADIUS_SM);
-    r.draw_icon(IconId::Copy, {copy_btn.x + 4.f, copy_btn.y + 3.f, 14.f, 14.f},
-                th.text_secondary);
-    r.push_clipped_text("Copy", {copy_btn.x + 20.f, copy_btn.y, copy_btn.w - 22.f, copy_btn.h},
-                        metrics::TEXT_UI_XS, th.text_secondary, FontStyle::Ui, true);
-    bx = copy_btn.right() + 6.f;
-
-    Rect external_btn = {bx, by, 96.f, 20.f};
-    r.push_quad(external_btn, th.btn_secondary_bg, metrics::RADIUS_SM);
-    r.draw_icon(IconId::ExternalOpen,
-                {external_btn.x + 4.f, external_btn.y + 3.f, 14.f, 14.f},
-                th.text_secondary);
-    r.push_clipped_text("Open External",
-                        {external_btn.x + 20.f, external_btn.y, external_btn.w - 22.f, external_btn.h},
-                        metrics::TEXT_UI_XS, th.text_secondary, FontStyle::Ui, true);
-
-    // --- Code area ---
-    Rect code_area = {bounds.x, y, bounds.w, bounds.bottom() - y};
+    // No internal breadcrumb or toolbar — the unified 40px sub-header
+    // with breadcrumb and Open button is rendered by InspectorDock.
+    // Code area fills the entire pane using code_block_bg.
+    Rect code_area = bounds;
+    code_area.y += 4.f;  // Small top padding below sub-header hairline.
+    code_area.h -= 4.f;
     if (code_area.empty()) return;
 
-    r.push_quad(code_area, th.editor_bg);
+    r.push_quad(code_area, th.code_block_bg, metrics::RADIUS_SM);
     r.push_clip(code_area);
 
     if (impl.file_path.empty()) {
@@ -234,7 +183,6 @@ void FilePreview::render(IRenderer& r, Rect bounds) {
 
         // Line number (right-aligned in gutter, fixed position).
         Rect gutter = {code_area.x, ly, kLineNumWidth, kLineHeight};
-        r.push_quad(gutter, th.content_bg);
         std::string num = std::to_string(line_idx + 1);
         Size ns = r.measure_text(num, metrics::TEXT_UI_2XS, FontStyle::Mono);
         r.push_text(num, {gutter.right() - ns.w - 8.f, ly + 3.f},
@@ -281,41 +229,12 @@ bool FilePreview::handle_event(const InputEvent& ev, Rect bounds) {
     if (bounds.empty()) return false;
     auto& impl = *impl_;
 
-    float y = bounds.y + kBreadcrumbHeight;
-    Rect toolbar = {bounds.x, y, bounds.w, kToolbarHeight};
-    y += kToolbarHeight;
-    Rect code_area = {bounds.x, y, bounds.w, bounds.bottom() - y};
+    Rect code_area = bounds;
+    code_area.y += 4.f;
+    code_area.h -= 4.f;
+    if (code_area.empty()) return false;
 
     switch (ev.type) {
-        case InputEvent::Type::MouseDown: {
-            float bx = toolbar.x + 8.f;
-            float by = toolbar.y + (kToolbarHeight - 20.f) * 0.5f;
-
-            Rect copy_btn = {bx, by, 44.f, 20.f};
-            if (copy_btn.contains(ev.pos)) {
-                // Copy entire file to clipboard.
-                std::string all;
-                for (const auto& line : impl.lines) {
-                    all += line;
-                    all += '\n';
-                }
-                impl.state.window->clipboard_set(all);
-                impl.state.push_toast("Copied", impl.file_path.filename().string());
-                return true;
-            }
-            bx = copy_btn.right() + 6.f;
-
-            Rect external_btn = {bx, by, 96.f, 20.f};
-            if (external_btn.contains(ev.pos)) {
-                if (!impl.file_path.empty()) {
-                    std::string url = "file://" + impl.file_path.string();
-                    impl.state.window->open_url_external(url);
-                }
-                return true;
-            }
-            return false;
-        }
-
         case InputEvent::Type::Scroll: {
             if (!code_area.contains(ev.pos)) return false;
             if (ev.mods.shift || ev.mods.cmd) {

@@ -160,6 +160,7 @@ inline constexpr float RADIUS_LG = 10.f;
 inline constexpr float RADIUS_XL = 14.f;
 inline constexpr float RADIUS_2XL = 18.f;
 inline constexpr float RADIUS_COMPOSER = 19.2f;
+inline constexpr float RADIUS_COMPOSER_TRAY = 24.2f;
 
 inline constexpr float TEXT_UI = 13.f;
 inline constexpr float TEXT_UI_LG = 14.f;
@@ -223,6 +224,19 @@ struct Theme {
     Color diff_added_bg;
     Color diff_deleted_bg;
 
+    // Synara native-vibrancy & flush graphite chrome surface tokens
+    Color rail_shell_bg;
+    Color rail_panel_bg;
+    Color chat_surface_bg;
+    Color tab_active_bg;
+    Color composer_tray_bg;
+    Color composer_tray_border;
+    Color composer_inner_bg;
+    Color chrome_divider;
+    Color surface_divider;
+    Color open_btn_bg;
+    Color open_btn_border;
+
     static Theme dark();
     static Theme light();
     static Theme for_variant(ThemeVariant v) { return v == ThemeVariant::Dark ? dark() : light(); }
@@ -283,6 +297,15 @@ enum class IconId : uint16_t {
     Refresh,
     ExternalOpen,
     Command,
+    ArrowLeft,
+    ArrowRight,
+    ChevronUp,
+    SplitPane,
+    Globe,
+    CodeReview,
+    HelpCircle,
+    UserCircle,
+    Ellipsis,
 };
 
 enum class CursorStyle : uint8_t {

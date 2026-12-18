@@ -1,5 +1,5 @@
 // Left icon rail: route navigation, unread badge, Synara signature provider
-// usage rings, help (shortcuts modal), and settings.
+// usage rings, help (shortcuts modal), account (settings), and command palette.
 
 #include "internal.hpp"
 
@@ -16,14 +16,18 @@ struct RailRouteDef {
     RouteKind route;
 };
 
+// Synara rail order: Home, Inbox, Projects, Tasks, GitBranch (PRs),
+// Clock (workflows), Grid (plugins). Palette and MoreDots are separate buttons.
+// Note: IconId::CodeReview/HelpCircle/UserCircle are declared but not yet
+// implemented in icons.cpp, so we use GitBranch/Help/Account instead.
 constexpr RailRouteDef kRailRoutes[] = {
     {IconId::Home, RouteKind::Home},
     {IconId::Inbox, RouteKind::Inbox},
     {IconId::Projects, RouteKind::Projects},
     {IconId::Tasks, RouteKind::Tasks},
-    {IconId::Workflows, RouteKind::Workflows},
-    {IconId::GitBranch, RouteKind::PullRequests},
-    {IconId::Plugins, RouteKind::Plugins},
+    {IconId::CodeReview, RouteKind::PullRequests},
+    {IconId::Clock, RouteKind::Workflows},
+    {IconId::Grid, RouteKind::Plugins},
 };
 
 bool route_active(const AppState& st, RouteKind route) {
@@ -42,11 +46,12 @@ bool any_unread(const AppState& st) {
     return false;
 }
 
-void draw_rail_button(IRenderer& r, const Theme& tk, Rect rc, IconId icon, bool active,
-                      bool hovered) {
+void draw_rail_button(IRenderer& r, const Theme& tk, const shell::ChromeTokens& chrome, Rect rc,
+                      IconId icon, bool active, bool hovered) {
     Color fg = tk.text_tertiary;
     if (active) {
-        r.push_quad(rc, tk.list_active, shell::kRailButtonRadius, 1.f, tk.rail_inset_border);
+        r.push_quad(rc, chrome.tab_active_bg, shell::kRailButtonRadius, 0.5f,
+                    tk.rail_inset_border);
         fg = tk.foreground;
     } else if (hovered) {
         r.push_quad(rc, tk.list_hover, shell::kRailButtonRadius);
@@ -118,20 +123,20 @@ void ShellView::Impl::refresh_usage_rings(const Theme& tk) {
 void ShellView::Impl::render_rail(IRenderer& r) {
     AppState& st = state;
     const Theme& tk = r.theme();
+    const shell::ChromeTokens chrome = shell::ChromeTokens::from(tk);
     shell::ShellHits& H = hits;
     const Rect rail = layout.rail;
     if (rail.empty()) return;
     const Point mp = mouse;
 
-    // Hairline seam on the rail's right edge.
-    r.push_quad({rail.right() - 1.f, rail.y, 1.f, rail.h}, tk.rail_seam.with_alpha(0.5f));
-
     const float bx = rail.x + (rail.w - shell::kRailButtonSize) * 0.5f;
     float y = rail.y + shell::kRailPadTop;
 
+    // ── Top stack: route navigation ────────────────────────────────────────
     for (const auto& def : kRailRoutes) {
         const Rect rc{bx, y, shell::kRailButtonSize, shell::kRailButtonSize};
-        draw_rail_button(r, tk, rc, def.icon, route_active(st, def.route), rc.contains(mp));
+        draw_rail_button(r, tk, chrome, rc, def.icon, route_active(st, def.route),
+                         rc.contains(mp));
         // Unread badge on the Inbox route.
         if (def.route == RouteKind::Inbox && any_unread(st)) {
             r.push_quad({rc.right() - 10.f, rc.y + 4.f, 6.f, 6.f}, tk.accent, 3.f);
@@ -140,31 +145,65 @@ void ShellView::Impl::render_rail(IRenderer& r) {
         y += shell::kRailButtonSize + shell::kRailStackGap;
     }
 
-    // Bottom cluster, anchored to the rail bottom: settings, help, usage rings.
+    // Palette button (appearance/settings shortcut).
+    {
+        const Rect rc{bx, y, shell::kRailButtonSize, shell::kRailButtonSize};
+        const bool active = st.route == RouteKind::Settings &&
+                            st.settings_tab == SettingsTab::Appearance;
+        draw_rail_button(r, tk, chrome, rc, IconId::Palette, active, rc.contains(mp));
+        H.rail_routes.push_back({rc, RouteKind::Settings});
+        y += shell::kRailButtonSize + shell::kRailStackGap;
+    }
+
+    // MoreDots → command palette.
+    {
+        const Rect rc{bx, y, shell::kRailButtonSize, shell::kRailButtonSize};
+        draw_rail_button(r, tk, chrome, rc, IconId::MoreDots, st.command_palette_open,
+                         rc.contains(mp));
+        H.rail_palette = rc;
+        y += shell::kRailButtonSize + shell::kRailStackGap;
+    }
+
+    // ── Bottom stack: usage rings, help, account ───────────────────────────
     float by = rail.bottom() - shell::kRailPadBottom;
 
-    const Rect settings_rc{bx, by - shell::kRailButtonSize, shell::kRailButtonSize,
-                           shell::kRailButtonSize};
-    draw_rail_button(r, tk, settings_rc, IconId::Settings, st.route == RouteKind::Settings,
-                     settings_rc.contains(mp));
-    H.rail_settings = settings_rc;
-    by = settings_rc.y - shell::kRailStackGap;
+    // UserCircle → Settings → General.
+    const Rect account_rc{bx, by - shell::kRailButtonSize, shell::kRailButtonSize,
+                          shell::kRailButtonSize};
+    draw_rail_button(r, tk, chrome, account_rc, IconId::UserCircle,
+                     st.route == RouteKind::Settings &&
+                         st.settings_tab == SettingsTab::General,
+                     account_rc.contains(mp));
+    H.rail_account = account_rc;
+    by = account_rc.y - shell::kRailStackGap;
 
+    // HelpCircle → shortcuts modal.
     const Rect help_rc{bx, by - shell::kRailButtonSize, shell::kRailButtonSize,
                        shell::kRailButtonSize};
-    draw_rail_button(r, tk, help_rc, IconId::Help, false, help_rc.contains(mp));
+    draw_rail_button(r, tk, chrome, help_rc, IconId::HelpCircle, st.shortcuts_modal_open,
+                     help_rc.contains(mp));
     H.rail_help = help_rc;
     by = help_rc.y - shell::kRailStackGap;
 
-    // Synara signature provider usage rings with the provider badge inside.
+    // Synara signature provider usage rings (30x30, 2.6px stroke) with the
+    // provider badge (16x16) inside each ring.
     refresh_usage_rings(tk);
     const float ring_x = rail.x + (rail.w - shell::kUsageRingSize) * 0.5f;
     float ry = by;
     for (const auto& ring : usage_rings) {
         ry -= shell::kUsageRingSize;
         const Rect rc{ring_x, ry, shell::kUsageRingSize, shell::kUsageRingSize};
-        r.push_ring(rc, 3.f, ring.accent.with_alpha(0.16f), ring.accent, ring.progress);
-        r.draw_provider_badge(ring.provider_id, rc.inset(7.f), ring.accent);
+        const bool hovered = rc.contains(mp);
+        if (hovered) {
+            r.push_quad(rc, tk.list_hover, shell::kRailButtonRadius);
+        }
+        // Track ring + progress arc.
+        r.push_ring(rc, shell::kUsageRingStroke, ring.accent.with_alpha(0.16f), ring.accent,
+                    ring.progress);
+        // Provider badge centered inside the ring (16x16).
+        const float badge_size = 16.f;
+        r.draw_provider_badge(ring.provider_id,
+                              shell::centered_rect(rc, badge_size, badge_size), ring.accent);
         H.usage_rings.push_back(rc);
         ry -= shell::kUsageRingGap;
     }
@@ -177,15 +216,23 @@ bool ShellView::Impl::event_rail(const InputEvent& ev) {
 
     for (const auto& h : hits.rail_routes) {
         if (h.rect.contains(p)) {
+            if (h.route == RouteKind::Settings) {
+                st.settings_tab = SettingsTab::Appearance;
+            }
             st.navigate(h.route);
             return true;
         }
+    }
+    if (hits.rail_palette.contains(p)) {
+        st.command_palette_open = true;
+        return true;
     }
     if (hits.rail_help.contains(p)) {
         st.shortcuts_modal_open = true;
         return true;
     }
-    if (hits.rail_settings.contains(p)) {
+    if (hits.rail_account.contains(p)) {
+        st.settings_tab = SettingsTab::General;
         st.navigate(RouteKind::Settings);
         return true;
     }

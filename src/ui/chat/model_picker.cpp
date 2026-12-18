@@ -104,7 +104,8 @@ void render_model_picker(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     float x = ctx.model_button_rect.x;
     if (x + kPickerW > bounds.x + bounds.w - 8.f) x = bounds.x + bounds.w - 8.f - kPickerW;
     if (x < bounds.x + 8.f) x = bounds.x + 8.f;
-    const float bottom = ctx.control_rect.y - 8.f;
+    // Position above the entire tray (not just the control bar).
+    const float bottom = ctx.tray_rect.y - 8.f;
     Rect pop{x, bottom - pop_h, kPickerW, pop_h};
     ctx.model_picker_rect = pop;
 
@@ -222,7 +223,8 @@ void render_mode_menu(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     float x = ctx.mode_button_rect.x;
     if (x + w > bounds.x + bounds.w - 8.f) x = bounds.x + bounds.w - 8.f - w;
     if (x < bounds.x + 8.f) x = bounds.x + 8.f;
-    const float bottom = ctx.control_rect.y - 8.f;
+    // Position above the entire tray (not just the control bar).
+    const float bottom = ctx.tray_rect.y - 8.f;
     Rect pop{x, bottom - h, w, h};
     ctx.mode_menu_rect = pop;
 

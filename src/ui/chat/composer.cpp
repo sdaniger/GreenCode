@@ -8,17 +8,26 @@ namespace greencode::ui::chat {
 namespace {
 
 constexpr float kComposerMaxW = 760.f;
-constexpr float kBottomMargin = 16.f;
-constexpr float kControlH = 30.f;
-constexpr float kCardPadX = 14.f;
-constexpr float kCardPadTop = 12.f;
-constexpr float kCardPadBottom = 10.f;
-constexpr float kBottomRowH = 28.f;
-constexpr float kBottomRowGap = 10.f;
+constexpr float kMinSideMargin = 24.f;
+constexpr float kBottomMargin = 14.f;
+constexpr float kTrayPad = 5.f;           // outer tray padding all around
+constexpr float kControlH = 34.f;         // integrated control bar height
+constexpr float kControlPadX = 8.f;       // control bar horizontal padding
+constexpr float kInnerPadX = 12.f;        // inner composer surface horizontal padding
+constexpr float kInnerPadY = 10.f;        // inner composer surface vertical padding
+constexpr float kBottomRowH = 30.f;       // send/mic/attach button size
+constexpr float kBottomRowGap = 8.f;
 constexpr float kMaxVisualLines = 7.f;
 constexpr float kBannerH = 44.f;
 constexpr float kGap = 8.f;
 constexpr size_t kAtMaxRows = 12;
+
+// 4-bar effort meter geometry (Synara clickable signal bars).
+constexpr float kEffortBarW = 3.f;
+constexpr float kEffortBarGap = 3.f;
+constexpr float kEffortBarHeights[4] = {4.f, 6.f, 8.f, 10.f};
+constexpr float kEffortBarBaseline = 10.f;
+constexpr const char* kEffortValues[4] = {"low", "medium", "high", "max"};
 
 struct SlashCmd {
     const char* name;
@@ -412,23 +421,22 @@ void render_control_strip(IRenderer& r, ChatCtx& ctx) {
     if (strip.empty()) return;
     auto rt = ctx.state.active_runtime();
     const float cy = strip.y + strip.h * 0.5f;
-    const float size = metrics::TEXT_UI_SM;
 
-    // --- Access mode button (left) ---
+    // --- Left: access mode trigger (Shield 13x13 + label + ChevronDown) ---
     PermissionMode mode = current_mode(ctx);
-    const char* label = "Ask before edits";
+    const char* label = "Ask";
     Color col = tk.text_secondary;
     switch (mode) {
         case PermissionMode::Full:
             label = "Full access";
-            col = tk.full_access;
+            col = tk.full_access;  // #fe8549
             break;
         case PermissionMode::Ask:
-            label = "Ask before edits";
+            label = "Ask";
             col = tk.text_secondary;
             break;
         case PermissionMode::Plan:
-            label = "Plan mode";
+            label = "Plan";
             col = tk.purple;
             break;
         case PermissionMode::ReadOnly:
@@ -436,72 +444,119 @@ void render_control_strip(IRenderer& r, ChatCtx& ctx) {
             col = tk.text_tertiary;
             break;
     }
-    float x = strip.x + 2.f;
-    const float micon = 12.f;
+    const float mode_size = 12.f;
+    float x = strip.x + kControlPadX;
+    const float micon = 13.f;
     r.draw_icon(IconId::Shield, Rect{x, cy - micon * 0.5f, micon, micon}, col);
     x += micon + 5.f;
-    draw_text(r, label, x, cy - nat_line_h(r, size, FontStyle::UiMedium) * 0.5f, size, col,
-              FontStyle::UiMedium);
-    x += text_width(r, label, size, FontStyle::UiMedium) + 4.f;
-    r.draw_icon(IconId::ChevronDown, Rect{x, cy - 5.f, 10.f, 10.f}, tk.text_tertiary);
-    x += 12.f;
+    draw_text(r, label, x, cy - nat_line_h(r, mode_size, FontStyle::Ui) * 0.5f, mode_size, col,
+              FontStyle::Ui);
+    x += text_width(r, label, mode_size, FontStyle::Ui) + 3.f;
+    const float chev = 10.f;
+    r.draw_icon(IconId::ChevronDown, Rect{x, cy - chev * 0.5f, chev, chev}, tk.text_tertiary);
+    x += chev + 2.f;
     ctx.mode_button_rect = Rect{strip.x, strip.y, x - strip.x, strip.h};
     ctx.add_hit(ctx.mode_button_rect, HitKind::ModeButton);
 
-    // --- Model / effort button (middle-left) ---
-    x += 14.f;
+    // --- Right side: model pill + effort bars + context ring (right-aligned) ---
+    // Compute widths right-to-left so everything hugs the right edge.
     const std::string spec = current_model_spec(ctx);
     std::string provider = model_provider(spec);
     if (provider.empty()) provider = current_backend(ctx);
     const std::string name = humanize_model(spec);
     const std::string eff = effort_label(current_effort(ctx));
-    const float badge = 15.f;
-    r.draw_provider_badge(provider, Rect{x, cy - badge * 0.5f, badge, badge}, tk.accent);
-    x += badge + 6.f;
-    draw_text(r, name, x, cy - nat_line_h(r, size, FontStyle::UiMedium) * 0.5f, size, tk.foreground,
-              FontStyle::UiMedium);
-    x += text_width(r, name, size, FontStyle::UiMedium);
-    if (!eff.empty()) {
-        x += 7.f;
-        const float eff_size = metrics::TEXT_UI_2XS;
-        const float ew = text_width(r, eff, eff_size, FontStyle::UiMedium) + 14.f;
-        Rect pill{x, cy - 9.f, ew, 18.f};
-        r.push_quad(pill, tk.list_hover, 9.f);
-        draw_text(r, eff, x + 7.f, cy - nat_line_h(r, eff_size, FontStyle::UiMedium) * 0.5f, eff_size,
-                  tk.text_secondary, FontStyle::UiMedium);
-        x += ew;
-    }
-    x += 4.f;
-    r.draw_icon(IconId::ChevronDown, Rect{x, cy - 5.f, 10.f, 10.f}, tk.text_tertiary);
-    x += 12.f;
-    ctx.model_button_rect = Rect{ctx.mode_button_rect.x + ctx.mode_button_rect.w + 10.f, strip.y,
-                                 x - ctx.mode_button_rect.x - ctx.mode_button_rect.w - 6.f, strip.h};
-    ctx.add_hit(ctx.model_button_rect, HitKind::ModelButton);
 
-    // --- Context meter (right) ---
+    // Context ring (16x16, rightmost).
     const uint64_t used = rt ? rt->usage.context() : 0;
     uint64_t limit = ctx.state.cfg.compact_at;
     if (limit == 0) limit = 250000;
     const float ratio = clampf(static_cast<float>(used) / static_cast<float>(limit), 0.f, 1.f);
-    const std::string meter = format_count(used) + " / " + format_count(limit);
-    const float meter_size = metrics::TEXT_UI_2XS;
-    const float mw = text_width(r, meter, meter_size, FontStyle::Ui);
-    const float ring_d = 15.f;
-    Rect ring{strip.x + strip.w - ring_d - 2.f, cy - ring_d * 0.5f, ring_d, ring_d};
-    Color arc = ratio < 0.7f ? tk.success : (ratio < 0.9f ? tk.warning : tk.destructive);
-    r.push_ring(ring, 2.5f, tk.border_light, arc, ratio);
-    draw_text(r, meter, ring.x - 8.f - mw, cy - nat_line_h(r, meter_size, FontStyle::Ui) * 0.5f,
-              meter_size, tk.text_tertiary, FontStyle::Ui);
+    const float ring_d = 16.f;
+    Rect ring{strip.x + strip.w - kControlPadX - ring_d, cy - ring_d * 0.5f, ring_d, ring_d};
+    Color ring_track = tk.border_heavy;
+    Color ring_arc = ratio > 0.8f ? tk.warning : tk.text_secondary;
+    r.push_ring(ring, 2.2f, ring_track, ring_arc, ratio);
+
+    // Context badge text "(250K)" to the left of the ring.
+    const float badge_size = 11.5f;
+    const std::string ctx_badge = "(" + format_count(limit) + ")";
+    const float ctx_badge_w = text_width(r, ctx_badge, badge_size, FontStyle::Ui);
+    float right_x = ring.x - 6.f;
+    draw_text(r, ctx_badge, right_x - ctx_badge_w,
+              cy - nat_line_h(r, badge_size, FontStyle::Ui) * 0.5f, badge_size, tk.text_tertiary,
+              FontStyle::Ui);
+    right_x -= ctx_badge_w + 8.f;
+
+    // 4-bar clickable effort meter (directly left of the context badge).
+    const float bars_w = 4.f * kEffortBarW + 3.f * kEffortBarGap;  // 21px
+    const float bars_x = right_x - bars_w;
+    const float bars_baseline_y = cy + kEffortBarBaseline * 0.5f;
+    std::optional<std::string> cur_effort = current_effort(ctx);
+    int active_idx = -1;
+    if (cur_effort.has_value()) {
+        std::string e = lower_copy(*cur_effort);
+        for (int i = 0; i < 4; ++i) {
+            if (e == kEffortValues[i]) { active_idx = i; break; }
+        }
+    }
+    const int filled_through = ctx.hovered_effort_bar >= 0 ? ctx.hovered_effort_bar : active_idx;
+    for (int i = 0; i < 4; ++i) {
+        const float bh = kEffortBarHeights[i];
+        const float bx = bars_x + static_cast<float>(i) * (kEffortBarW + kEffortBarGap);
+        const float by = bars_baseline_y - bh;
+        Rect bar{bx, by, kEffortBarW, bh};
+        const bool filled = (i <= filled_through);
+        Color bar_col = filled ? tk.text_secondary : tk.text_tertiary.with_alpha(0.28f);
+        r.push_quad(bar, bar_col, 1.5f);
+        // Generous hit target around each thin bar.
+        Rect hit{bx - 2.f, cy - 10.f, kEffortBarW + 4.f, 20.f};
+        ctx.add_hit(hit, HitKind::EffortBarClick, static_cast<uint32_t>(i));
+    }
+    right_x = bars_x - 10.f;
+
+    // Model trigger pill: badge 14x14 + name 12.5px + effort word + ChevronDown.
+    const float model_size = 12.5f;
+    const float eff_size = 12.f;
+    const float mbadge = 14.f;
+    const float mchev = 10.f;
+    float model_content_w = mbadge + 6.f;
+    model_content_w += text_width(r, name, model_size, FontStyle::Ui);
+    if (!eff.empty()) {
+        model_content_w += 6.f + text_width(r, eff, eff_size, FontStyle::Ui);
+    }
+    model_content_w += 4.f + mchev;
+    const float model_pill_w = model_content_w + 16.f;  // 8px pad each side
+    Rect model_pill{right_x - model_pill_w, cy - 14.f, model_pill_w, 28.f};
+    // Subtle hover/active background.
+    if (ctx.state.model_picker_open) {
+        r.push_quad(model_pill, tk.list_hover, 14.f);
+    }
+    float mx = model_pill.x + 8.f;
+    r.draw_provider_badge(provider, Rect{mx, cy - mbadge * 0.5f, mbadge, mbadge}, tk.accent);
+    mx += mbadge + 6.f;
+    draw_text(r, name, mx, cy - nat_line_h(r, model_size, FontStyle::Ui) * 0.5f, model_size,
+              tk.foreground, FontStyle::Ui);
+    mx += text_width(r, name, model_size, FontStyle::Ui);
+    if (!eff.empty()) {
+        mx += 6.f;
+        draw_text(r, eff, mx, cy - nat_line_h(r, eff_size, FontStyle::Ui) * 0.5f, eff_size,
+                  tk.text_tertiary, FontStyle::Ui);
+        mx += text_width(r, eff, eff_size, FontStyle::Ui);
+    }
+    mx += 4.f;
+    r.draw_icon(IconId::ChevronDown, Rect{mx, cy - mchev * 0.5f, mchev, mchev}, tk.text_tertiary);
+    ctx.model_button_rect = model_pill;
+    ctx.add_hit(model_pill, HitKind::ModelButton);
 }
 
 void render_at_popup(IRenderer& r, ChatCtx& ctx) {
     ComposerState& c = ctx.composer;
     const Theme& tk = r.theme();
-    Rect card = ctx.composer_rect;
-    if (card.empty()) return;
+    Rect tray = ctx.tray_rect;
+    if (tray.empty()) return;
 
-    const float w = std::min(420.f, card.w - 28.f);
-    const float x = card.x + 14.f;
+    const float w = std::min(420.f, tray.w - 28.f);
+    const float x = tray.x + 14.f;
     const float row_h = 24.f;
     const size_t total = c.at_candidates.size();
     const size_t rows = std::min(total, kAtMaxRows);
@@ -509,7 +564,7 @@ void render_at_popup(IRenderer& r, ChatCtx& ctx) {
     if (c.at_index >= kAtMaxRows) first = c.at_index - kAtMaxRows + 1;
     if (first + rows > total) first = total - rows;
     const float h = static_cast<float>(rows) * row_h + 8.f;
-    Rect pop{x, card.y - kGap - h, w, h};
+    Rect pop{x, tray.y - kGap - h, w, h};
 
     r.push_quad(pop, tk.popover_bg, 12.f, 1.f, tk.popover_border, 16.f);
     r.push_clip(pop.inset(1.f));
@@ -531,15 +586,15 @@ void render_at_popup(IRenderer& r, ChatCtx& ctx) {
 void render_slash_popup(IRenderer& r, ChatCtx& ctx) {
     ComposerState& c = ctx.composer;
     const Theme& tk = r.theme();
-    Rect card = ctx.composer_rect;
-    if (card.empty()) return;
+    Rect tray = ctx.tray_rect;
+    if (tray.empty()) return;
 
-    const float w = std::min(360.f, card.w - 28.f);
-    const float x = card.x + 14.f;
+    const float w = std::min(360.f, tray.w - 28.f);
+    const float x = tray.x + 14.f;
     const float row_h = 26.f;
     const size_t rows = c.slash_matches.size();
     const float h = static_cast<float>(rows) * row_h + 8.f;
-    Rect pop{x, card.y - kGap - h, w, h};
+    Rect pop{x, tray.y - kGap - h, w, h};
 
     r.push_quad(pop, tk.popover_bg, 12.f, 1.f, tk.popover_border, 16.f);
     r.push_clip(pop.inset(1.f));
@@ -640,15 +695,17 @@ void layout_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     ComposerState& c = ctx.composer;
     auto rt = ctx.state.active_runtime();
 
-    float card_w = std::min(kComposerMaxW, bounds.w - 32.f);
-    if (card_w < 240.f) card_w = std::max(140.f, bounds.w - 16.f);
-    const float card_x = bounds.x + (bounds.w - card_w) * 0.5f;
+    // Tray width: centered, max 760px, minimum 24px side margins.
+    float tray_w = std::min(kComposerMaxW, bounds.w - 2.f * kMinSideMargin);
+    if (tray_w < 240.f) tray_w = std::max(140.f, bounds.w - 16.f);
+    const float tray_x = bounds.x + (bounds.w - tray_w) * 0.5f;
 
-    Rect control{card_x, bounds.y + bounds.h - kBottomMargin - kControlH, card_w, kControlH};
-    ctx.control_rect = control;
+    // Inner surface width = tray width minus tray padding on both sides.
+    const float inner_w = tray_w - 2.f * kTrayPad;
+    const float inner_x = tray_x + kTrayPad;
 
     // Text layout cache (also used by handle_event, which has no renderer).
-    c.text_w = card_w - 2.f * kCardPadX;
+    c.text_w = inner_w - 2.f * kInnerPadX;
     c.line_h = nat_line_h(r, metrics::TEXT_CHAT, FontStyle::Ui) + 4.f;
     c.visual_lines.clear();
     c.line_cp_off.clear();
@@ -692,20 +749,34 @@ void layout_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     else if (caret_top + c.line_h > c.scroll + c.view_h) c.scroll = caret_top + c.line_h - c.view_h;
     c.scroll = clampf(c.scroll, 0.f, max_scroll);
 
-    const float card_h = kCardPadTop + c.view_h + kBottomRowGap + kBottomRowH + kCardPadBottom;
-    Rect card{card_x, control.y - kGap - card_h, card_w, card_h};
-    ctx.composer_rect = card;
-    c.text_x = card.x + kCardPadX;
-    c.text_y = card.y + kCardPadTop;
+    // Inner composer surface height: pad + text + gap + bottom row + pad.
+    const float inner_h = kInnerPadY + c.view_h + kBottomRowGap + kBottomRowH + kInnerPadY;
 
-    // Permission banner docks directly above the card.
+    // Tray height: pad + inner surface + control bar + pad.
+    const float tray_h = kTrayPad + inner_h + kControlH + kTrayPad;
+
+    // Position tray at the bottom with the specified margin.
+    const float tray_y = bounds.y + bounds.h - kBottomMargin - tray_h;
+    ctx.tray_rect = Rect{tray_x, tray_y, tray_w, tray_h};
+
+    // Inner surface sits at the top of the tray (after tray padding).
+    Rect inner{inner_x, tray_y + kTrayPad, inner_w, inner_h};
+    ctx.composer_rect = inner;
+    c.text_x = inner.x + kInnerPadX;
+    c.text_y = inner.y + kInnerPadY;
+
+    // Control bar sits below the inner surface, inside the tray.
+    Rect control{inner_x, inner.y + inner_h, inner_w, kControlH};
+    ctx.control_rect = control;
+
+    // Permission banner docks directly above the tray.
     if (rt && rt->pending_permission.has_value()) {
-        Rect banner{card_x, card.y - kGap - kBannerH, card_w, kBannerH};
+        Rect banner{tray_x, tray_y - kGap - kBannerH, tray_w, kBannerH};
         ctx.banner_rect = banner;
         ctx.composer_block_top = banner.y;
     } else {
         ctx.banner_rect = Rect{};
-        ctx.composer_block_top = card.y;
+        ctx.composer_block_top = tray_y;
     }
 }
 
@@ -716,9 +787,11 @@ void layout_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
 void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     ComposerState& c = ctx.composer;
     const Theme& tk = r.theme();
+    const ChatTokens ct = ChatTokens::from(tk);
     auto rt = ctx.state.active_runtime();
+    Rect tray = ctx.tray_rect;
     Rect card = ctx.composer_rect;
-    if (card.empty()) return;
+    if (tray.empty() || card.empty()) return;
     (void)bounds;
 
     // Display text: IME marked text renders inline at the caret.
@@ -737,8 +810,13 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
         disp = disp_storage;
     }
 
-    r.push_quad(card, tk.composer_bg, metrics::RADIUS_COMPOSER, 1.f,
-                c.focused ? tk.border_focus : tk.border, c.focused ? 18.f : 10.f);
+    // --- Outer tray: wraps inner surface + control bar ---
+    r.push_quad(tray, ct.composer_tray_bg, metrics::RADIUS_COMPOSER_TRAY, 1.f,
+                ct.composer_tray_border);
+
+    // --- Inner composer surface ---
+    r.push_quad(card, ct.composer_inner_bg, metrics::RADIUS_COMPOSER, 1.f,
+                c.focused ? tk.border_focus : tk.border_light, c.focused ? 12.f : 6.f);
     ctx.add_hit(card, HitKind::ComposerArea);  // lowest priority: added first
 
     // --- Text area ---
@@ -825,44 +903,51 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
         draw_text(r, kPlaceholder, c.text_x, c.text_y + (c.line_h - nat) * 0.5f, metrics::TEXT_CHAT,
                   tk.text_tertiary, FontStyle::Ui);
         const float ph_w = text_width(r, kPlaceholder, metrics::TEXT_CHAT, FontStyle::Ui);
-        const float tab_size = metrics::TEXT_UI_2XS;
+        const float tab_size = 10.5f;
         const float tab_w = text_width(r, "Tab", tab_size, FontStyle::UiMedium) + 12.f;
         Rect tab_pill{c.text_x + ph_w + 10.f, c.text_y + (c.line_h - 18.f) * 0.5f, tab_w, 18.f};
-        r.push_quad(tab_pill, tk.composer_bg, 5.f, 1.f, tk.border);
+        r.push_quad(tab_pill, ct.tab_pill_bg, 4.f);
         draw_text(r, "Tab", tab_pill.x + 6.f,
                   tab_pill.y + (18.f - nat_line_h(r, tab_size, FontStyle::UiMedium)) * 0.5f, tab_size,
                   tk.text_tertiary, FontStyle::UiMedium);
     }
 
-    // --- Bottom row: attach (left), mic + send/stop (right) ---
-    const float row_y = card.y + kCardPadTop + c.view_h + kBottomRowGap;
-    Rect attach_btn{card.x + kCardPadX - 5.f, row_y, kBottomRowH, kBottomRowH};
-    r.draw_icon(IconId::Plus, attach_btn.inset(7.f), tk.text_tertiary);
+    // --- Bottom row inside inner card: attach (left), mic + send/stop (right) ---
+    const float row_y = card.y + kInnerPadY + c.view_h + kBottomRowGap;
+    Rect attach_btn{card.x + kInnerPadX - 4.f, row_y, kBottomRowH, kBottomRowH};
+    r.draw_icon(IconId::Plus, attach_btn.inset(8.f), tk.text_tertiary);
     ctx.add_hit(attach_btn, HitKind::ComposerAttach);
 
     const bool running = rt && rt->running;
-    Rect send_btn{card.x + card.w - 10.f - kBottomRowH, row_y, kBottomRowH, kBottomRowH};
-    Rect mic_btn{send_btn.x - 6.f - kBottomRowH, row_y, kBottomRowH, kBottomRowH};
-    r.draw_icon(IconId::Mic, mic_btn.inset(6.5f), tk.text_tertiary);
+    Rect send_btn{card.x + card.w - kInnerPadX - kBottomRowH, row_y, kBottomRowH, kBottomRowH};
+    Rect mic_btn{send_btn.x - 4.f - kBottomRowH, row_y, kBottomRowH, kBottomRowH};
+    r.draw_icon(IconId::Mic, mic_btn.inset(7.5f), tk.text_tertiary);
     ctx.add_hit(mic_btn, HitKind::ComposerMic);
     if (running) {
+        // Stop button: accent fill with white square.
         r.push_quad(send_btn, tk.accent, kBottomRowH * 0.5f);
-        r.draw_icon(IconId::StopSquare, send_btn.inset(8.f), Color::rgba(1.f, 1.f, 1.f, 0.95f));
+        r.draw_icon(IconId::StopSquare, send_btn.inset(9.f), Color::rgba(1.f, 1.f, 1.f, 0.95f));
         ctx.add_hit(send_btn, HitKind::ComposerStop);
     } else {
         const bool has_text = !trim_copy(c.text).empty();
-        r.push_quad(send_btn, has_text ? tk.btn_primary_bg : tk.btn_secondary_bg,
-                    kBottomRowH * 0.5f);
-        r.draw_icon(IconId::SendUp, send_btn.inset(7.f),
-                    has_text ? tk.btn_primary_fg : tk.text_tertiary);
+        if (has_text) {
+            // Ready: #fcfcfc fill with dark arrow.
+            r.push_quad(send_btn, tk.btn_primary_bg, kBottomRowH * 0.5f);
+            r.draw_icon(IconId::SendUp, send_btn.inset(8.f), tk.btn_primary_fg);
+        } else {
+            // Empty: #3a3a3c fill with muted arrow.
+            r.push_quad(send_btn, Color::hex(0x3a3a3c), kBottomRowH * 0.5f);
+            r.draw_icon(IconId::SendUp, send_btn.inset(8.f), tk.text_tertiary);
+        }
         ctx.add_hit(send_btn, HitKind::ComposerSend);
     }
 
-    // --- Permission banner (docked above the card) ---
+    // --- Permission banner (docked above the tray) ---
     if (!ctx.banner_rect.empty() && rt && rt->pending_permission.has_value()) {
         render_permission_banner(r, ctx, *rt->pending_permission);
     }
 
+    // --- Integrated control bar (inside tray, below inner surface) ---
     render_control_strip(r, ctx);
 }
 

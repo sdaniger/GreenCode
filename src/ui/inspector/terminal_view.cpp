@@ -11,7 +11,6 @@ namespace {
 
 constexpr float kFontSize = 12.f;
 constexpr float kCellPadX = 0.f;
-constexpr float kToolbarHeight = 32.f;
 constexpr float kScrollbarWidth = 6.f;
 
 // Convert a char32_t to a UTF-8 string for push_text.
@@ -176,43 +175,15 @@ void TerminalView::render(IRenderer& r, Rect bounds) {
     impl_->last_bounds = bounds;
     impl_->compute_cell_size(r);
 
-    // Toolbar.
-    Rect toolbar = {bounds.x, bounds.y, bounds.w, kToolbarHeight};
-    r.push_quad(toolbar, th.content_bg);
-
-    float bx = toolbar.x + 8.f;
-    float by = toolbar.y + (kToolbarHeight - 20.f) * 0.5f;
-
-    // Clear button.
-    Rect clear_btn = {bx, by, 44.f, 20.f};
-    r.push_quad(clear_btn, th.btn_secondary_bg, metrics::RADIUS_SM);
-    r.push_clipped_text("Clear", clear_btn, metrics::TEXT_UI_XS,
-                        th.text_secondary, FontStyle::Ui, true);
-    bx += 50.f;
-
-    // Restart button.
-    Rect restart_btn = {bx, by, 88.f, 20.f};
-    r.push_quad(restart_btn, th.btn_secondary_bg, metrics::RADIUS_SM);
-    r.push_clipped_text("Restart shell", restart_btn, metrics::TEXT_UI_XS,
-                        th.text_secondary, FontStyle::Ui, true);
-
-    // Title (from OSC).
-    if (!impl_->screen->title().empty()) {
-        Rect title_rect = {bx + 96.f, by, bounds.w - (bx - bounds.x) - 100.f, 20.f};
-        r.push_clipped_text(impl_->screen->title(), title_rect, metrics::TEXT_UI_XS,
-                            th.text_tertiary, FontStyle::Ui, true);
-    }
-
-    // Terminal area.
-    Rect term_area = {
-        bounds.x,
-        bounds.y + kToolbarHeight,
-        bounds.w,
-        bounds.h - kToolbarHeight
-    };
+    // No internal toolbar — the unified 40px sub-header with Refresh
+    // (restart) and Open buttons is rendered by InspectorDock above.
+    // Terminal viewport fills the entire pane using code_block_bg.
+    Rect term_area = bounds;
+    term_area.y += 4.f;  // Small top padding below sub-header hairline.
+    term_area.h -= 4.f;
     if (term_area.empty()) return;
 
-    r.push_quad(term_area, th.editor_bg);
+    r.push_quad(term_area, th.code_block_bg, metrics::RADIUS_SM);
     r.push_clip(term_area);
 
     impl_->update_pty_size(term_area);
@@ -231,9 +202,9 @@ void TerminalView::render(IRenderer& r, Rect bounds) {
     uint32_t default_fg_rgb = (static_cast<uint32_t>(th.foreground.r * 255.f) << 16) |
                               (static_cast<uint32_t>(th.foreground.g * 255.f) << 8) |
                               static_cast<uint32_t>(th.foreground.b * 255.f);
-    uint32_t default_bg_rgb = (static_cast<uint32_t>(th.editor_bg.r * 255.f) << 16) |
-                              (static_cast<uint32_t>(th.editor_bg.g * 255.f) << 8) |
-                              static_cast<uint32_t>(th.editor_bg.b * 255.f);
+    uint32_t default_bg_rgb = (static_cast<uint32_t>(th.code_block_bg.r * 255.f) << 16) |
+                              (static_cast<uint32_t>(th.code_block_bg.g * 255.f) << 8) |
+                              static_cast<uint32_t>(th.code_block_bg.b * 255.f);
 
     float start_y = term_area.y;
     int first_visual_line = scroll_lines;  // 0 = top of scrollback
@@ -277,7 +248,7 @@ void TerminalView::render(IRenderer& r, Rect bounds) {
                     if (is_cursor) {
                         r.push_quad({px, py, impl_->char_w, impl_->char_h},
                                     th.foreground, 0.f);
-                        fg = th.editor_bg;
+                        fg = th.code_block_bg;
                     } else if (c.bg_mode != 0 || c.reverse) {
                         r.push_quad({px, py, impl_->char_w, impl_->char_h}, bg, 0.f);
                     }
@@ -349,28 +320,13 @@ bool TerminalView::handle_event(const InputEvent& ev, Rect bounds) {
     if (bounds.empty()) return false;
     auto& impl = *impl_;
 
-    Rect toolbar = {bounds.x, bounds.y, bounds.w, kToolbarHeight};
-    Rect term_area = {bounds.x, bounds.y + kToolbarHeight,
-                      bounds.w, bounds.h - kToolbarHeight};
+    Rect term_area = bounds;
+    term_area.y += 4.f;
+    term_area.h -= 4.f;
+    if (term_area.empty()) return false;
 
     switch (ev.type) {
         case InputEvent::Type::MouseDown: {
-            if (toolbar.contains(ev.pos)) {
-                float bx = toolbar.x + 8.f;
-                float by = toolbar.y + (kToolbarHeight - 20.f) * 0.5f;
-                Rect clear_btn = {bx, by, 44.f, 20.f};
-                if (clear_btn.contains(ev.pos)) {
-                    clear_screen();
-                    return true;
-                }
-                bx += 50.f;
-                Rect restart_btn = {bx, by, 88.f, 20.f};
-                if (restart_btn.contains(ev.pos)) {
-                    restart();
-                    return true;
-                }
-                return true;
-            }
             if (term_area.contains(ev.pos)) {
                 impl.focused = true;
                 // Click below content snaps to tail.

@@ -1,6 +1,6 @@
 // Collapsible sidebar: workspace navigation (header, new thread, quick filter,
 // project groups with thread rows, Chats section) and the Settings navigation
-// list. Rendered as an inset Synara card with a 4px resize seam on its edge.
+// list. Rendered as a flush inset Synara panel with rounded left corners only.
 
 #include "internal.hpp"
 
@@ -49,20 +49,16 @@ constexpr const char* kChatsKey = "__chats__";
 
 void ShellView::Impl::render_sidebar(IRenderer& r) {
     AppState& st = state;
-    const Theme& tk = r.theme();
     shell::ShellHits& H = hits;
     const Rect panel = layout.sidebar;
     if (panel.empty()) return;
 
-    // Inset Synara card: rounded left corners, hairline border.
-    r.push_quad_radii(panel, tk.sidebar_bg,
-                      Radii{metrics::INSET_RADIUS, 0.f, 0.f, metrics::INSET_RADIUS}, 1.f,
-                      tk.rail_inset_border);
-
+    // The panel backdrop is drawn by render_frame (flush inset card with
+    // rounded TL+BL corners). Here we only clip and render the content.
     r.push_clip(panel);
     const float x = panel.x + shell::kSidebarPadX;
     const float w = panel.w - 2.f * shell::kSidebarPadX;
-    float y = panel.y + 10.f - sidebar_scroll;
+    float y = panel.y + 8.f - sidebar_scroll;
 
     if (st.route == RouteKind::Settings) {
         render_sidebar_settings(r, x, y, w);
@@ -86,40 +82,51 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
     shell::ShellHits& H = hits;
     const Point mp = mouse;
 
-    // Header row: GreenCode title + search (⌘K) + add folder.
+    // ── Header row (h=40): bold 16px "GreenCode" + ChevronDown, Search + NewThread ──
     {
         const Rect header{x, y, w, shell::kSidebarHeaderHeight};
-        r.push_clipped_text("GreenCode", {x + 4.f, header.y, w - 76.f, header.h},
-                            metrics::TEXT_UI_LG, tk.foreground, FontStyle::UiSemiBold, true);
 
-        const Rect add_btn{header.right() - 26.f, header.y + (header.h - 26.f) * 0.5f, 26.f, 26.f};
-        const Rect search_btn{add_btn.x - 30.f, add_btn.y, 26.f, 26.f};
+        // Title + chevron on the left.
+        const float title_w = r.measure_text("GreenCode", 16.f, FontStyle::UiBold).w;
+        r.push_clipped_text("GreenCode", {x + 4.f, header.y, title_w + 4.f, header.h}, 16.f,
+                            tk.foreground, FontStyle::UiBold, true);
+        const Rect chevron{x + 4.f + title_w + 4.f, header.y + (header.h - 14.f) * 0.5f, 14.f,
+                           14.f};
+        const bool chevron_hovered = chevron.contains(mp);
+        r.draw_icon(IconId::ChevronDown, chevron,
+                    chevron_hovered ? tk.foreground : tk.text_tertiary);
+        H.sidebar_header_chevron = chevron;
+
+        // Search + Add Folder buttons on the right.
+        const Rect add_btn{header.right() - 28.f, header.y + (header.h - 28.f) * 0.5f, 28.f,
+                           28.f};
+        const Rect search_btn{add_btn.x - 30.f, add_btn.y, 28.f, 28.f};
         auto draw_small = [&](Rect rc, IconId icon, Rect& hit) {
             const bool hovered = rc.contains(mp);
             if (hovered) r.push_quad(rc, tk.list_hover, metrics::RADIUS_SM);
-            r.draw_icon(icon, shell::centered_rect(rc, 14.f, 14.f),
+            r.draw_icon(icon, shell::centered_rect(rc, 15.f, 15.f),
                         hovered ? tk.foreground : tk.text_tertiary);
             hit = rc;
         };
         draw_small(search_btn, IconId::Search, H.sidebar_search);
         draw_small(add_btn, IconId::Plus, H.sidebar_add_folder);
-        y += header.h + 4.f;
+        y += header.h + 2.f;
     }
 
-    // New thread row.
+    // ── "New thread" button row (h=32) ─────────────────────────────────────
     {
-        const Rect row{x, y, w, 30.f};
+        const Rect row{x, y, w, 32.f};
         const bool hovered = row.contains(mp);
         if (hovered) r.push_quad(row, tk.list_hover, metrics::RADIUS_MD);
-        r.draw_icon(IconId::NewThread, {row.x + 7.f, row.y + 7.f, 16.f, 16.f},
+        r.draw_icon(IconId::NewThread, {row.x + 8.f, row.y + 8.f, 16.f, 16.f},
                     hovered ? tk.foreground : tk.text_secondary);
-        r.push_clipped_text("New thread", {row.x + 30.f, row.y, w - 36.f, row.h},
+        r.push_clipped_text("New thread", {row.x + 32.f, row.y, w - 38.f, row.h},
                             metrics::TEXT_UI, tk.foreground, FontStyle::UiMedium, true);
         H.sidebar_new_thread = row;
         y += row.h + 6.f;
     }
 
-    // Quick filter input, visible while searching.
+    // ── Quick filter input, visible while searching ────────────────────────
     if (st.search_focused || !st.sidebar_filter.empty()) {
         const Rect filter{x, y, w, 28.f};
         r.push_quad(filter, tk.editor_bg, metrics::RADIUS_SM, 1.f,
@@ -150,9 +157,9 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
     };
 
     auto render_section_header = [&](const char* label) {
-        r.push_clipped_text(label, {x + 4.f, y, w - 8.f, 18.f}, metrics::TEXT_UI_XS,
+        r.push_clipped_text(label, {x + 4.f, y, w - 8.f, 18.f}, metrics::TEXT_UI_SM,
                             tk.text_tertiary, FontStyle::UiSemiBold, true);
-        y += 20.f;
+        y += 22.f;
     };
 
     auto render_thread_row = [&](float row_x, float row_w, const SessionMeta& meta) {
@@ -161,35 +168,39 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
             st.route == RouteKind::Thread && st.active_session_id == meta.id;
         const bool hovered = row.contains(mp);
         if (active) {
-            r.push_quad(row, tk.list_active, metrics::RADIUS_SM);
+            r.push_quad(row, tk.list_active, metrics::RADIUS_MD);
         } else if (hovered) {
-            r.push_quad(row, tk.list_hover, metrics::RADIUS_SM);
+            r.push_quad(row, tk.list_hover, metrics::RADIUS_MD);
         }
 
+        // Leading 14x14 provider badge (or animated spinner while running).
         const std::string provider = shell::provider_of_model(meta.model);
         const Color accent = shell::provider_accent_color(provider, tk);
-        r.draw_provider_badge(provider,
-                              {row.x + 6.f, row.y + (row.h - 12.f) * 0.5f, 12.f, 12.f}, accent);
+        const Rect badge_rc{row.x + 6.f, row.y + (row.h - 14.f) * 0.5f, 14.f, 14.f};
 
         bool running = false;
         const auto rit = st.runtimes.find(meta.id);
         if (rit != st.runtimes.end() && rit->second) running = rit->second->running;
         if (running) {
-            r.draw_icon(IconId::Spinner,
-                        {row.right() - 18.f, row.y + (row.h - 12.f) * 0.5f, 12.f, 12.f},
-                        tk.accent, r.animation_time() * 1.6f);
-        } else if (meta.unread) {
+            r.draw_icon(IconId::Spinner, badge_rc, tk.accent, r.animation_time() * 1.6f);
+        } else {
+            r.draw_provider_badge(provider, badge_rc, accent);
+        }
+
+        // Trailing: unread dot.
+        if (!running && meta.unread) {
             r.push_quad({row.right() - 14.f, row.y + row.h * 0.5f - 3.f, 6.f, 6.f}, tk.accent,
                         3.f);
         }
 
+        // 13px ellipsized title.
         const std::string title = meta.title.empty() ? "New thread" : meta.title;
-        const float text_x = row.x + 24.f;
-        const float text_w = std::max(0.f, row.right() - 22.f - text_x);
+        const float text_x = badge_rc.right() + 6.f;
+        const float text_w = std::max(0.f, row.right() - 20.f - text_x);
         if (text_w > 4.f) {
             const std::string shown =
-                shell::ellipsize(r, title, text_w, metrics::TEXT_UI_SM, FontStyle::Ui);
-            r.push_clipped_text(shown, {text_x, row.y, text_w, row.h}, metrics::TEXT_UI_SM,
+                shell::ellipsize(r, title, text_w, metrics::TEXT_UI, FontStyle::Ui);
+            r.push_clipped_text(shown, {text_x, row.y, text_w, row.h}, metrics::TEXT_UI,
                                 active ? tk.foreground : tk.text_secondary, FontStyle::Ui, true);
         }
         H.sidebar_threads.push_back({row, meta.id});
@@ -197,18 +208,18 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
     };
 
     auto render_show_more = [&](float row_x, float row_w, const std::string& key, bool expanded) {
-        const Rect more{row_x, y, row_w, 22.f};
+        const Rect more{row_x, y, row_w, 24.f};
         const bool hovered = more.contains(mp);
         if (hovered) r.push_quad(more, tk.list_hover, metrics::RADIUS_SM);
         r.push_clipped_text(expanded ? "Show less" : "Show more",
                             {more.x + 24.f, more.y, more.w - 28.f, more.h},
-                            metrics::TEXT_UI_XS,
+                            metrics::TEXT_UI_SM,
                             hovered ? tk.text_secondary : tk.text_tertiary, FontStyle::Ui, true);
         H.sidebar_show_more.push_back({more, key});
         y += more.h;
     };
 
-    // Group sessions under projects.
+    // ── Group sessions under projects ──────────────────────────────────────
     std::vector<ProjectGroup> groups;
     std::vector<const SessionMeta*> unassigned;
     group_sessions(st, groups, unassigned);
@@ -225,7 +236,7 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
             shell::contains_case_insensitive(shell::path_basename(g.path), st.sidebar_filter);
         if (!name_matches && visible_threads.empty()) continue;
 
-        // Project folder row (collapsible).
+        // Clean project folder row (h=28, no arrow clutter).
         const bool collapsed = st.collapsed_projects[g.key];
         {
             const Rect row{x, y, w, shell::kSidebarRowHeight};
@@ -233,7 +244,7 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
             if (hovered) r.push_quad(row, tk.list_hover, metrics::RADIUS_SM);
             r.draw_icon(collapsed ? IconId::Folder : IconId::FolderOpen,
                         {row.x + 4.f, row.y + (row.h - 15.f) * 0.5f, 15.f, 15.f},
-                        tk.text_tertiary);
+                        hovered ? tk.text_secondary : tk.text_tertiary);
             const std::string name = shell::path_basename(g.path);
             r.push_clipped_text(
                 shell::ellipsize(r, name, w - 32.f, metrics::TEXT_UI, FontStyle::UiMedium),
@@ -247,20 +258,23 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
             continue;
         }
 
+        // Thread rows under expanded projects (indented 14px, up to 5 shown).
         const bool expanded = st.expanded_projects[g.key];
         const size_t limit =
             expanded ? visible_threads.size()
                      : std::min(shell::kSidebarThreadPreview, visible_threads.size());
         for (size_t i = 0; i < limit; ++i) {
-            render_thread_row(x + 12.f, w - 12.f, *visible_threads[i]);
+            render_thread_row(x + shell::kSidebarThreadIndent, w - shell::kSidebarThreadIndent,
+                              *visible_threads[i]);
         }
         if (visible_threads.size() > shell::kSidebarThreadPreview) {
-            render_show_more(x + 12.f, w - 12.f, g.key, expanded);
+            render_show_more(x + shell::kSidebarThreadIndent, w - shell::kSidebarThreadIndent,
+                             g.key, expanded);
         }
         y += 4.f;
     }
 
-    // Chats section: threads outside every listed project.
+    // ── Chats section: threads outside every listed project ────────────────
     std::vector<const SessionMeta*> visible_chats;
     for (const SessionMeta* meta : unassigned) {
         if (thread_visible(*meta)) visible_chats.push_back(meta);
@@ -270,7 +284,7 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
         const bool hovered = header.contains(mp);
         if (hovered) r.push_quad(header, tk.list_hover, metrics::RADIUS_SM);
         r.push_clipped_text("Chats", {header.x + 4.f, header.y, w - 40.f, header.h},
-                            metrics::TEXT_UI_XS, tk.text_tertiary, FontStyle::UiSemiBold, true);
+                            metrics::TEXT_UI_SM, tk.text_tertiary, FontStyle::UiSemiBold, true);
         r.draw_icon(IconId::ChevronRightSm,
                     {header.right() - 20.f, header.y + (header.h - 12.f) * 0.5f, 12.f, 12.f},
                     tk.text_tertiary);
@@ -303,7 +317,7 @@ void ShellView::Impl::render_sidebar_settings(IRenderer& r, float x, float& y, f
     const Rect panel = layout.sidebar;
 
     r.push_clipped_text("Settings", {x + 4.f, y, w - 8.f, shell::kSidebarHeaderHeight},
-                        metrics::TEXT_UI_LG, tk.foreground, FontStyle::UiSemiBold, true);
+                        16.f, tk.foreground, FontStyle::UiBold, true);
     y += shell::kSidebarHeaderHeight + 6.f;
 
     struct SettingsNavDef {
@@ -324,7 +338,7 @@ void ShellView::Impl::render_sidebar_settings(IRenderer& r, float x, float& y, f
         const bool active = st.settings_tab == def.tab;
         const bool hovered = row.contains(mp);
         if (active) {
-            r.push_quad(row, tk.list_active, metrics::RADIUS_SM, 1.f, tk.rail_inset_border);
+            r.push_quad(row, tk.list_active, metrics::RADIUS_SM, 0.5f, tk.rail_inset_border);
         } else if (hovered) {
             r.push_quad(row, tk.list_hover, metrics::RADIUS_SM);
         }
@@ -380,6 +394,10 @@ bool ShellView::Impl::event_sidebar(const InputEvent& ev) {
                 }
                 return true;
             }
+            if (H.sidebar_header_chevron.contains(p)) {
+                st.command_palette_open = true;
+                return true;
+            }
             if (H.sidebar_new_thread.contains(p)) {
                 (void)st.create_new_thread(st.active_cwd);
                 return true;
@@ -407,7 +425,7 @@ bool ShellView::Impl::event_sidebar(const InputEvent& ev) {
                 }
             }
             if (H.sidebar_chats_header.contains(p)) {
-                st.navigate(RouteKind::Inbox);
+                st.expanded_projects[kChatsKey] = !st.expanded_projects[kChatsKey];
                 return true;
             }
             if (H.settings_back.contains(p)) {

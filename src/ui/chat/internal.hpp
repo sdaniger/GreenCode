@@ -234,7 +234,8 @@ enum class HitKind : uint8_t {
     ModelButton,
     ModelSelect,       // payload = model spec ("provider/model")
     BackendSelect,     // payload = backend name
-    EffortSelect,      // payload = "low" | "medium" | "high" | "max"
+    EffortSelect,      // payload = "low" | "medium" | "high" | "max" (model picker popover)
+    EffortBarClick,    // a = 0..3 bar index (control-bar 4-bar meter, direct set)
     AtSelect,          // payload = relative file path
     SlashSelect,       // payload = command name (no leading '/')
 };
@@ -301,6 +302,38 @@ struct ComposerState {
         return {std::min(sel_anchor, cursor), std::max(sel_anchor, cursor)};
     }
     void clear_selection() { has_selection = false; sel_anchor = cursor; }
+};
+
+// ---------------------------------------------------------------------------
+// Synara chat surface tokens
+// The Theme struct declares composer_tray_bg / composer_inner_bg / etc. but
+// theme.cpp does not populate them, so we derive the Synara graphite palette
+// here from the theme variant (same pattern as ChromeTokens in shell/).
+// ---------------------------------------------------------------------------
+
+struct ChatTokens {
+    Color chat_surface_bg;      // unified main chat card surface
+    Color composer_tray_bg;     // outer tray fill (--composer-tray-tone)
+    Color composer_tray_border; // outer tray 1px border (--composer-tray-border)
+    Color composer_inner_bg;    // inner composer surface (--composer-surface)
+    Color inline_code_bg;       // inline code pill fill
+    Color tab_pill_bg;          // ghost "Tab" hint pill fill
+
+    static ChatTokens from(const Theme& tk) noexcept {
+        ChatTokens c;
+        c.chat_surface_bg = tk.chat_surface_bg;
+        c.composer_tray_bg = tk.composer_tray_bg;
+        c.composer_tray_border = tk.composer_tray_border;
+        c.composer_inner_bg = tk.composer_inner_bg;
+        if (tk.variant == ThemeVariant::Dark) {
+            c.inline_code_bg = Color::hex(0x272729);
+            c.tab_pill_bg = Color::hex(0x252526);
+        } else {
+            c.inline_code_bg = Color::hex(0xeaeaec);
+            c.tab_pill_bg = Color::hex(0xe8e8ea);
+        }
+        return c;
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -416,8 +449,9 @@ struct ChatCtx {
 
     // Frame geometry (filled by layout_composer / render_transcript)
     Rect transcript_rect;
-    Rect composer_rect;
-    Rect control_rect;
+    Rect tray_rect;          // outer composer tray (wraps inner surface + control bar)
+    Rect composer_rect;      // inner composer surface (text editor card)
+    Rect control_rect;       // integrated control bar (inside tray, below inner surface)
     Rect banner_rect;
     Rect model_button_rect;
     Rect mode_button_rect;
@@ -431,6 +465,9 @@ struct ChatCtx {
 
     ComposerState composer;
     ModelPickerState model_picker;
+
+    // Control-bar 4-bar effort meter hover preview (0..3, -1 = none).
+    int hovered_effort_bar = -1;
 
     float anim_t = 0.f;  // seconds, from IRenderer::animation_time()
 };
