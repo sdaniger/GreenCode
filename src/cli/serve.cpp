@@ -74,6 +74,19 @@ void send_json(int fd, int status, const std::string& body) {
     send_all(fd, head + body);
 }
 
+// One Server-Sent Events frame. Socket writes are unbuffered, so each frame
+// reaches the client immediately.
+void send_sse(int fd, const Json& j) {
+    send_all(fd, "data: " + j.dump() + "\n\n");
+}
+
+void send_sse_headers(int fd) {
+    send_all(fd, "HTTP/1.1 200 OK\r\n"
+                 "Content-Type: text/event-stream\r\n"
+                 "Cache-Control: no-cache\r\n"
+                 "Connection: close\r\n\r\n");
+}
+
 struct Request {
     std::string method;
     std::string path;   // without query string
@@ -278,6 +291,10 @@ void handle_connection(int fd, const Config& cfg, const std::string& token) {
             ::close(fd);
             return;
         }
+        // Streaming is opt-in: {"stream": true} in the body or ?stream=1.
+        // The event frames mirror the headless --json NDJSON shapes.
+        const bool stream = query_param(req.query, "stream") == "1" ||
+                            (body.has_value() && body->get_bool("stream", false));
         auto store_shared = std::make_shared<SessionStore>();
         AgentSession session(cfg, meta.value(), store_shared);
         auto started = session.send_prompt(text);
@@ -286,6 +303,7 @@ void handle_connection(int fd, const Config& cfg, const std::string& token) {
             ::close(fd);
             return;
         }
+        if (stream) send_sse_headers(fd);
         std::string reply;
         std::string turn_error;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kTurnTimeoutSeconds);
@@ -299,18 +317,56 @@ void handle_connection(int fd, const Config& cfg, const std::string& token) {
             switch (ev.kind) {
                 case Event::Kind::TextDelta:
                     reply += ev.text;
+                    if (stream) send_sse(fd, json_obj({{"type", "text"}, {"text", ev.text}}));
+                    break;
+                case Event::Kind::ThinkingDelta:
+                    if (stream) send_sse(fd, json_obj({{"type", "thinking"}, {"text", ev.text}}));
+                    break;
+                case Event::Kind::ToolStart:
+                    if (stream) {
+                        send_sse(fd, json_obj({{"type", "tool_start"},
+                                               {"id", ev.id},
+                                               {"name", ev.name},
+                                               {"input", ev.input}}));
+                    }
+                    break;
+                case Event::Kind::ToolEnd:
+                    if (stream) {
+                        send_sse(fd, json_obj({{"type", "tool_end"},
+                                               {"id", ev.id},
+                                               {"name", ev.name},
+                                               {"is_error", ev.is_error},
+                                               {"output", ev.text}}));
+                    }
                     break;
                 case Event::Kind::CommandResult:
                     if (!reply.empty()) reply += "\n";
                     reply += ev.text;
+                    if (stream) send_sse(fd, json_obj({{"type", "command"}, {"text", ev.text}}));
                     break;
                 case Event::Kind::Error:
                     turn_error = ev.text;
+                    if (stream) send_sse(fd, json_obj({{"type", "error"}, {"message", ev.text}}));
                     break;
-                case Event::Kind::PermissionRequest:
-                    if (ev.permission_reply) {
-                        ev.permission_reply->set_value(tool_is_read_only(ev.name) ? Decision::Allow
-                                                                                    : Decision::Deny);
+                case Event::Kind::PermissionRequest: {
+                    const Decision d = tool_is_read_only(ev.name) ? Decision::Allow : Decision::Deny;
+                    if (ev.permission_reply) ev.permission_reply->set_value(d);
+                    if (stream) {
+                        send_sse(fd, json_obj({{"type", "permission"},
+                                               {"id", ev.id},
+                                               {"name", ev.name},
+                                               {"summary", ev.text},
+                                               {"decision", decision_str(d)}}));
+                    }
+                    break;
+                }
+                case Event::Kind::UsageUpdate:
+                    if (stream) {
+                        send_sse(fd, json_obj({{"type", "usage"},
+                                               {"input", static_cast<int64_t>(ev.usage.input)},
+                                               {"output", static_cast<int64_t>(ev.usage.output)},
+                                               {"cache_read", static_cast<int64_t>(ev.usage.cache_read)},
+                                               {"cache_write", static_cast<int64_t>(ev.usage.cache_write)}}));
                     }
                     break;
                 case Event::Kind::Done:
@@ -321,11 +377,19 @@ void handle_connection(int fd, const Config& cfg, const std::string& token) {
             }
         }
         session.wait_idle();
-        Json root = Json::object();
-        root["reply"] = reply;
-        root["error"] = turn_error;
-        root["done"] = done;
-        send_json(fd, 200, root.dump());
+        if (stream) {
+            if (!done) {
+                send_sse(fd, json_obj({{"type", "error"}, {"message", "turn timed out"}}));
+            }
+            send_sse(fd, json_obj({{"type", "done"}}));
+            send_all(fd, "data: [DONE]\n\n");
+        } else {
+            Json root = Json::object();
+            root["reply"] = reply;
+            root["error"] = turn_error;
+            root["done"] = done;
+            send_json(fd, 200, root.dump());
+        }
     } else if (req.path.rfind("/api/", 0) == 0) {
         send_json(fd, 405, "{\"error\":\"method or route not allowed\"}");
     } else {
@@ -372,7 +436,7 @@ int run_serve(const CliOptions& opts, const Config& cfg) {
 
     std::printf("greencode serve: http://127.0.0.1:%u/?token=%s\n", port, token.c_str());
     std::printf("API: GET /api/health | GET /api/threads | GET /api/threads/<id> | "
-                "POST /api/threads/<id>/prompt {\"text\":\"...\"}\n");
+                "POST /api/threads/<id>/prompt {\"text\":\"...\"} (add \"stream\":true or ?stream=1 for SSE)\n");
     std::fflush(stdout);
 
     for (;;) {

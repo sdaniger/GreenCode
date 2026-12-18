@@ -73,6 +73,9 @@
 // in-process (stdin swapped to a string stream) without a live provider.
 #include "../src/cli/cli_shared.cpp"
 #include "../src/cli/headless.cpp"
+// serve.cpp likewise, so handle_connection can be exercised over a
+// socketpair without binding a real port.
+#include "../src/cli/serve.cpp"
 
 namespace fs = std::filesystem;
 using namespace greencode;
@@ -5733,6 +5736,96 @@ TEST(headless_line_mode_switches_session_on_fork_and_resume) {
     auto a_full2 = store->load_full(a.id);
     ASSERT_OK(a_full2);
     ASSERT_EQ(a_full2.value().messages.size(), 1u);  // A still untouched
+}
+
+// Drives one HTTP request through serve's handle_connection over a
+// socketpair and returns the raw response bytes.
+static std::string serve_roundtrip(const Config& cfg, const std::string& token, const std::string& raw_request) {
+    int fds[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) return "";
+    size_t off = 0;
+    while (off < raw_request.size()) {
+        const ssize_t n = ::send(fds[0], raw_request.data() + off, raw_request.size() - off, 0);
+        if (n <= 0) break;
+        off += static_cast<size_t>(n);
+    }
+    ::shutdown(fds[0], SHUT_WR);
+    greencode::cli::handle_connection(fds[1], cfg, token);  // reads one request, responds, closes fds[1]
+    std::string response;
+    char buf[4096];
+    while (true) {
+        const ssize_t n = ::recv(fds[0], buf, sizeof buf, 0);
+        if (n <= 0) break;
+        response.append(buf, static_cast<size_t>(n));
+    }
+    ::close(fds[0]);
+    return response;
+}
+
+static std::string serve_post_request(const std::string& path_and_query, const std::string& body,
+                                      const std::string& token) {
+    std::string target = path_and_query;
+    if (!token.empty()) target += (target.find('?') == std::string::npos ? "?" : "&") + ("token=" + token);
+    return "POST " + target + " HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+           std::to_string(body.size()) + "\r\n\r\n" + body;
+}
+
+TEST(serve_prompt_streams_sse_and_keeps_buffered_json) {
+    TestHomeGuard home("gc_serve_sse_unit");
+    SessionStore store;
+    // Unknown provider: the turn fails fast without any network, which still
+    // exercises the full SSE frame path (error frame + done frame + [DONE]).
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_OK(store.save_meta(meta));
+
+    Config cfg = Config::defaults();
+    const std::string token = "testtoken123";
+    const std::string prompt_path = "/api/threads/" + meta.id + "/prompt";
+
+    // Stream mode via the body flag: SSE headers, error frame, done frame, [DONE].
+    {
+        const std::string raw = serve_post_request(prompt_path, "{\"text\":\"hi\",\"stream\":true}", token);
+        const std::string res = serve_roundtrip(cfg, token, raw);
+        ASSERT_TRUE(res.find("Content-Type: text/event-stream") != std::string::npos);
+        ASSERT_TRUE(res.find("\"type\":\"error\"") != std::string::npos);
+        ASSERT_TRUE(res.find("\"type\":\"done\"") != std::string::npos);
+        ASSERT_TRUE(res.find("data: [DONE]") != std::string::npos);
+        // Frames are SSE-shaped: each data: line is one JSON object.
+        ASSERT_TRUE(res.find("data: {") != std::string::npos);
+    }
+
+    // Stream mode via the query flag behaves the same.
+    {
+        const std::string raw = serve_post_request(prompt_path + "?stream=1", "{\"text\":\"hi\"}", token);
+        const std::string res = serve_roundtrip(cfg, token, raw);
+        ASSERT_TRUE(res.find("Content-Type: text/event-stream") != std::string::npos);
+        ASSERT_TRUE(res.find("data: [DONE]") != std::string::npos);
+    }
+
+    // Buffered mode is unchanged: one JSON body with reply/error/done.
+    {
+        const std::string raw = serve_post_request(prompt_path, "{\"text\":\"hi\"}", token);
+        const std::string res = serve_roundtrip(cfg, token, raw);
+        ASSERT_TRUE(res.find("Content-Type: application/json") != std::string::npos);
+        ASSERT_TRUE(res.find("\"done\":true") != std::string::npos);
+        ASSERT_TRUE(res.find("\"reply\"") != std::string::npos);
+        ASSERT_TRUE(res.find("data: [DONE]") == std::string::npos);
+    }
+
+    // Missing text stays a JSON 400 even when streaming was requested.
+    {
+        const std::string raw = serve_post_request(prompt_path, "{\"stream\":true}", token);
+        const std::string res = serve_roundtrip(cfg, token, raw);
+        ASSERT_TRUE(res.find("400 Bad Request") != std::string::npos);
+        ASSERT_TRUE(res.find("text/event-stream") == std::string::npos);
+    }
+
+    // Auth is enforced before any streaming starts.
+    {
+        const std::string raw = serve_post_request(prompt_path, "{\"text\":\"hi\",\"stream\":true}", "");
+        const std::string res = serve_roundtrip(cfg, token, raw);
+        ASSERT_TRUE(res.find("401 Unauthorized") != std::string::npos);
+    }
 }
 
 TEST(shell_desktop_session_switch_event_navigates) {
