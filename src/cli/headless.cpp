@@ -11,6 +11,9 @@ struct TurnStats {
     bool had_error = false;
     std::string error_text;
     Usage usage;
+    // Set when the turn emitted SessionSwitch: line mode swaps the session
+    // before reading the next stdin line (single-turn mode ignores it).
+    std::optional<std::string> switch_to;
 };
 
 void emit_json_event(const Event& ev, const std::string& decision) {
@@ -116,9 +119,10 @@ void handle_event(const CliOptions& opts, const Config& cfg, const Event& ev, Tu
             }
             break;
         case Event::Kind::SessionSwitch:
-            // Single-turn process: the store operation already happened; there
-            // is no interactive session to swap here. Interactive frontends
-            // handle the switch and show the confirmation.
+            // The store operation already happened in the core. Line mode
+            // records the target so the next stdin line runs on the new
+            // session; single-turn mode just prints the confirmation.
+            st.switch_to = ev.id;
             if (opts.json) {
                 emit_json_event(ev, "");
             } else if (!ev.text.empty()) {
@@ -222,7 +226,8 @@ int run_headless(const CliOptions& opts, const Config& cfg) {
         return 1;
     }
 
-    AgentSession session(cfg, meta.value(), store);
+    auto session = std::make_unique<AgentSession>(cfg, meta.value(), store);
+    std::string current_id = meta.value().id;
     // No set_mode here: the AgentSession constructor already resolves the mode
     // (a resumed thread keeps its own persisted mode; a new thread inherits
     // the configured one), so overriding with cfg.mode would clobber it.
@@ -233,13 +238,25 @@ int run_headless(const CliOptions& opts, const Config& cfg) {
         while (std::getline(std::cin, line)) {
             if (trim_copy(line).empty()) continue;
             TurnStats st;
-            rc = run_turn(session, line, opts, cfg, st);
+            rc = run_turn(*session, line, opts, cfg, st);
             if (!opts.json && st.wrote_text) std::fputc('\n', stdout);
+            if (rc == 0 && st.switch_to.has_value() && *st.switch_to != current_id) {
+                // /fork or /resume mid-stream: subsequent lines belong to the
+                // new session, so swap the AgentSession before reading on.
+                auto switched = store->load_meta(*st.switch_to);
+                if (switched.ok) {
+                    session = std::make_unique<AgentSession>(cfg, switched.value(), store);
+                    current_id = switched.value().id;
+                } else {
+                    std::fprintf(stderr, "greencode-cli: cannot switch to session %s: %s\n",
+                                 st.switch_to->c_str(), switched.err.c_str());
+                }
+            }
             if (rc != 0) break;
         }
     } else {
         TurnStats st;
-        rc = run_turn(session, prompts.front(), opts, cfg, st);
+        rc = run_turn(*session, prompts.front(), opts, cfg, st);
         if (!opts.json && st.wrote_text) std::fputc('\n', stdout);
     }
     std::fflush(stdout);

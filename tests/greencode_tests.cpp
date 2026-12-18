@@ -68,6 +68,12 @@
 // CLI service helpers (header-only, side-effect free).
 #include "../src/cli/service_shared.hpp"
 
+// CLI frontends are compiled into the `greencode-cli` executable target, not
+// into any library; include them directly so run_headless can be driven
+// in-process (stdin swapped to a string stream) without a live provider.
+#include "../src/cli/cli_shared.cpp"
+#include "../src/cli/headless.cpp"
+
 namespace fs = std::filesystem;
 using namespace greencode;
 
@@ -4980,6 +4986,46 @@ TEST(session_resolve_id_exact_prefix_ambiguous_and_missing) {
     ASSERT_FALSE(store.resolve_id("").ok);
 }
 
+TEST(cli_resume_flag_accepts_unique_prefixes) {
+    TestHomeGuard home("gc_cli_resume_prefix");
+    SessionStore store;
+    // Deterministic ids: save_meta uses meta.id verbatim as the file name.
+    SessionMeta a = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    a.id = "abcdef00-0000-4000-8000-000000000001";
+    SessionMeta b = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    b.id = "abcdef11-0000-4000-8000-000000000002";
+    ASSERT_OK(store.save_meta(a));
+    ASSERT_OK(store.save_meta(b));
+
+    Config cfg = Config::defaults();
+    cli::CliOptions opts;
+    opts.cwd = home.dir;
+
+    // Full id resolves.
+    opts.resume_id = a.id;
+    auto full = cli::resolve_session_meta(opts, cfg, store);
+    ASSERT_OK(full);
+    ASSERT_EQ(full.value().id, a.id);
+
+    // Unique prefix resolves to the full id (thread subcommands already did).
+    opts.resume_id = "abcdef00";
+    auto prefix = cli::resolve_session_meta(opts, cfg, store);
+    ASSERT_OK(prefix);
+    ASSERT_EQ(prefix.value().id, a.id);
+
+    // Ambiguous prefix is rejected with a clear error.
+    opts.resume_id = "abcdef";
+    auto ambiguous = cli::resolve_session_meta(opts, cfg, store);
+    ASSERT_FALSE(ambiguous.ok);
+    ASSERT_TRUE(ambiguous.err.find("ambiguous") != std::string::npos);
+
+    // Unknown id errors.
+    opts.resume_id = "zzzzzzzz";
+    auto missing = cli::resolve_session_meta(opts, cfg, store);
+    ASSERT_FALSE(missing.ok);
+    ASSERT_TRUE(missing.err.find("not found") != std::string::npos);
+}
+
 TEST(search_threads_matches_titles_content_and_cwd) {
     TestHomeGuard home("gc_search_threads");
     SessionStore store;
@@ -5606,6 +5652,87 @@ TEST(slash_fork_and_resume_emit_session_switch) {
     const std::string list = events_text_of(list_evs, Event::Kind::CommandResult);
     ASSERT_TRUE(list.find("recent sessions:") != std::string::npos);
     ASSERT_TRUE(list.find("usage: /resume <id>") != std::string::npos);
+}
+
+TEST(headless_line_mode_switches_session_on_fork_and_resume) {
+    TestHomeGuard home("gc_headless_lineswitch");
+    auto store = std::make_shared<SessionStore>();
+
+    SessionMeta a = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    SessionMeta b = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_OK(store->save_meta(a));
+    ASSERT_OK(store->save_meta(b));
+    Message ma;
+    ma.role = Role::User;
+    ma.timestamp_ms = 1;
+    ma.content.push_back(Block::make_text("origin"));
+    ASSERT_OK(store->append_message(a.id, ma));
+    Message mb;
+    mb.role = Role::User;
+    mb.timestamp_ms = 2;
+    mb.content.push_back(Block::make_text("bee"));
+    ASSERT_OK(store->append_message(b.id, mb));
+
+    Config cfg = Config::defaults();
+    cfg.model = "zzunknownprovider/model-x";
+
+    cli::CliOptions opts;
+    opts.cwd = home.dir;
+    opts.text = true;  // line mode: one turn per stdin line
+    opts.resume_id = a.id;
+
+    // /fork then a prompt: the prompt must land on the fork, not on A.
+    {
+        std::istringstream input("/fork\nhello\n");
+        auto* old = std::cin.rdbuf(input.rdbuf());
+        const int rc = cli::run_headless(opts, cfg);
+        std::cin.rdbuf(old);
+        std::cin.clear();
+        ASSERT_EQ(rc, 1);  // "hello" fails fast on the unknown provider
+    }
+
+    auto a_full = store->load_full(a.id);
+    ASSERT_OK(a_full);
+    ASSERT_EQ(a_full.value().messages.size(), 1u);  // A untouched
+
+    // Exactly one new session (the fork) exists, holding origin + hello.
+    auto metas = store->list_metas();
+    ASSERT_OK(metas);
+    std::string fork_id;
+    for (const auto& m : metas.value()) {
+        if (m.id != a.id && m.id != b.id) fork_id = m.id;
+    }
+    ASSERT_FALSE(fork_id.empty());
+    auto fork_full = store->load_full(fork_id);
+    ASSERT_OK(fork_full);
+    ASSERT_EQ(fork_full.value().messages.size(), 2u);
+    const Message& fork_last = fork_full.value().messages.back();
+    ASSERT_TRUE(fork_last.role == Role::User);
+    ASSERT_FALSE(fork_last.content.empty());
+    ASSERT_EQ(fork_last.content.front().text, "hello");
+
+    // /resume <prefix> then a prompt: the prompt must land on B, and A stays
+    // untouched. Starts from A again like a fresh invocation would.
+    {
+        std::istringstream input("/resume " + b.id.substr(0, 8) + "\nworld\n");
+        auto* old = std::cin.rdbuf(input.rdbuf());
+        const int rc = cli::run_headless(opts, cfg);
+        std::cin.rdbuf(old);
+        std::cin.clear();
+        ASSERT_EQ(rc, 1);  // "world" fails fast on the unknown provider
+    }
+
+    auto b_full = store->load_full(b.id);
+    ASSERT_OK(b_full);
+    ASSERT_EQ(b_full.value().messages.size(), 2u);  // bee + world
+    const Message& b_last = b_full.value().messages.back();
+    ASSERT_TRUE(b_last.role == Role::User);
+    ASSERT_FALSE(b_last.content.empty());
+    ASSERT_EQ(b_last.content.front().text, "world");
+
+    auto a_full2 = store->load_full(a.id);
+    ASSERT_OK(a_full2);
+    ASSERT_EQ(a_full2.value().messages.size(), 1u);  // A still untouched
 }
 
 TEST(shell_desktop_session_switch_event_navigates) {

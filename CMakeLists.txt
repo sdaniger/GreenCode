@@ -135,6 +135,7 @@ endif()
 # ---------------------------------------------------------------------------
 set(GREENCODE_CLI_SOURCES
     src/cli/main.cpp
+    src/cli/cli_shared.cpp
     src/cli/headless.cpp
     src/cli/tui.cpp
     src/cli/acp_server.cpp

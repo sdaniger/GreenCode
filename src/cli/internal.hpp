@@ -72,7 +72,7 @@ int run_mcp_server(const CliOptions& opts, const Config& cfg);
 int run_mcp_computer_server(const CliOptions& opts, const Config& cfg);
 int run_subcommand(const CliOptions& opts, const Config& cfg);
 
-// Shared helpers defined in main.cpp.
+// Shared helpers defined in cli_shared.cpp.
 bool stdin_is_tty();
 bool stdout_is_tty();
 std::string read_all_stdin();
