@@ -202,6 +202,33 @@ int cmd_auth(const std::vector<std::string>& args, const Config& cfg) {
     return usage_auth();
 }
 
+int cmd_triage(const std::vector<std::string>& args, CliOptions opts, const Config& cfg) {
+    std::string symptom;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (i > 0) symptom += " ";
+        symptom += args[i];
+    }
+    SessionStore store;
+    SessionMeta meta = SessionMeta::create_new(opts.cwd, opts.model.value_or(cfg.model),
+                                               opts.backend.value_or("native"));
+    meta.mode = opts.mode.value_or(cfg.mode);
+    meta.title = symptom.empty() ? "Triage" : "Triage: " + symptom.substr(0, 48);
+    auto saved = store.save_meta(meta);
+    if (!saved.ok) {
+        std::fprintf(stderr, "triage: %s\n", saved.err.c_str());
+        return 1;
+    }
+    if (!opts.json) {
+        std::printf("%s\n", meta.id.c_str());
+        std::fflush(stdout);
+    }
+    opts.resume_id = meta.id;
+    opts.prompt = triage_playbook(symptom);
+    opts.continue_latest = false;
+    opts.text = false;
+    return run_headless(opts, cfg);
+}
+
 int cmd_thread(const std::vector<std::string>& args, CliOptions opts, const Config& cfg) {
     if (args.empty()) return usage_thread();
     SessionStore store;
@@ -408,6 +435,7 @@ int run_subcommand(const CliOptions& opts, const Config& cfg) {
     if (opts.subcommand == "auth") return cmd_auth(opts.sub_args, cfg);
     if (opts.subcommand == "thread") return cmd_thread(opts.sub_args, opts, cfg);
     if (opts.subcommand == "config") return cmd_config(opts.sub_args);
+    if (opts.subcommand == "triage") return cmd_triage(opts.sub_args, opts, cfg);
     if (opts.subcommand == "workflow") return cmd_workflow(opts.sub_args, cfg);
     if (opts.subcommand == "update") return cmd_update(cfg);
     std::fprintf(stderr, "greencode-cli: unknown subcommand '%s'\n", opts.subcommand.c_str());

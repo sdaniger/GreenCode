@@ -5137,6 +5137,21 @@ TEST(config_save_erases_cleared_values_and_deleted_entries) {
     ASSERT_EQ(root.get_str("model"), "anthropic/claude-x");
 }
 
+TEST(triage_playbook_investigates_readonly_and_requires_confirmation) {
+    const std::string with_symptom = triage_playbook("crash on startup");
+    ASSERT_TRUE(with_symptom.find("crash on startup") != std::string::npos);
+    ASSERT_TRUE(with_symptom.find("~/.greencode") != std::string::npos);
+    ASSERT_TRUE(with_symptom.find("INVESTIGATION ONLY") != std::string::npos);
+    ASSERT_TRUE(with_symptom.find("read-only") != std::string::npos);
+    ASSERT_TRUE(with_symptom.find("Do not modify any files") != std::string::npos);
+    ASSERT_TRUE(with_symptom.find("confirmation") != std::string::npos);
+
+    // Without a symptom the playbook asks for it first.
+    const std::string without = triage_playbook("");
+    ASSERT_TRUE(without.find("(none provided yet)") != std::string::npos);
+    ASSERT_TRUE(without.find("ask the user for it") != std::string::npos);
+}
+
 // ===========================================================================
 // Main
 // ===========================================================================

@@ -127,6 +127,7 @@ void print_usage() {
         "  thread list [--json] | show <id> [--json] | fork <id> | delete <id>\n"
         "          start [text...] | send <id> <text...>   (ids may be prefixes)\n"
         "  config path | list | get <key> | set <key> <value> | reset <key>\n"
+        "  triage [symptom...]       open a scratch investigation thread (read-only until confirmed)\n"
         "  workflow run <file.json|toml>\n"
         "  acp                       run the ACP JSON-RPC stdio server\n"
         "  mcp                       run the MCP JSON-RPC stdio server\n"
@@ -226,7 +227,7 @@ int main(int argc, char** argv) {
     }
 
     if (!positionals.empty()) {
-        static const char* kKnown[] = {"auth", "thread", "config", "workflow", "update", "acp", "mcp", "mcp-computer"};
+        static const char* kKnown[] = {"auth", "thread", "config", "triage", "workflow", "update", "acp", "mcp", "mcp-computer"};
         bool known = false;
         for (const char* k : kKnown) {
             if (positionals[0] == k) {

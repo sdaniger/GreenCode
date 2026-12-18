@@ -101,6 +101,11 @@ private:
                                const std::shared_ptr<PermissionEngine>& permissions);
 };
 
+// Builds the first-user-message playbook for `greencode-cli triage`: a scratch
+// thread that investigates a problem report read-only and requires explicit
+// confirmation before fixing anything or posting externally.
+std::string triage_playbook(const std::string& symptom);
+
 // Lightweight multi-step YAML/JSON/TOML workflow executor (serial or parallel steps).
 struct WorkflowStep {
     std::string id;
