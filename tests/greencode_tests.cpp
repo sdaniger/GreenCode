@@ -59,6 +59,12 @@
 #include "../src/ui/shell/toasts.cpp"
 #include "../src/ui/shell/shortcuts_modal.cpp"
 
+// Settings route is compiled into the `greencode` executable target, not into
+// any library; include it directly so the settings page render + event logic
+// can be exercised with MockUiRenderer.
+#include "../src/ui/routes/settings_logic.hpp"
+#include "../src/ui/routes/settings_view.cpp"
+
 namespace fs = std::filesystem;
 using namespace greencode;
 
@@ -3492,6 +3498,354 @@ TEST(shell_rail_usage_pace_and_dual_rings) {
     ASSERT_TRUE(renderer.has_text_containing("18% left"));
     ASSERT_TRUE(renderer.has_text_containing("in deficit"));
     ASSERT_TRUE(renderer.has_text_containing("Runs out in"));
+}
+
+// ===========================================================================
+// Settings page tests
+// ===========================================================================
+
+namespace {
+
+// Resets the settings view's persistent (file-static) state between tests.
+void reset_settings_ui_state() {
+    for (int i = 0; i < 5; ++i) {
+        ui::g_scroll[i] = 0.f;
+        ui::g_content_h[i] = 0.f;
+    }
+    ui::cancel_edit();
+    ui::g_dropdown.clear();
+    ui::g_dropdown_anchor = ui::Rect{};
+    ui::g_pop_rect = ui::Rect{};
+    ui::g_pop_scroll = 0.f;
+    ui::g_auth.clear();
+    ui::g_mouse = ui::Point{-1000.f, -1000.f};
+}
+
+}  // namespace
+
+TEST(settings_logic_parsing_and_validation) {
+    using namespace ui::settings;
+
+    // parse_digits: digits only, no empty, no overflow.
+    ASSERT_EQ(parse_digits("16384").value_or(0), 16384ULL);
+    ASSERT_EQ(parse_digits("0").value_or(1), 0ULL);
+    ASSERT_TRUE(!parse_digits("").has_value());
+    ASSERT_TRUE(!parse_digits("12a3").has_value());
+    ASSERT_TRUE(!parse_digits("-5").has_value());
+    ASSERT_TRUE(!parse_digits(" 12").has_value());
+    ASSERT_TRUE(!parse_digits("99999999999999999999999999").has_value());
+
+    // Max output tokens: clamped into [1024, 200000].
+    ASSERT_EQ(parse_max_tokens("16384").value_or(0), 16384u);
+    ASSERT_EQ(parse_max_tokens("5").value_or(0), 1024u);
+    ASSERT_EQ(parse_max_tokens("1024").value_or(0), 1024u);
+    ASSERT_EQ(parse_max_tokens("99999999").value_or(0), 200000u);
+    ASSERT_EQ(parse_max_tokens("200000").value_or(0), 200000u);
+    ASSERT_TRUE(!parse_max_tokens("abc").has_value());
+    ASSERT_TRUE(!parse_max_tokens("").has_value());
+
+    // Compact threshold: clamped into [10000, 2000000].
+    ASSERT_EQ(parse_compact_at("250000").value_or(0), 250000ULL);
+    ASSERT_EQ(parse_compact_at("1").value_or(0), 10000ULL);
+    ASSERT_EQ(parse_compact_at("999999999").value_or(0), 2000000ULL);
+
+    // Max tool calls: 0 = unlimited.
+    ASSERT_EQ(parse_max_tool_calls("0").value_or(1), 0u);
+    ASSERT_EQ(parse_max_tool_calls("42").value_or(0), 42u);
+    ASSERT_TRUE(!parse_max_tool_calls("").has_value());
+
+    // Update repository spec: "owner/repo" or empty (disabled).
+    ASSERT_TRUE(valid_repo_spec(""));
+    ASSERT_TRUE(valid_repo_spec("owner/repo"));
+    ASSERT_TRUE(valid_repo_spec("sdaniger/GreenCode"));
+    ASSERT_TRUE(!valid_repo_spec("owner"));
+    ASSERT_TRUE(!valid_repo_spec("a/b/c"));
+    ASSERT_TRUE(!valid_repo_spec("/repo"));
+    ASSERT_TRUE(!valid_repo_spec("owner/"));
+    ASSERT_TRUE(!valid_repo_spec("own er/repo"));
+
+    // Input filtering per editor kind.
+    ASSERT_EQ(filter_input("max_tokens", "12a3-4"), std::string("1234"));
+    ASSERT_EQ(filter_input("update_repo", "my repo/x!"), std::string("myrepo/x"));
+    ASSERT_EQ(filter_input("key:anthropic", " sk-ant-123 \n"), std::string("sk-ant-123"));
+}
+
+TEST(inspector_explorer_indent_clamp_keeps_rows_inside_panel) {
+    using ui::inspector::clamp_tree_indent;
+
+    // Wide panel, shallow row: natural indent preserved.
+    ASSERT_EQ(clamp_tree_indent(2, 420.f, 14.f, 14.f), 28.f);
+
+    // Deep row on a wide panel: clamped so chevron + icon + 60px label fit.
+    const float wide_deep = clamp_tree_indent(100, 420.f, 14.f, 14.f);
+    ASSERT_TRUE(wide_deep < 100.f * 14.f);
+    const float wide_label_x = 8.f + wide_deep + 14.f + 14.f + 6.f;
+    ASSERT_TRUE(wide_label_x + 60.f <= 420.f);
+
+    // Narrow panel: indent clamps to 0 instead of pushing the chevron to the
+    // right edge; the label keeps a positive width (no more stray ">" column).
+    const float narrow_deep = clamp_tree_indent(12, 90.f, 14.f, 14.f);
+    ASSERT_EQ(narrow_deep, 0.f);
+    const float narrow_label_x = 8.f + narrow_deep + 14.f + 14.f + 6.f;
+    ASSERT_TRUE(narrow_label_x < 90.f - 4.f);
+
+    // Any depth beyond the clamp maps to the same indent.
+    ASSERT_EQ(clamp_tree_indent(500, 90.f, 14.f, 14.f), narrow_deep);
+}
+
+TEST(settings_general_tab_renders_editable_rows) {
+    reset_settings_ui_state();
+    TestHomeGuard home("gc_settings_general");
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(Config::defaults(), store, nullptr);
+    state.settings_tab = ui::SettingsTab::General;
+    MockUiRenderer renderer;
+    renderer.clear_frame();
+    ui::render_settings_page(renderer, {0.f, 0.f, 1100.f, 800.f}, state);
+
+    ASSERT_TRUE(renderer.has_text_containing("Active model"));
+    ASSERT_TRUE(renderer.has_text_containing("Subagent model"));
+    ASSERT_TRUE(renderer.has_text_containing("Reasoning effort"));
+    ASSERT_TRUE(renderer.has_text_containing("Max output tokens"));
+    ASSERT_TRUE(renderer.has_text_containing("Max tool calls per turn"));
+    ASSERT_TRUE(renderer.has_text_containing("Auto compaction"));
+    ASSERT_TRUE(renderer.has_text_containing("Compact threshold"));
+    ASSERT_TRUE(renderer.has_text_containing("Load context files"));
+    ASSERT_TRUE(renderer.has_text_containing("Skills"));
+    ASSERT_TRUE(renderer.has_text_containing("Shell sandbox"));
+    ASSERT_TRUE(renderer.has_text_containing("Update repository"));
+    // The old dead buttons are gone.
+    ASSERT_FALSE(renderer.has_text_containing("Save Changes"));
+    ASSERT_FALSE(renderer.has_text_containing("Toggle Theme"));
+}
+
+TEST(settings_providers_signed_in_row_has_no_sign_in_button) {
+    reset_settings_ui_state();
+    TestHomeGuard home("gc_settings_providers");
+    Config cfg = Config::defaults();
+    BackendCfg claude;
+    claude.name = "claude";
+    claude.available = true;
+    cfg.backends.push_back(claude);
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(cfg, store, nullptr);
+    state.settings_tab = ui::SettingsTab::Providers;
+
+    // Pre-seed the auth cache so the Claude row reads as signed in via the
+    // CLI without touching the real Keychain or environment.
+    AuthStatus signed_in;
+    signed_in.provider = "anthropic";
+    signed_in.signed_in = true;
+    signed_in.source = "claude-cli";
+    signed_in.label = "Claude Code";
+    ui::g_auth["anthropic"] = signed_in;
+
+    MockUiRenderer renderer;
+    renderer.clear_frame();
+    ui::render_settings_page(renderer, {0.f, 0.f, 1100.f, 800.f}, state);
+
+    ASSERT_TRUE(renderer.has_text_containing("signed in"));
+    ASSERT_TRUE(renderer.has_text_containing("Install guide"));  // not-installed rows keep it
+    ASSERT_FALSE(renderer.has_text_containing("Sign in"));       // signed-in row: no button
+    ASSERT_FALSE(renderer.has_text_containing("Re-auth"));       // hover-only link stays hidden
+    reset_settings_ui_state();
+}
+
+TEST(settings_providers_installed_not_signed_in_keeps_sign_in) {
+    reset_settings_ui_state();
+    TestHomeGuard home("gc_settings_providers2");
+    Config cfg = Config::defaults();
+    BackendCfg codex;
+    codex.name = "codex";
+    codex.available = true;
+    cfg.backends.push_back(codex);
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(cfg, store, nullptr);
+    state.settings_tab = ui::SettingsTab::Providers;
+
+    // Explicitly not signed in (cache seeded so no real Keychain/env lookups).
+    AuthStatus anon;
+    anon.provider = "openai";
+    anon.signed_in = false;
+    ui::g_auth["openai"] = anon;
+
+    MockUiRenderer renderer;
+    renderer.clear_frame();
+    ui::render_settings_page(renderer, {0.f, 0.f, 1100.f, 800.f}, state);
+
+    ASSERT_TRUE(renderer.has_text_containing("installed"));
+    ASSERT_TRUE(renderer.has_text_containing("Sign in"));
+    reset_settings_ui_state();
+}
+
+TEST(settings_interactions_dropdowns_toggles_fields) {
+    reset_settings_ui_state();
+    TestHomeGuard home("gc_settings_interact");
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(Config::defaults(), store, nullptr);
+    state.settings_tab = ui::SettingsTab::General;
+    MockUiRenderer renderer;
+    const ui::Rect bounds{0.f, 0.f, 1100.f, 800.f};
+
+    auto render = [&]() {
+        renderer.clear_frame();
+        ui::render_settings_page(renderer, bounds, state);
+    };
+    auto click_at = [&](ui::Point p) {
+        ui::InputEvent ev;
+        ev.type = ui::InputEvent::Type::MouseDown;
+        ev.button = 0;
+        ev.pos = p;
+        return ui::handle_settings_event(ev, bounds, state);
+    };
+    auto click_text = [&](std::string_view label) -> bool {
+        const auto box = renderer.box_of(label);
+        if (!box.has_value()) {
+            fail(__FILE__, __LINE__, "box_of(\"" + std::string(label) + "\") found no drawn text");
+            return false;
+        }
+        return click_at({box->x + box->w * 0.5f, box->y + box->h * 0.5f});
+    };
+    auto key = [&](ui::KeyCode k) {
+        ui::InputEvent ev;
+        ev.type = ui::InputEvent::Type::KeyDown;
+        ev.key = k;
+        return ui::handle_settings_event(ev, bounds, state);
+    };
+    auto type = [&](std::string_view t) {
+        ui::InputEvent ev;
+        ev.type = ui::InputEvent::Type::TextInput;
+        ev.text = std::string(t);
+        return ui::handle_settings_event(ev, bounds, state);
+    };
+
+    // --- Active model dropdown: open, pick, applies + saves immediately ---
+    render();
+    ASSERT_TRUE(click_text("Active model"));
+    render();
+    ASSERT_TRUE(renderer.has_text_containing("anthropic/claude-opus-5-5"));
+    ASSERT_TRUE(click_text("anthropic/claude-opus-5-5"));
+    ASSERT_EQ(state.cfg.model, std::string("anthropic/claude-opus-5-5"));
+    render();
+    ASSERT_FALSE(renderer.has_text_containing("anthropic/claude-haiku-5-5"));  // popover closed
+
+    // --- Subagent model: pick a model, then reset to "(same as active)" ---
+    render();
+    ASSERT_TRUE(click_text("Subagent model"));
+    render();
+    ASSERT_TRUE(click_text("anthropic/claude-haiku-5-5"));
+    ASSERT_EQ(state.cfg.subagent_model.value_or(""), std::string("anthropic/claude-haiku-5-5"));
+    render();
+    ASSERT_TRUE(click_text("Subagent model"));
+    render();
+    ASSERT_TRUE(click_text("(same as active)"));
+    ASSERT_TRUE(!state.cfg.subagent_model.has_value());
+
+    // --- Toggle row: click flips + saves ---
+    render();
+    const bool sandbox_before = state.cfg.sandbox;
+    ASSERT_TRUE(click_text("Shell sandbox"));
+    ASSERT_EQ(state.cfg.sandbox, !sandbox_before);
+
+    // --- Numeric field: select-all-on-focus, Enter saves ---
+    render();
+    ASSERT_TRUE(click_text("16384"));  // max_tokens field value
+    ASSERT_TRUE(type("4096"));
+    ASSERT_TRUE(key(ui::KeyCode::Enter));
+    ASSERT_EQ(state.cfg.max_tokens, 4096u);
+
+    // --- Clamping on save ---
+    render();
+    ASSERT_TRUE(click_text("4096"));
+    ASSERT_TRUE(type("5"));
+    ASSERT_TRUE(key(ui::KeyCode::Enter));
+    ASSERT_EQ(state.cfg.max_tokens, 1024u);  // clamped to the minimum
+
+    // --- Esc cancels without saving ---
+    render();
+    ASSERT_TRUE(click_text("1024"));
+    ASSERT_TRUE(type("777777"));
+    ASSERT_TRUE(key(ui::KeyCode::Escape));
+    ASSERT_EQ(state.cfg.max_tokens, 1024u);
+
+    // --- Non-digit input is filtered; invalid Enter keeps editing ---
+    render();
+    ASSERT_TRUE(click_text("1024"));
+    ASSERT_TRUE(type("abc"));
+    ASSERT_TRUE(key(ui::KeyCode::Enter));
+    ASSERT_EQ(state.cfg.max_tokens, 1024u);
+    ASSERT_TRUE(key(ui::KeyCode::Escape));
+
+    // --- Update repository: text field, empty = disabled ---
+    render();
+    ASSERT_TRUE(click_text("sdaniger/GreenCode"));
+    ASSERT_TRUE(type("me/my-repo"));
+    ASSERT_TRUE(key(ui::KeyCode::Enter));
+    ASSERT_EQ(state.cfg.update_repo.value_or(""), std::string("me/my-repo"));
+    render();
+    ASSERT_TRUE(click_text("me/my-repo"));
+    ASSERT_TRUE(key(ui::KeyCode::Backspace));  // select-all-on-focus clears
+    ASSERT_TRUE(key(ui::KeyCode::Enter));
+    ASSERT_TRUE(!state.cfg.update_repo.has_value());
+
+    // --- Reasoning effort segmented control ---
+    render();
+    ASSERT_TRUE(click_text("High"));
+    ASSERT_EQ(state.cfg.effort.value_or(""), std::string("high"));
+
+    // --- Tab bar click switches tabs ---
+    render();
+    ASSERT_TRUE(click_text("Permissions"));
+    ASSERT_TRUE(state.settings_tab == ui::SettingsTab::Permissions);
+
+    // --- Permission mode row ---
+    render();
+    ASSERT_TRUE(click_text("Full"));
+    ASSERT_TRUE(state.cfg.mode == PermissionMode::Full);
+
+    // --- Appearance: theme cards select the theme ---
+    state.settings_tab = ui::SettingsTab::Appearance;
+    render();
+    ASSERT_TRUE(renderer.has_text_containing("Dark"));
+    ASSERT_TRUE(renderer.has_text_containing("Light"));
+    ASSERT_FALSE(renderer.has_text_containing("Toggle Theme"));
+    ASSERT_TRUE(click_text("Light"));
+    ASSERT_TRUE(state.theme_variant == ui::ThemeVariant::Light);
+    ASSERT_EQ(state.cfg.theme, std::string("light"));
+
+    reset_settings_ui_state();
+}
+
+TEST(settings_providers_tab_scrolls) {
+    reset_settings_ui_state();
+    TestHomeGuard home("gc_settings_scroll");
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(Config::defaults(), store, nullptr);
+    state.settings_tab = ui::SettingsTab::Providers;
+    MockUiRenderer renderer;
+    const ui::Rect bounds{0.f, 0.f, 1100.f, 800.f};
+
+    auto render = [&]() {
+        renderer.clear_frame();
+        ui::render_settings_page(renderer, bounds, state);
+    };
+
+    render();
+    const auto before = renderer.box_of("Claude Code");
+    ASSERT_TRUE(before.has_value());
+
+    ui::InputEvent scroll;
+    scroll.type = ui::InputEvent::Type::Scroll;
+    scroll.pos = {550.f, 400.f};
+    scroll.delta = {0.f, -120.f};  // wheel down
+    ASSERT_TRUE(ui::handle_settings_event(scroll, bounds, state));
+
+    render();
+    const auto after = renderer.box_of("Claude Code");
+    ASSERT_TRUE(after.has_value());
+    ASSERT_TRUE(after->y < before->y);  // content moved up
+
+    reset_settings_ui_state();
 }
 
 // ===========================================================================

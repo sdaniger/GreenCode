@@ -1,0 +1,96 @@
+#pragma once
+
+// Pure parsing / validation helpers for the Settings page inline editors.
+// Header-only and UI-free so tests can include it directly.
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace greencode::ui::settings {
+
+// Field ranges shared by the UI and the tests.
+inline constexpr uint64_t kMaxTokensMin = 1024;
+inline constexpr uint64_t kMaxTokensMax = 200000;
+inline constexpr uint64_t kCompactAtMin = 10000;
+inline constexpr uint64_t kCompactAtMax = 2000000;
+inline constexpr uint64_t kMaxToolCallsMax = 1000000;  // 0 = unlimited
+
+// Parses a non-negative integer from digits-only text.
+// Returns nullopt for empty text, any non-digit character, or overflow.
+inline std::optional<uint64_t> parse_digits(std::string_view text) {
+    if (text.empty()) return std::nullopt;
+    uint64_t value = 0;
+    for (char c : text) {
+        if (c < '0' || c > '9') return std::nullopt;
+        const uint64_t digit = static_cast<uint64_t>(c - '0');
+        if (value > (UINT64_MAX - digit) / 10) return std::nullopt;
+        value = value * 10 + digit;
+    }
+    return value;
+}
+
+inline uint64_t clamp_u64(uint64_t v, uint64_t lo, uint64_t hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+// Max output tokens: digits, clamped into [1024, 200000].
+inline std::optional<uint32_t> parse_max_tokens(std::string_view text) {
+    const auto v = parse_digits(text);
+    if (!v) return std::nullopt;
+    return static_cast<uint32_t>(clamp_u64(*v, kMaxTokensMin, kMaxTokensMax));
+}
+
+// Compact threshold: digits, clamped into [10000, 2000000].
+inline std::optional<uint64_t> parse_compact_at(std::string_view text) {
+    const auto v = parse_digits(text);
+    if (!v) return std::nullopt;
+    return clamp_u64(*v, kCompactAtMin, kCompactAtMax);
+}
+
+// Max tool calls per turn: digits, clamped into [0, 1000000]; 0 = unlimited.
+inline std::optional<uint32_t> parse_max_tool_calls(std::string_view text) {
+    const auto v = parse_digits(text);
+    if (!v) return std::nullopt;
+    return static_cast<uint32_t>(clamp_u64(*v, 0, kMaxToolCallsMax));
+}
+
+// Update repository spec: "owner/repo", or empty (disables self-update).
+inline bool valid_repo_spec(std::string_view text) {
+    if (text.empty()) return true;
+    const size_t slash = text.find('/');
+    if (slash == std::string_view::npos) return false;
+    if (text.find('/', slash + 1) != std::string_view::npos) return false;
+    if (slash == 0 || slash + 1 >= text.size()) return false;
+    for (char c : text) {
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') return false;
+    }
+    return true;
+}
+
+// Keeps only the characters allowed while typing into a given editor.
+// Numeric editors take digits only; repo specs take owner/repo characters.
+inline std::string filter_input(std::string_view editor_key, std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    const bool numeric = (editor_key == "max_tokens" || editor_key == "compact_at" ||
+                          editor_key == "max_tool_calls");
+    for (char c : text) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (numeric) {
+            if (c >= '0' && c <= '9') out.push_back(c);
+        } else if (editor_key == "update_repo") {
+            if ((uc >= 'a' && uc <= 'z') || (uc >= 'A' && uc <= 'Z') || (uc >= '0' && uc <= '9') ||
+                c == '/' || c == '-' || c == '_' || c == '.') {
+                out.push_back(c);
+            }
+        } else {
+            // API keys: any non-whitespace character.
+            if (c != ' ' && c != '\t' && c != '\n' && c != '\r') out.push_back(c);
+        }
+    }
+    return out;
+}
+
+}  // namespace greencode::ui::settings

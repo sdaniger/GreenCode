@@ -23,6 +23,17 @@ class AppState;
 
 namespace greencode::ui::inspector {
 
+// Tree-row indent clamped so the disclosure chevron, file icon and label
+// always stay inside a row of width `row_w`. Without the clamp, deep rows
+// push the chevron towards the panel's right edge while the label rect
+// shrinks to zero/negative width and disappears — leaving a column of stray
+// ">" glyphs detached from any row content. Kept here so tests can include
+// this header and verify the geometry directly.
+inline float clamp_tree_indent(int depth, float row_w, float indent_width, float icon_size) {
+    const float max_indent = std::max(0.f, row_w - 8.f - 14.f - icon_size - 6.f - 60.f - 4.f);
+    return std::min(static_cast<float>(depth) * indent_width, max_indent);
+}
+
 // ---------------------------------------------------------------------------
 // PtySession: POSIX pseudo-terminal running the user's shell.
 // ---------------------------------------------------------------------------

@@ -159,7 +159,12 @@ void FileExplorer::render(IRenderer& r, Rect bounds) {
         if (row.bottom() < tree_area.y) { y += kRowHeight; continue; }
         if (row.y > tree_area.bottom()) break;
 
-        float indent = static_cast<float>(node->depth) * kIndentWidth;
+        // Clamp the indent so the disclosure chevron, icon and label always
+        // stay inside the panel (see clamp_tree_indent). Without this, deep
+        // rows push the chevron towards the right edge while the label rect
+        // shrinks to zero or negative width and disappears — leaving a column
+        // of stray ">" glyphs along the panel's right edge.
+        float indent = clamp_tree_indent(node->depth, row.w, kIndentWidth, kIconSize);
 
         // Disclosure triangle for directories.
         float icon_x = row.x + 8.f + indent;
