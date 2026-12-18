@@ -4915,6 +4915,39 @@ TEST(config_edit_roundtrip_stays_loadable_by_typed_config) {
     ASSERT_TRUE(read_file(path).find("# comment survives") != std::string::npos);
 }
 
+TEST(session_resolve_id_exact_prefix_ambiguous_and_missing) {
+    TestHomeGuard home("gc_resolve_id");
+    SessionStore store;
+    // Deterministic ids: save_meta uses meta.id verbatim as the file name.
+    SessionMeta a = SessionMeta::create_new("/tmp/a", "anthropic/claude-x");
+    a.id = "abcdef00-0000-4000-8000-000000000001";
+    SessionMeta b = SessionMeta::create_new("/tmp/b", "anthropic/claude-x");
+    b.id = "abcdef11-0000-4000-8000-000000000002";
+    ASSERT_OK(store.save_meta(a));
+    ASSERT_OK(store.save_meta(b));
+
+    // Exact id always resolves.
+    auto exact = store.resolve_id(a.id);
+    ASSERT_OK(exact);
+    ASSERT_EQ(exact.value(), a.id);
+
+    // A prefix unique to one session resolves to the full id.
+    auto by_prefix = store.resolve_id("abcdef00");
+    ASSERT_OK(by_prefix);
+    ASSERT_EQ(by_prefix.value(), a.id);
+
+    // A prefix shared by both is ambiguous.
+    auto ambiguous = store.resolve_id("abcdef");
+    ASSERT_FALSE(ambiguous.ok);
+    ASSERT_TRUE(ambiguous.err.find("ambiguous") != std::string::npos);
+
+    // Unknown and empty needles fail clearly.
+    auto missing = store.resolve_id("zzzzzzzz");
+    ASSERT_FALSE(missing.ok);
+    ASSERT_TRUE(missing.err.find("not found") != std::string::npos);
+    ASSERT_FALSE(store.resolve_id("").ok);
+}
+
 // ===========================================================================
 // Main
 // ===========================================================================

@@ -18,7 +18,10 @@ int usage_auth() {
 }
 
 int usage_thread() {
-    std::fprintf(stderr, "usage: greencode-cli thread list [--json] | show <id> [--json] | fork <id> | delete <id>\n");
+    std::fprintf(stderr,
+                 "usage: greencode-cli thread list [--json] | show <id> [--json] | fork <id> | delete <id>\n"
+                 "       greencode-cli thread start [text...] | send <id> <text...>\n"
+                 "ids may be unambiguous prefixes\n");
     return 2;
 }
 
@@ -199,7 +202,7 @@ int cmd_auth(const std::vector<std::string>& args, const Config& cfg) {
     return usage_auth();
 }
 
-int cmd_thread(const std::vector<std::string>& args) {
+int cmd_thread(const std::vector<std::string>& args, CliOptions opts, const Config& cfg) {
     if (args.empty()) return usage_thread();
     SessionStore store;
     const std::string& action = args[0];
@@ -208,6 +211,60 @@ int cmd_thread(const std::vector<std::string>& args) {
     for (size_t i = 1; i < args.size(); i++) {
         if (args[i] == "--json") json = true;
         else rest.push_back(args[i]);
+    }
+    if (json) opts.json = true;
+
+    // Runs one headless turn against `meta` with `text` as the prompt.
+    auto run_text_turn = [&](const SessionMeta& meta, const std::string& text) {
+        opts.resume_id = meta.id;
+        opts.prompt = text;
+        opts.continue_latest = false;
+        opts.text = false;
+        return run_headless(opts, cfg);
+    };
+
+    if (action == "start") {
+        SessionMeta meta = SessionMeta::create_new(opts.cwd, opts.model.value_or(cfg.model),
+                                                   opts.backend.value_or("native"));
+        meta.mode = opts.mode.value_or(cfg.mode);
+        auto saved = store.save_meta(meta);
+        if (!saved.ok) {
+            std::fprintf(stderr, "thread start: %s\n", saved.err.c_str());
+            return 1;
+        }
+        std::string text;
+        for (size_t i = 0; i < rest.size(); ++i) {
+            if (i > 0) text += " ";
+            text += rest[i];
+        }
+        if (text.empty()) {
+            std::printf("%s\n", meta.id.c_str());
+            return 0;
+        }
+        if (!opts.json) {
+            std::printf("%s\n", meta.id.c_str());
+            std::fflush(stdout);  // keep the id ahead of the turn's stderr output when piped
+        }
+        return run_text_turn(meta, text);
+    }
+    if (action == "send") {
+        if (rest.size() < 2) return usage_thread();
+        auto resolved = store.resolve_id(rest[0]);
+        if (!resolved.ok) {
+            std::fprintf(stderr, "thread send: %s\n", resolved.err.c_str());
+            return 1;
+        }
+        auto meta = store.load_meta(resolved.value());
+        if (!meta.ok) {
+            std::fprintf(stderr, "thread send: %s\n", meta.err.c_str());
+            return 1;
+        }
+        std::string text;
+        for (size_t i = 1; i < rest.size(); ++i) {
+            if (i > 1) text += " ";
+            text += rest[i];
+        }
+        return run_text_turn(meta.value(), text);
     }
 
     if (action == "list") {
@@ -231,7 +288,12 @@ int cmd_thread(const std::vector<std::string>& args) {
     }
     if (action == "show") {
         if (rest.empty()) return usage_thread();
-        auto rec = store.load_full(rest[0]);
+        auto resolved = store.resolve_id(rest[0]);
+        if (!resolved.ok) {
+            std::fprintf(stderr, "thread show: %s\n", resolved.err.c_str());
+            return 1;
+        }
+        auto rec = store.load_full(resolved.value());
         if (!rec.ok) {
             std::fprintf(stderr, "thread show: %s\n", rec.err.c_str());
             return 1;
@@ -270,7 +332,12 @@ int cmd_thread(const std::vector<std::string>& args) {
     }
     if (action == "fork") {
         if (rest.empty()) return usage_thread();
-        auto forked = store.fork_session(rest[0]);
+        auto resolved = store.resolve_id(rest[0]);
+        if (!resolved.ok) {
+            std::fprintf(stderr, "thread fork: %s\n", resolved.err.c_str());
+            return 1;
+        }
+        auto forked = store.fork_session(resolved.value());
         if (!forked.ok) {
             std::fprintf(stderr, "thread fork: %s\n", forked.err.c_str());
             return 1;
@@ -280,12 +347,17 @@ int cmd_thread(const std::vector<std::string>& args) {
     }
     if (action == "delete") {
         if (rest.empty()) return usage_thread();
-        auto res = store.delete_session(rest[0]);
+        auto resolved = store.resolve_id(rest[0]);
+        if (!resolved.ok) {
+            std::fprintf(stderr, "thread delete: %s\n", resolved.err.c_str());
+            return 1;
+        }
+        auto res = store.delete_session(resolved.value());
         if (!res.ok) {
             std::fprintf(stderr, "thread delete: %s\n", res.err.c_str());
             return 1;
         }
-        std::printf("deleted %s\n", rest[0].c_str());
+        std::printf("deleted %s\n", resolved.value().c_str());
         return 0;
     }
     return usage_thread();
@@ -334,7 +406,7 @@ int cmd_update(const Config& cfg) {
 
 int run_subcommand(const CliOptions& opts, const Config& cfg) {
     if (opts.subcommand == "auth") return cmd_auth(opts.sub_args, cfg);
-    if (opts.subcommand == "thread") return cmd_thread(opts.sub_args);
+    if (opts.subcommand == "thread") return cmd_thread(opts.sub_args, opts, cfg);
     if (opts.subcommand == "config") return cmd_config(opts.sub_args);
     if (opts.subcommand == "workflow") return cmd_workflow(opts.sub_args, cfg);
     if (opts.subcommand == "update") return cmd_update(cfg);

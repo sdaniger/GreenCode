@@ -81,6 +81,10 @@ public:
     Result<SessionMeta> load_meta(std::string_view id) const;
     Result<void> save_meta(const SessionMeta& meta);
 
+    // Resolves an exact session id or an unambiguous id prefix to the full id.
+    // Fails when nothing matches or when the prefix matches several sessions.
+    Result<std::string> resolve_id(std::string_view id_or_prefix) const;
+
     // Lazy transcript loading backed by bounded LRU cache.
     Result<SessionRecord> load_full(std::string_view id);
     Result<void> append_message(std::string_view id, const Message& msg);

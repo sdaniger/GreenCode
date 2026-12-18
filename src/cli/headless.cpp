@@ -206,7 +206,9 @@ int run_headless(const CliOptions& opts, const Config& cfg) {
     }
 
     AgentSession session(cfg, meta.value(), store);
-    session.set_mode(cfg.mode);
+    // No set_mode here: the AgentSession constructor already resolves the mode
+    // (a resumed thread keeps its own persisted mode; a new thread inherits
+    // the configured one), so overriding with cfg.mode would clobber it.
 
     int rc = 0;
     if (line_mode) {

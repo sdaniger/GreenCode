@@ -292,6 +292,26 @@ Result<std::optional<SessionMeta>> SessionStore::latest_for_cwd(const std::files
     return Result<std::optional<SessionMeta>>::success(std::nullopt);
 }
 
+Result<std::string> SessionStore::resolve_id(std::string_view id_or_prefix) const {
+    const std::string needle(id_or_prefix);
+    if (needle.empty()) return Result<std::string>::failure("empty session id");
+    if (load_meta(needle).ok) return Result<std::string>::success(needle);
+    auto metas = list_metas(true);
+    if (!metas) return Result<std::string>::failure(metas.err);
+    std::vector<std::string> matches;
+    for (const SessionMeta& m : metas.value()) {
+        if (m.id.size() > needle.size() && m.id.compare(0, needle.size(), needle) == 0) {
+            matches.push_back(m.id);
+        }
+    }
+    if (matches.empty()) return Result<std::string>::failure("session not found: " + needle);
+    if (matches.size() > 1) {
+        return Result<std::string>::failure("ambiguous session prefix '" + needle + "' (" +
+                                            std::to_string(matches.size()) + " matches)");
+    }
+    return Result<std::string>::success(matches.front());
+}
+
 Result<SessionMeta> SessionStore::load_meta(std::string_view id) const {
     std::string id_str(id);
     auto path = meta_path_for(id_str);

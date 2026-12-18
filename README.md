@@ -104,7 +104,9 @@ Flags (from `greencode-cli --help`):
 | `-h`, `--help` | show help |
 
 Subcommands: `auth list\|ls \| import \| login <provider> [--key <k>] \| logout <provider>`,
-`thread list [--json] \| show <id> [--json] \| fork <id> \| delete <id>`,
+`thread list [--json] \| show <id> [--json] \| fork <id> \| delete <id> \| start [text…] \| send <id> <text…>`
+(ids may be unambiguous prefixes; `start` prints the new session id, `send` runs one headless turn
+on an existing thread),
 `config path \| list \| get <key> \| set <key> <value> \| reset <key>` (dotted keys such as
 `worktree.on_start`; edits preserve comments and unknown keys),
 `workflow run <file.json\|toml>`, `acp` (ACP JSON-RPC stdio server), `mcp` (MCP JSON-RPC stdio
