@@ -119,4 +119,13 @@ struct ThreadSearchHit {
 Result<std::vector<ThreadSearchHit>> search_threads(SessionStore& store, const std::string& query,
                                                     size_t limit = 20, size_t content_scan_cap = 100);
 
+// Transcript export renderers shared by the /export slash command and the
+// CLI --export flag. export_transcript_file picks Markdown or self-contained
+// HTML by the path extension (.html/.htm, case-insensitive) and never
+// overwrites an existing file.
+std::string transcript_markdown(const SessionMeta& meta, const std::vector<Message>& messages);
+std::string transcript_html(const SessionMeta& meta, const std::vector<Message>& messages);
+Result<void> export_transcript_file(const SessionMeta& meta, const std::vector<Message>& messages,
+                                    const std::filesystem::path& path);
+
 }  // namespace greencode

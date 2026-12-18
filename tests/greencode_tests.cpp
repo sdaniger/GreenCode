@@ -5152,6 +5152,42 @@ TEST(triage_playbook_investigates_readonly_and_requires_confirmation) {
     ASSERT_TRUE(without.find("ask the user for it") != std::string::npos);
 }
 
+TEST(export_transcript_file_formats_by_extension_and_never_overwrites) {
+    TestHomeGuard home("gc_export_file");
+    SessionMeta meta = SessionMeta::create_new("/tmp/x", "anthropic/claude-x");
+    meta.title = "export me";
+    std::vector<Message> messages;
+    Message m;
+    m.role = Role::User;
+    m.timestamp_ms = 1;
+    m.content.push_back(Block::make_text("hello <b>world</b>"));
+    messages.push_back(m);
+
+    const fs::path dir = make_temp_dir("gc_export");
+    // Markdown by default.
+    const fs::path md = dir / "out.md";
+    ASSERT_OK(export_transcript_file(meta, messages, md));
+    const std::string md_text = read_file(md);
+    ASSERT_TRUE(md_text.find("# export me") != std::string::npos);
+    ASSERT_TRUE(md_text.find("hello <b>world</b>") != std::string::npos);  // verbatim in Markdown
+
+    // HTML for .html (case-insensitive), escaped content.
+    const fs::path html = dir / "out.HTML";
+    ASSERT_OK(export_transcript_file(meta, messages, html));
+    const std::string html_text = read_file(html);
+    ASSERT_TRUE(html_text.find("<!DOCTYPE html>") != std::string::npos);
+    ASSERT_TRUE(html_text.find("hello &lt;b&gt;world&lt;/b&gt;") != std::string::npos);
+
+    // No overwrite on either format.
+    ASSERT_FALSE(export_transcript_file(meta, messages, md).ok);
+    ASSERT_FALSE(export_transcript_file(meta, messages, html).ok);
+
+    // Parent directories are created.
+    const fs::path nested = dir / "a" / "b" / "out.md";
+    ASSERT_OK(export_transcript_file(meta, messages, nested));
+    ASSERT_TRUE(fs::exists(nested));
+}
+
 // ===========================================================================
 // Main
 // ===========================================================================

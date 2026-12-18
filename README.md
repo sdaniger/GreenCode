@@ -92,6 +92,7 @@ Flags (from `greencode-cli --help`):
 | Flag | Meaning |
 |---|---|
 | `-p`, `--prompt <text>` | run one headless turn (`-` reads the prompt from stdin) |
+| `--export <path>` | export the resolved transcript (Markdown, or HTML for `.html` paths) and exit; resolves via `--resume <id>` or the latest session in the cwd, never overwrites |
 | `--text` | line-oriented mode: one turn per stdin line |
 | `--json` | stream NDJSON events on stdout (headless) |
 | `--continue` | resume the latest session in this directory |

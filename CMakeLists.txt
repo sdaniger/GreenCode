@@ -94,6 +94,7 @@ set(GREENCODE_CORE_SOURCES
     src/core/agent/workflow.cpp
     src/core/agent/triage.cpp
     src/core/config_edit.cpp
+    src/core/export.cpp
 )
 
 if(APPLE)

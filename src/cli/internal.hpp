@@ -49,6 +49,7 @@ struct CliOptions {
     bool text = false;                     // --text: one turn per stdin line
     bool continue_latest = false;          // --continue
     std::optional<std::string> resume_id;  // --resume <id>
+    std::optional<std::string> export_path;  // --export <path>: export the resolved transcript and exit
     std::optional<std::string> model;      // --model <spec>
     std::optional<std::string> backend;    // --backend <name>
     std::optional<PermissionMode> mode;    // --mode <ask|full|plan|readonly>

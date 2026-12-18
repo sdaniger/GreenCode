@@ -140,6 +140,7 @@ void print_usage() {
         "      --json                stream NDJSON events on stdout (headless)\n"
         "      --continue            resume the latest session in this directory\n"
         "      --resume <id>         resume a saved session\n"
+        "      --export <path>       export the resolved transcript (Markdown, or HTML for .html) and exit\n"
         "      --model <spec>        model to use, e.g. anthropic/claude-sonnet-5-5\n"
         "      --backend <name>      external backend (default: native)\n"
         "      --mode <mode>         ask | full | plan | readonly\n"
@@ -195,6 +196,10 @@ int main(int argc, char** argv) {
                 auto v = need_value("--resume");
                 if (!v.has_value()) return 2;
                 opts.resume_id = *v;
+            } else if (a == "--export") {
+                auto v = need_value("--export");
+                if (!v.has_value()) return 2;
+                opts.export_path = *v;
             } else if (a == "--model") {
                 auto v = need_value("--model");
                 if (!v.has_value()) return 2;
@@ -272,6 +277,45 @@ int main(int argc, char** argv) {
             return 2;
         }
         opts.cwd = std::filesystem::current_path();
+    }
+
+    if (opts.export_path.has_value()) {
+        if (!opts.subcommand.empty()) {
+            std::fprintf(stderr, "greencode-cli: --export cannot be combined with a subcommand\n");
+            return 2;
+        }
+        if (opts.prompt.has_value() || opts.text) {
+            std::fprintf(stderr, "greencode-cli: --export cannot be combined with -p/--text\n");
+            return 2;
+        }
+        SessionStore store;
+        Result<SessionMeta> meta = Result<SessionMeta>::failure("no session to export");
+        if (opts.resume_id.has_value()) {
+            auto resolved = store.resolve_id(*opts.resume_id);
+            if (resolved.ok) meta = store.load_meta(resolved.value());
+            else meta = Result<SessionMeta>::failure(resolved.err);
+        } else {
+            auto latest = store.latest_for_cwd(opts.cwd);
+            if (latest.ok && latest.value().has_value()) meta = Result<SessionMeta>::success(*latest.value());
+        }
+        if (!meta.ok) {
+            std::fprintf(stderr, "greencode-cli: %s (use --resume <id> or --continue)\n", meta.err.c_str());
+            return 1;
+        }
+        auto full = store.load_full(meta.value().id);
+        if (!full.ok) {
+            std::fprintf(stderr, "greencode-cli: export failed: %s\n", full.err.c_str());
+            return 1;
+        }
+        std::filesystem::path path(*opts.export_path);
+        if (path.is_relative()) path = opts.cwd / path;
+        auto exported = export_transcript_file(meta.value(), full.value().messages, path);
+        if (!exported.ok) {
+            std::fprintf(stderr, "greencode-cli: export failed: %s\n", exported.err.c_str());
+            return 1;
+        }
+        std::printf("exported %zu messages to %s\n", full.value().messages.size(), path.string().c_str());
+        return 0;
     }
 
     if (!opts.subcommand.empty()) {
