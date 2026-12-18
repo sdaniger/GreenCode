@@ -385,6 +385,16 @@ void draw_icon(IRenderer& renderer, IconId id, Rect bounds, Color color, float p
             pen.circle(0.50f, 0.50f, 0.050f);
             pen.circle(0.76f, 0.50f, 0.050f);
             break;
+        case IconId::Pin:
+            pen.outline_rect(0.36f, 0.12f, 0.28f, 0.34f, 0.04f);
+            pen.line(0.24f, 0.50f, 0.76f, 0.50f);
+            pen.line(0.50f, 0.50f, 0.50f, 0.88f);
+            break;
+        case IconId::Archive:
+            pen.outline_rect(0.14f, 0.18f, 0.72f, 0.18f, 0.04f);
+            pen.outline_rect(0.20f, 0.36f, 0.60f, 0.46f, 0.04f);
+            pen.line(0.40f, 0.52f, 0.60f, 0.52f);
+            break;
     }
 }
 

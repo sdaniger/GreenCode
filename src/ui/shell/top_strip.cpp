@@ -130,6 +130,12 @@ void ShellView::render_overlays(IRenderer& r, Size viewport) {
     Impl& impl = *impl_;
     impl.layout.viewport = viewport;
     impl.render_toasts(r);
+    if (!impl.menu_thread_id.empty()) {
+        impl.render_thread_menu(r);
+    } else {
+        impl.hits.thread_menu_card = Rect{};
+        impl.hits.thread_menu_items.clear();
+    }
     if (!impl.open_usage_provider.empty()) {
         impl.render_usage_popover(r);
     } else {
@@ -179,6 +185,16 @@ bool ShellView::handle_event(const InputEvent& ev, Size viewport) {
         }
         impl.update_cursor();
         return true;
+    }
+
+    // Sidebar thread menu and inline rename capture input while open.
+    if (!impl.menu_thread_id.empty() && impl.event_thread_menu(ev)) {
+        impl.update_cursor();
+        return true;
+    }
+    if (!impl.renaming_id.empty() &&
+        (ev.type == InputEvent::Type::KeyDown || ev.type == InputEvent::Type::TextInput)) {
+        return impl.event_sidebar(ev);
     }
 
     // Rail provider usage popover (dismisses on Escape or outside click).

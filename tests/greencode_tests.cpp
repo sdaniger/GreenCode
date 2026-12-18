@@ -2586,6 +2586,28 @@ TEST(provider_and_harness_tables) {
     ASSERT_TRUE(ProviderRegistry::create_external_backend(cfg, "cursor").ok);
 }
 
+TEST(session_reads_legacy_rust_threads) {
+    TestHomeGuard home("gc_legacy_threads");
+    write_file(home.dir / "sessions" / "abc-0.jsonl",
+               "{\"meta\":{\"id\":\"abc-0\",\"cwd\":\"/tmp/proj\",\"title\":\"old thread\","
+               "\"model\":\"anthropic/claude-opus-5-5\",\"backend\":\"native\",\"created\":1794468117}}\n"
+               "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}\n");
+    write_file(home.dir / "threads" / "abc-0.json", "{\"pinned\":true,\"archived\":false,\"mode\":\"full\"}");
+    SessionStore store(2);
+    auto metas = store.list_metas(false);
+    ASSERT_TRUE(metas.ok);
+    ASSERT_EQ(metas.value().size(), 1u);
+    const auto& m = metas.value()[0];
+    ASSERT_EQ(m.id, std::string("abc-0"));
+    ASSERT_EQ(m.title, std::string("old thread"));
+    ASSERT_EQ(m.created, 1794468117000ULL);
+    ASSERT_TRUE(m.pinned);
+    ASSERT_TRUE(m.mode == PermissionMode::Full);
+    auto full = store.load_full("abc-0");
+    ASSERT_TRUE(full.ok);
+    ASSERT_EQ(full.value().messages.size(), 1u);
+}
+
 TEST(types_role_string_roundtrip) {
     ASSERT_EQ(std::string(role_to_str(Role::User)), "user");
     ASSERT_EQ(std::string(role_to_str(Role::Assistant)), "assistant");
@@ -2608,11 +2630,13 @@ public:
     size_t quad_count = 0;
     size_t ring_count = 0;
     std::vector<std::string> texts;
+    std::vector<std::pair<std::string, ui::Rect>> boxes;
 
     void clear_frame() {
         quad_count = 0;
         ring_count = 0;
         texts.clear();
+        boxes.clear();
         clip_stack = {{0.f, 0.f, vp.w, vp.h}};
     }
 
@@ -2645,9 +2669,17 @@ public:
     void push_text(std::string_view utf8, ui::Point, float, ui::Color, ui::FontStyle) override {
         texts.emplace_back(utf8);
     }
-    void push_clipped_text(std::string_view utf8, ui::Rect, float, ui::Color, ui::FontStyle,
+    void push_clipped_text(std::string_view utf8, ui::Rect box, float, ui::Color, ui::FontStyle,
                            bool) override {
         texts.emplace_back(utf8);
+        boxes.emplace_back(std::string(utf8), box);
+    }
+
+    // Rect of the last clipped text exactly equal to `label`, if drawn this frame.
+    std::optional<ui::Rect> box_of(std::string_view label) const {
+        for (auto it = boxes.rbegin(); it != boxes.rend(); ++it)
+            if (it->first == label) return it->second;
+        return std::nullopt;
     }
 
     ui::Size measure_text(std::string_view utf8, float size_px, ui::FontStyle) override {
@@ -2670,6 +2702,60 @@ public:
 };
 
 }  // namespace
+
+TEST(shell_sidebar_thread_menu_pin_and_archive) {
+    TestHomeGuard home("gc_thread_menu");
+    auto store = std::make_shared<SessionStore>(2);
+    SessionMeta meta = SessionMeta::create_new(home.dir, "anthropic/claude-sonnet-5-5");
+    meta.title = "MyThread";
+    ASSERT_TRUE(store->save_meta(meta).ok);
+
+    ui::AppState state(Config::defaults(), store, nullptr);
+    state.active_cwd = home.dir;
+    state.reload_sessions();
+    ui::ShellView shell(state);
+    MockUiRenderer renderer;
+    auto render_pass = [&]() {
+        renderer.clear_frame();
+        ui::Rect main_rc, insp_rc;
+        shell.render_frame(renderer, renderer.vp, main_rc, insp_rc);
+        shell.render_overlays(renderer, renderer.vp);
+    };
+    auto click = [&](ui::Rect rc, int button) {
+        ui::InputEvent ev;
+        ev.type = ui::InputEvent::Type::MouseDown;
+        ev.button = button;
+        ev.pos = {rc.x + 4.f, rc.y + rc.h * 0.5f};
+        return shell.handle_event(ev, renderer.vp);
+    };
+
+    render_pass();
+    auto row = renderer.box_of("MyThread");
+    ASSERT_TRUE(row.has_value());
+    ASSERT_TRUE(click(*row, 1));  // right-click opens the menu
+    render_pass();
+    ASSERT_TRUE(renderer.has_text_containing("Copy thread ID"));
+    auto pin = renderer.box_of("Pin");
+    ASSERT_TRUE(pin.has_value());
+    ASSERT_TRUE(click(*pin, 0));
+    ASSERT_TRUE(store->load_meta(meta.id).value().pinned);
+
+    render_pass();
+    row = renderer.box_of("MyThread");
+    ASSERT_TRUE(row.has_value());
+    ASSERT_TRUE(click(*row, 1));
+    render_pass();
+    auto del = renderer.box_of("Delete");
+    ASSERT_TRUE(del.has_value());
+    ASSERT_TRUE(click(*del, 0));  // first click only arms delete
+    render_pass();
+    ASSERT_TRUE(renderer.has_text_containing("Click again to delete"));
+    auto arch = renderer.box_of("Archive");
+    ASSERT_TRUE(arch.has_value());
+    ASSERT_TRUE(click(*arch, 0));
+    ASSERT_TRUE(store->load_meta(meta.id).value().archived);
+    ASSERT_TRUE(state.sessions.empty());
+}
 
 TEST(shell_rail_usage_popover_click_and_dismiss) {
     TestHomeGuard home("gc_rail_usage");

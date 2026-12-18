@@ -6,6 +6,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace greencode::ui {
@@ -37,7 +40,29 @@ void group_sessions(const AppState& st, std::vector<ProjectGroup>& groups,
         }
         if (!placed) unassigned.push_back(&meta);
     }
+    // Pinned threads float to the top of their group (Synara).
+    auto pinned_first = [](std::vector<const SessionMeta*>& v) {
+        std::stable_partition(v.begin(), v.end(), [](const SessionMeta* m) { return m->pinned; });
+    };
+    for (auto& g : groups) pinned_first(g.threads);
+    pinned_first(unassigned);
 }
+
+SessionMeta* find_meta(AppState& st, const std::string& id) {
+    for (auto& m : st.sessions)
+        if (m.id == id) return &m;
+    return nullptr;
+}
+
+bool thread_running(const AppState& st, const std::string& id) {
+    auto it = st.runtimes.find(id);
+    return it != st.runtimes.end() && it->second && it->second->running;
+}
+
+struct MenuItem {
+    const char* id;
+    IconId icon;
+};
 
 constexpr const char* kChatsKey = "__chats__";
 
@@ -187,16 +212,57 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
             r.draw_provider_badge(provider, badge_rc, accent);
         }
 
-        // Trailing: unread dot.
-        if (!running && meta.unread) {
-            r.push_quad({row.right() - 14.f, row.y + row.h * 0.5f - 3.f, 6.f, 6.f}, tk.accent,
-                        3.f);
+        const float text_x = badge_rc.right() + 6.f;
+
+        // Inline rename field replaces the title while editing.
+        if (renaming_id == meta.id) {
+            const Rect field{text_x - 2.f, row.y + 3.f, row.right() - text_x - 2.f, row.h - 6.f};
+            r.push_quad(field, tk.editor_bg, metrics::RADIUS_SM, 1.f, tk.border_focus);
+            const Rect text_rc{field.x + 5.f, field.y, field.w - 10.f, field.h};
+            r.push_clipped_text(rename_buf, text_rc, metrics::TEXT_UI, tk.foreground, FontStyle::Ui,
+                                true);
+            if (std::fmod(r.animation_time(), 1.f) < 0.5f) {
+                const float tw = r.measure_text(rename_buf, metrics::TEXT_UI, FontStyle::Ui).w;
+                r.push_quad({std::min(text_rc.x + tw, field.right() - 4.f), field.y + 4.f, 1.5f,
+                             field.h - 8.f},
+                            tk.accent);
+            }
+            if (st.window) st.window->set_ime_rect(field);
+            H.sidebar_rename_field = field;
+            H.sidebar_threads.push_back({row, meta.id});
+            y += row.h;
+            return;
+        }
+
+        // Hover actions (Pin / Archive), otherwise pin marker and unread dot.
+        float trailing = row.right() - 6.f;
+        if (hovered && !running) {
+            const Rect arch{trailing - 22.f, row.y + (row.h - 22.f) * 0.5f, 22.f, 22.f};
+            const Rect pin{arch.x - 24.f, arch.y, 22.f, 22.f};
+            for (auto [rc, icon, list] :
+                 {std::tuple{arch, IconId::Archive, &H.sidebar_thread_archive},
+                  std::tuple{pin, IconId::Pin, &H.sidebar_thread_pin}}) {
+                const bool over = rc.contains(mp);
+                if (over) r.push_quad(rc, tk.list_active, metrics::RADIUS_SM);
+                const bool lit = over || (icon == IconId::Pin && meta.pinned);
+                r.draw_icon(icon, shell::centered_rect(rc, 13.f, 13.f),
+                            lit ? tk.foreground : tk.text_tertiary);
+                list->push_back({rc, meta.id});
+            }
+            trailing = pin.x - 2.f;
+        } else if (meta.pinned) {
+            r.draw_icon(IconId::Pin, {trailing - 13.f, row.y + (row.h - 13.f) * 0.5f, 13.f, 13.f},
+                        tk.text_tertiary);
+            trailing -= 17.f;
+        }
+        if (!running && meta.unread && !hovered) {
+            r.push_quad({trailing - 8.f, row.y + row.h * 0.5f - 3.f, 6.f, 6.f}, tk.accent, 3.f);
+            trailing -= 10.f;
         }
 
         // 13px ellipsized title.
         const std::string title = meta.title.empty() ? "New thread" : meta.title;
-        const float text_x = badge_rc.right() + 6.f;
-        const float text_w = std::max(0.f, row.right() - 20.f - text_x);
+        const float text_w = std::max(0.f, trailing - 4.f - text_x);
         if (text_w > 4.f) {
             const std::string shown =
                 shell::ellipsize(r, title, text_w, metrics::TEXT_UI, FontStyle::Ui);
@@ -372,8 +438,33 @@ bool ShellView::Impl::event_sidebar(const InputEvent& ev) {
 
     switch (ev.type) {
         case InputEvent::Type::MouseDown: {
-            if (ev.button != 0) return false;
             const Point p = ev.pos;
+            if (!renaming_id.empty() && !H.sidebar_rename_field.contains(p)) commit_rename();
+            if (ev.button == 1) {
+                for (const auto& h : H.sidebar_threads) {
+                    if (h.rect.contains(p)) {
+                        menu_thread_id = h.key;
+                        menu_pos = p;
+                        menu_confirm_delete = false;
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if (ev.button != 0) return false;
+            if (H.sidebar_rename_field.contains(p)) return true;
+            for (const auto& h : H.sidebar_thread_pin) {
+                if (h.rect.contains(p)) {
+                    thread_action(h.key, "pin");
+                    return true;
+                }
+            }
+            for (const auto& h : H.sidebar_thread_archive) {
+                if (h.rect.contains(p)) {
+                    thread_action(h.key, "archive");
+                    return true;
+                }
+            }
             if (H.sidebar_seam.contains(p)) {
                 if (ev.click_count >= 2) {
                     st.sidebar_width = metrics::SIDEBAR_DEFAULT_WIDTH;
@@ -470,6 +561,20 @@ bool ShellView::Impl::event_sidebar(const InputEvent& ev) {
             }
             return false;
         case InputEvent::Type::KeyDown:
+            if (!renaming_id.empty()) {
+                if (ev.key == KeyCode::Escape) {
+                    renaming_id.clear();
+                } else if (ev.key == KeyCode::Enter) {
+                    commit_rename();
+                } else if (ev.key == KeyCode::Backspace) {
+                    shell::utf8_pop_back(rename_buf);
+                } else if (shell::is_cmd_key(ev, 'v') && st.window) {
+                    std::string clip = st.window->clipboard_get();
+                    std::replace(clip.begin(), clip.end(), '\n', ' ');
+                    rename_buf += clip;
+                }
+                return true;
+            }
             if (st.search_focused) {
                 if (ev.key == KeyCode::Escape) {
                     st.search_focused = false;
@@ -487,6 +592,10 @@ bool ShellView::Impl::event_sidebar(const InputEvent& ev) {
             }
             return false;
         case InputEvent::Type::TextInput:
+            if (!renaming_id.empty()) {
+                rename_buf += ev.text;
+                return true;
+            }
             if (st.search_focused) {
                 st.sidebar_filter += ev.text;
                 return true;
@@ -494,6 +603,144 @@ bool ShellView::Impl::event_sidebar(const InputEvent& ev) {
             return false;
         default:
             return false;
+    }
+}
+
+}  // namespace greencode::ui
+
+namespace greencode::ui {
+
+namespace {
+constexpr float kMenuW = 208.f;
+constexpr float kMenuRowH = 28.f;
+const char* menu_label(const std::string& id, const SessionMeta& m, bool confirm_delete) {
+    if (id == "open") return "Open";
+    if (id == "pin") return m.pinned ? "Unpin" : "Pin";
+    if (id == "rename") return "Rename";
+    if (id == "unread") return m.unread ? "Mark as read" : "Mark as unread";
+    if (id == "copy_id") return "Copy thread ID";
+    if (id == "archive") return "Archive";
+    if (id == "delete") return confirm_delete ? "Click again to delete" : "Delete";
+    return "";
+}
+}  // namespace
+
+void ShellView::Impl::render_thread_menu(IRenderer& r) {
+    const Theme& tk = r.theme();
+    shell::ShellHits& H = hits;
+    H.thread_menu_items.clear();
+    const SessionMeta* meta = find_meta(state, menu_thread_id);
+    if (!meta) {
+        menu_thread_id.clear();
+        return;
+    }
+    static const MenuItem kItems[] = {
+        {"open", IconId::ExternalOpen}, {"pin", IconId::Pin},       {"rename", IconId::NewThread},
+        {"unread", IconId::Eye},        {"copy_id", IconId::Copy},  {"archive", IconId::Archive},
+        {"delete", IconId::Close},
+    };
+    const float h = 8.f + kMenuRowH * 7.f + 9.f;  // + separator before Archive
+    Rect card{menu_pos.x, menu_pos.y, kMenuW, h};
+    const Size vp = layout.viewport;
+    if (card.right() > vp.w - 8.f) card.x = vp.w - 8.f - card.w;
+    if (card.bottom() > vp.h - 8.f) card.y = std::max(8.f, vp.h - 8.f - card.h);
+    r.push_quad(card, tk.popover_bg, metrics::RADIUS_LG, 1.f, tk.popover_border, 18.f);
+    H.thread_menu_card = card;
+
+    float y = card.y + 4.f;
+    for (const auto& item : kItems) {
+        const std::string id = item.id;
+        if (id == "archive") {
+            r.push_quad({card.x + 8.f, y + 4.f, card.w - 16.f, 1.f}, tk.border);
+            y += 9.f;
+        }
+        const Rect row{card.x + 4.f, y, card.w - 8.f, kMenuRowH};
+        const bool danger = id == "delete";
+        if (row.contains(mouse)) r.push_quad(row, tk.list_hover, metrics::RADIUS_SM);
+        const Color fg = danger ? tk.destructive : tk.foreground;
+        r.draw_icon(item.icon, {row.x + 8.f, row.y + 7.f, 14.f, 14.f}, danger ? tk.destructive : tk.text_secondary);
+        r.push_clipped_text(menu_label(id, *meta, menu_confirm_delete),
+                            {row.x + 30.f, row.y, row.w - 34.f, row.h}, metrics::TEXT_UI_SM, fg,
+                            FontStyle::Ui, true);
+        H.thread_menu_items.push_back({row, id});
+        y += kMenuRowH;
+    }
+}
+
+bool ShellView::Impl::event_thread_menu(const InputEvent& ev) {
+    shell::ShellHits& H = hits;
+    if (ev.type == InputEvent::Type::KeyDown && ev.key == KeyCode::Escape) {
+        menu_thread_id.clear();
+        return true;
+    }
+    if (ev.type != InputEvent::Type::MouseDown) return false;
+    for (const auto& h : H.thread_menu_items) {
+        if (!h.rect.contains(ev.pos)) continue;
+        if (h.key == "delete" && !menu_confirm_delete) {
+            menu_confirm_delete = true;  // destructive: require a second click
+            return true;
+        }
+        const std::string id = menu_thread_id;
+        menu_thread_id.clear();
+        thread_action(id, h.key);
+        return true;
+    }
+    menu_thread_id.clear();  // click outside closes the menu and is consumed
+    return true;
+}
+
+void ShellView::Impl::thread_action(const std::string& id, const std::string& action) {
+    AppState& st = state;
+    SessionMeta* m = find_meta(st, id);
+    if (!m) return;
+    auto save = [&] {
+        if (st.store) (void)st.store->save_meta(*m);
+    };
+    if (action == "open") {
+        st.open_thread(id);
+    } else if (action == "pin") {
+        m->pinned = !m->pinned;
+        save();
+    } else if (action == "rename") {
+        renaming_id = id;
+        rename_buf = m->title;
+    } else if (action == "unread") {
+        m->unread = !m->unread;
+        save();
+    } else if (action == "copy_id") {
+        if (st.window) st.window->clipboard_set(id);
+        st.push_toast("Copied thread ID");
+    } else if (action == "archive" || action == "delete") {
+        if (thread_running(st, id)) {
+            st.push_toast("Stop the thread first", "", true);
+            return;
+        }
+        st.close_tab(id);
+        if (action == "archive") {
+            m->archived = true;
+            save();
+            st.push_toast("Archived thread", m->title);
+        } else {
+            const std::string title = m->title;
+            if (st.store) (void)st.store->delete_session(id);
+            st.push_toast("Deleted thread", title);
+        }
+        st.reload_sessions();  // invalidates m
+    }
+}
+
+void ShellView::Impl::commit_rename() {
+    const std::string id = std::exchange(renaming_id, std::string{});
+    std::string title = rename_buf;
+    const auto b = title.find_first_not_of(" \t");
+    const auto e = title.find_last_not_of(" \t");
+    title = b == std::string::npos ? "" : title.substr(b, e - b + 1);
+    if (title.empty()) return;
+    if (SessionMeta* m = find_meta(state, id)) {
+        m->title = title;
+        if (state.store) (void)state.store->save_meta(*m);
+        for (auto& tab : state.tabs)
+            if (tab.session_id == id) tab.title = title;
     }
 }
 

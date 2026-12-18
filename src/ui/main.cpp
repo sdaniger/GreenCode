@@ -136,6 +136,7 @@ int main(int argc, char* argv[]) {
         cwd = chosen.empty() ? user_home_dir() : chosen;
     }
     state.active_cwd = cwd;
+    state.reload_sessions();  // rebuild projects so the Finder-launch cwd "/" doesn't linger
     state.add_project(cwd);
 
     // Apply theme from config.

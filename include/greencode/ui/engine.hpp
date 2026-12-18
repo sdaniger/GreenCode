@@ -306,6 +306,8 @@ enum class IconId : uint16_t {
     HelpCircle,
     UserCircle,
     Ellipsis,
+    Pin,
+    Archive,
 };
 
 enum class CursorStyle : uint8_t {

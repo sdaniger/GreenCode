@@ -1,6 +1,8 @@
 #include "greencode/core/session.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <optional>
 #include <fstream>
 #include <sstream>
 
@@ -156,6 +158,41 @@ bool read_file_to_string(const std::filesystem::path& path, std::string& out) {
     return true;
 }
 
+// Threads written by the Rust GreenCode: sessions/<id>.jsonl starts with {"meta":{...}}
+// (created in seconds) and UI flags live in threads/<id>.json.
+std::optional<SessionMeta> read_legacy_jsonl_meta(const std::string& id) {
+    const auto path = jsonl_path_for(id);
+    std::ifstream file(path);
+    std::string first;
+    if (!file || !std::getline(file, first)) return std::nullopt;
+    auto j = Json::parse(first);
+    if (!j || !j->is_object() || !(*j)["meta"].is_object()) return std::nullopt;
+    SessionMeta meta = SessionMeta::from_json((*j)["meta"]);
+    if (meta.id.empty()) meta.id = id;
+    if (meta.created > 0 && meta.created < 100000000000ULL) meta.created *= 1000;  // s -> ms
+    if (meta.updated == 0) {
+        std::error_code ec;
+        const auto t = std::filesystem::last_write_time(path, ec);
+        if (!ec) {
+            meta.updated = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::filesystem::file_time_type::clock::to_sys(t).time_since_epoch())
+                    .count());
+        }
+        if (meta.updated == 0) meta.updated = meta.created;
+    }
+    std::string ui;
+    if (read_file_to_string(home_dir() / "threads" / (id + ".json"), ui)) {
+        if (auto t = Json::parse(ui); t && t->is_object()) {
+            meta.pinned = t->get_bool("pinned", false);
+            meta.archived = t->get_bool("archived", false);
+            meta.mode = permission_mode_from_str(t->get_str("mode", "ask"));
+        }
+    }
+    if (meta.title.empty()) meta.title = "Untitled thread";
+    return meta;
+}
+
 bool write_string_to_file(const std::filesystem::path& path, std::string_view content) {
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
@@ -179,6 +216,15 @@ Result<std::vector<SessionMeta>> SessionStore::list_metas(bool include_archived)
         if (ec) break;
         const auto& path = entry.path();
         std::string filename = path.filename().string();
+        if (path.extension() == ".jsonl") {
+            const std::string id = path.stem().string();
+            std::error_code mec;
+            if (std::filesystem::exists(meta_path_for(id), mec)) continue;  // listed via .meta.json
+            if (auto legacy = read_legacy_jsonl_meta(id)) {
+                if (include_archived || !legacy->archived) metas.push_back(std::move(*legacy));
+            }
+            continue;
+        }
         // Only read *.meta.json files
         if (filename.size() < 10) continue;
         if (filename.compare(filename.size() - 10, 10, ".meta.json") != 0) continue;
@@ -229,6 +275,7 @@ Result<SessionMeta> SessionStore::load_meta(std::string_view id) const {
         // Fall back to legacy .json
         auto legacy = legacy_path_for(id_str);
         if (!read_file_to_string(legacy, content)) {
+            if (auto m = read_legacy_jsonl_meta(id_str)) return Result<SessionMeta>::success(std::move(*m));
             return Result<SessionMeta>::failure("session not found: " + id_str);
         }
     }
@@ -309,7 +356,7 @@ Result<SessionRecord> SessionStore::load_full(std::string_view id) {
             while (std::getline(file, line)) {
                 if (line.empty()) continue;
                 auto j = Json::parse(line);
-                if (j) {
+                if (j && !(j->is_object() && j->contains("meta"))) {  // skip legacy header line
                     messages.push_back(Message::from_json(*j));
                 }
             }

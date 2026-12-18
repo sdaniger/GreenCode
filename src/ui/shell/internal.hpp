@@ -431,6 +431,11 @@ struct ShellHits {
     Rect sidebar_header_chevron{};
     std::vector<KeyedHit> sidebar_projects{};
     std::vector<KeyedHit> sidebar_threads{};  // key = session id
+    std::vector<KeyedHit> sidebar_thread_pin{};
+    std::vector<KeyedHit> sidebar_thread_archive{};
+    Rect sidebar_rename_field{};
+    Rect thread_menu_card{};
+    std::vector<KeyedHit> thread_menu_items{};  // key = action id
     std::vector<KeyedHit> sidebar_show_more{};
     Rect sidebar_chats_header{};
     Rect settings_back{};
@@ -593,6 +598,13 @@ struct ShellView::Impl {
     uint64_t usage_refreshed_ms = 0;
     std::vector<shell::UsageRingInfo> usage_rings;
     std::string open_usage_provider;
+
+    // Sidebar thread context menu & inline rename (sidebar.cpp).
+    std::string menu_thread_id;
+    Point menu_pos{};
+    bool menu_confirm_delete = false;
+    std::string renaming_id;
+    std::string rename_buf;
     Rect open_usage_anchor{};
     std::shared_ptr<shell::QuotaCache> quota_cache = std::make_shared<shell::QuotaCache>();
 
@@ -605,6 +617,7 @@ struct ShellView::Impl {
 
     // Overlays (rail.cpp / palette.cpp / toasts.cpp / shortcuts_modal.cpp).
     void render_usage_popover(IRenderer& r);
+    void render_thread_menu(IRenderer& r);
     void render_palette(IRenderer& r);
     void render_toasts(IRenderer& r);
     void render_shortcuts_modal(IRenderer& r);
@@ -613,6 +626,9 @@ struct ShellView::Impl {
     bool event_top_strip(const InputEvent& ev);
     bool event_rail(const InputEvent& ev);
     bool event_usage_popover(const InputEvent& ev);
+    bool event_thread_menu(const InputEvent& ev);
+    void thread_action(const std::string& id, const std::string& action);
+    void commit_rename();
     bool event_sidebar(const InputEvent& ev);
     bool event_palette(const InputEvent& ev);
     bool event_toasts(const InputEvent& ev);
