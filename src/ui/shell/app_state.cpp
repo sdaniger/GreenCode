@@ -243,6 +243,16 @@ std::vector<TranscriptTurn> turns_from_messages(const std::vector<Message>& mess
             target = &turns.back();
         }
         if (asked_ms > 0 && m.timestamp_ms > asked_ms) target->duration_ms = m.timestamp_ms - asked_ms;
+        // Persisted failed-turn annotation: an assistant message with empty content
+        // whose error string says why the turn failed. Attach it to the target turn,
+        // merging into the last assistant turn like any other assistant message; when
+        // it follows a user message the fresh turn created above carries just the
+        // error, which puts the error bubble right after the user bubble. The turn is
+        // kept by the empty-turn drop below because its error is non-empty.
+        if (!m.error.empty()) {
+            if (!target->error.empty()) target->error += "\n";
+            target->error += m.error;
+        }
         for (const auto& b : m.content) {
             switch (b.kind) {
                 case Block::Kind::Text:
@@ -276,12 +286,13 @@ std::vector<TranscriptTurn> turns_from_messages(const std::vector<Message>& mess
         }
     }
     if (!turns.empty()) settle_answer(turns.back());
-    // Drop assistant turns that ended up completely empty.
+    // Drop assistant turns that ended up completely empty. A turn carrying only a
+    // persisted error annotation is kept: it is the error bubble of a failed turn.
     turns.erase(std::remove_if(turns.begin(), turns.end(),
                                [](const TranscriptTurn& t) {
                                    return t.kind == TranscriptTurn::Kind::Assistant &&
                                           t.text.empty() && t.thinking.empty() &&
-                                          t.work_logs.empty();
+                                          t.work_logs.empty() && t.error.empty();
                                }),
                 turns.end());
     return turns;

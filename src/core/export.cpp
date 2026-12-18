@@ -34,6 +34,13 @@ std::string transcript_markdown(const SessionMeta& meta, const std::vector<Messa
     out << "- Mode: " << permission_mode_to_str(meta.mode) << "\n";
     out << "- Messages: " << messages.size() << "\n\n---\n\n";
     for (const Message& m : messages) {
+        // Persisted failed-turn annotation: an assistant message with empty content
+        // carrying only an error string. Render it as an error note instead of a
+        // mysterious empty assistant reply.
+        if (m.content.empty() && !m.error.empty()) {
+            out << "## Error\n\n" << m.error << "\n\n---\n\n";
+            continue;
+        }
         out << (m.role == Role::User ? "## User" : "## Assistant") << "\n\n";
         for (const Block& b : m.content) {
             switch (b.kind) {
@@ -57,6 +64,7 @@ std::string transcript_markdown(const SessionMeta& meta, const std::vector<Messa
                     break;
             }
         }
+        if (!m.error.empty()) out << "**Error:** " << m.error << "\n\n";
         out << "---\n\n";
     }
     return out.str();
@@ -78,6 +86,7 @@ std::string transcript_html(const SessionMeta& meta, const std::vector<Message>&
         << "pre{background:#f5f5f7;border-radius:8px;padding:.8rem;overflow-x:auto;"
         << "white-space:pre-wrap;word-break:break-word}\n"
         << ".user pre{background:#e8f0fe}\n"
+        << ".error pre,pre.error{background:#fdecea;color:#8c1d18}\n"
         << "details{margin:.4rem 0} summary{cursor:pointer;color:#6e6e73}\n"
         << "img{max-width:100%;border-radius:8px}\n"
         << "</style>\n</head>\n<body>\n"
@@ -87,6 +96,13 @@ std::string transcript_html(const SessionMeta& meta, const std::vector<Message>&
         << messages.size() << " messages</p>\n";
     for (const Message& m : messages) {
         const bool user = m.role == Role::User;
+        // Persisted failed-turn annotation: empty content + error string. Render it
+        // as a distinct error block instead of an empty assistant section.
+        if (m.content.empty() && !m.error.empty()) {
+            out << "<section class=\"error\">\n<h2>Error</h2>\n<pre>" << html_escape(m.error)
+                << "</pre>\n</section>\n";
+            continue;
+        }
         out << "<section class=\"" << (user ? "user" : "assistant") << "\">\n<h2>"
             << (user ? "User" : "Assistant") << "</h2>\n";
         for (const Block& b : m.content) {
@@ -116,6 +132,7 @@ std::string transcript_html(const SessionMeta& meta, const std::vector<Message>&
                     break;
             }
         }
+        if (!m.error.empty()) out << "<pre class=\"error\">" << html_escape(m.error) << "</pre>\n";
         out << "</section>\n";
     }
     out << "</body>\n</html>\n";

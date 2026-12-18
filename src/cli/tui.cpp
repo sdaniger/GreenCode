@@ -167,6 +167,10 @@ void append_message_lines(TuiState& st, const Message& m) {
                 break;
         }
     }
+    // Persisted failed-turn annotation (an assistant message with empty content and
+    // an error string): render it when the transcript is rebuilt from the store on
+    // startup or session switch, matching the live Event::Kind::Error line.
+    if (!m.error.empty()) push_line(st, LineKind::Error, m.error);
 }
 
 // ---------------------------------------------------------------------------

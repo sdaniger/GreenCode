@@ -151,6 +151,11 @@ struct Message {
     Role role = Role::User;
     std::vector<Block> content;
     uint64_t timestamp_ms = 0;
+    // UI annotation for a failed turn (provider error, persistence failure).
+    // Set on an appended assistant-role message with empty content so the
+    // transcript shows why a user message got no reply, even after reload.
+    // Never sent to providers: history building filters these out.
+    std::string error;
 
     static Message user(std::string text) {
         Message m;

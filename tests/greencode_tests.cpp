@@ -4793,8 +4793,12 @@ TEST(slash_unknown_command_still_runs_a_turn) {
     ASSERT_TRUE(events_text_of(evs, Event::Kind::Error).find("unknown provider") != std::string::npos);
     auto loaded = store->load_full(meta.id);
     ASSERT_OK(loaded);
-    ASSERT_EQ(loaded.value().messages.size(), 1u);
+    // The failed turn persists the user message plus an error annotation so the
+    // dangling prompt still explains itself after a reload.
+    ASSERT_EQ(loaded.value().messages.size(), 2u);
     ASSERT_TRUE(loaded.value().messages.front().content.front().text == "/nonexistent command");
+    ASSERT_FALSE(loaded.value().messages.back().error.empty());
+    ASSERT_TRUE(loaded.value().messages.back().content.empty());
 }
 
 // ===========================================================================
@@ -5698,7 +5702,8 @@ TEST(headless_line_mode_switches_session_on_fork_and_resume) {
     ASSERT_OK(a_full);
     ASSERT_EQ(a_full.value().messages.size(), 1u);  // A untouched
 
-    // Exactly one new session (the fork) exists, holding origin + hello.
+    // Exactly one new session (the fork) exists, holding origin + hello + the
+    // failed turn's persisted error annotation.
     auto metas = store->list_metas();
     ASSERT_OK(metas);
     std::string fork_id;
@@ -5708,11 +5713,12 @@ TEST(headless_line_mode_switches_session_on_fork_and_resume) {
     ASSERT_FALSE(fork_id.empty());
     auto fork_full = store->load_full(fork_id);
     ASSERT_OK(fork_full);
-    ASSERT_EQ(fork_full.value().messages.size(), 2u);
-    const Message& fork_last = fork_full.value().messages.back();
-    ASSERT_TRUE(fork_last.role == Role::User);
-    ASSERT_FALSE(fork_last.content.empty());
-    ASSERT_EQ(fork_last.content.front().text, "hello");
+    ASSERT_EQ(fork_full.value().messages.size(), 3u);
+    const Message& fork_prompt = fork_full.value().messages[1];
+    ASSERT_TRUE(fork_prompt.role == Role::User);
+    ASSERT_FALSE(fork_prompt.content.empty());
+    ASSERT_EQ(fork_prompt.content.front().text, "hello");
+    ASSERT_FALSE(fork_full.value().messages[2].error.empty());  // annotation
 
     // /resume <prefix> then a prompt: the prompt must land on B, and A stays
     // untouched. Starts from A again like a fresh invocation would.
@@ -5727,15 +5733,135 @@ TEST(headless_line_mode_switches_session_on_fork_and_resume) {
 
     auto b_full = store->load_full(b.id);
     ASSERT_OK(b_full);
-    ASSERT_EQ(b_full.value().messages.size(), 2u);  // bee + world
-    const Message& b_last = b_full.value().messages.back();
-    ASSERT_TRUE(b_last.role == Role::User);
-    ASSERT_FALSE(b_last.content.empty());
-    ASSERT_EQ(b_last.content.front().text, "world");
+    ASSERT_EQ(b_full.value().messages.size(), 3u);  // bee + world + annotation
+    const Message& b_prompt = b_full.value().messages[1];
+    ASSERT_TRUE(b_prompt.role == Role::User);
+    ASSERT_FALSE(b_prompt.content.empty());
+    ASSERT_EQ(b_prompt.content.front().text, "world");
+    ASSERT_FALSE(b_full.value().messages[2].error.empty());
 
     auto a_full2 = store->load_full(a.id);
     ASSERT_OK(a_full2);
     ASSERT_EQ(a_full2.value().messages.size(), 1u);  // A still untouched
+}
+
+// ---------------------------------------------------------------------------
+// Persisted turn-error annotations (failed turns must survive reload)
+// ---------------------------------------------------------------------------
+
+TEST(message_error_annotation_roundtrip) {
+    // to_json/from_json preserve the annotation; omitted entirely when empty.
+    Message m = Message::assistant_text("partial reply");
+    m.error = "provider exploded";
+    const Json j = m.to_json();
+    ASSERT_EQ(j.get_str("error"), "provider exploded");
+    const Message back = Message::from_json(j);
+    ASSERT_EQ(back.error, "provider exploded");
+    ASSERT_TRUE(back.role == Role::Assistant);
+    ASSERT_EQ(back.content.size(), 1u);
+
+    const Message clean = Message::user("hi");
+    ASSERT_TRUE(clean.to_json().get_str("error").empty());
+    ASSERT_TRUE(Message::from_json(clean.to_json()).error.empty());
+
+    // Store round-trip through the JSONL session file.
+    TestHomeGuard home("gc_msg_error_rt");
+    SessionStore store;
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_OK(store.save_meta(meta));
+    ASSERT_OK(store.append_message(meta.id, Message::user("question")));
+    Message ann;
+    ann.role = Role::Assistant;
+    ann.timestamp_ms = 2;
+    ann.error = "provider exploded";
+    ASSERT_OK(store.append_message(meta.id, ann));
+    auto full = store.load_full(meta.id);
+    ASSERT_OK(full);
+    ASSERT_EQ(full.value().messages.size(), 2u);
+    ASSERT_EQ(full.value().messages[1].error, "provider exploded");
+    ASSERT_TRUE(full.value().messages[1].content.empty());
+}
+
+TEST(failed_turn_persists_error_annotation) {
+    TestHomeGuard home("gc_failed_turn_annotation");
+    auto store = std::make_shared<SessionStore>();
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_OK(store->save_meta(meta));
+
+    AgentSession session(Config::defaults(), meta, store);
+    // Unknown provider: the turn fails fast with an Error event.
+    auto evs = run_prompt_events(session, "hello");
+    ASSERT_TRUE(events_have_kind(evs, Event::Kind::Error));
+    ASSERT_TRUE(events_have_kind(evs, Event::Kind::Done));
+
+    // The store now holds the user message plus a persisted error annotation.
+    auto full = store->load_full(meta.id);
+    ASSERT_OK(full);
+    ASSERT_EQ(full.value().messages.size(), 2u);
+    const Message& ann = full.value().messages[1];
+    ASSERT_TRUE(ann.role == Role::Assistant);
+    ASSERT_TRUE(ann.content.empty());
+    ASSERT_FALSE(ann.error.empty());
+
+    // A second failed turn appends another annotation and still completes.
+    auto evs2 = run_prompt_events(session, "again");
+    ASSERT_TRUE(events_have_kind(evs2, Event::Kind::Error));
+    auto full2 = store->load_full(meta.id);
+    ASSERT_OK(full2);
+    ASSERT_EQ(full2.value().messages.size(), 4u);
+    ASSERT_FALSE(full2.value().messages[3].error.empty());
+}
+
+TEST(turns_from_messages_renders_error_annotation) {
+    // Failed turn: user message followed by an error annotation rebuilds as a
+    // user turn plus an assistant turn carrying the error (the error bubble).
+    std::vector<Message> msgs;
+    msgs.push_back(Message::user("question"));
+    Message ann;
+    ann.role = Role::Assistant;
+    ann.timestamp_ms = 2;
+    ann.error = "provider exploded";
+    msgs.push_back(ann);
+
+    auto turns = ui::turns_from_messages(msgs);
+    ASSERT_EQ(turns.size(), 2u);
+    ASSERT_TRUE(turns[0].kind == ui::TranscriptTurn::Kind::User);
+    ASSERT_EQ(turns[0].text, "question");
+    ASSERT_TRUE(turns[1].kind == ui::TranscriptTurn::Kind::Assistant);
+    ASSERT_EQ(turns[1].error, "provider exploded");
+    ASSERT_TRUE(turns[1].text.empty());
+
+    // Mid-conversation annotation merges into the preceding assistant turn.
+    std::vector<Message> msgs2;
+    msgs2.push_back(Message::user("q"));
+    msgs2.push_back(Message::assistant_text("partial answer"));
+    Message ann2;
+    ann2.role = Role::Assistant;
+    ann2.timestamp_ms = 3;
+    ann2.error = "stream died";
+    msgs2.push_back(ann2);
+    auto turns2 = ui::turns_from_messages(msgs2);
+    ASSERT_EQ(turns2.size(), 2u);
+    ASSERT_EQ(turns2[1].text, "partial answer");
+    ASSERT_EQ(turns2[1].error, "stream died");
+}
+
+TEST(export_renders_error_annotation) {
+    TestHomeGuard home("gc_export_error");
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    meta.title = "export error test";
+    std::vector<Message> msgs;
+    msgs.push_back(Message::user("question"));
+    Message ann;
+    ann.role = Role::Assistant;
+    ann.timestamp_ms = 2;
+    ann.error = "provider exploded";
+    msgs.push_back(ann);
+
+    const std::string md = transcript_markdown(meta, msgs);
+    ASSERT_TRUE(md.find("provider exploded") != std::string::npos);
+    const std::string html = transcript_html(meta, msgs);
+    ASSERT_TRUE(html.find("provider exploded") != std::string::npos);
 }
 
 // Drives one HTTP request through serve's handle_connection over a

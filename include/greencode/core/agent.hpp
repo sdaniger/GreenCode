@@ -93,8 +93,15 @@ private:
     std::shared_ptr<IBackend> backend_;       // external agent kept across turns; worker thread only
     std::atomic<bool> backend_reset_{false};  // drop backend_ before the next turn
     PermissionMode pre_plan_mode_ = PermissionMode::Ask;  // /plan toggle remembers the prior mode
+    // Worker-thread only: error text recorded by emit_turn_error during the active
+    // turn; TurnFinalizer persists it as a transcript annotation when the turn fails.
+    std::string turn_error_;
 
     void join_worker();
+    // Emits an Error event and records the text in turn_error_ (worker thread only).
+    // Deliberately not named emit_error: a member with that name would hide the
+    // free emit_error that slash_commands.cpp calls inside AgentSession members.
+    void emit_turn_error(const std::string& text);
     void run_turn_worker(std::string prompt, std::vector<ImageAttachment> images);
     // Runs a core slash command on the worker thread, emitting Notify/Error events.
     // Returns true when the text was a known command (no turn should run).

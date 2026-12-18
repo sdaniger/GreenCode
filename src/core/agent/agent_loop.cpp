@@ -30,9 +30,25 @@ private:
 
 class TurnFinalizer {
 public:
-    TurnFinalizer(std::atomic<bool>& running, EventQueue& events, const std::atomic<bool>& cancel)
-        : running_(running), events_(events), cancel_(cancel) {}
+    TurnFinalizer(std::atomic<bool>& running, EventQueue& events, const std::atomic<bool>& cancel,
+                  std::shared_ptr<SessionStore> store, const std::string& session_id,
+                  const std::string& turn_error)
+        : running_(running), events_(events), cancel_(cancel), store_(std::move(store)),
+          session_id_(session_id), turn_error_(turn_error) {}
     ~TurnFinalizer() {
+        // Best-effort transcript annotation for a failed turn: an assistant-role
+        // message with empty content carrying the error text, so a dangling user
+        // message still explains itself after a reload. Cancelled turns and turns
+        // without a recorded error persist nothing. Runs before Done so a frontend
+        // that reloads on Done already sees the annotation.
+        if (store_ && !session_id_.empty() && !turn_error_.empty() &&
+            !cancel_.load(std::memory_order_acquire)) {
+            Message annotation;
+            annotation.role = Role::Assistant;
+            annotation.timestamp_ms = unix_time_ms();
+            annotation.error = turn_error_;
+            (void)store_->append_message(session_id_, annotation);
+        }
         running_.store(false, std::memory_order_release);
         Event done;
         done.kind = Event::Kind::Done;
@@ -44,15 +60,12 @@ private:
     std::atomic<bool>& running_;
     EventQueue& events_;
     const std::atomic<bool>& cancel_;
+    std::shared_ptr<SessionStore> store_;
+    // References the worker's live meta.id, which may still be created mid-turn.
+    const std::string& session_id_;
+    // References AgentSession::turn_error_ (worker thread only).
+    const std::string& turn_error_;
 };
-
-void emit_error(EventQueue& events, const std::string& text) {
-    Event event;
-    event.kind = Event::Kind::Error;
-    event.text = text;
-    event.is_error = true;
-    events.push(std::move(event));
-}
 
 // The thread so far as plain text, for an external agent that starts without it. Keeps the tail.
 std::string transcript_text(const std::vector<Message>& messages) {
@@ -436,8 +449,18 @@ Result<void> AgentSession::rewind_to(size_t message_index) {
     return saved ? Result<void>::success() : Result<void>::failure(saved.err);
 }
 
+void AgentSession::emit_turn_error(const std::string& text) {
+    // Worker thread only: remember the failure so TurnFinalizer can persist it as
+    // a transcript annotation, then surface it to the UI exactly as before.
+    turn_error_ = text;
+    Event event;
+    event.kind = Event::Kind::Error;
+    event.text = text;
+    event.is_error = true;
+    events_.push(std::move(event));
+}
+
 void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachment> images) {
-    TurnFinalizer turn_finalizer(running_, events_, cancel_flag_);
     Config cfg;
     SessionMeta meta;
     std::shared_ptr<SessionStore> store;
@@ -449,6 +472,11 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
         store = store_;
         permissions = perms_;
     }
+    // Fresh turn: drop the previous turn's recorded error (worker thread only).
+    turn_error_.clear();
+    // Constructed after the snapshot variables so they outlive it (reverse
+    // destruction order); session_id binds to meta.id, which may be created below.
+    TurnFinalizer turn_finalizer(running_, events_, cancel_flag_, store, meta.id, turn_error_);
 
     ScopeGuard meta_finalizer([this, &meta, &store, &permissions]() {
         meta.updated = unix_time_ms();
@@ -469,7 +497,7 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
         }
         auto saved = store->save_meta(meta);
         if (!saved) {
-            emit_error(events_, "Unable to save session metadata: " + saved.err);
+            emit_turn_error("Unable to save session metadata: " + saved.err);
             return;
         }
 
@@ -501,10 +529,14 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
         if (user.content.empty()) user.content.push_back(Block::make_text(std::string()));
         if (meta.backend != "native") {
             auto earlier = store->load_full(meta.id);
+            if (earlier) {
+                // Error annotations are UI-only; keep them out of the backend's history text.
+                std::erase_if(earlier.value().messages, [](const Message& m) { return !m.error.empty(); });
+            }
             const std::string history = earlier ? transcript_text(earlier.value().messages) : std::string();
             auto appended = store->append_message(meta.id, user);
             if (!appended) {
-                emit_error(events_, "Unable to persist user message: " + appended.err);
+                emit_turn_error("Unable to persist user message: " + appended.err);
                 return;
             }
             Event committed;
@@ -522,7 +554,7 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
             if (!backend_) {
                 auto backend_result = ProviderRegistry::create_external_backend(cfg, meta.backend);
                 if (!backend_result) {
-                    emit_error(events_, backend_result.err);
+                    emit_turn_error(backend_result.err);
                     return;
                 }
                 backend_ = std::shared_ptr<IBackend>(std::move(backend_result.value()));
@@ -617,19 +649,21 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
             for (Event& event : backend_events.drain()) forward(std::move(event));
             flush();
             meta.backend_session = backend->session_id().empty() ? meta.backend_session : backend->session_id();
-            if (!backend_status) emit_error(events_, backend_status.err);
+            if (!backend_status) emit_turn_error(backend_status.err);
             return;
         }
 
         auto loaded = store->load_full(meta.id);
         if (!loaded) {
-            emit_error(events_, "Unable to load session history: " + loaded.err);
+            emit_turn_error("Unable to load session history: " + loaded.err);
             return;
         }
         std::vector<Message> history = std::move(loaded.value().messages);
+        // Error annotations are UI-only; never send them to the provider.
+        std::erase_if(history, [](const Message& m) { return !m.error.empty(); });
         auto appended = store->append_message(meta.id, user);
         if (!appended) {
-            emit_error(events_, "Unable to persist user message: " + appended.err);
+            emit_turn_error("Unable to persist user message: " + appended.err);
             return;
         }
         history.push_back(std::move(user));
@@ -642,7 +676,7 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
         const std::string model = meta.model.empty() ? cfg.model : meta.model;
         auto provider_result = ProviderRegistry::create_provider(cfg, model);
         if (!provider_result) {
-            emit_error(events_, provider_result.err);
+            emit_turn_error(provider_result.err);
             return;
         }
         std::unique_ptr<IProvider> provider = std::move(provider_result.value());
@@ -688,7 +722,7 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
                 steer_message.timestamp_ms = unix_time_ms();
                 auto steer_saved = store->append_message(meta.id, steer_message);
                 if (!steer_saved) {
-                    emit_error(events_, "Unable to persist steering message: " + steer_saved.err);
+                    emit_turn_error("Unable to persist steering message: " + steer_saved.err);
                     return;
                 }
                 history.push_back(std::move(steer_message));
@@ -761,7 +795,7 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
                     if (!streamed_text.empty()) partial.content.push_back(Block::make_text(std::move(streamed_text)));
                     (void)store->append_message(meta.id, partial);
                 }
-                emit_error(events_, completion.err);
+                emit_turn_error(completion.err);
                 return;
             }
 
@@ -808,7 +842,7 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
             assistant.content = reply.blocks;
             auto assistant_saved = store->append_message(meta.id, assistant);
             if (!assistant_saved) {
-                emit_error(events_, "Unable to persist assistant message: " + assistant_saved.err);
+                emit_turn_error("Unable to persist assistant message: " + assistant_saved.err);
                 return;
             }
             history.push_back(std::move(assistant));
@@ -850,7 +884,7 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
             if (!tool_results.content.empty()) {
                 auto results_saved = store->append_message(meta.id, tool_results);
                 if (!results_saved) {
-                    emit_error(events_, "Unable to persist tool results: " + results_saved.err);
+                    emit_turn_error("Unable to persist tool results: " + results_saved.err);
                     return;
                 }
                 history.push_back(std::move(tool_results));
@@ -863,9 +897,9 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
             }
         }
     } catch (const std::exception& exception) {
-        emit_error(events_, std::string("Agent turn failed: ") + exception.what());
+        emit_turn_error(std::string("Agent turn failed: ") + exception.what());
     } catch (...) {
-        emit_error(events_, "Agent turn failed with an unknown error");
+        emit_turn_error("Agent turn failed with an unknown error");
     }
 }
 

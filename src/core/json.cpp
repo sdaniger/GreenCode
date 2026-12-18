@@ -591,12 +591,16 @@ Json Message::to_json() const {
     if (timestamp_ms != 0) {
         j["timestamp_ms"] = static_cast<int64_t>(timestamp_ms);
     }
+    if (!error.empty()) {
+        j["error"] = error;
+    }
     return j;
 }
 
 Message Message::from_json(const Json& j) {
     Message m;
     m.role = role_from_str(j.get_str("role", "user"));
+    m.error = j.get_str("error");
     const Json& content = j["content"];
     if (content.is_string()) {
         // Simple string content -> single text block
