@@ -5940,6 +5940,40 @@ TEST(serve_web_ui_and_thread_creation) {
     }
 }
 
+TEST(serve_cancel_route_semantics) {
+    TestHomeGuard home("gc_serve_cancel");
+    SessionStore store;
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_OK(store.save_meta(meta));
+
+    Config cfg = Config::defaults();
+    const std::string token = "testtoken123";
+    const std::string cancel_path = "/api/threads/" + meta.id + "/cancel";
+
+    // Idle thread: nothing to stop, but a well-formed 200 response.
+    {
+        const std::string raw = serve_post_request(cancel_path, "{}", token);
+        const std::string res = serve_roundtrip(cfg, token, raw);
+        ASSERT_TRUE(res.find("200 OK") != std::string::npos);
+        ASSERT_TRUE(res.find("\"cancel_requested\":false") != std::string::npos);
+        ASSERT_TRUE(res.find("\"running\":false") != std::string::npos);
+    }
+
+    // Unknown thread id -> JSON 404.
+    {
+        const std::string raw = serve_post_request("/api/threads/zzzzzzzz/cancel", "{}", token);
+        const std::string res = serve_roundtrip(cfg, token, raw);
+        ASSERT_TRUE(res.find("404 Not Found") != std::string::npos);
+    }
+
+    // No token -> 401 before any cancel state is touched.
+    {
+        const std::string raw = serve_post_request(cancel_path, "{}", "");
+        const std::string res = serve_roundtrip(cfg, token, raw);
+        ASSERT_TRUE(res.find("401 Unauthorized") != std::string::npos);
+    }
+}
+
 TEST(shell_desktop_session_switch_event_navigates) {
     TestHomeGuard home("gc_desktop_switch");
     auto store = std::make_shared<SessionStore>(2);

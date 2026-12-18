@@ -35,6 +35,8 @@ constexpr int kTurnTimeoutSeconds = 120;
 struct TurnRecord {
     bool running = false;
     bool done = false;
+    bool cancel_requested = false;  // set by POST .../cancel; applied by the pump
+    bool cancelled = false;         // the turn ended with Done "cancelled"
     std::string reply;
     std::string error;
     uint64_t started_ms = 0;
@@ -268,6 +270,8 @@ void async_turn_main(Config cfg, SessionMeta meta, std::string thread_id, std::s
     }
     std::string reply;
     std::string turn_error;
+    bool cancelled = false;
+    bool cancel_sent = false;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kTurnTimeoutSeconds);
     bool done = false;
     while (!done && std::chrono::steady_clock::now() < deadline) {
@@ -295,16 +299,24 @@ void async_turn_main(Config cfg, SessionMeta meta, std::string thread_id, std::s
                 break;
             case Event::Kind::Done:
                 done = true;
+                cancelled = (ev.text == "cancelled");
                 break;
             default:
                 break;
         }
-        // Publish incremental progress so polls see the reply growing.
+        // Publish incremental progress so polls see the reply growing. A
+        // cancel request from POST .../cancel is applied here — after
+        // send_prompt reset the flag — so an immediate cancel cannot be
+        // lost in the start-up window.
         {
             std::lock_guard<std::mutex> lock(g_turns_mu);
             auto& rec = g_turns[thread_id];
             rec.reply = reply;
             rec.error = turn_error;
+            if (rec.cancel_requested && !cancel_sent) {
+                cancel_sent = true;
+                session.cancel();
+            }
         }
     }
     session.wait_idle();
@@ -314,6 +326,7 @@ void async_turn_main(Config cfg, SessionMeta meta, std::string thread_id, std::s
     rec.error = turn_error.empty() && !done ? "turn timed out" : turn_error;
     rec.running = false;
     rec.done = true;
+    rec.cancelled = cancelled;
     rec.finished_ms = now_ms();
 }
 
@@ -390,6 +403,7 @@ void handle_connection(int fd, const Config& cfg, const std::string& token) {
             root["known"] = known;
             root["running"] = (known && rec.running) || marker;
             root["done"] = known && rec.done;
+            root["cancelled"] = known && rec.cancelled;
             root["reply"] = rec.reply;
             root["error"] = rec.error;
             root["started_ms"] = static_cast<int64_t>(rec.started_ms);
@@ -437,6 +451,37 @@ void handle_connection(int fd, const Config& cfg, const std::string& token) {
         } else {
             send_json(fd, 200, meta.to_json().dump());
         }
+    } else if (req.method == "POST" && req.path.rfind("/api/threads/", 0) == 0 &&
+               req.path.size() > std::string("/api/threads/").size() + 7 &&
+               req.path.compare(req.path.size() - 7, 7, "/cancel") == 0) {
+        // Cooperative cancel for the running turn on this thread (the API
+        // equivalent of MCP stop_thread). Master token only.
+        if (guest.has_value()) {
+            forbid_guest();
+            return;
+        }
+        const std::string id_arg = req.path.substr(std::string("/api/threads/").size(),
+                                                   req.path.size() - std::string("/api/threads/").size() - 7);
+        auto resolved = store.resolve_id(id_arg);
+        if (!resolved.ok) {
+            send_json(fd, 404, "{\"error\":" + json_string(resolved.err) + "}");
+            ::close(fd);
+            return;
+        }
+        const bool running = turn_running(resolved.value());
+        if (running) {
+            // The cancel file covers turns in other processes; the registry
+            // flag lets this process's async pump apply it after send_prompt
+            // (which resets the in-process flag at turn start).
+            request_turn_cancel(resolved.value());
+            std::lock_guard<std::mutex> lock(g_turns_mu);
+            auto it = g_turns.find(resolved.value());
+            if (it != g_turns.end()) it->second.cancel_requested = true;
+        }
+        Json root = Json::object();
+        root["cancel_requested"] = running;
+        root["running"] = running;
+        send_json(fd, 200, root.dump());
     } else if (req.method == "POST" && req.path.rfind("/api/threads/", 0) == 0 &&
                req.path.size() > std::string("/api/threads/").size() &&
                req.path.compare(req.path.size() - 7, 7, "/prompt") == 0) {
@@ -641,7 +686,7 @@ int run_serve(const CliOptions& opts, const Config& cfg) {
     std::printf("API: GET /api/health | GET /api/threads | POST /api/threads | GET /api/threads/<id> | "
                 "GET /api/threads/<id>/turn | POST /api/threads/<id>/prompt {\"text\":\"...\" "
                 "(add \"stream\":true or ?stream=1 for SSE, \"async\":true or ?async=1 to start "
-                "a background turn and poll /turn)}\n");
+                "a background turn and poll /turn) | POST /api/threads/<id>/cancel\n");
     std::fflush(stdout);
 
     for (;;) {
