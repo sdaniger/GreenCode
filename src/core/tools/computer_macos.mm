@@ -1091,7 +1091,9 @@ private:
             // Fall back to the last known keyboard target for this display.
             *out_pid = get_keyboard_target(args.display_id);
         }
-        return true;
+        // Never fall back to the global HID tap on a virtual display: that would
+        // move the user's real cursor. Only display 0 (main screen) may do that.
+        return *out_pid > 0 || args.display_id == 0;
     }
 
     ToolOutput do_click(const ParsedArgs& args, CGMouseButton button,
@@ -1100,7 +1102,7 @@ private:
         pid_t pid = 0;
         CGPoint global = CGPointZero;
         if (!resolve_input_target(args, args.coordinate, &pid, &global)) {
-            return tools_internal::tool_error("cannot resolve display for click");
+            return tools_internal::tool_error("unknown display or no window at that point for click");
         }
 
         // Move first, then click.
@@ -1136,7 +1138,7 @@ private:
         pid_t pid = 0;
         CGPoint global = CGPointZero;
         if (!resolve_input_target(args, args.coordinate, &pid, &global)) {
-            return tools_internal::tool_error("cannot resolve display for mouse_move");
+            return tools_internal::tool_error("unknown display or no window at that point for mouse_move");
         }
         post_mouse_event(pid, kCGEventMouseMoved, global, kCGMouseButtonLeft);
         return tools_internal::tool_ok(
@@ -1148,7 +1150,7 @@ private:
         pid_t pid = 0;
         CGPoint global_start = CGPointZero;
         if (!resolve_input_target(args, args.start_coordinate, &pid, &global_start)) {
-            return tools_internal::tool_error("cannot resolve display for drag");
+            return tools_internal::tool_error("unknown display or no window at that point for drag");
         }
         CGPoint global_end = CGPointZero;
         {
@@ -1187,7 +1189,7 @@ private:
         pid_t pid = 0;
         CGPoint global = CGPointZero;
         if (!resolve_input_target(args, args.coordinate, &pid, &global)) {
-            return tools_internal::tool_error("cannot resolve display for scroll");
+            return tools_internal::tool_error("unknown display or no window at that point for scroll");
         }
 
         int32_t dx = 0, dy = 0;
@@ -1204,6 +1206,10 @@ private:
 
     ToolOutput do_type(const ParsedArgs& args) {
         pid_t pid = get_keyboard_target(args.display_id);
+        if (pid <= 0 && args.display_id != 0) {
+            return tools_internal::tool_error(
+                "no target app on this display yet: launch_app or click a window first");
+        }
         // Type in chunks to avoid overwhelming the event queue.
         constexpr size_t kChunkSize = 32;
         for (size_t offset = 0; offset < args.text.size(); offset += kChunkSize) {
@@ -1221,6 +1227,10 @@ private:
             return tools_internal::tool_error("computer: " + combo.error);
         }
         pid_t pid = get_keyboard_target(args.display_id);
+        if (pid <= 0 && args.display_id != 0) {
+            return tools_internal::tool_error(
+                "no target app on this display yet: launch_app or click a window first");
+        }
 
         if (!combo.unicode_text.empty() && combo.modifiers == 0) {
             // Simple printable character: use unicode string directly.
