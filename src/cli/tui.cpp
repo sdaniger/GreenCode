@@ -806,17 +806,23 @@ void submit_draft(TuiState& st) {
     st.saved_draft.clear();
     push_history(st, text);
     if (st.running) {
-        // t3code-style follow-up queue: the text runs as the next turn once
-        // the current one finishes. Commands are rejected (they need an idle
-        // session) rather than silently queued.
+        // t3code-style follow-up handling: the text runs as the next turn once
+        // the current one finishes, or steers the running turn when the
+        // `follow_up` setting is "steer". Commands are rejected (they need an
+        // idle session) rather than silently queued.
         if (text[0] == '/') {
             push_line(st, LineKind::Error, "commands cannot be queued - wait for the turn to finish");
             st.dirty = true;
             return;
         }
-        st.session->enqueue_turn(text);
-        push_line(st, LineKind::Info,
-                  "queued (" + std::to_string(st.session->queued_turns().size()) + " waiting)");
+        if (st.cfg.follow_up == "steer") {
+            st.session->steer(text);
+            push_line(st, LineKind::Info, "steered into the running turn");
+        } else {
+            st.session->enqueue_turn(text);
+            push_line(st, LineKind::Info,
+                      "queued (" + std::to_string(st.session->queued_turns().size()) + " waiting)");
+        }
         st.dirty = true;
         return;
     }

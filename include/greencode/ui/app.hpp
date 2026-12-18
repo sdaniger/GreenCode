@@ -32,6 +32,11 @@ enum class RouteKind : uint8_t {
     Settings,
 };
 
+// How a submit behaves while a turn is in flight: Default follows the
+// `follow_up` config setting ("queue" unless set to "steer"); Steer and
+// Queue are the explicit modifier choices (⌘⇧⏎ / ⌘⌥⏎).
+enum class FollowUp : uint8_t { Default, Steer, Queue };
+
 enum class RightTab : uint8_t {
     Explorer,
     Diff,
@@ -178,9 +183,11 @@ public:
     std::shared_ptr<ThreadRuntime> active_runtime();
     std::shared_ptr<ThreadRuntime> ensure_runtime(const std::string& session_id);
 
-    // `steer` injects the text into the running turn; the default queues it
-    // as a follow-up (t3code behavior) when a turn is in flight.
-    void send_user_prompt(const std::string& text, std::vector<ImageAttachment> images = {}, bool steer = false);
+    // While a turn runs, `follow_up` picks the action: Default follows the
+    // `follow_up` config setting, Steer injects into the running turn and
+    // Queue appends to the follow-up queue (t3code behavior).
+    void send_user_prompt(const std::string& text, std::vector<ImageAttachment> images = {},
+                          FollowUp follow_up = FollowUp::Default);
     // Pops the last queued follow-up off the active thread (removing its
     // optimistic transcript bubble) and returns the text for the composer
     // draft; nullopt when there is no active thread or the queue is empty.

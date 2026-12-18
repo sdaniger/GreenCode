@@ -228,6 +228,8 @@ Result<Config> Config::load_from(const std::filesystem::path& path) {
     cfg.compaction_mid_turn = root.get_bool("compaction_mid_turn", cfg.compaction_mid_turn);
     cfg.compaction_method = root.get_str("compaction_method", cfg.compaction_method);
     cfg.old_read_previews = root.get_bool("old_read_previews", cfg.old_read_previews);
+    cfg.follow_up = root.get_str("follow_up", cfg.follow_up);
+    if (cfg.follow_up != "queue" && cfg.follow_up != "steer") cfg.follow_up = "queue";
     cfg.no_tools = root.get_bool("no_tools", cfg.no_tools);
     cfg.context_files = root.get_bool("context_files", cfg.context_files);
     cfg.skills_enabled = root.get_bool("skills_enabled", cfg.skills_enabled);
@@ -451,6 +453,7 @@ Result<void> Config::save_to(const std::filesystem::path& path) const {
     root["compaction_mid_turn"] = compaction_mid_turn;
     root["compaction_method"] = compaction_method;
     root["old_read_previews"] = old_read_previews;
+    root["follow_up"] = follow_up;
     root["no_tools"] = no_tools;
     root["context_files"] = context_files;
     root["skills_enabled"] = skills_enabled;

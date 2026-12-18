@@ -59,6 +59,8 @@ public:
     std::optional<std::string> pop_next_queued_turn();
     // Queues a steering instruction while a turn is running.
     void steer(std::string text);
+    // Steering instructions not yet consumed by a running turn (test/inspection hook).
+    std::vector<std::string> pending_steers() const;
     // Requests immediate cooperative cancellation of the active turn.
     void cancel();
     // Waits until any active turn worker thread has finished.
@@ -85,7 +87,7 @@ private:
 
     std::atomic<bool> running_{false};
     std::atomic<bool> cancel_flag_{false};
-    std::mutex steer_mu_;
+    mutable std::mutex steer_mu_;
     std::vector<std::string> steer_queue_;
     std::thread worker_;
     std::shared_ptr<IBackend> backend_;       // external agent kept across turns; worker thread only

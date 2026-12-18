@@ -716,7 +716,7 @@ std::shared_ptr<ThreadRuntime> AppState::ensure_runtime(const std::string& sessi
 // Prompting & permissions
 // ---------------------------------------------------------------------------
 
-void AppState::send_user_prompt(const std::string& text, std::vector<ImageAttachment> images, bool steer) {
+void AppState::send_user_prompt(const std::string& text, std::vector<ImageAttachment> images, FollowUp follow_up) {
     const bool blank = std::all_of(text.begin(), text.end(), [](unsigned char c) {
         return std::isspace(c) != 0;
     });
@@ -734,6 +734,9 @@ void AppState::send_user_prompt(const std::string& text, std::vector<ImageAttach
     if (!rt || !rt->agent) return;
 
     const bool steering = rt->running;
+    // Explicit choices win; Default follows the `follow_up` config setting.
+    const bool do_steer = steering && (follow_up == FollowUp::Steer ||
+                                       (follow_up == FollowUp::Default && cfg.follow_up == "steer"));
     if (steering && !images.empty()) {
         // Steering queue is text-only; keep the draft so nothing is lost.
         push_toast("Turn in progress", "Wait for the current turn to finish before sending images", true);
@@ -748,7 +751,7 @@ void AppState::send_user_prompt(const std::string& text, std::vector<ImageAttach
         return;
     }
 
-    if (steering && !steer) {
+    if (steering && !do_steer) {
         // t3code-style follow-up queue: the text runs as the next turn once
         // the current one finishes. The optimistic bubble shows it in the
         // transcript; the commit bookkeeping matches when the turn starts.

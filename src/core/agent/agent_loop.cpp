@@ -390,6 +390,11 @@ void AgentSession::steer(std::string text) {
     steer_queue_.push_back(std::move(text));
 }
 
+std::vector<std::string> AgentSession::pending_steers() const {
+    std::lock_guard<std::mutex> lock(steer_mu_);
+    return steer_queue_;
+}
+
 void AgentSession::cancel() {
     cancel_flag_.store(true, std::memory_order_release);
 }

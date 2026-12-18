@@ -865,6 +865,7 @@ TEST(config_save_load_roundtrip) {
     cfg.max_tokens = 32768;
     cfg.effort = "high";
     cfg.compaction_method = "snap";
+    cfg.follow_up = "steer";
     cfg.models = {"model-a", "model-b"};
     cfg.model_roles["reviewer"] = "anthropic/claude-opus-5-5";
 
@@ -900,6 +901,7 @@ TEST(config_save_load_roundtrip) {
     ASSERT_TRUE(loaded.effort.has_value());
     ASSERT_EQ(*loaded.effort, "high");
     ASSERT_EQ(loaded.compaction_method, "snap");
+    ASSERT_EQ(loaded.follow_up, "steer");
 
     ASSERT_EQ(loaded.models.size(), 2u);
     ASSERT_EQ(loaded.models[0], "model-a");
@@ -928,6 +930,17 @@ TEST(config_load_missing_file_returns_defaults) {
     ASSERT_OK(result);
     ASSERT_EQ(result.value().model, "anthropic/claude-sonnet-5-5");
     ASSERT_TRUE(result.value().providers.count("anthropic") > 0);
+}
+
+TEST(config_follow_up_invalid_value_falls_back) {
+    TestHomeGuard home("gc_config_followup_bad");
+    {
+        std::ofstream out(home.dir / "config.toml");
+        out << "follow_up = \"bogus\"\n";
+    }
+    auto result = Config::load();
+    ASSERT_OK(result);
+    ASSERT_EQ(result.value().follow_up, "queue");
 }
 
 TEST(config_all_picker_models) {
@@ -5394,8 +5407,10 @@ TEST(shell_desktop_queue_while_running_and_drains_on_done) {
     ASSERT_EQ(rt->turns.back().text, "queued follow-up");
 
     // Explicit steer still injects instead of queueing.
-    state.send_user_prompt("steered text", {}, /*steer=*/true);
+    state.send_user_prompt("steered text", {}, ui::FollowUp::Steer);
     ASSERT_EQ(rt->agent->queued_turns().size(), 1u);  // unchanged
+    ASSERT_EQ(rt->agent->pending_steers().size(), 1u);
+    ASSERT_EQ(rt->agent->pending_steers().front(), "steered text");
 
     // A completed (not cancelled) Done drains the queue: the queued turn is
     // popped and sent (it then fails fast on the unknown provider).
@@ -5473,6 +5488,61 @@ TEST(shell_desktop_recall_last_queued) {
     state.navigate(ui::RouteKind::Settings, "");
     ASSERT_FALSE(state.recall_last_queued().has_value());
     ASSERT_EQ(rt->agent->queued_turns().size(), 1u);
+}
+
+TEST(shell_desktop_follow_up_setting_resolution) {
+    TestHomeGuard home("gc_desktop_followup");
+    auto store = std::make_shared<SessionStore>(2);
+    // Unknown provider: turns fail fast without any network.
+    SessionMeta meta_steer = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    SessionMeta meta_queue = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_TRUE(store->save_meta(meta_steer).ok);
+    ASSERT_TRUE(store->save_meta(meta_queue).ok);
+
+    // follow_up = "steer": a plain submit steers; explicit Queue still queues.
+    Config cfg_steer = Config::defaults();
+    cfg_steer.follow_up = "steer";
+    ui::AppState state(cfg_steer, store, nullptr);
+    state.active_cwd = home.dir;
+    state.reload_sessions();
+    state.navigate(ui::RouteKind::Thread, meta_steer.id);
+    auto rt = state.ensure_runtime(meta_steer.id);
+    ASSERT_TRUE(rt != nullptr);
+
+    rt->running = true;
+    state.send_user_prompt("steer by default", {});
+    ASSERT_EQ(rt->agent->queued_turns().size(), 0u);
+    ASSERT_EQ(rt->agent->pending_steers().size(), 1u);
+    ASSERT_EQ(rt->agent->pending_steers().front(), "steer by default");
+
+    state.send_user_prompt("queue explicitly", {}, ui::FollowUp::Queue);
+    ASSERT_EQ(rt->agent->queued_turns().size(), 1u);
+    ASSERT_EQ(rt->agent->queued_turns().front(), "queue explicitly");
+    ASSERT_EQ(rt->agent->pending_steers().size(), 1u);  // unchanged
+
+    state.send_user_prompt("steer explicitly", {}, ui::FollowUp::Steer);
+    ASSERT_EQ(rt->agent->queued_turns().size(), 1u);  // unchanged
+    ASSERT_EQ(rt->agent->pending_steers().size(), 2u);
+
+    // follow_up = "queue" (the default): a plain submit queues; explicit
+    // Steer still injects. Uses a separate session so the queues stay apart.
+    Config cfg_queue = Config::defaults();
+    ASSERT_EQ(cfg_queue.follow_up, "queue");
+    ui::AppState state2(cfg_queue, store, nullptr);
+    state2.active_cwd = home.dir;
+    state2.reload_sessions();
+    state2.navigate(ui::RouteKind::Thread, meta_queue.id);
+    auto rt2 = state2.ensure_runtime(meta_queue.id);
+    ASSERT_TRUE(rt2 != nullptr);
+
+    rt2->running = true;
+    state2.send_user_prompt("queue by default", {});
+    ASSERT_EQ(rt2->agent->queued_turns().size(), 1u);
+    ASSERT_EQ(rt2->agent->pending_steers().size(), 0u);
+
+    state2.send_user_prompt("steer explicitly", {}, ui::FollowUp::Steer);
+    ASSERT_EQ(rt2->agent->queued_turns().size(), 1u);  // unchanged
+    ASSERT_EQ(rt2->agent->pending_steers().size(), 1u);
 }
 
 TEST(slash_fork_and_resume_emit_session_switch) {

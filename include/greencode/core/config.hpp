@@ -80,6 +80,7 @@ struct Config {
     bool compaction_mid_turn = true;
     std::string compaction_method = "summary";  // summary | snap
     bool old_read_previews = true;
+    std::string follow_up = "queue";  // queue | steer: default action when submitting while a turn runs
 
     std::vector<std::string> tools;
     bool no_tools = false;

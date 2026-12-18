@@ -535,7 +535,7 @@ void render_composer_overlays(IRenderer& r, ChatCtx& ctx, Rect bounds);  // @ an
 bool composer_handle_key(ChatCtx& ctx, const InputEvent& ev);
 bool composer_handle_text(ChatCtx& ctx, const InputEvent& ev);
 void composer_insert_text(ChatCtx& ctx, std::string_view text);
-void composer_send(ChatCtx& ctx, bool steer = false);
+void composer_send(ChatCtx& ctx, FollowUp follow_up = FollowUp::Default);
 void run_slash_command(ChatCtx& ctx, const std::string& cmd);
 // Adds an image to the outgoing prompt (no-op when the cap is reached).
 void composer_add_image(ChatCtx& ctx, ImageAttachment image);
