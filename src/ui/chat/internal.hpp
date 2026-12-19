@@ -315,10 +315,33 @@ struct ComposerState {
     std::string marked;
     bool ime_active = false;
 
-    // Prompt history
+    // Prompt history for the active thread, oldest first. The transcript is
+    // the persistence source, so sent prompts remain recallable after restart.
     std::vector<std::string> history;
     size_t hist_pos = std::string::npos;  // npos = editing live text
     std::string live_saved;
+    // Distinguish an empty-composer recall from the legacy fallback entered
+    // with a real in-progress draft (including an attachments-only draft).
+    // Caret movement may keep the latter modal so ArrowDown can restore it.
+    bool history_live_draft = false;
+    std::string history_session;
+    bool history_loaded = false;
+
+    bool has_live_draft_recall() const {
+        return hist_pos != std::string::npos &&
+               (history_live_draft || !live_saved.empty() || !images.empty());
+    }
+    void clear_history_recall() {
+        hist_pos = std::string::npos;
+        live_saved.clear();
+        history_live_draft = false;
+    }
+
+    // Prompt stash is global across threads and persisted under home_dir().
+    // Entries are oldest-first; restore pops the newest entry.
+    std::vector<PromptStashEntry> stashes;
+    bool stash_loaded = false;      // true only after a successful load
+    bool stash_load_failed = false; // last attempt failed; saves stay refused
 
     // "@file" autocomplete popup
     bool at_open = false;
@@ -619,6 +642,8 @@ void composer_send(ChatCtx& ctx, FollowUp follow_up = FollowUp::Default);
 void run_slash_command(ChatCtx& ctx, const std::string& cmd);
 // Adds an image to the outgoing prompt (no-op when the cap is reached).
 void composer_add_image(ChatCtx& ctx, ImageAttachment image);
+// Removes an image chip without discarding any saved in-progress recall draft.
+void composer_remove_image(ChatCtx& ctx, size_t index);
 // Attach-button file pick: images become chips, other files insert an @mention.
 void composer_attach_file(ChatCtx& ctx, const std::string& path);
 // Click inside the composer: focuses and positions the caret from `pos`.

@@ -24,6 +24,7 @@ constexpr size_t kAtMaxRows = 12;
 constexpr float kImageChipH = 28.f;    // attached-image chip height
 constexpr float kImageChipGap = 8.f;   // gap between text area and chips row
 constexpr size_t kMaxAttachments = 8;
+constexpr size_t kPromptHistoryLimit = 100;
 
 // Queued follow-up strip (synara-style per-message Steer/Edit/Delete), docked
 // above the permission banner / composer tray.
@@ -156,14 +157,189 @@ size_t closest_offset_in_line(const ComposerState& c, size_t li, float x) {
 // ---------------------------------------------------------------------------
 
 void update_popups(ChatCtx& ctx);
+bool composer_empty(const ComposerState& c);
+void preserve_live_draft_for_edit(ChatCtx& ctx);
+
+std::string active_history_session(const ChatCtx& ctx) {
+    if (ctx.state.route != RouteKind::Thread) return {};
+    return ctx.state.active_session_id;
+}
+
+void append_prompt_history(ComposerState& c, const std::string& text) {
+    if (text.empty()) return;
+    if (c.history.empty() || c.history.back() != text) c.history.push_back(text);
+    while (c.history.size() > kPromptHistoryLimit) {
+        c.history.erase(c.history.begin());
+    }
+}
+
+// Hydrate recall from the persisted transcript rather than a second, possibly
+// stale history file. Only real user text messages participate: tool results,
+// image-only messages, and local slash-command results are not sent prompts.
+// New submissions are appended by composer_send(), which also covers a queued
+// prompt before its worker has persisted it.
+void ensure_prompt_history(ChatCtx& ctx, bool preserve_recall = true) {
+    ComposerState& c = ctx.composer;
+    const std::string sid = active_history_session(ctx);
+    // Finish an active vertical recall gesture before replacing its history
+    // vector or indexes. In particular, Down must still be able to restore
+    // live_saved after a transient load failure or a thread switch. The next
+    // gesture after recall exits retries the hydration.
+    if (preserve_recall && c.hist_pos != std::string::npos) return;
+    if (c.history_loaded && c.history_session == sid) return;
+
+    // Headless callers may seed history directly before the first key event.
+    // Treat that as an already-hydrated vector instead of discarding it.
+    if (!c.history_loaded && !c.history.empty() && c.history_session.empty()) {
+        c.history_loaded = true;
+        c.history_session = sid;
+        return;
+    }
+
+    // A failed attempt remains retryable: loaded is set only after the store
+    // returns a transcript. The empty vector also prevents stale recalls from
+    // a previously active thread while this attempt is unresolved. Active
+    // recalls were deferred above, so no saved live draft is cleared here.
+    c.history_loaded = false;
+    c.history_session = sid;
+    c.history.clear();
+    c.clear_history_recall();
+    if (sid.empty() || !ctx.state.store) {
+        c.history_loaded = true;
+        return;
+    }
+
+    auto full = ctx.state.store->load_full(sid);
+    if (!full) return;
+    for (const Message& message : full.value().messages) {
+        if (message.role != Role::User) continue;
+        std::string text;
+        for (const Block& block : message.content) {
+            if (block.kind != Block::Kind::Text) continue;
+            if (!text.empty()) text.push_back('\n');
+            text += block.text;
+        }
+        append_prompt_history(c, text);
+    }
+    c.history_loaded = true;
+}
+
+bool ensure_prompt_stash(ChatCtx& ctx) {
+    ComposerState& c = ctx.composer;
+    if (c.stash_loaded) return !c.stash_load_failed;
+    // Preserve directly seeded state in focused headless harnesses, but never
+    // use it to bypass a failed load/refused-save state.
+    if (!c.stashes.empty() && !c.stash_load_failed) {
+        c.stash_loaded = true;
+        return true;
+    }
+    auto loaded = load_prompt_stash();
+    if (!loaded) {
+        c.stash_loaded = false;  // the next shortcut retries the load
+        c.stash_load_failed = true;
+        ctx.state.push_toast("Unable to load prompt stash", loaded.err, true);
+        return false;
+    }
+    c.stashes = std::move(loaded).value();
+    c.stash_loaded = true;
+    c.stash_load_failed = false;
+    return true;
+}
+
+bool composer_empty(const ComposerState& c) {
+    return trim_copy(c.text).empty() && c.images.empty();
+}
+
+bool is_prompt_stash_shortcut(const InputEvent& ev) {
+    if (ev.key != KeyCode::Char || ev.codepoint != static_cast<uint32_t>('s') ||
+        ev.mods.alt || ev.mods.shift) {
+        return false;
+    }
+#ifdef __APPLE__
+    return ev.mods.cmd && !ev.mods.ctrl;
+#else
+    return ev.mods.ctrl && !ev.mods.cmd;
+#endif
+}
+
+// Stash a nonempty draft, or pop the newest stash into an empty composer.
+// Persistence happens before the visible state changes: a failed write never
+// clears the live draft or drops the entry being restored. A full stash refuses
+// the new entry instead of silently discarding the oldest one.
+bool stash_or_restore_prompt(ChatCtx& ctx) {
+    ComposerState& c = ctx.composer;
+    // This both retries a previous failure and refuses to mutate/save while
+    // the last load is unresolved. The core independently enforces the same
+    // save guard for non-UI callers.
+    if (!ensure_prompt_stash(ctx)) return true;
+    // Stashing is an edit/exit too: never silently drop the draft that was
+    // saved when a legacy history recall began. The append policy keeps both
+    // texts in the entry that is persisted.
+    preserve_live_draft_for_edit(ctx);
+
+    if (!composer_empty(c)) {
+        if (c.stashes.size() >= kPromptStashLimit) {
+            ctx.state.push_toast("Prompt stash full",
+                                 "Restore a stash before adding another draft", true);
+            return true;
+        }
+        PromptStashEntry entry;
+        entry.text = c.text;
+        entry.images = c.images;
+        c.stashes.push_back(std::move(entry));
+        auto saved = save_prompt_stash(c.stashes);
+        if (!saved) {
+            c.stashes.pop_back();
+            ctx.state.push_toast("Unable to stash prompt", saved.err, true);
+            return true;
+        }
+
+        c.text.clear();
+        c.images.clear();
+        c.cursor = 0;
+        c.clear_selection();
+        c.marked.clear();
+        c.ime_active = false;
+        c.clear_history_recall();
+        c.at_open = false;
+        c.slash_open = false;
+        update_popups(ctx);
+        ctx.state.push_toast("Prompt stashed",
+                             std::to_string(c.stashes.size()) + " saved", false);
+        return true;
+    }
+
+    if (c.stashes.empty()) return true;
+    PromptStashEntry restored = std::move(c.stashes.back());
+    c.stashes.pop_back();
+    auto saved = save_prompt_stash(c.stashes);
+    if (!saved) {
+        c.stashes.push_back(std::move(restored));
+        ctx.state.push_toast("Unable to restore prompt", saved.err, true);
+        return true;
+    }
+
+    c.text = std::move(restored.text);
+    c.images = std::move(restored.images);
+    c.cursor = c.text.size();
+    c.clear_selection();
+    c.marked.clear();
+    c.ime_active = false;
+    c.clear_history_recall();
+    c.at_open = false;
+    c.slash_open = false;
+    c.focused = true;
+    ctx.state.push_toast("Prompt restored", "Edit and press Enter to send", false);
+    return true;
+}
 
 void delete_range(ChatCtx& ctx, size_t s, size_t e) {
     ComposerState& c = ctx.composer;
     if (s >= e || e > c.text.size()) return;
+    preserve_live_draft_for_edit(ctx);
     c.text.erase(s, e - s);
     c.cursor = s;
     c.clear_selection();
-    c.hist_pos = std::string::npos;
     update_popups(ctx);
 }
 
@@ -172,6 +348,7 @@ void history_prev(ChatCtx& ctx) {
     if (c.history.empty()) return;
     if (c.hist_pos == std::string::npos) {
         c.live_saved = c.text;
+        c.history_live_draft = !composer_empty(c);
         c.hist_pos = c.history.size();
     }
     if (c.hist_pos == 0) return;
@@ -179,7 +356,10 @@ void history_prev(ChatCtx& ctx) {
     c.text = c.history[c.hist_pos];
     c.cursor = c.text.size();
     c.clear_selection();
-    update_popups(ctx);
+    // A recall is a draft preview, not active token editing; keep @ and /
+    // popups closed so the next ArrowUp still moves through history.
+    c.at_open = false;
+    c.slash_open = false;
 }
 
 void history_next(ChatCtx& ctx) {
@@ -187,18 +367,77 @@ void history_next(ChatCtx& ctx) {
     if (c.hist_pos == std::string::npos) return;
     ++c.hist_pos;
     if (c.hist_pos >= c.history.size()) {
-        c.hist_pos = std::string::npos;
         c.text = c.live_saved;
+        c.clear_history_recall();
     } else {
         c.text = c.history[c.hist_pos];
     }
     c.cursor = c.text.size();
     c.clear_selection();
-    update_popups(ctx);
+    c.at_open = false;
+    c.slash_open = false;
+}
+
+// Actual edits turn a recalled preview into a normal draft. If the recall
+// started from an in-progress draft, append that saved text instead of
+// discarding it; appending at the end keeps existing caret/selection offsets
+// valid for the edit that follows. The toast makes the recovery policy visible.
+void preserve_live_draft_for_edit(ChatCtx& ctx) {
+    ComposerState& c = ctx.composer;
+    if (c.hist_pos == std::string::npos) return;
+    if (c.has_live_draft_recall() && !c.live_saved.empty()) {
+        std::string saved = std::move(c.live_saved);
+        if (!c.text.empty()) c.text += "\n\n";
+        c.text += saved;
+        ctx.state.push_toast("In-progress draft restored",
+                             "Original draft appended below the recalled prompt", false);
+    }
+    c.clear_history_recall();
+}
+
+// Caret/mouse movement is not an edit. Preserve HEAD's recoverable legacy
+// fallback when a real live draft was saved; only an empty-composer recall
+// exits immediately and becomes an ordinary draft.
+void exit_history_recall(ComposerState& c) {
+    if (c.has_live_draft_recall()) return;
+    c.clear_history_recall();
+}
+
+struct RecallDraftSnapshot {
+    bool active = false;
+    std::string text;
+    std::vector<ImageAttachment> images;
+};
+
+RecallDraftSnapshot snapshot_live_draft_recall(const ComposerState& c) {
+    if (!c.has_live_draft_recall()) return {};
+    return RecallDraftSnapshot{true, c.live_saved, c.images};
+}
+
+// Sending a recalled preview must not consume the draft that was in progress
+// before ArrowUp. Restore a snapshot only after the submit/command path has
+// completed; rejected sends return before this point and leave recall intact.
+void restore_live_draft_after_submit(ChatCtx& ctx, const RecallDraftSnapshot& saved) {
+    if (!saved.active) return;
+    ComposerState& c = ctx.composer;
+    c.text = saved.text;
+    c.images = saved.images;
+    c.cursor = c.text.size();
+    c.clear_selection();
+    c.marked.clear();
+    c.ime_active = false;
+    c.clear_history_recall();
+    c.at_open = false;
+    c.slash_open = false;
+    ctx.state.push_toast("In-progress draft restored",
+                         "Recalled prompt submitted; original draft and attachments restored", false);
 }
 
 void move_horizontal(ChatCtx& ctx, int dir, bool extend) {
     ComposerState& c = ctx.composer;
+    // Empty recalls become normal drafts on caret movement. Legacy recalls
+    // with a saved live draft stay recoverable via ArrowDown (HEAD behavior).
+    exit_history_recall(c);
     if (extend && !c.has_selection) {
         c.sel_anchor = c.cursor;
         c.has_selection = true;
@@ -213,7 +452,23 @@ void move_horizontal(ChatCtx& ctx, int dir, bool extend) {
 
 void move_vertical(ChatCtx& ctx, int dir, bool extend) {
     ComposerState& c = ctx.composer;
-    if (c.hist_pos != std::string::npos || c.visual_lines.empty()) {
+    // History is modal only while an unedited recall is on screen. Otherwise
+    // it is reachable from an empty composer. Nonempty drafts keep normal
+    // multiline movement, with the pre-existing history fallback when no
+    // vertical target exists (including an unlaid-out draft).
+    if (c.hist_pos != std::string::npos) {
+        if (dir < 0) history_prev(ctx);
+        else history_next(ctx);
+        return;
+    }
+    if (composer_empty(c)) {
+        if (dir < 0) history_prev(ctx);
+        else history_next(ctx);
+        return;
+    }
+    if (c.visual_lines.empty()) {
+        // Preserve the pre-existing nonempty-draft gesture: before layout (or
+        // at a vertical boundary below), arrows still fall back to history.
         if (dir < 0) history_prev(ctx);
         else history_next(ctx);
         return;
@@ -387,11 +642,12 @@ void accept_at_candidate(ChatCtx& ctx, const std::string& path) {
     size_t start = c.at_token_start;
     size_t end = c.cursor;
     if (start > end || end > c.text.size()) return;
+    preserve_live_draft_for_edit(ctx);
     std::string insert = "@" + path + " ";
     c.text.replace(start, end - start, insert);
     c.cursor = start + insert.size();
     c.clear_selection();
-    c.hist_pos = std::string::npos;
+    c.clear_history_recall();
     c.at_open = false;
     update_popups(ctx);
 }
@@ -399,6 +655,7 @@ void accept_at_candidate(ChatCtx& ctx, const std::string& path) {
 void accept_slash(ChatCtx& ctx, size_t match_pos) {
     ComposerState& c = ctx.composer;
     if (match_pos >= c.slash_matches.size()) return;
+    preserve_live_draft_for_edit(ctx);
     std::string name = kSlashCmds[c.slash_matches[match_pos]].name;
     size_t start = c.slash_token_start;
     size_t end = c.cursor;
@@ -408,7 +665,7 @@ void accept_slash(ChatCtx& ctx, size_t match_pos) {
     }
     c.slash_open = false;
     c.clear_selection();
-    c.hist_pos = std::string::npos;
+    c.clear_history_recall();
     run_slash_command(ctx, name);
     update_popups(ctx);
 }
@@ -1301,6 +1558,7 @@ void render_composer_overlays(IRenderer& r, ChatCtx& ctx, Rect bounds) {
 void composer_insert_text(ChatCtx& ctx, std::string_view text) {
     ComposerState& c = ctx.composer;
     if (text.empty()) return;
+    preserve_live_draft_for_edit(ctx);
     const auto sel = c.selection();
     if (c.has_selection && sel.first < sel.second) {
         c.text.replace(sel.first, sel.second - sel.first, text);
@@ -1310,12 +1568,13 @@ void composer_insert_text(ChatCtx& ctx, std::string_view text) {
         c.text.insert(c.cursor, text);
         c.cursor += text.size();
     }
-    c.hist_pos = std::string::npos;
+    c.clear_history_recall();
     update_popups(ctx);
 }
 
 void composer_apply_queued_edit(ChatCtx& ctx, const std::string& text) {
     ComposerState& c = ctx.composer;
+    preserve_live_draft_for_edit(ctx);
     if (trim_copy(c.text).empty()) {
         c.text = text;
     } else {
@@ -1331,7 +1590,7 @@ void composer_apply_queued_edit(ChatCtx& ctx, const std::string& text) {
     }
     c.cursor = c.text.size();
     c.clear_selection();
-    c.hist_pos = std::string::npos;
+    c.clear_history_recall();
     c.focused = true;
     update_popups(ctx);
 }
@@ -1343,8 +1602,16 @@ void composer_add_image(ChatCtx& ctx, ImageAttachment image) {
                              "Up to " + std::to_string(kMaxAttachments) + " images per message", true);
         return;
     }
+    preserve_live_draft_for_edit(ctx);
     c.images.push_back(std::move(image));
     c.focused = true;
+}
+
+void composer_remove_image(ChatCtx& ctx, size_t index) {
+    ComposerState& c = ctx.composer;
+    if (index >= c.images.size()) return;
+    preserve_live_draft_for_edit(ctx);
+    c.images.erase(c.images.begin() + static_cast<std::ptrdiff_t>(index));
 }
 
 static bool is_image_file_path(const std::filesystem::path& path) {
@@ -1399,10 +1666,10 @@ bool composer_handle_text(ChatCtx& ctx, const InputEvent& ev) {
             return true;
         case InputEvent::Type::ImeUnmark:
             if (c.ime_active && !c.marked.empty()) {
+                preserve_live_draft_for_edit(ctx);
                 const size_t at = c.cursor;
                 c.text.insert(at, c.marked);
                 c.cursor = at + c.marked.size();
-                c.hist_pos = std::string::npos;
             }
             c.marked.clear();
             c.ime_active = false;
@@ -1420,6 +1687,9 @@ bool composer_handle_text(ChatCtx& ctx, const InputEvent& ev) {
 bool composer_handle_key(ChatCtx& ctx, const InputEvent& ev) {
     ComposerState& c = ctx.composer;
     const Modifiers& m = ev.mods;
+    // Load lazily for the gesture that needs it. A failed load stays retryable
+    // on the next vertical key instead of retrying on every rendered frame.
+    if (ev.key == KeyCode::Up || ev.key == KeyCode::Down) ensure_prompt_history(ctx);
 
     // Popup navigation first.
     if (c.at_open || c.slash_open) {
@@ -1471,11 +1741,17 @@ bool composer_handle_key(ChatCtx& ctx, const InputEvent& ev) {
         return true;
     }
 
+    // Cmd+S on macOS, Ctrl+S elsewhere: stash a nonempty draft, or restore
+    // the newest stash when the composer is empty. Handle it before the
+    // platform modifier fallthrough so the non-platform modifier stays free.
+    if (is_prompt_stash_shortcut(ev)) return stash_or_restore_prompt(ctx);
+
     if (m.cmd) {
         switch (ev.key) {
             case KeyCode::Char:
                 switch (ev.codepoint) {
                     case 'a':
+                        exit_history_recall(c);
                         c.sel_anchor = 0;
                         c.cursor = c.text.size();
                         c.has_selection = !c.text.empty();
@@ -1516,18 +1792,22 @@ bool composer_handle_key(ChatCtx& ctx, const InputEvent& ev) {
                 delete_range(ctx, logical_line_start(c.text, c.cursor), c.cursor);
                 return true;
             case KeyCode::Left:
+                exit_history_recall(c);
                 c.cursor = logical_line_start(c.text, c.cursor);
                 c.clear_selection();
                 return true;
             case KeyCode::Right:
+                exit_history_recall(c);
                 c.cursor = logical_line_end(c.text, c.cursor);
                 c.clear_selection();
                 return true;
             case KeyCode::Up:
+                exit_history_recall(c);
                 c.cursor = 0;
                 c.clear_selection();
                 return true;
             case KeyCode::Down:
+                exit_history_recall(c);
                 c.cursor = c.text.size();
                 c.clear_selection();
                 return true;
@@ -1570,7 +1850,7 @@ bool composer_handle_key(ChatCtx& ctx, const InputEvent& ev) {
             } else if (c.cursor > 0) {
                 delete_range(ctx, utf8_prev(c.text, c.cursor), c.cursor);
             } else if (!c.images.empty()) {
-                c.images.pop_back();
+                composer_remove_image(ctx, c.images.size() - 1);
             }
             return true;
         }
@@ -1594,7 +1874,8 @@ bool composer_handle_key(ChatCtx& ctx, const InputEvent& ev) {
             // (t3code's edit-last-queued); with an empty queue it falls back
             // to normal cursor movement.
             if (m.alt && !m.shift) {
-                if (!trim_copy(c.text).empty() || !c.images.empty()) {
+                if (!trim_copy(c.text).empty() || !c.images.empty() ||
+                    c.has_live_draft_recall()) {
                     ctx.state.push_toast("Draft in progress",
                                          "Clear the draft before recalling a queued message", true);
                     return true;
@@ -1603,7 +1884,7 @@ bool composer_handle_key(ChatCtx& ctx, const InputEvent& ev) {
                     c.text = std::move(*recalled);
                     c.cursor = c.text.size();
                     c.clear_selection();
-                    c.hist_pos = std::string::npos;
+                    c.clear_history_recall();
                     ctx.state.push_toast("Recalled queued message", "Edit and press Enter to resend", false);
                     return true;
                 }
@@ -1614,6 +1895,7 @@ bool composer_handle_key(ChatCtx& ctx, const InputEvent& ev) {
             move_vertical(ctx, 1, m.shift);
             return true;
         case KeyCode::Home:
+            exit_history_recall(c);
             if (m.shift && !c.has_selection) {
                 c.sel_anchor = c.cursor;
                 c.has_selection = true;
@@ -1623,6 +1905,7 @@ bool composer_handle_key(ChatCtx& ctx, const InputEvent& ev) {
             if (!m.shift) c.clear_selection();
             return true;
         case KeyCode::End:
+            exit_history_recall(c);
             if (m.shift && !c.has_selection) {
                 c.sel_anchor = c.cursor;
                 c.has_selection = true;
@@ -1655,8 +1938,12 @@ bool composer_handle_key(ChatCtx& ctx, const InputEvent& ev) {
 
 void composer_send(ChatCtx& ctx, FollowUp follow_up) {
     ComposerState& c = ctx.composer;
+    const RecallDraftSnapshot saved_recall = snapshot_live_draft_recall(c);
     std::string text = trim_copy(c.text);
     if (text.empty() && c.images.empty()) return;
+    // The snapshot above owns the pre-recall draft. History hydration is
+    // deliberately deferred until after every rejection guard below, so an
+    // early return cannot clear the only in-memory copy of that draft.
 
     // Slash-command guard: text starting with '/' is a command invocation
     // attempt and must never be silently sent as a chat message.
@@ -1675,12 +1962,13 @@ void composer_send(ChatCtx& ctx, FollowUp follow_up) {
                 c.text.clear();
                 c.cursor = 0;
                 c.clear_selection();
-                c.hist_pos = std::string::npos;
+                c.clear_history_recall();
                 c.at_open = false;
                 c.slash_open = false;
                 c.ime_active = false;
                 run_slash_command(ctx, cmd);
                 update_popups(ctx);
+                restore_live_draft_after_submit(ctx, saved_recall);
                 return;
             }
             // Recognized command + trailing text: fall through, send as a message.
@@ -1706,10 +1994,10 @@ void composer_send(ChatCtx& ctx, FollowUp follow_up) {
             return;
         }
     }
-    if (!text.empty()) {
-        if (c.history.empty() || c.history.back() != text) c.history.push_back(text);
-        if (c.history.size() > 100) c.history.erase(c.history.begin());
-    }
+    // No rejection returns below this point. A reload may drop the active
+    // recall indexes because saved_recall owns the pre-recall draft and the
+    // successful submit path restores it below.
+    ensure_prompt_history(ctx, false);
     std::vector<ImageAttachment> images = std::move(c.images);
     c.images.clear();
     c.text.clear();
@@ -1717,7 +2005,7 @@ void composer_send(ChatCtx& ctx, FollowUp follow_up) {
     c.clear_selection();
     c.marked.clear();
     c.ime_active = false;
-    c.hist_pos = std::string::npos;
+    c.clear_history_recall();
     c.at_open = false;
     c.slash_open = false;
     ctx.stick_bottom = true;
@@ -1728,6 +2016,13 @@ void composer_send(ChatCtx& ctx, FollowUp follow_up) {
     }
     ctx.model_picker.pending.clear();
     st.send_user_prompt(text, std::move(images), follow_up);
+    if (!text.empty() && !AgentSession::is_slash_command(text)) {
+        // send_user_prompt() may have created and switched to a fresh thread;
+        // hydrate against that destination before appending the new prompt.
+        ensure_prompt_history(ctx);
+        append_prompt_history(c, text);
+    }
+    restore_live_draft_after_submit(ctx, saved_recall);
 }
 
 void run_slash_command(ChatCtx& ctx, const std::string& cmd) {
@@ -1784,6 +2079,7 @@ void run_slash_command(ChatCtx& ctx, const std::string& cmd) {
 
 void composer_focus_click(ChatCtx& ctx, Point pos) {
     ComposerState& c = ctx.composer;
+    exit_history_recall(c);
     c.focused = true;
     if (c.visual_lines.empty()) return;
     if (pos.y < c.text_y - 6.f || pos.y > c.text_y + c.view_h + 6.f) return;  // focus only

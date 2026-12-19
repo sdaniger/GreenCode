@@ -1,9 +1,11 @@
 #include "greencode/core/session.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cstring>
 #include <optional>
 #include <fstream>
 #include <sstream>
@@ -11,6 +13,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <signal.h>
+#include <sys/stat.h>
 
 #include "greencode/core/crypto.hpp"
 #include "greencode/core/json.hpp"
@@ -235,6 +238,330 @@ bool write_string_to_file(const std::filesystem::path& path, std::string_view co
 }
 
 }  // namespace
+
+// ---------------------------------------------------------------------------
+// Persistent composer prompt stash
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Process-local load state is a second line of defense behind ComposerState.
+// A failed load blocks saves for that path until a later load succeeds. This
+// prevents any caller from replacing the last unreadable/corrupted generation
+// merely because the UI lost its in-memory copy.
+std::mutex g_prompt_stash_state_mu;
+std::map<std::string, bool> g_prompt_stash_load_failures;
+std::atomic<uint64_t> g_prompt_stash_suffix_counter{0};
+
+std::string prompt_stash_state_key(const std::filesystem::path& path) {
+    return path.lexically_normal().generic_string();
+}
+
+void note_prompt_stash_load(const std::filesystem::path& path, bool succeeded) {
+    std::lock_guard<std::mutex> lock(g_prompt_stash_state_mu);
+    const std::string key = prompt_stash_state_key(path);
+    if (succeeded) g_prompt_stash_load_failures.erase(key);
+    else g_prompt_stash_load_failures[key] = true;
+}
+
+bool prompt_stash_save_blocked(const std::filesystem::path& path) {
+    std::lock_guard<std::mutex> lock(g_prompt_stash_state_mu);
+    return g_prompt_stash_load_failures.find(prompt_stash_state_key(path)) !=
+           g_prompt_stash_load_failures.end();
+}
+
+std::string prompt_stash_errno_text(int error) {
+    return std::error_code(error, std::generic_category()).message();
+}
+
+std::string prompt_stash_action_error(const std::string& action,
+                                      const std::filesystem::path& path, int error) {
+    return action + " " + path.string() + ": " + prompt_stash_errno_text(error);
+}
+
+// Temp files are never a source of truth. Remove leftovers before reading the
+// committed generation; any cleanup error fails the load and blocks saves
+// rather than leaving a sensitive temp behind while writes continue.
+Result<void> clean_stale_prompt_stash_temps(const std::filesystem::path& path) {
+    namespace fs = std::filesystem;
+    const fs::path parent = path.parent_path();
+    std::error_code ec;
+    const bool exists = fs::exists(parent, ec);
+    if (ec) return Result<void>::failure("cannot inspect " + parent.string() + ": " + ec.message());
+    if (!exists) return Result<void>::success();
+
+    const std::string prefix = path.filename().string() + ".tmp.";
+    fs::directory_iterator it(parent, ec);
+    const fs::directory_iterator end;
+    if (ec) return Result<void>::failure("cannot scan " + parent.string() + ": " + ec.message());
+    while (it != end) {
+        const fs::path candidate = it->path();
+        if (candidate.filename().string().rfind(prefix, 0) == 0) {
+            if (::unlink(candidate.c_str()) != 0 && errno != ENOENT) {
+                return Result<void>::failure(
+                    prompt_stash_action_error("cannot remove stale temp", candidate, errno));
+            }
+        }
+        it.increment(ec);
+        if (ec) return Result<void>::failure("cannot scan " + parent.string() + ": " + ec.message());
+    }
+    return Result<void>::success();
+}
+
+// Move an unloadable generation aside without replacing any existing file.
+// chmod+stat happen before rename, so the preserved inode is verifiably 0600;
+// rename itself cannot change its mode. Failure leaves the original in place.
+Result<std::filesystem::path> preserve_unloadable_prompt_stash(
+    const std::filesystem::path& path) {
+    if (::chmod(path.c_str(), 0600) != 0) {
+        return Result<std::filesystem::path>::failure(
+            prompt_stash_action_error("cannot secure unloadable original; left in place", path, errno));
+    }
+    struct stat st {};
+    if (::stat(path.c_str(), &st) != 0) {
+        return Result<std::filesystem::path>::failure(
+            prompt_stash_action_error("cannot stat unloadable original; left in place", path, errno));
+    }
+    if ((st.st_mode & 0777) != 0600) {
+        return Result<std::filesystem::path>::failure(
+            "could not verify mode 0600 on unloadable original; left in place: " + path.string());
+    }
+
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        const uint64_t suffix = ++g_prompt_stash_suffix_counter;
+        auto aside = path;
+        aside += ".unloadable." + std::to_string(unix_time_ms()) + "." +
+                 std::to_string(static_cast<long long>(::getpid())) + "." +
+                 std::to_string(suffix);
+        struct stat existing {};
+        if (::lstat(aside.c_str(), &existing) == 0) continue;
+        if (errno != ENOENT) {
+            return Result<std::filesystem::path>::failure(
+                prompt_stash_action_error("cannot inspect quarantine destination; original left in place",
+                                          aside, errno));
+        }
+        if (::rename(path.c_str(), aside.c_str()) == 0) {
+            return Result<std::filesystem::path>::success(std::move(aside));
+        }
+        const int rename_error = errno;
+        if (rename_error == EEXIST) continue;
+        return Result<std::filesystem::path>::failure(
+            prompt_stash_action_error("cannot quarantine unloadable original; left in place", path,
+                                      rename_error));
+    }
+    return Result<std::filesystem::path>::failure(
+        "could not allocate a unique quarantine path; original left in place: " + path.string());
+}
+
+Result<std::vector<PromptStashEntry>> prompt_stash_load_success(
+    const std::filesystem::path& path, std::vector<PromptStashEntry> entries) {
+    note_prompt_stash_load(path, true);
+    return Result<std::vector<PromptStashEntry>>::success(std::move(entries));
+}
+
+Result<std::vector<PromptStashEntry>> prompt_stash_load_failure(
+    const std::filesystem::path& path, std::string reason, bool preserve_original) {
+    // Block saves before any quarantine I/O, so even a slow/failing rename
+    // cannot open a window in which the unreadable generation is replaced.
+    note_prompt_stash_load(path, false);
+    if (preserve_original) {
+        auto aside = preserve_unloadable_prompt_stash(path);
+        if (aside) reason += "; unloadable original preserved at " + aside.value().string();
+        else reason += "; " + aside.err;
+    }
+    return Result<std::vector<PromptStashEntry>>::failure(std::move(reason));
+}
+
+}  // namespace
+
+std::filesystem::path prompt_stash_path() {
+    return home_dir() / "prompt-stash.json";
+}
+
+Result<std::vector<PromptStashEntry>> load_prompt_stash() {
+    const auto path = prompt_stash_path();
+    auto cleaned = clean_stale_prompt_stash_temps(path);
+    if (!cleaned) return prompt_stash_load_failure(path, cleaned.err, false);
+
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        const int open_error = errno;
+        if (open_error == ENOENT) {
+            return prompt_stash_load_success(path, {});
+        }
+        return prompt_stash_load_failure(
+            path, prompt_stash_action_error("cannot read", path, open_error), true);
+    }
+
+    std::string content;
+    int read_error = 0;
+    while (true) {
+        char buffer[16384];
+        const ssize_t count = ::read(fd, buffer, sizeof(buffer));
+        if (count > 0) {
+            content.append(buffer, static_cast<size_t>(count));
+            continue;
+        }
+        if (count == 0) break;
+        if (errno == EINTR) continue;
+        read_error = errno;
+        break;
+    }
+    if (read_error != 0) {
+        std::string reason = prompt_stash_action_error("cannot read", path, read_error);
+        if (::close(fd) != 0) {
+            reason += "; " + prompt_stash_action_error("close after read failure", path, errno);
+        }
+        return prompt_stash_load_failure(path, std::move(reason), true);
+    }
+    if (::close(fd) != 0) {
+        return prompt_stash_load_failure(
+            path, prompt_stash_action_error("close after reading", path, errno), true);
+    }
+
+    std::string error;
+    const auto parsed = Json::parse(content, &error);
+    if (!parsed || !parsed->is_object() || !(*parsed)["stashes"].is_array()) {
+        return prompt_stash_load_failure(
+            path, "cannot parse " + path.string() + (error.empty() ? "" : ": " + error), true);
+    }
+
+    std::vector<PromptStashEntry> entries;
+    for (const Json& saved : (*parsed)["stashes"].as_array()) {
+        if (!saved.is_object()) continue;
+        PromptStashEntry entry;
+        entry.text = saved.get_str("text");
+        for (const Json& image_json : saved["images"].as_array()) {
+            if (!image_json.is_object()) continue;
+            ImageAttachment image;
+            image.mime_type = image_json.get_str("mime_type");
+            image.data_base64 = image_json.get_str("data_base64");
+            image.name = image_json.get_str("name");
+            entry.images.push_back(std::move(image));
+        }
+        // Empty entries carry no recoverable draft and are ignored.
+        if (entry.text.empty() && entry.images.empty()) continue;
+        entries.push_back(std::move(entry));
+    }
+    // Recover hand-written/older over-limit files to the newest usable window
+    // so both restore (N-1) and subsequent saves remain below the hard cap.
+    if (entries.size() > kPromptStashLimit) {
+        entries.erase(entries.begin(),
+                      entries.end() - static_cast<std::ptrdiff_t>(kPromptStashLimit));
+    }
+    return prompt_stash_load_success(path, std::move(entries));
+}
+
+Result<void> save_prompt_stash(const std::vector<PromptStashEntry>& entries) {
+    const auto path = prompt_stash_path();
+    if (prompt_stash_save_blocked(path)) {
+        return Result<void>::failure(
+            "refusing to save prompt stash after a failed load; retry the load first: " +
+            path.string());
+    }
+    if (entries.size() > kPromptStashLimit) {
+        return Result<void>::failure("prompt stash holds at most " +
+                                     std::to_string(kPromptStashLimit) + " prompts");
+    }
+
+    Json array = Json::array();
+    for (const PromptStashEntry& entry : entries) {
+        Json saved = Json::object();
+        saved["text"] = entry.text;
+        Json images = Json::array();
+        for (const ImageAttachment& image : entry.images) {
+            Json item = Json::object();
+            item["mime_type"] = image.mime_type;
+            item["data_base64"] = image.data_base64;
+            item["name"] = image.name;
+            images.push_back(std::move(item));
+        }
+        saved["images"] = std::move(images);
+        array.push_back(std::move(saved));
+    }
+    Json root = Json::object();
+    root["version"] = 1;
+    root["stashes"] = std::move(array);
+    const std::string payload = root.dump(2) + "\n";
+
+    std::error_code ec;
+    const auto parent = path.parent_path();
+    if (!parent.empty()) {
+        std::filesystem::create_directories(parent, ec);
+        if (ec) return Result<void>::failure("cannot create " + parent.string() + ": " + ec.message());
+    }
+
+    // O_EXCL prevents clobbering another writer's temp. The mode is 0600 from
+    // creation (before any payload write), then fchmod/fstat make it exact and
+    // verify it even under a restrictive or unusual umask.
+    int fd = -1;
+    std::filesystem::path temporary;
+    int open_error = 0;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        const uint64_t suffix = ++g_prompt_stash_suffix_counter;
+        temporary = path;
+        temporary += ".tmp." + std::to_string(static_cast<long long>(::getpid())) + "." +
+                     std::to_string(unix_time_ms()) + "." + std::to_string(suffix);
+        fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (fd >= 0) break;
+        open_error = errno;
+        if (open_error != EEXIST) break;
+    }
+    if (fd < 0) {
+        return Result<void>::failure(
+            prompt_stash_action_error("cannot create exclusive temp", temporary, open_error));
+    }
+
+    bool fd_open = true;
+    auto fail = [&](const std::string& action, int error) -> Result<void> {
+        std::string message = prompt_stash_action_error(action, temporary, error);
+        if (fd_open) {
+            if (::close(fd) != 0) {
+                message += "; cleanup " +
+                           prompt_stash_action_error("close failed", temporary, errno);
+            }
+            fd_open = false;  // never retry close: EINTR leaves fd state unspecified
+        }
+        if (::unlink(temporary.c_str()) != 0 && errno != ENOENT) {
+            message += "; cleanup " +
+                       prompt_stash_action_error("unlink failed", temporary, errno);
+        }
+        return Result<void>::failure(std::move(message));
+    };
+
+    if (::fchmod(fd, 0600) != 0) return fail("fchmod temp", errno);
+    struct stat st {};
+    if (::fstat(fd, &st) != 0) return fail("fstat temp", errno);
+    if ((st.st_mode & 0777) != 0600) return fail("verify temp mode 0600", EPERM);
+
+    size_t written = 0;
+    while (written < payload.size()) {
+        const ssize_t count = ::write(fd, payload.data() + written, payload.size() - written);
+        if (count > 0) {
+            written += static_cast<size_t>(count);
+            continue;
+        }
+        if (count < 0 && errno == EINTR) continue;
+        return fail("write temp", count < 0 ? errno : EIO);
+    }
+
+    int sync_result = 0;
+    do {
+        sync_result = ::fsync(fd);
+    } while (sync_result != 0 && errno == EINTR);
+    if (sync_result != 0) return fail("fsync temp", errno);
+
+    if (::close(fd) != 0) {
+        const int close_error = errno;
+        fd_open = false;  // do not close a second time after an error/EINTR
+        return fail("close temp", close_error);
+    }
+    fd_open = false;
+    if (::rename(temporary.c_str(), path.c_str()) != 0) {
+        return fail("rename temp into place", errno);
+    }
+    return Result<void>::success();
+}
 
 Result<std::vector<SessionMeta>> SessionStore::list_metas(bool include_archived) const {
     std::vector<SessionMeta> metas;

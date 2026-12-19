@@ -1373,6 +1373,14 @@ bool steer_queued(AppState& st, size_t index) {
         return false;
     }
     const std::string text = queued[index];
+    // Slash commands are local turn-boundary operations, never literal text to
+    // inject into the running model turn. Leave the row queued exactly like
+    // send_oldest_queued() does for the oldest row.
+    if (AgentSession::is_slash_command(text)) {
+        st.push_toast("Command stays queued",
+                      "Slash commands run when the current turn finishes", false);
+        return false;
+    }
     rt->agent->remove_queued_turn(index);
     remove_queued_bubble(st, *rt, queued, index);
     // Mirror send_user_prompt's steer path: an optimistic bubble with no

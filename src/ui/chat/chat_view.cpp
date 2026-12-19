@@ -67,13 +67,9 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             }
             return true;
         }
-        case HitKind::ComposerImageRemove: {
-            auto& images = ctx.composer.images;
-            if (hit.a < images.size()) {
-                images.erase(images.begin() + static_cast<std::ptrdiff_t>(hit.a));
-            }
+        case HitKind::ComposerImageRemove:
+            chat::composer_remove_image(ctx, hit.a);
             return true;
-        }
         case HitKind::ComposerMic:
             st.push_toast("Microphone", "Voice input is not wired up in this build");
             return true;
@@ -204,7 +200,8 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             if (prompt != hit.payload) return true;
             // Mirror the Alt+Up recall: never clobber an in-progress draft.
             chat::ComposerState& c = ctx.composer;
-            if (!chat::trim_copy(c.text).empty() || !c.images.empty()) {
+            if (!chat::trim_copy(c.text).empty() || !c.images.empty() ||
+                c.has_live_draft_recall()) {
                 st.push_toast("Draft in progress",
                               "Clear the draft before recalling the failed prompt", true);
                 return true;
@@ -212,7 +209,7 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             c.text = prompt;
             c.cursor = c.text.size();
             c.clear_selection();
-            c.hist_pos = std::string::npos;
+            c.clear_history_recall();
             c.focused = true;
             st.push_toast("Draft recalled", "Edit and press Enter to resend", false);
             return true;

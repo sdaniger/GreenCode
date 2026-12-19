@@ -36,7 +36,14 @@ const std::vector<ShortcutSection>& shortcut_sections() {
           {"Send Message", "Submit the composer prompt (while running: the follow_up setting decides queue vs steer)", {"Enter"}},
           {"Steer Running Turn", "Inject the draft into the running turn instead of queueing", {"Cmd", "Shift", "Enter"}},
           {"Queue Follow-up", "Queue the draft as the next turn even when follow_up = steer", {"Cmd", "⌥", "Enter"}},
+          {"Send Oldest Queued", "Send the first queued message now without disturbing the draft", {"Ctrl", "Enter"}},
           {"Edit Last Queued", "Recall the last queued follow-up into the draft (empty draft, non-empty queue)", {"⌥", "↑"}},
+          {"Recall Sent Prompt", "In an empty composer: navigate older/newer prompts in this thread; editing returns to a normal draft", {"↑", "↓"}},
+#ifdef __APPLE__
+          {"Stash / Restore Prompt", "Stash a nonempty draft and its attachments; press again when empty to restore the latest stash", {"⌘", "S"}},
+#else
+          {"Stash / Restore Prompt", "Stash a nonempty draft and its attachments; press again when empty to restore the latest stash", {"Ctrl", "S"}},
+#endif
           {"Fan-out Select Model", "In the model picker: add/remove a model from the multi-model fan-out selection (plain click still switches model)", {"Shift", "Click"}},
           {"Launch Fan-out", "In the model picker: launch the fan-out run for the selected models (2+)", {"⌘", "Enter"}},
           {"New Line", "Insert a line break in the composer", {"Shift", "Enter"}},

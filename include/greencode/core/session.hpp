@@ -66,6 +66,26 @@ struct SessionRecord {
     std::vector<Message> messages;
 };
 
+// A composer draft saved through the prompt-stash shortcut. Entries are kept
+// oldest-first; the newest entry is the one restored by the shortcut in an
+// empty composer. Image payloads are stored inline so attachments survive a
+// restart just like the draft text.
+struct PromptStashEntry {
+    std::string text;
+    std::vector<ImageAttachment> images;
+};
+
+inline constexpr size_t kPromptStashLimit = 100;
+
+// Prompt stash persisted under home_dir(), independent of the active thread so
+// a draft can be stashed in one thread and restored in another. Loading removes
+// stale temp files, quarantines an unloadable original with mode 0600, and
+// clamps over-limit files to the newest 100 entries. After a failed load, saves
+// for that path are refused until a later load succeeds.
+std::filesystem::path prompt_stash_path();
+Result<std::vector<PromptStashEntry>> load_prompt_stash();
+Result<void> save_prompt_stash(const std::vector<PromptStashEntry>& entries);
+
 // Thread-safe session repository with metadata-only directory scans and
 // an LRU-bounded message hydration cache (default max 6 full transcripts in RAM).
 class SessionStore {
