@@ -11,6 +11,7 @@
 #include <sstream>
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 #include <signal.h>
 #include <sys/stat.h>
@@ -645,8 +646,151 @@ Result<std::string> SessionStore::resolve_id(std::string_view id_or_prefix) cons
     return Result<std::string>::success(matches.front());
 }
 
+namespace {
+
+struct SessionMutationMutex {
+    std::mutex mu;
+};
+
+std::mutex g_session_mutation_mutexes_mu;
+std::unordered_map<std::string, std::weak_ptr<SessionMutationMutex>> g_session_mutation_mutexes;
+
+std::shared_ptr<SessionMutationMutex> session_mutation_mutex(const std::string& id) {
+    std::lock_guard<std::mutex> lock(g_session_mutation_mutexes_mu);
+    auto& weak = g_session_mutation_mutexes[id];
+    auto shared = weak.lock();
+    if (!shared) {
+        shared = std::make_shared<SessionMutationMutex>();
+        weak = shared;
+    }
+    return shared;
+}
+
+std::unordered_map<std::string, size_t>& held_session_mutations() {
+    static thread_local std::unordered_map<std::string, size_t> held;
+    return held;
+}
+
+void release_held_session_mutation(const std::string& id) {
+    auto& held = held_session_mutations();
+    auto it = held.find(id);
+    if (it == held.end()) return;
+    if (--it->second == 0) held.erase(it);
+}
+
+std::filesystem::path mutation_lock_path_for(const std::string& id) {
+    // Never lock the transcript inode: rewrite_messages replaces it with
+    // rename. This stable sidecar is also never unlinked, since unlinking a
+    // lock file would let a new opener lock a different inode than a waiter.
+    return SessionStore::sessions_dir() / (id + ".mutation.lock");
+}
+
+}  // namespace
+
+struct SessionStore::MutationGuard::Impl {
+    std::string id;
+    std::shared_ptr<SessionMutationMutex> mutex;
+    int fd = -1;
+    bool armed = false;
+    bool reentrant = false;
+    bool ok = false;
+    std::string error;
+
+    explicit Impl(std::string session_id) : id(std::move(session_id)) {
+        auto& held = held_session_mutations();
+        auto existing = held.find(id);
+        if (existing != held.end()) {
+            ++existing->second;
+            reentrant = true;
+            ok = true;
+            return;
+        }
+
+        mutex = session_mutation_mutex(id);
+        mutex->mu.lock();
+        std::error_code ec;
+        std::filesystem::create_directories(SessionStore::sessions_dir(), ec);
+        if (ec) {
+            fail_locked("cannot create session lock directory", ec.value());
+            return;
+        }
+        const auto path = mutation_lock_path_for(id);
+        fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            fail_locked("cannot open session mutation lock", errno);
+            return;
+        }
+        while (::flock(fd, LOCK_EX) != 0) {
+            if (errno == EINTR) continue;
+            fail_locked("cannot acquire session mutation lock", errno);
+            return;
+        }
+        held[id] = 1;
+        armed = true;
+        ok = true;
+    }
+
+    ~Impl() { reset(); }
+
+    void fail_locked(const std::string& action, int code) {
+        error = action + " for session " + id + ": " +
+                std::error_code(code, std::generic_category()).message();
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+        mutex->mu.unlock();
+        mutex.reset();
+    }
+
+    void reset() noexcept {
+        if (reentrant) {
+            release_held_session_mutation(id);
+            reentrant = false;
+            ok = false;
+            return;
+        }
+        if (!armed) return;
+        release_held_session_mutation(id);
+        if (fd >= 0) {
+            while (::flock(fd, LOCK_UN) != 0 && errno == EINTR) {}
+            ::close(fd);
+            fd = -1;
+        }
+        mutex->mu.unlock();
+        mutex.reset();
+        armed = false;
+        ok = false;
+    }
+};
+
+SessionStore::MutationGuard::MutationGuard(std::string session_id)
+    : impl_(std::make_unique<Impl>(std::move(session_id))) {}
+SessionStore::MutationGuard::~MutationGuard() = default;
+SessionStore::MutationGuard::MutationGuard(MutationGuard&&) noexcept = default;
+SessionStore::MutationGuard& SessionStore::MutationGuard::operator=(MutationGuard&&) noexcept = default;
+
+bool SessionStore::MutationGuard::ok() const noexcept {
+    return impl_ && impl_->ok;
+}
+
+const std::string& SessionStore::MutationGuard::error() const noexcept {
+    static const std::string empty;
+    return impl_ ? impl_->error : empty;
+}
+
+void SessionStore::MutationGuard::reset() noexcept {
+    impl_.reset();
+}
+
+SessionStore::MutationGuard SessionStore::lock_mutation(std::string_view id) {
+    return MutationGuard(std::string(id));
+}
+
 Result<SessionMeta> SessionStore::load_meta(std::string_view id) const {
     std::string id_str(id);
+    auto mutation = lock_mutation(id_str);
+    if (!mutation.ok()) return Result<SessionMeta>::failure(mutation.error());
     auto path = meta_path_for(id_str);
 
     std::string content;
@@ -669,6 +813,8 @@ Result<SessionMeta> SessionStore::load_meta(std::string_view id) const {
 }
 
 Result<void> SessionStore::save_meta(const SessionMeta& meta) {
+    auto mutation = lock_mutation(meta.id);
+    if (!mutation.ok()) return Result<void>::failure(mutation.error());
     auto path = meta_path_for(meta.id);
     std::string content = meta.to_json().dump(2);
     if (!write_string_to_file(path, content)) {
@@ -700,6 +846,8 @@ void SessionStore::cache_put_locked(const std::string& id, std::vector<Message> 
 
 Result<SessionRecord> SessionStore::load_full(std::string_view id) {
     std::string id_str(id);
+    auto mutation = lock_mutation(id_str);
+    if (!mutation.ok()) return Result<SessionRecord>::failure(mutation.error());
 
     // Load meta first
     auto meta_result = load_meta(id_str);
@@ -769,6 +917,8 @@ Result<SessionRecord> SessionStore::load_full(std::string_view id) {
 
 Result<void> SessionStore::append_message(std::string_view id, const Message& msg) {
     std::string id_str(id);
+    auto mutation = lock_mutation(id_str);
+    if (!mutation.ok()) return Result<void>::failure(mutation.error());
     auto path = jsonl_path_for(id_str);
 
     std::error_code ec;
@@ -806,6 +956,8 @@ Result<void> SessionStore::append_message(std::string_view id, const Message& ms
 
 Result<void> SessionStore::rewrite_messages(std::string_view id, const std::vector<Message>& messages) {
     std::string id_str(id);
+    auto mutation = lock_mutation(id_str);
+    if (!mutation.ok()) return Result<void>::failure(mutation.error());
     auto path = jsonl_path_for(id_str);
 
     std::error_code ec;
@@ -882,6 +1034,8 @@ Result<SessionMeta> SessionStore::fork_session(std::string_view source_id, std::
 
 Result<void> SessionStore::delete_session(std::string_view id) {
     std::string id_str(id);
+    auto mutation = lock_mutation(id_str);
+    if (!mutation.ok()) return Result<void>::failure(mutation.error());
     std::error_code ec;
 
     // Remove from cache

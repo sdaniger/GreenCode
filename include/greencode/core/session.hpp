@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <list>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -92,6 +93,29 @@ class SessionStore {
 public:
     explicit SessionStore(size_t max_cached_transcripts = 6);
 
+    // Serializes transcript/metadata mutations across SessionStore instances
+    // and processes. The guard is reentrant on the owning thread so a caller
+    // can hold one generation-stable transaction while using the public load,
+    // append, rewrite, and save methods below.
+    class MutationGuard {
+    public:
+        explicit MutationGuard(std::string session_id);
+        ~MutationGuard();
+        MutationGuard(MutationGuard&&) noexcept;
+        MutationGuard& operator=(MutationGuard&&) noexcept;
+        MutationGuard(const MutationGuard&) = delete;
+        MutationGuard& operator=(const MutationGuard&) = delete;
+
+        bool ok() const noexcept;
+        const std::string& error() const noexcept;
+        void reset() noexcept;
+
+    private:
+        struct Impl;
+        std::unique_ptr<Impl> impl_;
+    };
+
+    static MutationGuard lock_mutation(std::string_view id);
     static std::filesystem::path sessions_dir();
 
     // Fast metadata-only scan (never loads message bodies into memory).
