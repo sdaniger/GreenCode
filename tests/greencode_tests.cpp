@@ -5699,6 +5699,75 @@ TEST(shell_desktop_queue_strip_actions) {
     ASSERT_EQ(rt->agent->queued_turns().size(), 2u);
 }
 
+TEST(shell_desktop_model_fanout_launch) {
+    TestHomeGuard home("gc_desktop_fanout");
+    auto store = std::make_shared<SessionStore>(2);
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_TRUE(store->save_meta(meta).ok);
+
+    ui::AppState state(Config::defaults(), store, nullptr);
+    state.active_cwd = home.dir;  // not a git repo -> tasks run in place
+    state.reload_sessions();
+    state.navigate(ui::RouteKind::Thread, meta.id);
+    ASSERT_TRUE(state.ensure_runtime(meta.id) != nullptr);
+
+    // No models: error toast, no run launched.
+    ASSERT_TRUE(ui::launch_model_fanout(state, "goal", {}).empty());
+
+    // Two models: one candidate task each plus the preset synthesizer.
+    const std::vector<std::pair<std::string, std::string>> pairs = {
+        {"native", "zzfake/model-y"}, {"native", "zzfake/model-z"}};
+    const std::string run_id = ui::launch_model_fanout(state, "Compare approaches", pairs);
+    ASSERT_FALSE(run_id.empty());
+    ASSERT_TRUE(run_id.rfind("fanout-", 0) == 0);
+
+    // start_async registers the run from its worker thread: poll briefly.
+    std::optional<OrchestrationRun> run;
+    for (int i = 0; i < 100 && !run.has_value(); ++i) {
+        run = state.ensure_orchestrator()->get_run(run_id);
+        if (!run.has_value()) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    ASSERT_TRUE(run.has_value());
+    ASSERT_EQ(run->goal, "Compare approaches");
+    ASSERT_EQ(run->tasks.size(), 3u);  // 2 candidates + synthesizer
+    bool saw_y = false, saw_z = false, saw_synth = false;
+    for (const auto& t : run->tasks) {
+        if (t.model == "zzfake/model-y") saw_y = true;
+        if (t.model == "zzfake/model-z") saw_z = true;
+        if (t.role == "synthesizer") saw_synth = true;
+    }
+    ASSERT_TRUE(saw_y);
+    ASSERT_TRUE(saw_z);
+    ASSERT_TRUE(saw_synth);
+
+    // The run persisted and is visible to a fresh orchestrator (poll: the
+    // async worker persists on its own schedule).
+    Config cfg = Config::defaults();
+    cfg.model = "zzunknownprovider/model-x";
+    bool found = false;
+    for (int i = 0; i < 100 && !found; ++i) {
+        Orchestrator fresh(cfg, store);
+        fresh.load_persisted_runs();
+        for (const auto& r : fresh.list_runs()) {
+            if (r.run_id == run_id) found = true;
+        }
+        if (!found) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    ASSERT_TRUE(found);
+
+    // Empty goal falls back to the preset default goal.
+    const std::string run_id2 = ui::launch_model_fanout(state, "", pairs);
+    ASSERT_FALSE(run_id2.empty());
+    std::optional<OrchestrationRun> run2;
+    for (int i = 0; i < 100 && !run2.has_value(); ++i) {
+        run2 = state.ensure_orchestrator()->get_run(run_id2);
+        if (!run2.has_value()) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    ASSERT_TRUE(run2.has_value());
+    ASSERT_FALSE(run2->goal.empty());
+    ASSERT_TRUE(run2->goal != "Compare approaches");
+}
+
 TEST(shell_desktop_follow_up_setting_resolution) {
     TestHomeGuard home("gc_desktop_followup");
     auto store = std::make_shared<SessionStore>(2);

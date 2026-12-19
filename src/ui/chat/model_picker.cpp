@@ -3,6 +3,10 @@
 #include <cctype>
 #include <thread>
 
+#ifdef __APPLE__
+#include <CoreGraphics/CoreGraphics.h>
+#endif
+
 #include "greencode/core/auth.hpp"
 #include "greencode/core/provider.hpp"
 
@@ -29,6 +33,7 @@ constexpr float kTabH = 40.f;
 constexpr float kSearchH = 40.f;
 constexpr float kRowH = 32.f;
 constexpr float kFooterH = 44.f;
+constexpr float kFanoutH = 30.f;  // shift-click fan-out bar below the effort footer
 
 Color mode_color(const Theme& tk, PermissionMode m) {
     switch (m) {
@@ -174,14 +179,123 @@ void select_tab(ModelPickerState& mp, std::string id) {
     mp.scroll = 0.f;
 }
 
-void pick_row(ChatCtx& ctx, size_t i) {
-    if (i < ctx.model_picker.row_payloads.size()) model_picker_choose(ctx, ctx.model_picker.row_payloads[i]);
+void picker_toggle_fanout(ChatCtx& ctx, const std::string& payload);
+void picker_launch_fanout(ChatCtx& ctx);
+
+void pick_row(ChatCtx& ctx, size_t i, bool shift) {
+    if (i >= ctx.model_picker.row_payloads.size()) return;
+    // Keyboard path: the KeyDown event carries exact mods, so Shift+Enter /
+    // Shift+Cmd+N toggle the row without any polling.
+    if (shift) {
+        picker_toggle_fanout(ctx, ctx.model_picker.row_payloads[i]);
+        return;
+    }
+    model_picker_choose(ctx, ctx.model_picker.row_payloads[i]);
+}
+
+// --- t3code "same prompt, multiple models" fan-out ---------------------------
+//
+// Live Shift state at the instant of a click/keypress. The picker's click
+// dispatch (chat_view.cpp, frozen) forwards only the hit payload — not the
+// event mods — and macOS delivers no key event for modifier-only presses,
+// so event tracking would miss the classic move-then-shift-then-click
+// sequence. Polling the window server is exact at dispatch time. Both source
+// states are consulted: HIDSystemState covers physical keys, while
+// CombinedSessionState also reflects synthetic events (accessibility tools,
+// UI automation) that post modifier flags without touching the hardware
+// state. CoreGraphics is already linked into the app and UI-engine targets.
+bool shift_key_held() {
+#ifdef __APPLE__
+    const CGEventFlags hid = CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState);
+    const CGEventFlags combined = CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState);
+    return (hid & kCGEventFlagMaskShift) != 0 || (combined & kCGEventFlagMaskShift) != 0;
+#else
+    return false;
+#endif
+}
+
+// Footer-bar actions ride through HitKind::ModelSelect: chat_view.cpp's
+// dispatcher forwards a ModelSelect hit's payload verbatim to
+// model_picker_choose, so a leading \x01 (impossible in a real model spec)
+// marks picker-internal commands. New HitKind values are not an option — the
+// frozen dispatcher would not consume them.
+const std::string kFanoutLaunchPayload = "\x01" "fanout:launch";
+const std::string kFanoutClearPayload = "\x01" "fanout:clear";
+
+// Shift-click / Shift+Enter: toggle a model into the fan-out selection.
+// Never touches the active model; the picker stays open (t3code behavior).
+void picker_toggle_fanout(ChatCtx& ctx, const std::string& payload) {
+    if (payload.empty()) return;
+    auto& sel = ctx.model_picker.fanout_selected;
+    if (sel.count(payload) != 0) {
+        sel.erase(payload);
+    } else {
+        sel.insert(payload);
+    }
+    if (ctx.state.window) ctx.state.window->request_redraw();
+}
+
+// Launches the fan-out run: one candidate task per selected model plus the
+// preset's synthesizer. The composer draft is the goal (t3code fans out the
+// typed prompt); empty draft falls back to the preset default goal.
+void picker_launch_fanout(ChatCtx& ctx) {
+    AppState& st = ctx.state;
+    ModelPickerState& mp = ctx.model_picker;
+    if (mp.fanout_selected.size() < 2) {
+        st.push_toast("Fan-out needs two models", "Shift-click at least two models in the picker",
+                      true);
+        return;
+    }
+    std::vector<std::pair<std::string, std::string>> pairs;
+    pairs.reserve(mp.fanout_selected.size());
+    for (const std::string& payload : mp.fanout_selected) {
+        // Same routing as AppState::set_active_model: "<backend>[/<model>]"
+        // drives that agent backend; anything else is a native provider spec.
+        if (auto bs = st.cfg.backend_spec(payload)) {
+            pairs.push_back(*bs);
+        } else {
+            pairs.emplace_back("native", payload);
+        }
+    }
+    const std::string run_id = launch_model_fanout(st, trim_copy(ctx.composer.text), pairs);
+    if (run_id.empty()) return;
+    mp.fanout_selected.clear();
+    st.model_picker_open = false;
 }
 
 }  // namespace
 
 void model_picker_choose(ChatCtx& ctx, const std::string& payload) {
     AppState& st = ctx.state;
+    // Picker-internal footer-bar commands (fan-out launch / clear) arrive as
+    // ModelSelect hit payloads; see kFanoutLaunchPayload above.
+    if (payload == kFanoutLaunchPayload) {
+        picker_launch_fanout(ctx);
+        return;
+    }
+    if (payload == kFanoutClearPayload) {
+        ctx.model_picker.fanout_selected.clear();
+        return;
+    }
+    // t3code: shift-click toggles the model into the multi-model fan-out
+    // selection instead of switching the active model. Mouse path only (the
+    // keyboard path reads mods straight from the KeyDown event in pick_row):
+    //  1. live window-server poll — exact for physical keys;
+    //  2. mods of the pointer event that preceded the click — synthetic
+    //     input (UI automation) posts modifier flags that never reach the
+    //     window-server state, and the frozen click dispatch drops the click
+    //     event's own mods. Trusted only within a short TTL so a stale
+    //     shift-move cannot hijack a later plain click.
+    bool shift = shift_key_held();
+    if (!shift) {
+        uint64_t mods_ms = 0;
+        const Modifiers pointer_mods = last_pointer_mods(&mods_ms);
+        if (pointer_mods.shift && mods_ms != 0 && unix_time_ms() - mods_ms <= 750) shift = true;
+    }
+    if (shift) {
+        picker_toggle_fanout(ctx, payload);
+        return;
+    }
     st.set_active_model(payload);
     // Outside a thread the next prompt creates one; remember the choice for it.
     // The picker stays open so effort can be set next.
@@ -273,7 +387,7 @@ void render_model_picker(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     if (mp.active >= rows.size()) mp.active = rows.empty() ? 0 : rows.size() - 1;
 
     // --- Geometry ------------------------------------------------------------
-    const float fixed_h = kTabH + 1.f + kSearchH + 1.f + 1.f + kFooterH;
+    const float fixed_h = kTabH + 1.f + kSearchH + 1.f + 1.f + kFooterH + 1.f + kFanoutH;
     const float list_content = static_cast<float>(std::max<size_t>(rows.size(), 1)) * kRowH + 8.f;
     // Sized by the largest tab so the tab row stays put while switching tabs or typing.
     size_t tab_rows = 1;
@@ -352,14 +466,21 @@ void render_model_picker(IRenderer& r, ChatCtx& ctx, Rect bounds) {
         draw_text(r, "No models match", list.x + 16.f,
                   list.y + 4.f + (kRowH - nat_line_h(r, size)) * 0.5f, size, tk.text_tertiary);
     }
+    const bool shift_now = shift_key_held();
     float ry = list.y + 4.f - mp.scroll;
     for (size_t i = 0; i < rows.size(); ++i, ry += kRowH) {
         if (ry + kRowH < list.y || ry > list.bottom()) continue;
         const PickerItem& it = *rows[i];
         const bool selected = is_current(it);
+        const bool fanout = mp.fanout_selected.count(it.payload) != 0;
         Rect rr{list.x + 6.f, ry + 1.f, list.w - 12.f, kRowH - 2.f};
         if (selected) r.push_quad(rr, tk.list_active, 7.f);
         else if (i == mp.active) r.push_quad(rr, tk.list_hover, 7.f);
+        // Fan-out selection: subtle accent tint + ring, on top of any base fill.
+        if (fanout) {
+            r.push_quad(rr, Color::mix(tk.popover_bg, tk.accent, 0.18f), 7.f, 1.f,
+                        tk.accent.with_alpha(0.6f));
+        }
         const float cy = rr.y + rr.h * 0.5f;
         float ix = rr.x + 10.f;
         // Agents like omp serve several providers; badge rows whose provider differs from the tab.
@@ -378,6 +499,16 @@ void render_model_picker(IRenderer& r, ChatCtx& ctx, Rect bounds) {
             draw_text(r, key, pill.x + 6.f, cy - nat_line_h(r, metrics::TEXT_UI_XS) * 0.5f,
                       metrics::TEXT_UI_XS, tk.text_tertiary);
             right = pill.x - 8.f;
+        }
+        if (fanout) {
+            // In the fan-out selection (shift-clicked): accent check.
+            r.draw_icon(IconId::Check, Rect{right - 12.f, cy - 6.f, 12.f, 12.f}, tk.accent);
+            right -= 20.f;
+        } else if (shift_now && i == mp.active) {
+            // Shift is held over the highlighted row: this click will add it
+            // to the fan-out selection instead of switching the model.
+            r.draw_icon(IconId::Plus, Rect{right - 12.f, cy - 6.f, 12.f, 12.f}, tk.accent);
+            right -= 20.f;
         }
         if (selected) {
             r.draw_icon(IconId::Check, Rect{right - 12.f, cy - 6.f, 12.f, 12.f}, tk.success);
@@ -421,12 +552,74 @@ void render_model_picker(IRenderer& r, ChatCtx& ctx, Rect bounds) {
             ctx.add_hit(pill, HitKind::EffortSelect, 0, kEffortValues[i]);
         }
     }
+    y += kFooterH;
+    r.push_quad(Rect{pop.x, y, pop.w, 1.f}, tk.border);
+    y += 1.f;
+
+    // --- Fan-out bar (t3code "same prompt, multiple models") ------------------
+    // Discoverability hint + selection count + launch/clear actions. The
+    // actions ride through HitKind::ModelSelect payloads (see the note next to
+    // kFanoutLaunchPayload); a = mp.active keeps row-hover tracking a no-op.
+    {
+        const size_t n = mp.fanout_selected.size();
+        const float cy = y + kFanoutH * 0.5f;
+        const float size = metrics::TEXT_UI_XS;
+        float right = pop.right() - 10.f;
+
+        const std::string pill_label = n >= 2 ? "Fan out " + std::to_string(n) : "Fan out";
+        const float pill_h = 22.f;
+        const float pill_w = text_width(r, pill_label, size, FontStyle::UiMedium) + 20.f;
+        Rect pill{right - pill_w, cy - pill_h * 0.5f, pill_w, pill_h};
+        if (n >= 2) {
+            r.push_quad(pill, Color::mix(tk.accent, tk.popover_bg, 0.25f), pill_h * 0.5f, 1.f,
+                        tk.accent.with_alpha(0.8f));
+        } else {
+            r.push_quad(pill, Color{}, pill_h * 0.5f, 1.f, tk.border);
+        }
+        const float tw = text_width(r, pill_label, size, FontStyle::UiMedium);
+        draw_text(r, pill_label, pill.x + (pill_w - tw) * 0.5f,
+                  pill.y + (pill_h - nat_line_h(r, size, FontStyle::UiMedium)) * 0.5f, size,
+                  n >= 2 ? tk.foreground : tk.text_tertiary, FontStyle::UiMedium);
+        ctx.add_hit(pill, HitKind::ModelSelect, static_cast<uint32_t>(mp.active),
+                    kFanoutLaunchPayload);
+        right = pill.x - 10.f;
+
+        if (n > 0) {
+            const std::string clear_label = "Clear";
+            const float cw = text_width(r, clear_label, size) + 12.f;
+            Rect clear{right - cw, cy - pill_h * 0.5f, cw, pill_h};
+            draw_text(r, clear_label, clear.x + 6.f,
+                      clear.y + (pill_h - nat_line_h(r, size)) * 0.5f, size, tk.text_tertiary);
+            ctx.add_hit(clear, HitKind::ModelSelect, static_cast<uint32_t>(mp.active),
+                        kFanoutClearPayload);
+            right = clear.x - 8.f;
+        }
+
+        std::string hint;
+        if (n == 0) {
+            hint = "Shift-click models to fan out";
+        } else if (n == 1) {
+            hint = "1 selected - shift-click one more";
+        } else {
+            hint = std::to_string(n) + " selected - Cmd+Enter launches";
+        }
+        r.push_clipped_text(hint,
+                            Rect{pop.x + 14.f, y, std::max(0.f, right - (pop.x + 14.f)), kFanoutH},
+                            size, (shift_now || n >= 2) ? tk.accent : tk.text_tertiary,
+                            FontStyle::Ui, true);
+    }
 }
 
 bool model_picker_handle_key(ChatCtx& ctx, const InputEvent& ev) {
     ModelPickerState& mp = ctx.model_picker;
     if (ev.key == KeyCode::Char && ev.mods.cmd && ev.codepoint >= '1' && ev.codepoint <= '9') {
-        pick_row(ctx, ev.codepoint - '1');
+        pick_row(ctx, ev.codepoint - '1', ev.mods.shift);
+        return true;
+    }
+    // Cmd+Enter (Shift optional): launch the fan-out run for the shift-click
+    // selection. While the picker is open this combo reaches no other handler.
+    if (ev.key == KeyCode::Enter && ev.mods.cmd && !ev.mods.ctrl) {
+        picker_launch_fanout(ctx);
         return true;
     }
     if (ev.mods.cmd || ev.mods.ctrl) return false;  // app shortcuts still work
@@ -443,7 +636,10 @@ bool model_picker_handle_key(ChatCtx& ctx, const InputEvent& ev) {
             ctx.state.model_picker_open = false;
             break;
         case KeyCode::Enter:
-            pick_row(ctx, mp.active);
+            // Shift+Enter toggles the highlighted row into the fan-out
+            // selection (keyboard equivalent of shift-click); plain Enter
+            // switches the active model as before.
+            pick_row(ctx, mp.active, ev.mods.shift);
             break;
         case KeyCode::Up:
             if (mp.active > 0) --mp.active;

@@ -613,6 +613,27 @@ std::string AppState::launch_fanout_orchestration(const std::string& goal) {
     return run_id;
 }
 
+std::string launch_model_fanout(
+    AppState& st, const std::string& goal,
+    const std::vector<std::pair<std::string, std::string>>& backend_models) {
+    if (backend_models.empty()) {
+        st.push_toast("Fan-out needs models", "Shift-click models in the model picker first", true);
+        return {};
+    }
+    auto orch = st.ensure_orchestrator();
+    // Same default goal as the palette's fan-out action.
+    std::string g = goal.empty() ? "Explore two independent solutions and synthesize the best approach"
+                                 : goal;
+    // make_fanout already accepts per-model (backend, model) pairs; the
+    // orchestrator only creates worktrees when active_cwd is a git repo and
+    // otherwise runs every task in the shared cwd (verified in run_sync).
+    auto plan = OrchestrationPlan::make_fanout(st.active_cwd, g, backend_models);
+    std::string run_id = orch->start_async(plan);
+    st.push_toast("Fan-out launched",
+                  std::to_string(backend_models.size()) + " models (" + run_id + ")");
+    return run_id;
+}
+
 void AppState::open_thread(const std::string& session_id) {
     if (session_id.empty()) return;
     ensure_tab(*this, session_id);

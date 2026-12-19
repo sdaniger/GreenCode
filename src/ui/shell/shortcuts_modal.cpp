@@ -37,6 +37,8 @@ const std::vector<ShortcutSection>& shortcut_sections() {
           {"Steer Running Turn", "Inject the draft into the running turn instead of queueing", {"Cmd", "Shift", "Enter"}},
           {"Queue Follow-up", "Queue the draft as the next turn even when follow_up = steer", {"Cmd", "⌥", "Enter"}},
           {"Edit Last Queued", "Recall the last queued follow-up into the draft (empty draft, non-empty queue)", {"⌥", "↑"}},
+          {"Fan-out Select Model", "In the model picker: add/remove a model from the multi-model fan-out selection (plain click still switches model)", {"Shift", "Click"}},
+          {"Launch Fan-out", "In the model picker: launch the fan-out run for the selected models (2+)", {"⌘", "Enter"}},
           {"New Line", "Insert a line break in the composer", {"Shift", "Enter"}},
           {"Cancel / Dismiss", "Close active dialogs, menus, or overlays", {"Esc"}}}},
         {"Panels & Tools",

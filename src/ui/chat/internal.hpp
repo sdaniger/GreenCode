@@ -31,6 +31,20 @@ bool steer_queued(AppState& st, size_t index);
 std::optional<std::string> edit_queued(AppState& st, size_t index);
 bool delete_queued(AppState& st, size_t index);
 
+// Model-picker fan-out launch (defined in shell/app_state.cpp; canonical
+// declaration in shell/internal.hpp). Launches an orchestration fan-out run
+// with one candidate task per (backend, model) pair — the t3code shift-click
+// multi-model fan-out — and shows the launch toast with the run id.
+std::string launch_model_fanout(
+    AppState& st, const std::string& goal,
+    const std::vector<std::pair<std::string, std::string>>& backend_models);
+
+// Last pointer-event modifiers (defined in shell/top_strip.cpp; canonical
+// declaration in shell/internal.hpp). The model picker's shift-click fan-out
+// falls back to these when the live window-server modifier poll cannot see
+// synthetic input mods.
+Modifiers last_pointer_mods(uint64_t* out_ms = nullptr);
+
 }  // namespace greencode::ui
 
 namespace greencode::ui::chat {
@@ -376,6 +390,10 @@ struct ModelPickerState {
     size_t active = 0;   // keyboard-highlighted row
     std::string pending;  // choice made outside a thread; composer_send applies it to the new one
     bool reveal_active = false;
+    // t3code "same prompt, multiple models": picker payloads toggled into the
+    // fan-out selection by shift-click (or Shift+Enter). A plain click still
+    // switches the active model; the selection never does. Cleared on launch.
+    std::set<std::string> fanout_selected;
     // Filled by render for key handling.
     std::vector<std::string> tab_ids;
     std::vector<std::string> row_payloads;

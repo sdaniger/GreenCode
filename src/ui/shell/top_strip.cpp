@@ -10,10 +10,16 @@
 #include "internal.hpp"
 
 #include <algorithm>
+#include <mutex>
 #include <vector>
 
 namespace greencode::ui {
 namespace {
+
+// Last mods seen on a pointer event + when (ms). Guards: g_pointer_mods_mu.
+std::mutex g_pointer_mods_mu;
+Modifiers g_pointer_mods;
+uint64_t g_pointer_mods_ms = 0;
 
 void draw_chrome_button(IRenderer& r, const Theme& tk, Rect rc, IconId icon, bool hovered,
                         Color fg, bool fill_active, float icon_size = 15.f) {
@@ -159,9 +165,27 @@ void ShellView::render_overlays(IRenderer& r, Size viewport) {
 // Event dispatch
 // ---------------------------------------------------------------------------
 
+Modifiers last_pointer_mods(uint64_t* out_ms) {
+    std::lock_guard<std::mutex> lk(g_pointer_mods_mu);
+    if (out_ms) *out_ms = g_pointer_mods_ms;
+    return g_pointer_mods;
+}
+
 bool ShellView::handle_event(const InputEvent& ev, Size viewport) {
     Impl& impl = *impl_;
     AppState& st = impl.state;
+
+    // Remember the mods of the latest pointer event. The model picker's
+    // shift-click fan-out reads this (see last_pointer_mods): the frozen chat
+    // dispatch drops a click's own mods, and synthetic input (UI automation,
+    // accessibility tools) posts modifier flags that never reach the
+    // window-server modifier state a live poll would read.
+    if (ev.type == InputEvent::Type::MouseMove || ev.type == InputEvent::Type::MouseDown ||
+        ev.type == InputEvent::Type::MouseUp) {
+        std::lock_guard<std::mutex> lk(g_pointer_mods_mu);
+        g_pointer_mods = ev.mods;
+        g_pointer_mods_ms = unix_time_ms();
+    }
 
     if (ev.type == InputEvent::Type::MouseMove) impl.mouse = ev.pos;
     if (ev.type == InputEvent::Type::Resize) impl.layout.viewport = ev.size;

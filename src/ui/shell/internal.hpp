@@ -587,6 +587,37 @@ std::optional<std::string> edit_queued(AppState& st, size_t index);
 bool delete_queued(AppState& st, size_t index);
 
 // ---------------------------------------------------------------------------
+// Model-picker fan-out launch (defined in app_state.cpp)
+//
+// t3code parity ("same prompt, multiple models"): the desktop model picker's
+// shift-click multi-select collects picker payloads; this launches an
+// orchestration fan-out run with one candidate task per (backend, model)
+// pair plus the preset's synthesizer. Declared here because the AppState
+// header is frozen; chat TUs see a matching declaration via chat/internal.hpp.
+//   goal           — fan-out goal; empty falls back to the preset default.
+//   backend_models — (backend, model) pairs, routed like set_active_model:
+//                    "native" + full "provider/model" spec, or an external
+//                    backend name + its model id ("" = backend default).
+// Shows the launch toast with the run id; returns the run id ("" when no
+// run was launched). Runs persist to <home>/orchestrations/<run_id>.json and
+// appear on the Workflows board via Orchestrator::list_runs().
+// ---------------------------------------------------------------------------
+std::string launch_model_fanout(
+    AppState& st, const std::string& goal,
+    const std::vector<std::pair<std::string, std::string>>& backend_models);
+
+// ---------------------------------------------------------------------------
+// Last pointer-event modifiers (defined in top_strip.cpp)
+//
+// The shell's event handler records the mods of every MouseMove/MouseDown/
+// MouseUp it sees. The model picker's shift-click fan-out consults this
+// because the frozen chat dispatch drops a click's own mods and synthetic
+// input (UI automation) never updates the window-server modifier state.
+//   out_ms — optional receipt of the unix-ms timestamp of those mods.
+// ---------------------------------------------------------------------------
+Modifiers last_pointer_mods(uint64_t* out_ms = nullptr);
+
+// ---------------------------------------------------------------------------
 // ShellView::Impl — shared state; section methods are defined across the
 // shell/*.cpp translation units (top_strip, rail, sidebar, palette, toasts,
 // shortcuts_modal). ShellView's own methods live in top_strip.cpp.
