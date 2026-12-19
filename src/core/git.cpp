@@ -19,17 +19,11 @@ namespace greencode::git {
 
 namespace {
 
-struct SubprocessResult {
-    int exit_code = -1;
-    std::string stdout_str;
-    std::string stderr_str;
-};
-
 // Safe subprocess execution using pipe + fork + execvp (NO shell, NO injection)
-SubprocessResult run_command(const std::filesystem::path& cwd,
-                             const std::vector<std::string>& args,
-                             int timeout_sec = 60) {
-    SubprocessResult result;
+CommandResult run_command_impl(const std::filesystem::path& cwd,
+                               const std::vector<std::string>& args,
+                               int timeout_sec) {
+    CommandResult result;
     if (args.empty()) return result;
 
     int stdout_pipe[2] = {-1, -1};
@@ -159,7 +153,7 @@ SubprocessResult run_command(const std::filesystem::path& cwd,
     if (timed_out) {
         result.exit_code = 124;
         if (!result.stderr_str.empty()) result.stderr_str += "\n";
-        result.stderr_str += "git command timed out";
+        result.stderr_str += args.front() + " command timed out";
     } else if (WIFEXITED(status)) {
         result.exit_code = WEXITSTATUS(status);
     } else if (WIFSIGNALED(status)) {
@@ -189,6 +183,12 @@ std::vector<std::string> split_lines(const std::string& s) {
 }
 
 }  // namespace
+
+CommandResult run_command(const std::filesystem::path& cwd,
+                          const std::vector<std::string>& args,
+                          int timeout_sec) {
+    return run_command_impl(cwd, args, timeout_sec);
+}
 
 bool is_repo(const std::filesystem::path& dir) {
     auto result = run_command(dir, {"git", "rev-parse", "--is-inside-work-tree"});

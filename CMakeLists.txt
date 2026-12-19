@@ -98,6 +98,7 @@ set(GREENCODE_CORE_SOURCES
     src/core/auth.cpp
     src/core/session.cpp
     src/core/git.cpp
+    src/core/pr_watch.cpp
     src/core/workspace_meta.cpp
     src/core/provider/http.cpp
     src/core/provider/anthropic.cpp
@@ -165,6 +166,7 @@ endif()
 # ---------------------------------------------------------------------------
 set(GREENCODE_CLI_SOURCES
     src/cli/main.cpp
+    src/cli/pr_watch.cpp
     src/cli/cli_shared.cpp
     src/cli/headless.cpp
     src/cli/tui.cpp

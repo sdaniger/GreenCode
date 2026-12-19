@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -9,6 +10,24 @@
 #include "greencode/core/types.hpp"
 
 namespace greencode::git {
+
+// Small injectable process boundary shared by git and features that drive other
+// CLIs (for example `gh` for PR watches). The default implementation uses
+// fork+execvp directly, never a shell. Tests can supply a CommandRunner to the
+// feature API instead of putting a fake executable on PATH.
+struct CommandResult {
+    int exit_code = -1;
+    std::string stdout_str;
+    std::string stderr_str;
+};
+
+using CommandRunner = std::function<CommandResult(const std::filesystem::path& cwd,
+                                                  const std::vector<std::string>& args,
+                                                  int timeout_sec)>;
+
+CommandResult run_command(const std::filesystem::path& cwd,
+                          const std::vector<std::string>& args,
+                          int timeout_sec = 60);
 
 struct GitFileChange {
     std::string path;

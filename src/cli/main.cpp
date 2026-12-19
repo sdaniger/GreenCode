@@ -1,5 +1,6 @@
 #include "internal.hpp"
 #include "monitors.hpp"
+#include "pr_watch.hpp"
 
 #include <cstdio>
 #include <ctime>
@@ -21,6 +22,10 @@ void print_usage() {
         "usage: greencode-cli [flags] [subcommand]\n"
         "\n"
         "subcommands:\n"
+        "  pr-watch add|list|show|remove|run-due [--json]  durable PR watches (120s default)\n"
+        "          explicit run-due sweep; reset_pr_watch_dedup is core-only (remove/recreate available)\n"
+        "          corrupt originals remain in place with evidence copies; schedulers inspect\n"
+        "          skipped/file_errors/events/outcome.ok/record.stop_reason.\n"
         "  auth list|ls | import | login <provider> [--key <k>] | logout <provider>\n"
         "  thread list [--json] | show <id> [--json] | fork <id> | delete <id>\n"
         "          start [text...] | send <id> <text...>   (ids may be prefixes)\n"
@@ -73,6 +78,13 @@ void print_usage() {
 int main(int argc, char** argv) {
     using namespace greencode;
     using namespace greencode::cli;
+
+    // Exact argv[1] dispatch keeps pr-watch flags away from the global parser.
+    if (argc > 1 && std::string(argv[1]) == "pr-watch") {
+        std::vector<std::string> pr_args;
+        for (int i = 2; i < argc; ++i) pr_args.emplace_back(argv[i]);
+        return greencode::cli::run_pr_watch(pr_args);
+    }
 
     if (greencode::cli::monitor_command_index(argc, argv) > 0) {
         return greencode::cli::run_monitors_command(argc, argv);
