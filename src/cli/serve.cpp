@@ -1045,6 +1045,55 @@ void handle_connection(int fd, const Config& cfg, const std::string& token) {
         } else {
             send_json(fd, 200, rec.value().to_json().dump());
         }
+    } else if (req.method == "GET" && req.path == "/api/workflows/approvals") {
+        // Pending human-approval questions, longest-waiting first (master only).
+        if (guest.has_value()) {
+            forbid_guest();
+            return;
+        }
+        auto pending = list_pending_approvals();
+        if (!pending.ok) {
+            send_json(fd, 500, "{\"error\":" + json_string(pending.err) + "}");
+        } else {
+            Json arr = Json::array();
+            for (const auto& r : pending.value()) arr.push_back(r.to_json());
+            Json root = Json::object();
+            root["approvals"] = std::move(arr);
+            send_json(fd, 200, root.dump());
+        }
+    } else if (req.method == "POST" && req.path.rfind("/api/workflows/runs/", 0) == 0 &&
+               (req.path.size() > 8 && (req.path.compare(req.path.size() - 8, 8, "/approve") == 0 ||
+                                        req.path.compare(req.path.size() - 7, 7, "/cancel") == 0))) {
+        // Answer or withdraw a waiting approval (master only):
+        //   POST /api/workflows/runs/<id>/approve {"approve": true|false, "reason": "..."}
+        //   POST /api/workflows/runs/<id>/cancel  {"reason": "..."}
+        if (guest.has_value()) {
+            forbid_guest();
+            return;
+        }
+        const bool is_approve = req.path.compare(req.path.size() - 8, 8, "/approve") == 0;
+        const size_t suffix = is_approve ? 8 : 7;
+        const std::string id_arg = req.path.substr(std::string("/api/workflows/runs/").size(),
+                                                   req.path.size() - std::string("/api/workflows/runs/").size() - suffix);
+        auto existing = load_workflow_run(id_arg);
+        if (!existing.ok) {
+            send_json(fd, 404, "{\"error\":" + json_string(existing.err) + "}");
+            ::close(fd);
+            return;
+        }
+        std::string error;
+        const auto body = Json::parse(req.body, &error);
+        const std::string reason = body.has_value() ? body->get_str("reason") : "";
+        Result<WorkflowRunRecord> result = is_approve
+            ? answer_workflow_approval(id_arg, body.has_value() && body->get_bool("approve", false),
+                                       reason, cfg, nullptr)
+            : cancel_workflow_run(id_arg, reason);
+        if (!result.ok) {
+            // State errors (not waiting, incompatible file edit) are conflicts.
+            send_json(fd, 409, "{\"error\":" + json_string(result.err) + "}");
+        } else {
+            send_json(fd, 200, result.value().to_json().dump());
+        }
     } else if (req.path.rfind("/api/", 0) == 0) {
         send_json(fd, 405, "{\"error\":\"method or route not allowed\"}");
     } else {
@@ -1102,7 +1151,8 @@ int run_serve(const CliOptions& opts, const Config& cfg) {
                 "DELETE /api/threads/<id>/queue | PATCH|DELETE /api/threads/<id>/queue/<n> | "
                 "POST /api/threads/<id>/queue/steer {\"text\"|\"index\"}\n");
     std::printf("Workflows: POST /api/workflows/run {\"file\":\"<abs path>\"} | "
-                "GET /api/workflows/runs | GET /api/workflows/runs/<id>\n");
+                "GET /api/workflows/runs | GET /api/workflows/runs/<id> | "
+                "GET /api/workflows/approvals | POST /api/workflows/runs/<id>/approve|cancel\n");
     std::fflush(stdout);
 
     for (;;) {

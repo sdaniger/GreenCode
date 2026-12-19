@@ -472,10 +472,16 @@ int usage_workflow() {
                  "       greencode-cli workflow list [--json] | show <run-id> [--json]\n"
                  "       greencode-cli workflow schedule add <file> (--every <dur> | --at <HH:MM>) [--name <n>]\n"
                  "       greencode-cli workflow schedule list [--json] | schedule remove <id>\n"
+                 "       greencode-cli workflow questions [--json]\n"
+                 "       greencode-cli workflow approve <run-id> (--yes | --no) [--reason <text>] [--json]\n"
+                 "       greencode-cli workflow cancel <run-id> [--reason <text>] [--json]\n"
                  "durations accept 500ms | 30s | 5m | 2h | 1d (a bare number is seconds).\n"
                  "schedules fire only when a `workflow run --due` sweep executes them;\n"
                  "no system scheduler is installed. runs and schedules persist under the\n"
-                 "GreenCode home (workflow-runs/, workflow-schedules/).\n");
+                 "GreenCode home (workflow-runs/, workflow-schedules/).\n"
+                 "a step with \"approval\": true (or a question string) pauses the run before\n"
+                 "executing that step until `workflow approve` answers it. exit codes:\n"
+                 "0 completed, 1 failed/cancelled, 2 usage, 3 waiting_for_approval.\n");
     return 2;
 }
 
@@ -523,6 +529,17 @@ int cmd_workflow_run_file(const std::string& file, const Config& cfg) {
         std::fprintf(stderr, "workflow: %s\n", rec.err.c_str());
         return 1;
     }
+    if (rec.value().status == WorkflowRunStatus::WaitingForApproval) {
+        std::fprintf(stderr, "workflow paused before step '%s' waiting for approval\n",
+                     rec.value().pending_approval_step.c_str());
+        if (!rec.value().pending_approval_question.empty()) {
+            std::fprintf(stderr, "question: %s\n", rec.value().pending_approval_question.c_str());
+        }
+        std::fprintf(stderr, "run record %s saved as waiting_for_approval\n", rec.value().run_id.c_str());
+        std::fprintf(stderr, "answer with: greencode-cli workflow approve %s --yes | --no\n",
+                     rec.value().run_id.c_str());
+        return 3;
+    }
     if (rec.value().status != WorkflowRunStatus::Completed) {
         std::fprintf(stderr, "workflow failed: %s\n", rec.value().error.c_str());
         std::fprintf(stderr, "run record %s saved as %s\n", rec.value().run_id.c_str(),
@@ -546,10 +563,12 @@ int cmd_workflow_run_due(const CliOptions& opts, const Config& cfg) {
     }
     size_t fired = 0;
     size_t failed = 0;
+    size_t waiting = 0;
     for (const auto& o : swept.value()) {
         if (!o.fired) continue;
         ++fired;
-        if (o.record.status != WorkflowRunStatus::Completed) ++failed;
+        if (o.record.status == WorkflowRunStatus::WaitingForApproval) ++waiting;
+        else if (o.record.status != WorkflowRunStatus::Completed) ++failed;
     }
     if (opts.json) {
         Json arr = Json::array();
@@ -570,8 +589,10 @@ int cmd_workflow_run_due(const CliOptions& opts, const Config& cfg) {
     } else {
         for (const auto& o : swept.value()) {
             if (!o.fired) continue;
-            const bool ok = o.record.status == WorkflowRunStatus::Completed;
-            std::printf("%s %s (%s): run %s -> %s\n", ok ? "fired" : "failed",
+            const char* label = "failed";
+            if (o.record.status == WorkflowRunStatus::Completed) label = "fired";
+            else if (o.record.status == WorkflowRunStatus::WaitingForApproval) label = "waiting";
+            std::printf("%s %s (%s): run %s -> %s\n", label,
                         o.schedule_name.c_str(), o.schedule_id.c_str(), o.record.run_id.c_str(),
                         workflow_run_status_to_str(o.record.status));
             if (!o.record.error.empty()) {
@@ -581,9 +602,10 @@ int cmd_workflow_run_due(const CliOptions& opts, const Config& cfg) {
                 std::printf("  schedule update failed: %s\n", o.schedule_error.c_str());
             }
         }
-        std::printf("%zu schedule(s), %zu fired, %zu failed\n", swept.value().size(), fired, failed);
+        std::printf("%zu schedule(s), %zu fired, %zu failed, %zu waiting for approval\n",
+                    swept.value().size(), fired, failed, waiting);
     }
-    return failed == 0 ? 0 : 1;
+    return (failed == 0 && waiting == 0) ? 0 : 1;
 }
 
 int cmd_workflow_list(const CliOptions& opts) {
@@ -636,9 +658,112 @@ int cmd_workflow_show(const std::string& id_or_prefix, const CliOptions& opts) {
     std::printf("finished: %s\n",
                 r.finished_at != 0 ? format_timestamp_ms(r.finished_at).c_str() : "-");
     if (!r.error.empty()) std::printf("error:    %s\n", r.error.c_str());
+    if (r.status == WorkflowRunStatus::WaitingForApproval) {
+        std::printf("waiting:  approval of step '%s'\n", r.pending_approval_step.c_str());
+        if (!r.pending_approval_question.empty()) {
+            std::printf("question: %s\n", r.pending_approval_question.c_str());
+        }
+        if (r.approval_requested_at != 0) {
+            std::printf("since:    %s\n", format_timestamp_ms(r.approval_requested_at).c_str());
+        }
+        std::printf("answer:   greencode-cli workflow approve %s --yes | --no\n", r.run_id.c_str());
+    }
+    for (const auto& entry : r.approvals) {
+        std::printf("approval: %s -> %s\n", entry.first.c_str(), entry.second.c_str());
+        const auto it = r.approval_reasons.find(entry.first);
+        if (it != r.approval_reasons.end() && !it->second.empty()) {
+            std::printf("  reason: %s\n", it->second.c_str());
+        }
+    }
     for (const auto& entry : r.step_outputs) {
         std::printf("== %s ==\n%s\n", entry.first.c_str(), entry.second.c_str());
     }
+    return 0;
+}
+
+int cmd_workflow_questions(const CliOptions& opts) {
+    const auto pending = list_pending_approvals();
+    if (!pending.ok) {
+        std::fprintf(stderr, "workflow questions: %s\n", pending.err.c_str());
+        return 1;
+    }
+    if (opts.json) {
+        Json arr = Json::array();
+        for (const auto& r : pending.value()) arr.push_back(r.to_json());
+        rpc_send(arr);
+        return 0;
+    }
+    if (pending.value().empty()) {
+        std::printf("no workflows waiting for approval\n");
+        return 0;
+    }
+    std::printf("%-22s %-20s %-16s %-24s %s\n", "run", "workflow", "step", "waiting since", "question");
+    for (const auto& r : pending.value()) {
+        std::printf("%-22s %-20s %-16s %-24s %s\n", r.run_id.c_str(),
+                    truncate_text(r.workflow_name, 20).c_str(),
+                    truncate_text(r.pending_approval_step, 16).c_str(),
+                    format_timestamp_ms(r.approval_requested_at).c_str(),
+                    first_line(r.pending_approval_question, 60).c_str());
+    }
+    return 0;
+}
+
+int cmd_workflow_approve(const std::vector<std::string>& args, const CliOptions& opts, const Config& cfg) {
+    if (args.size() < 2) return usage_workflow();
+    if (opts.approve_yes == opts.approve_no) {
+        std::fprintf(stderr, "workflow approve: pass exactly one of --yes or --no\n");
+        return 2;
+    }
+    EventQueue queue;
+    EventDrainer drainer(queue);
+    const auto rec = answer_workflow_approval(args[1], opts.approve_yes,
+                                              opts.approve_reason.value_or(""), cfg, &queue);
+    if (!rec.ok) {
+        std::fprintf(stderr, "workflow approve: %s\n", rec.err.c_str());
+        return 1;
+    }
+    const WorkflowRunRecord& r = rec.value();
+    if (opts.json) {
+        rpc_send(r.to_json());
+        if (r.status == WorkflowRunStatus::Completed) return 0;
+        return r.status == WorkflowRunStatus::WaitingForApproval ? 3 : 1;
+    }
+    if (r.status == WorkflowRunStatus::WaitingForApproval) {
+        // A later gate in the chain paused the resumed run again.
+        std::fprintf(stderr, "workflow run %s paused again before step '%s' waiting for approval\n",
+                     r.run_id.c_str(), r.pending_approval_step.c_str());
+        if (!r.pending_approval_question.empty()) {
+            std::fprintf(stderr, "question: %s\n", r.pending_approval_question.c_str());
+        }
+        std::fprintf(stderr, "answer with: greencode-cli workflow approve %s --yes | --no\n",
+                     r.run_id.c_str());
+        return 3;
+    }
+    if (r.status != WorkflowRunStatus::Completed) {
+        std::fprintf(stderr, "workflow run %s %s: %s\n", r.run_id.c_str(),
+                     workflow_run_status_to_str(r.status), r.error.c_str());
+        return 1;
+    }
+    for (const auto& entry : r.step_outputs) {
+        std::printf("== %s ==\n%s\n", entry.first.c_str(), entry.second.c_str());
+    }
+    std::fprintf(stderr, "workflow run %s completed\n", r.run_id.c_str());
+    return 0;
+}
+
+int cmd_workflow_cancel(const std::vector<std::string>& args, const CliOptions& opts) {
+    if (args.size() < 2) return usage_workflow();
+    const auto rec = cancel_workflow_run(args[1], opts.approve_reason.value_or(""));
+    if (!rec.ok) {
+        std::fprintf(stderr, "workflow cancel: %s\n", rec.err.c_str());
+        return 1;
+    }
+    if (opts.json) {
+        rpc_send(rec.value().to_json());
+        return 0;
+    }
+    std::printf("cancelled run %s (%s)\n", rec.value().run_id.c_str(), rec.value().workflow_name.c_str());
+    if (!rec.value().error.empty()) std::printf("reason: %s\n", rec.value().error.c_str());
     return 0;
 }
 
@@ -772,6 +897,9 @@ int cmd_workflow(const std::vector<std::string>& args, const CliOptions& opts, c
         if (args.size() < 2) return usage_workflow();
         return cmd_workflow_show(args[1], opts);
     }
+    if (action == "questions") return cmd_workflow_questions(opts);
+    if (action == "approve") return cmd_workflow_approve(args, opts, cfg);
+    if (action == "cancel") return cmd_workflow_cancel(args, opts);
     if (action == "schedule") {
         const std::vector<std::string> rest(args.begin() + 1, args.end());
         return cmd_workflow_schedule(rest, opts);

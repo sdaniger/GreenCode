@@ -6374,6 +6374,131 @@ TEST(workflow_schedule_persistence_and_sweep) {
     ASSERT_EQ(listed.value().size(), 0u);
 }
 
+TEST(workflow_approval_gates_pause_answer_cancel) {
+    TestHomeGuard home("gc_wf_approval");
+    Config cfg = Config::defaults();
+    cfg.model = "zzunknownprovider/model-x";
+
+    const fs::path gated = home.dir / "gated.json";
+    // s2 depends on s1 so s1 is the only ready step: the engine pauses before
+    // it (a pause requires every ready step to be gated and unanswered).
+    const std::string gated_json =
+        "{\"name\":\"g\",\"steps\":["
+        "{\"id\":\"s1\",\"prompt\":\"p1\",\"model\":\"zzunknownprovider/model-x\",\"approval\":true},"
+        "{\"id\":\"s2\",\"prompt\":\"p2\",\"model\":\"zzunknownprovider/model-x\",\"depends_on\":[\"s1\"]}]}";
+    {
+        std::ofstream out(gated);
+        out << gated_json;
+    }
+
+    // Gate parsing: true / question string / question override / invalid type.
+    auto ex = load_workflow_file_ex(gated);
+    ASSERT_OK(ex);
+    ASSERT_EQ(ex.value().gates.size(), 1u);
+    ASSERT_EQ(ex.value().gates[0].step_id, "s1");
+    ASSERT_FALSE(ex.value().gates[0].question.empty());
+    {
+        std::ofstream out(home.dir / "q.json");
+        out << "{\"steps\":[{\"id\":\"a\",\"prompt\":\"p\",\"approval\":\"Ship it?\"}]}";
+    }
+    auto q = load_workflow_file_ex(home.dir / "q.json");
+    ASSERT_OK(q);
+    ASSERT_EQ(q.value().gates.size(), 1u);
+    ASSERT_EQ(q.value().gates[0].question, "Ship it?");  // string form: the approval text is the question
+    {
+        std::ofstream out(home.dir / "q2.json");
+        out << "{\"steps\":[{\"id\":\"a\",\"prompt\":\"p\",\"approval\":true,\"question\":\"Really ship?\"}]}";
+    }
+    auto q2 = load_workflow_file_ex(home.dir / "q2.json");
+    ASSERT_OK(q2);
+    ASSERT_EQ(q2.value().gates[0].question, "Really ship?");  // true form: question/title overrides the prompt
+    {
+        std::ofstream out(home.dir / "bad.json");
+        out << "{\"steps\":[{\"id\":\"a\",\"prompt\":\"p\",\"approval\":42}]}";
+    }
+    ASSERT_FALSE(load_workflow_file_ex(home.dir / "bad.json").ok);
+
+    // Status string round-trip for the new status.
+    ASSERT_EQ(workflow_run_status_to_str(WorkflowRunStatus::WaitingForApproval),
+              std::string("waiting_for_approval"));
+    ASSERT_TRUE(workflow_run_status_from_str("waiting_for_approval") == WorkflowRunStatus::WaitingForApproval);
+
+    // Executing a gated workflow pauses BEFORE the gated step (no provider
+    // call needed) and persists the pending question.
+    auto rec = execute_workflow_persisted(ex.value().def, gated.string(), cfg, nullptr, nullptr, "manual", "");
+    ASSERT_OK(rec);
+    ASSERT_TRUE(rec.value().status == WorkflowRunStatus::WaitingForApproval);
+    ASSERT_EQ(rec.value().pending_approval_step, "s1");
+    ASSERT_TRUE(rec.value().step_outputs.empty());
+    ASSERT_TRUE(rec.value().approval_requested_at > 0);
+    const std::string run_id = rec.value().run_id;
+
+    // `workflow questions` lists it; the record round-trips the new fields.
+    auto pending = list_pending_approvals();
+    ASSERT_OK(pending);
+    ASSERT_EQ(pending.value().size(), 1u);
+    auto loaded = load_workflow_run(run_id);
+    ASSERT_OK(loaded);
+    ASSERT_EQ(loaded.value().pending_approval_step, "s1");
+
+    // Reject: cancels with the decision + reason persisted; no longer pending.
+    auto rejected = answer_workflow_approval(run_id, false, "not now", cfg, nullptr);
+    ASSERT_OK(rejected);
+    ASSERT_TRUE(rejected.value().status == WorkflowRunStatus::Cancelled);
+    ASSERT_EQ(rejected.value().approvals.at("s1"), "no");
+    ASSERT_EQ(rejected.value().approval_reasons.at("s1"), "not now");
+    pending = list_pending_approvals();
+    ASSERT_OK(pending);
+    ASSERT_EQ(pending.value().size(), 0u);
+
+    // Approve on a finished run refuses.
+    ASSERT_FALSE(answer_workflow_approval(run_id, true, "", cfg, nullptr).ok);
+
+    // A second run: approve resumes; the gated step then fails fast on the
+    // unknown provider (no network) and the decision persists.
+    auto rec2 = execute_workflow_persisted(ex.value().def, gated.string(), cfg, nullptr, nullptr, "manual", "");
+    ASSERT_OK(rec2);
+    const std::string run_id2 = rec2.value().run_id;
+    auto approved = answer_workflow_approval(run_id2, true, "", cfg, nullptr);
+    ASSERT_OK(approved);
+    ASSERT_TRUE(approved.value().status == WorkflowRunStatus::Failed);
+    ASSERT_TRUE(approved.value().error.find("zzunknownprovider") != std::string::npos);
+    ASSERT_EQ(approved.value().approvals.at("s1"), "yes");
+
+    // cancel_workflow_run withdraws a waiting run; refuses finished runs.
+    auto rec3 = execute_workflow_persisted(ex.value().def, gated.string(), cfg, nullptr, nullptr, "manual", "");
+    ASSERT_OK(rec3);
+    const std::string run_id3 = rec3.value().run_id;
+    auto cancelled = cancel_workflow_run(run_id3, "withdrawn");
+    ASSERT_OK(cancelled);
+    ASSERT_TRUE(cancelled.value().status == WorkflowRunStatus::Cancelled);
+    ASSERT_TRUE(cancelled.value().error.find("withdrawn") != std::string::npos);
+    ASSERT_FALSE(cancel_workflow_run(run_id3, "").ok);
+
+    // Fail-closed: remove the gate from the file while waiting -> approve is
+    // refused and the run stays waiting; restore the gate -> approve resumes.
+    auto rec4 = execute_workflow_persisted(ex.value().def, gated.string(), cfg, nullptr, nullptr, "manual", "");
+    ASSERT_OK(rec4);
+    const std::string run_id4 = rec4.value().run_id;
+    {
+        std::ofstream out(gated);
+        out << "{\"name\":\"g\",\"steps\":["
+               "{\"id\":\"s1\",\"prompt\":\"p1\",\"model\":\"zzunknownprovider/model-x\"},"
+               "{\"id\":\"s2\",\"prompt\":\"p2\",\"model\":\"zzunknownprovider/model-x\",\"depends_on\":[\"s1\"]}]}";
+    }
+    ASSERT_FALSE(answer_workflow_approval(run_id4, true, "", cfg, nullptr).ok);
+    auto still = load_workflow_run(run_id4);
+    ASSERT_OK(still);
+    ASSERT_TRUE(still.value().status == WorkflowRunStatus::WaitingForApproval);
+    {
+        std::ofstream out(gated);
+        out << gated_json;
+    }
+    auto resumed = answer_workflow_approval(run_id4, true, "", cfg, nullptr);
+    ASSERT_OK(resumed);
+    ASSERT_TRUE(resumed.value().status == WorkflowRunStatus::Failed);  // provider fail after resume
+}
+
 TEST(message_error_annotation_roundtrip) {
     // to_json/from_json preserve the annotation; omitted entirely when empty.
     Message m = Message::assistant_text("partial reply");

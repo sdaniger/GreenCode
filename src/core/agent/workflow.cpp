@@ -178,11 +178,49 @@ StepOutcome execute_step(
     return outcome;
 }
 
-}  // namespace
+// Parses a step's optional "approval" gate. Accepted forms:
+//   "approval": true            gate; question = "question"/"title" or the prompt
+//   "approval": "<question>"    gate with an explicit question string
+//   "approval": false / absent  no gate
+// Anything else is a parse error (strict, like t3code's option checking).
+bool parse_approval_gate(const Json& value, const WorkflowStep& step,
+                         WorkflowApprovalGate& gate, std::string& error) {
+    if (!value.contains("approval")) return true;
+    const Json& approval = value["approval"];
+    if (approval.is_null()) return true;
+    if (approval.is_bool()) {
+        if (!approval.as_bool()) return true;  // explicit false = no gate
+        gate.step_id = step.id;
+        gate.question = first_text(value, {"question", "title"});
+        if (gate.question.empty()) gate.question = step.prompt;
+        return true;
+    }
+    if (approval.is_string()) {
+        std::string text = approval.as_string();
+        const size_t begin = text.find_first_not_of(" \t\n\r");
+        if (begin == std::string::npos) {
+            error = "Workflow step '" + step.id + "' has an empty approval question";
+            return false;
+        }
+        const size_t end = text.find_last_not_of(" \t\n\r");
+        gate.step_id = step.id;
+        gate.question = text.substr(begin, end - begin + 1);
+        return true;
+    }
+    error = "Workflow step '" + step.id +
+            "' has an invalid 'approval' (expected true, false, or a question string)";
+    return false;
+}
 
-Result<WorkflowDef> load_workflow_file(const std::filesystem::path& path) {
+// Parsed workflow file: the agent.hpp WorkflowDef plus its approval gates.
+struct ParsedWorkflow {
+    WorkflowDef def;
+    std::vector<WorkflowApprovalGate> gates;
+};
+
+Result<ParsedWorkflow> parse_workflow_file(const fs::path& path) {
     std::ifstream stream(path, std::ios::binary);
-    if (!stream) return Result<WorkflowDef>::failure("Unable to open workflow file: " + path.string());
+    if (!stream) return Result<ParsedWorkflow>::failure("Unable to open workflow file: " + path.string());
     std::ostringstream contents;
     contents << stream.rdbuf();
     const std::string text = contents.str();
@@ -192,67 +230,101 @@ Result<WorkflowDef> load_workflow_file(const std::filesystem::path& path) {
     std::string toml_error;
     if (!root) root = toml::parse(text, &toml_error);
     if (!root) {
-        return Result<WorkflowDef>::failure("Unable to parse workflow as JSON or TOML: " +
+        return Result<ParsedWorkflow>::failure("Unable to parse workflow as JSON or TOML: " +
             (json_error.empty() ? toml_error : json_error + "; " + toml_error));
     }
 
     const Json* definition = &root.value();
     if (definition->is_object() && (*definition)["workflow"].is_object()) definition = &(*definition)["workflow"];
-    WorkflowDef workflow;
-    workflow.name = path.stem().string();
+    ParsedWorkflow parsed;
+    parsed.def.name = path.stem().string();
     if (definition->is_object()) {
         const std::string name = first_text(*definition, {"name"});
-        if (!name.empty()) workflow.name = name;
+        if (!name.empty()) parsed.def.name = name;
     }
 
     fs::path parent = path.parent_path();
     if (parent.empty()) parent = ".";
-    workflow.cwd = parent;
+    parsed.def.cwd = parent;
     if (definition->is_object()) {
         const std::string cwd = first_text(*definition, {"cwd", "directory"});
         if (!cwd.empty()) {
-            workflow.cwd = fs::path(cwd);
-            if (workflow.cwd.is_relative()) workflow.cwd = parent / workflow.cwd;
+            parsed.def.cwd = fs::path(cwd);
+            if (parsed.def.cwd.is_relative()) parsed.def.cwd = parent / parsed.def.cwd;
         }
     }
-    workflow.cwd = workflow.cwd.lexically_normal();
+    parsed.def.cwd = parsed.def.cwd.lexically_normal();
 
     const Json* steps = nullptr;
     if (definition->is_array()) steps = definition;
     else if ((*definition)["steps"].is_array() || (*definition)["steps"].is_object()) steps = &(*definition)["steps"];
     else if ((*definition)["step"].is_array() || (*definition)["step"].is_object()) steps = &(*definition)["step"];
-    if (steps == nullptr) return Result<WorkflowDef>::failure("Workflow has no steps array");
+    if (steps == nullptr) return Result<ParsedWorkflow>::failure("Workflow has no steps array");
 
     std::string parse_error;
     if (steps->is_array()) {
         for (const auto& value : steps->as_array()) {
             WorkflowStep step;
             if (!parse_step(value, std::nullopt, step, parse_error))
-                return Result<WorkflowDef>::failure(parse_error);
-            workflow.steps.push_back(std::move(step));
+                return Result<ParsedWorkflow>::failure(parse_error);
+            WorkflowApprovalGate gate;
+            if (!parse_approval_gate(value, step, gate, parse_error))
+                return Result<ParsedWorkflow>::failure(parse_error);
+            if (!gate.step_id.empty()) parsed.gates.push_back(std::move(gate));
+            parsed.def.steps.push_back(std::move(step));
         }
     } else {
         for (const auto& entry : steps->as_object()) {
             WorkflowStep step;
             if (!parse_step(entry.second, entry.first, step, parse_error))
-                return Result<WorkflowDef>::failure(parse_error);
-            workflow.steps.push_back(std::move(step));
+                return Result<ParsedWorkflow>::failure(parse_error);
+            WorkflowApprovalGate gate;
+            if (!parse_approval_gate(entry.second, step, gate, parse_error))
+                return Result<ParsedWorkflow>::failure(parse_error);
+            if (!gate.step_id.empty()) parsed.gates.push_back(std::move(gate));
+            parsed.def.steps.push_back(std::move(step));
         }
     }
-    if (workflow.steps.empty()) return Result<WorkflowDef>::failure("Workflow has no steps");
+    if (parsed.def.steps.empty()) return Result<ParsedWorkflow>::failure("Workflow has no steps");
     std::string validation_error;
-    if (!validate_workflow(workflow, validation_error)) return Result<WorkflowDef>::failure(validation_error);
-    return Result<WorkflowDef>::success(std::move(workflow));
+    if (!validate_workflow(parsed.def, validation_error)) return Result<ParsedWorkflow>::failure(validation_error);
+    return Result<ParsedWorkflow>::success(std::move(parsed));
 }
 
-Result<std::map<std::string, std::string>> run_workflow(
-    const WorkflowDef& wf,
-    const Config& cfg,
-    EventQueue* events,
-    const std::atomic<bool>* cancel_flag) {
+// Options for run_workflow_engine. Default-constructed = exact legacy
+// run_workflow behavior (no resume seeds, no approval gates).
+struct EngineOptions {
+    std::map<std::string, std::string> seed_outputs;  // resume: steps already completed
+    std::set<std::string> gates;                      // step ids behind an approval gate
+    std::set<std::string> approved;                   // gates already answered "yes"
+};
+
+struct EngineOutcome {
+    bool ok = false;
+    bool waiting_for_approval = false;
+    bool cancelled = false;
+    std::string pending_gate;  // gated step id when waiting_for_approval
+    std::string error;         // when !ok && !waiting_for_approval
+    std::map<std::string, std::string> outputs;  // completed steps (partial on pause/failure)
+};
+
+// The shared step scheduler behind run_workflow, extended with a resume
+// skip-set (seed_outputs) and approval gates. A gated step pauses the run
+// BEFORE it executes, once its dependencies are complete; ready non-gated
+// steps in the same batch still run, and the run pauses once only
+// gated-unanswered steps remain ready (pending_gate = smallest step id,
+// deterministic). Seeded steps are never re-executed.
+EngineOutcome run_workflow_engine(const WorkflowDef& wf,
+                                  const Config& cfg,
+                                  EventQueue* events,
+                                  const std::atomic<bool>* cancel_flag,
+                                  const EngineOptions& options) {
+    EngineOutcome out;
     std::string validation_error;
-    if (!validate_workflow(wf, validation_error))
-        return Result<std::map<std::string, std::string>>::failure(validation_error);
+    if (!validate_workflow(wf, validation_error)) {
+        out.error = validation_error;
+        return out;
+    }
 
     std::map<std::string, const WorkflowStep*> by_id;
     std::set<std::string> pending;
@@ -260,13 +332,26 @@ Result<std::map<std::string, std::string>> run_workflow(
         by_id.emplace(step.id, &step);
         pending.insert(step.id);
     }
-    std::map<std::string, std::string> results;
+    std::map<std::string, std::string> results = options.seed_outputs;
     std::set<std::string> completed;
+    for (const auto& entry : options.seed_outputs) {
+        if (by_id.count(entry.first) == 0) {
+            out.error = "workflow file no longer contains step '" + entry.first +
+                        "' that already completed; refusing to resume";
+            return out;
+        }
+        completed.insert(entry.first);
+        pending.erase(entry.first);
+    }
     auto store = std::make_shared<SessionStore>();
 
     while (!pending.empty()) {
-        if (cancelled(cancel_flag))
-            return Result<std::map<std::string, std::string>>::failure("Workflow cancelled");
+        if (cancelled(cancel_flag)) {
+            out.cancelled = true;
+            out.error = "Workflow cancelled";
+            out.outputs = std::move(results);
+            return out;
+        }
         std::vector<const WorkflowStep*> ready;
         for (const auto& id : pending) {
             const WorkflowStep* step = by_id[id];
@@ -279,12 +364,33 @@ Result<std::map<std::string, std::string>> run_workflow(
             }
             if (dependencies_done) ready.push_back(step);
         }
-        if (ready.empty())
-            return Result<std::map<std::string, std::string>>::failure("Workflow dependency graph contains a cycle");
+        if (ready.empty()) {
+            out.error = "Workflow dependency graph contains a cycle";
+            out.outputs = std::move(results);
+            return out;
+        }
+
+        std::vector<const WorkflowStep*> runnable;
+        std::set<std::string> blocked;
+        for (const WorkflowStep* step : ready) {
+            if (options.gates.count(step->id) != 0 && options.approved.count(step->id) == 0) {
+                blocked.insert(step->id);
+            } else {
+                runnable.push_back(step);
+            }
+        }
+        if (runnable.empty()) {
+            // ready is non-empty here, so every ready step is gated and
+            // unanswered: pause before the first one (smallest id).
+            out.waiting_for_approval = true;
+            out.pending_gate = *blocked.begin();
+            out.outputs = std::move(results);
+            return out;
+        }
 
         std::vector<std::future<StepOutcome>> futures;
-        futures.reserve(ready.size());
-        for (const WorkflowStep* step : ready) {
+        futures.reserve(runnable.size());
+        for (const WorkflowStep* step : runnable) {
             futures.push_back(std::async(std::launch::async,
                 [step = *step, cwd = wf.cwd, cfg, store, events, cancel_flag]() mutable {
                     return execute_step(step, cwd, cfg, store, events, cancel_flag);
@@ -301,13 +407,51 @@ Result<std::map<std::string, std::string>> run_workflow(
             results[outcome.id] = std::move(outcome.text);
             completed.insert(outcome.id);
         }
-        if (cancelled(cancel_flag))
-            return Result<std::map<std::string, std::string>>::failure("Workflow cancelled");
-        if (!step_error.empty())
-            return Result<std::map<std::string, std::string>>::failure(step_error);
-        for (const WorkflowStep* step : ready) pending.erase(step->id);
+        if (cancelled(cancel_flag)) {
+            out.cancelled = true;
+            out.error = "Workflow cancelled";
+            out.outputs = std::move(results);
+            return out;
+        }
+        if (!step_error.empty()) {
+            out.error = step_error;
+            out.outputs = std::move(results);
+            return out;
+        }
+        for (const WorkflowStep* step : runnable) pending.erase(step->id);
     }
-    return Result<std::map<std::string, std::string>>::success(std::move(results));
+    out.ok = true;
+    out.outputs = std::move(results);
+    return out;
+}
+
+}  // namespace
+
+Result<WorkflowDef> load_workflow_file(const std::filesystem::path& path) {
+    auto parsed = parse_workflow_file(path);
+    if (!parsed.ok) return Result<WorkflowDef>::failure(parsed.err);
+    return Result<WorkflowDef>::success(std::move(parsed.value().def));
+}
+
+Result<WorkflowFileEx> load_workflow_file_ex(const std::filesystem::path& path) {
+    auto parsed = parse_workflow_file(path);
+    if (!parsed.ok) return Result<WorkflowFileEx>::failure(parsed.err);
+    WorkflowFileEx out;
+    out.def = std::move(parsed.value().def);
+    out.gates = std::move(parsed.value().gates);
+    return Result<WorkflowFileEx>::success(std::move(out));
+}
+
+Result<std::map<std::string, std::string>> run_workflow(
+    const WorkflowDef& wf,
+    const Config& cfg,
+    EventQueue* events,
+    const std::atomic<bool>* cancel_flag) {
+    // Default options: no resume seeds, no gates — exact legacy behavior
+    // (partial outputs are dropped on failure, as before).
+    EngineOutcome out = run_workflow_engine(wf, cfg, events, cancel_flag, EngineOptions{});
+    if (out.ok) return Result<std::map<std::string, std::string>>::success(std::move(out.outputs));
+    return Result<std::map<std::string, std::string>>::failure(out.error);
 }
 
 // ---------------------------------------------------------------------------
@@ -420,6 +564,7 @@ const char* workflow_run_status_to_str(WorkflowRunStatus s) {
         case WorkflowRunStatus::Completed: return "completed";
         case WorkflowRunStatus::Failed: return "failed";
         case WorkflowRunStatus::Cancelled: return "cancelled";
+        case WorkflowRunStatus::WaitingForApproval: return "waiting_for_approval";
     }
     return "running";
 }
@@ -428,7 +573,8 @@ WorkflowRunStatus workflow_run_status_from_str(std::string_view s) {
     if (s == "completed") return WorkflowRunStatus::Completed;
     if (s == "failed") return WorkflowRunStatus::Failed;
     if (s == "cancelled") return WorkflowRunStatus::Cancelled;
-    return WorkflowRunStatus::Running;
+    if (s == "waiting_for_approval") return WorkflowRunStatus::WaitingForApproval;
+    return WorkflowRunStatus::Running;  // safe default (incl. "running" and unknown values)
 }
 
 Json WorkflowRunRecord::to_json() const {
@@ -446,6 +592,15 @@ Json WorkflowRunRecord::to_json() const {
     Json steps = Json::object();
     for (const auto& entry : step_outputs) steps[entry.first] = entry.second;
     j["step_outputs"] = std::move(steps);
+    j["pending_approval_step"] = pending_approval_step;
+    j["pending_approval_question"] = pending_approval_question;
+    j["approval_requested_at"] = static_cast<int64_t>(approval_requested_at);
+    Json apps = Json::object();
+    for (const auto& entry : approvals) apps[entry.first] = entry.second;
+    j["approvals"] = std::move(apps);
+    Json reasons = Json::object();
+    for (const auto& entry : approval_reasons) reasons[entry.first] = entry.second;
+    j["approval_reasons"] = std::move(reasons);
     return j;
 }
 
@@ -464,6 +619,19 @@ WorkflowRunRecord WorkflowRunRecord::from_json(const Json& j) {
     if (j.contains("step_outputs") && j["step_outputs"].is_object()) {
         for (const auto& entry : j["step_outputs"].as_object()) {
             if (entry.second.is_string()) r.step_outputs[entry.first] = entry.second.as_string();
+        }
+    }
+    r.pending_approval_step = j.get_str("pending_approval_step");
+    r.pending_approval_question = j.get_str("pending_approval_question");
+    r.approval_requested_at = static_cast<uint64_t>(j.get_int("approval_requested_at", 0));
+    if (j.contains("approvals") && j["approvals"].is_object()) {
+        for (const auto& entry : j["approvals"].as_object()) {
+            if (entry.second.is_string()) r.approvals[entry.first] = entry.second.as_string();
+        }
+    }
+    if (j.contains("approval_reasons") && j["approval_reasons"].is_object()) {
+        for (const auto& entry : j["approval_reasons"].as_object()) {
+            if (entry.second.is_string()) r.approval_reasons[entry.first] = entry.second.as_string();
         }
     }
     return r;
@@ -613,6 +781,8 @@ Result<std::vector<WorkflowRunRecord>> list_workflow_runs() {
         WorkflowRunRecord rec = WorkflowRunRecord::from_json(*parsed);
         if (rec.run_id.empty()) continue;
         // A record still "running" belongs to a process that no longer exists.
+        // "waiting_for_approval" is a durable pause with no live owner, so it
+        // reads back as-is (answered via answer_workflow_approval).
         if (rec.status == WorkflowRunStatus::Running) {
             rec.status = WorkflowRunStatus::Cancelled;
             if (rec.error.empty()) rec.error = "process exited mid-run";
@@ -738,6 +908,82 @@ Result<WorkflowSchedule> add_workflow_schedule(const std::string& workflow_file_
     return Result<WorkflowSchedule>::success(std::move(s));
 }
 
+namespace {
+
+// Loads the approval gates declared in a workflow file. Fail closed: an
+// approval gate must never be silently dropped because the file could not be
+// re-read. An empty workflow_file means "no gates" (legacy escape hatch).
+Result<std::vector<WorkflowApprovalGate>> load_gates_for(const std::string& workflow_file) {
+    if (workflow_file.empty()) return Result<std::vector<WorkflowApprovalGate>>::success({});
+    const auto ex = load_workflow_file_ex(workflow_file);
+    if (!ex.ok) return Result<std::vector<WorkflowApprovalGate>>::failure(ex.err);
+    return Result<std::vector<WorkflowApprovalGate>>::success(ex.value().gates);
+}
+
+// Shared persisted-run driver: runs the engine (with approval gates and an
+// optional resume skip-set) and folds the outcome into the run record, then
+// persists it. The caller has already saved `rec` as Running.
+Result<WorkflowRunRecord> run_persisted(WorkflowRunRecord rec,
+                                        const WorkflowDef& wf,
+                                        const std::vector<WorkflowApprovalGate>& gates,
+                                        const std::map<std::string, std::string>& seed_outputs,
+                                        const std::set<std::string>& approved_gates,
+                                        const Config& cfg,
+                                        EventQueue* events,
+                                        const std::atomic<bool>* cancel_flag) {
+    EngineOptions options;
+    options.seed_outputs = seed_outputs;
+    options.approved = approved_gates;
+    for (const auto& gate : gates) options.gates.insert(gate.step_id);
+
+    EngineOutcome out = run_workflow_engine(wf, cfg, events, cancel_flag, options);
+
+    const uint64_t now = unix_time_ms();
+    rec.step_outputs = std::move(out.outputs);
+    rec.pending_approval_step.clear();
+    rec.pending_approval_question.clear();
+    rec.approval_requested_at = 0;
+    rec.error.clear();
+    if (out.waiting_for_approval) {
+        rec.status = WorkflowRunStatus::WaitingForApproval;
+        rec.pending_approval_step = out.pending_gate;
+        for (const auto& gate : gates) {
+            if (gate.step_id == out.pending_gate) {
+                rec.pending_approval_question = gate.question;
+                break;
+            }
+        }
+        if (rec.pending_approval_question.empty()) {
+            for (const auto& step : wf.steps) {
+                if (step.id == out.pending_gate) {
+                    rec.pending_approval_question = step.prompt;
+                    break;
+                }
+            }
+        }
+        rec.approval_requested_at = now;
+        rec.finished_at = 0;
+    } else if (out.ok) {
+        rec.status = WorkflowRunStatus::Completed;
+        rec.finished_at = now;
+    } else if (out.cancelled) {
+        rec.status = WorkflowRunStatus::Cancelled;
+        rec.error = out.error;
+        rec.finished_at = now;
+    } else {
+        rec.status = WorkflowRunStatus::Failed;
+        rec.error = out.error;
+        rec.finished_at = now;
+    }
+    const auto saved = save_workflow_run(rec);
+    if (!saved.ok) {
+        return Result<WorkflowRunRecord>::failure("cannot persist workflow run record: " + saved.err);
+    }
+    return Result<WorkflowRunRecord>::success(std::move(rec));
+}
+
+}  // namespace
+
 Result<WorkflowRunRecord> execute_workflow_persisted(const WorkflowDef& wf,
                                                      const std::string& workflow_file,
                                                      const Config& cfg,
@@ -745,6 +991,11 @@ Result<WorkflowRunRecord> execute_workflow_persisted(const WorkflowDef& wf,
                                                      const std::atomic<bool>* cancel_flag,
                                                      const std::string& trigger,
                                                      const std::string& schedule_id) {
+    const auto gates = load_gates_for(workflow_file);
+    if (!gates.ok) {
+        return Result<WorkflowRunRecord>::failure("cannot load workflow approval gates from '" +
+                                                  workflow_file + "': " + gates.err);
+    }
     WorkflowRunRecord rec;
     rec.run_id = make_workflow_id("wfrun");
     rec.workflow_name = wf.name;
@@ -758,20 +1009,131 @@ Result<WorkflowRunRecord> execute_workflow_persisted(const WorkflowDef& wf,
     if (!begun.ok) {
         return Result<WorkflowRunRecord>::failure("cannot persist workflow run record: " + begun.err);
     }
+    return run_persisted(std::move(rec), wf, gates.value(), {}, {}, cfg, events, cancel_flag);
+}
 
-    auto results = run_workflow(wf, cfg, events, cancel_flag);
-
-    rec.finished_at = unix_time_ms();
-    if (results.ok) {
-        rec.status = WorkflowRunStatus::Completed;
-        rec.step_outputs = std::move(results.value());
-    } else if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire)) {
-        rec.status = WorkflowRunStatus::Cancelled;
-        rec.error = results.err;
-    } else {
-        rec.status = WorkflowRunStatus::Failed;
-        rec.error = results.err;
+Result<std::vector<WorkflowRunRecord>> list_pending_approvals() {
+    const auto all = list_workflow_runs();
+    if (!all.ok) return Result<std::vector<WorkflowRunRecord>>::failure(all.err);
+    std::vector<WorkflowRunRecord> out;
+    for (const auto& rec : all.value()) {
+        if (rec.status == WorkflowRunStatus::WaitingForApproval) out.push_back(rec);
     }
+    // Longest-waiting first, like t3code's "Needs you" list.
+    std::sort(out.begin(), out.end(), [](const WorkflowRunRecord& a, const WorkflowRunRecord& b) {
+        if (a.approval_requested_at != b.approval_requested_at) {
+            return a.approval_requested_at < b.approval_requested_at;
+        }
+        return a.run_id < b.run_id;
+    });
+    return Result<std::vector<WorkflowRunRecord>>::success(std::move(out));
+}
+
+Result<WorkflowRunRecord> answer_workflow_approval(const std::string& run_id_or_prefix,
+                                                   bool approve,
+                                                   const std::string& reason,
+                                                   const Config& cfg,
+                                                   EventQueue* events) {
+    const auto loaded = load_workflow_run(run_id_or_prefix);
+    if (!loaded.ok) return Result<WorkflowRunRecord>::failure(loaded.err);
+    WorkflowRunRecord rec = loaded.value();
+    if (rec.status != WorkflowRunStatus::WaitingForApproval) {
+        return Result<WorkflowRunRecord>::failure("workflow run '" + rec.run_id +
+                                                  "' is not waiting for approval (status: " +
+                                                  workflow_run_status_to_str(rec.status) + ")");
+    }
+    const std::string gate_step = rec.pending_approval_step;
+
+    // Re-read the workflow file; fail closed if it changed incompatibly so a
+    // gate can never be bypassed by an edit or a read failure.
+    const auto ex = load_workflow_file_ex(rec.workflow_file);
+    if (!ex.ok) {
+        return Result<WorkflowRunRecord>::failure("cannot reload workflow file '" + rec.workflow_file +
+                                                  "': " + ex.err + " (run stays waiting_for_approval)");
+    }
+    bool gate_still_present = false;
+    for (const auto& gate : ex.value().gates) {
+        if (gate.step_id == gate_step) {
+            gate_still_present = true;
+            break;
+        }
+    }
+    if (!gate_still_present) {
+        return Result<WorkflowRunRecord>::failure("workflow file no longer gates step '" + gate_step +
+                                                  "'; refusing to answer (run stays waiting_for_approval; "
+                                                  "cancel it with 'workflow cancel')");
+    }
+    for (const auto& entry : rec.step_outputs) {
+        bool found = false;
+        for (const auto& step : ex.value().def.steps) {
+            if (step.id == entry.first) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            return Result<WorkflowRunRecord>::failure("workflow file changed since the run paused: completed step '" +
+                                                      entry.first + "' is gone (run stays waiting_for_approval)");
+        }
+    }
+
+    if (!approve) {
+        rec.approvals[gate_step] = "no";
+        if (!reason.empty()) rec.approval_reasons[gate_step] = reason;
+        rec.status = WorkflowRunStatus::Cancelled;
+        rec.error = "approval rejected for step '" + gate_step + "'";
+        if (!reason.empty()) rec.error += ": " + reason;
+        rec.finished_at = unix_time_ms();
+        rec.pending_approval_step.clear();
+        rec.pending_approval_question.clear();
+        rec.approval_requested_at = 0;
+        const auto saved = save_workflow_run(rec);
+        if (!saved.ok) {
+            return Result<WorkflowRunRecord>::failure("cannot persist workflow run record: " + saved.err);
+        }
+        return Result<WorkflowRunRecord>::success(std::move(rec));
+    }
+
+    // Approve: persist the decision and the running transition first, then
+    // resume from the gated step with the completed steps skipped.
+    rec.approvals[gate_step] = "yes";
+    if (!reason.empty()) rec.approval_reasons[gate_step] = reason;
+    rec.status = WorkflowRunStatus::Running;
+    rec.error.clear();
+    rec.finished_at = 0;
+    rec.pending_approval_step.clear();
+    rec.pending_approval_question.clear();
+    rec.approval_requested_at = 0;
+    const auto decision_saved = save_workflow_run(rec);
+    if (!decision_saved.ok) {
+        return Result<WorkflowRunRecord>::failure("cannot persist workflow run record: " + decision_saved.err);
+    }
+    std::set<std::string> approved;
+    for (const auto& entry : rec.approvals) {
+        if (entry.second == "yes") approved.insert(entry.first);
+    }
+    const std::map<std::string, std::string> seeds = rec.step_outputs;
+    return run_persisted(std::move(rec), ex.value().def, ex.value().gates, seeds, approved, cfg, events, nullptr);
+}
+
+Result<WorkflowRunRecord> cancel_workflow_run(const std::string& run_id_or_prefix,
+                                              const std::string& reason) {
+    const auto loaded = load_workflow_run(run_id_or_prefix);
+    if (!loaded.ok) return Result<WorkflowRunRecord>::failure(loaded.err);
+    WorkflowRunRecord rec = loaded.value();
+    if (rec.status != WorkflowRunStatus::WaitingForApproval) {
+        return Result<WorkflowRunRecord>::failure("workflow run '" + rec.run_id +
+                                                  "' is not waiting for approval (status: " +
+                                                  workflow_run_status_to_str(rec.status) +
+                                                  "); only waiting runs can be cancelled here");
+    }
+    rec.status = WorkflowRunStatus::Cancelled;
+    rec.error = "cancelled while waiting for approval of step '" + rec.pending_approval_step + "'";
+    if (!reason.empty()) rec.error += ": " + reason;
+    rec.finished_at = unix_time_ms();
+    rec.pending_approval_step.clear();
+    rec.pending_approval_question.clear();
+    rec.approval_requested_at = 0;
     const auto saved = save_workflow_run(rec);
     if (!saved.ok) {
         return Result<WorkflowRunRecord>::failure("cannot persist workflow run record: " + saved.err);
@@ -799,7 +1161,7 @@ Result<std::vector<ScheduleSweepOutcome>> run_due_workflow_schedules(const Confi
         updated.run_count = sched.run_count + 1;
         updated.next_due_at = schedule_next_due_after(sched, now_ms);
 
-        const auto wf = load_workflow_file(sched.workflow_file);
+        const auto wf = load_workflow_file_ex(sched.workflow_file);
         if (!wf.ok) {
             // Persist a failed run record so the transition stays visible even
             // when the workflow file itself is broken or missing.
@@ -818,7 +1180,9 @@ Result<std::vector<ScheduleSweepOutcome>> run_due_workflow_schedules(const Confi
             if (!saved.ok) rec.error += " (additionally could not persist run record: " + saved.err + ")";
             outcome.record = std::move(rec);
         } else {
-            auto rec = execute_workflow_persisted(wf.value(), sched.workflow_file, cfg, events,
+            // execute_workflow_persisted re-reads the file's approval gates
+            // (fail closed), so scheduled runs pause on gates like manual ones.
+            auto rec = execute_workflow_persisted(wf.value().def, sched.workflow_file, cfg, events,
                                                   nullptr, "schedule", sched.id);
             if (rec.ok) {
                 outcome.record = std::move(rec.value());

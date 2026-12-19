@@ -1,6 +1,7 @@
 #pragma once
 
-// Durable workflow run records and run schedules (t3code parity gap: schedules).
+// Durable workflow run records, run schedules, and human-approval steps
+// (t3code parity gaps: schedules + ask/signal/questions/withdraw).
 //
 // Complements the in-memory workflow executor declared in agent.hpp
 // (WorkflowDef / load_workflow_file / run_workflow), which stays untouched.
@@ -14,6 +15,17 @@
 // process explicitly sweeps them via run_due_workflow_schedules() (CLI:
 // `greencode-cli workflow run --due`), which a parent process or a user cron
 // entry may call.
+//
+// Human approval (bounded design, mirrors t3code's ask/signal/withdraw):
+// a workflow step may declare "approval": true (or a question string) in the
+// workflow JSON/TOML. The run pauses BEFORE executing that step once its
+// dependencies are done; the record persists as "waiting_for_approval" with
+// the completed step outputs and the pending question. `workflow approve
+// <run-id> --yes` resumes by re-running the engine with the completed steps
+// skipped (resume-by-replay); `--no` rejects and cancels the run;
+// `workflow cancel <run-id>` withdraws a waiting run; `workflow questions`
+// lists waiting runs (t3code's "Needs you"). Resume re-reads the workflow
+// file and fails closed if it changed incompatibly.
 
 #include <atomic>
 #include <cstdint>
@@ -36,6 +48,10 @@ enum class WorkflowRunStatus : uint8_t {
     Completed,
     Failed,
     Cancelled,
+    // Durable pause before an approval-gated step; NOT converted to
+    // "cancelled" by list_workflow_runs (no live process owns it). Answered
+    // via answer_workflow_approval() / cancel_workflow_run().
+    WaitingForApproval,
 };
 
 const char* workflow_run_status_to_str(WorkflowRunStatus s);
@@ -51,9 +67,18 @@ struct WorkflowRunRecord {
     WorkflowRunStatus status = WorkflowRunStatus::Running;
     uint64_t created_at = 0;
     uint64_t started_at = 0;
-    uint64_t finished_at = 0;    // 0 while running
+    uint64_t finished_at = 0;    // 0 while running or waiting_for_approval
     std::string error;           // failure reason when Failed/Cancelled
     std::map<std::string, std::string> step_outputs;
+
+    // Human-approval gate state. pending_* is set only while status is
+    // WaitingForApproval; approvals/approval_reasons persist every decision
+    // across resumes so chained gates are not asked twice.
+    std::string pending_approval_step;      // gated step id (the "question name")
+    std::string pending_approval_question;  // display text for `workflow questions`
+    uint64_t approval_requested_at = 0;     // when the run paused on this gate
+    std::map<std::string, std::string> approvals;        // step id -> "yes" | "no"
+    std::map<std::string, std::string> approval_reasons;  // step id -> --reason text
 
     Json to_json() const;
     static WorkflowRunRecord from_json(const Json& j);
@@ -80,6 +105,27 @@ struct WorkflowSchedule {
     Json to_json() const;
     static WorkflowSchedule from_json(const Json& j);
 };
+
+// One human-approval gate parsed from a workflow file: the run pauses before
+// executing step_id until `workflow approve <run-id> --yes|--no` answers.
+struct WorkflowApprovalGate {
+    std::string step_id;
+    std::string question;  // display text (step "question"/"title", else the step prompt)
+};
+
+// WorkflowDef plus the approval gates parsed from the same file. agent.hpp's
+// WorkflowStep cannot carry the gate flag, so gates travel alongside it.
+// load_workflow_file() (agent.hpp) drops the gates; use this when they matter.
+struct WorkflowFileEx {
+    WorkflowDef def;
+    std::vector<WorkflowApprovalGate> gates;
+};
+
+// Same parsing as load_workflow_file, additionally extracting per-step
+// "approval" gates. A step declares a gate with "approval": true (question
+// text defaults to the step prompt, overridable via "question"/"title") or
+// "approval": "<question text>". Any other approval type is a parse error.
+Result<WorkflowFileEx> load_workflow_file_ex(const std::filesystem::path& path);
 
 std::filesystem::path workflow_runs_dir();
 std::filesystem::path workflow_schedules_dir();
@@ -117,9 +163,15 @@ Result<WorkflowSchedule> add_workflow_schedule(const std::string& workflow_file_
                                                const std::string& daily_hhmm);
 
 // Runs an already-loaded workflow and persists the run-record transition
-// running -> completed | failed | cancelled. ok()==false means the record
-// itself could not be persisted; a failed workflow returns ok with
-// status == Failed and error set.
+// running -> completed | failed | cancelled | waiting_for_approval.
+// ok()==false means the record itself could not be persisted; a failed
+// workflow returns ok with status == Failed and error set.
+//
+// Approval gates are loaded from workflow_file (fail closed: if the file
+// cannot be re-read the run fails rather than silently skipping its gates).
+// Pass an empty workflow_file to run without gates (legacy escape hatch; all
+// in-repo callers pass the real path). Partial step outputs are persisted in
+// every outcome, so a waiting or failed record shows the steps that completed.
 Result<WorkflowRunRecord> execute_workflow_persisted(const WorkflowDef& wf,
                                                      const std::string& workflow_file,
                                                      const Config& cfg,
@@ -127,6 +179,30 @@ Result<WorkflowRunRecord> execute_workflow_persisted(const WorkflowDef& wf,
                                                      const std::atomic<bool>* cancel_flag,
                                                      const std::string& trigger,
                                                      const std::string& schedule_id);
+
+// Runs waiting on a human answer, longest-waiting first (t3code "Needs you").
+Result<std::vector<WorkflowRunRecord>> list_pending_approvals();
+
+// Answers the pending approval question of a waiting run (mirrors t3code
+// `workflow signal` / `workflow withdraw`). approve=true records a "yes"
+// decision and resumes the run synchronously from the gated step, skipping
+// the steps that already completed (their outputs stay in the record);
+// approve=false records a "no" decision and cancels the run as rejected.
+// reason is stored when non-empty. Fails closed, leaving the run waiting,
+// when the workflow file can no longer be read or changed incompatibly.
+// The returned record shows the resulting status (completed | failed |
+// cancelled | waiting_for_approval when a later gate pauses the run again).
+Result<WorkflowRunRecord> answer_workflow_approval(const std::string& run_id_or_prefix,
+                                                   bool approve,
+                                                   const std::string& reason,
+                                                   const Config& cfg,
+                                                   EventQueue* events);
+
+// Cancels a run that is waiting for approval (mirrors t3code
+// `workflow withdraw` + `workflow cancel`). Refuses runs in any other status:
+// a genuinely running run belongs to its live process.
+Result<WorkflowRunRecord> cancel_workflow_run(const std::string& run_id_or_prefix,
+                                              const std::string& reason);
 
 // Outcome of one schedule during a due sweep.
 struct ScheduleSweepOutcome {
