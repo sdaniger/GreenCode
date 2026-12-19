@@ -26,14 +26,45 @@ endif()
 find_package(Threads REQUIRED)
 find_package(CURL REQUIRED)
 find_package(SQLite3 REQUIRED)
-if(NOT APPLE)
-    find_package(OpenSSL REQUIRED)
+
+# Find OpenSSL explicitly on every platform. Apple does not ship OpenSSL
+# headers, so prefer the standard Homebrew prefix locations when the
+# caller has not supplied OPENSSL_ROOT_DIR. Non-Apple core crypto still
+# requires OpenSSL; Apple can fall back to the plain-HTTP TLS stub.
+if(APPLE AND NOT OPENSSL_ROOT_DIR)
+    foreach(_gc_openssl_root
+            /opt/homebrew/opt/openssl@3
+            /opt/homebrew/opt/openssl
+            /usr/local/opt/openssl@3
+            /usr/local/opt/openssl)
+        if(EXISTS "${_gc_openssl_root}/include/openssl/ssl.h")
+            set(OPENSSL_ROOT_DIR "${_gc_openssl_root}")
+            break()
+        endif()
+    endforeach()
+endif()
+find_package(OpenSSL 1.1.0 MODULE QUIET)
+if(NOT APPLE AND NOT OpenSSL_FOUND)
+    message(FATAL_ERROR "OpenSSL >= 1.1.0 is required on non-Apple platforms")
+endif()
+if(APPLE AND NOT OpenSSL_FOUND)
+    message(WARNING "OpenSSL >= 1.1.0 was not found; GreenCode serve TLS is disabled (plain HTTP only). Set OPENSSL_ROOT_DIR to an OpenSSL installation to enable HTTPS.")
 endif()
 
 # ---------------------------------------------------------------------------
 # Compiler flags & LTO / dead-stripping for minimal binary & memory footprint
 # ---------------------------------------------------------------------------
 add_library(greencode_build_opts INTERFACE)
+# Compile and link one explicit TLS mode through the common interface. Both
+# greencode-cli and greencode_tests inherit these settings via greencode_core;
+# the test translation unit includes serve.cpp and must never probe a different
+# mode from the CLI. Headers and libraries therefore always travel together.
+if(OpenSSL_FOUND)
+    target_compile_definitions(greencode_build_opts INTERFACE GREENCODE_TLS_USE_OPENSSL=1)
+    target_link_libraries(greencode_build_opts INTERFACE OpenSSL::SSL OpenSSL::Crypto)
+else()
+    target_compile_definitions(greencode_build_opts INTERFACE GREENCODE_TLS_USE_OPENSSL=0)
+endif()
 target_include_directories(greencode_build_opts INTERFACE "${CMAKE_SOURCE_DIR}/include")
 target_compile_definitions(greencode_build_opts INTERFACE
     GREENCODE_VERSION="${PROJECT_VERSION}"
@@ -127,8 +158,6 @@ if(APPLE)
         "-framework AppKit"
         "-framework UniformTypeIdentifiers"
     )
-else()
-    target_link_libraries(greencode_core PUBLIC OpenSSL::SSL OpenSSL::Crypto)
 endif()
 
 # ---------------------------------------------------------------------------

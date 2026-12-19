@@ -26,7 +26,8 @@ void print_usage() {
         "          start [text...] | send <id> <text...>   (ids may be prefixes)\n"
         "  config path | list | get <key> | set <key> <value> | reset <key>\n"
         "  triage [symptom...]       open a scratch investigation thread (read-only until confirmed)\n"
-        "  serve [--port N] [--rotate]  token-authenticated JSON API on 127.0.0.1\n"
+        "  serve [--port N] [--rotate] [--tls-cert PATH --tls-key PATH]\n"
+        "          token-authenticated JSON API on 127.0.0.1 (plain HTTP by default)\n"
         "  service install [--dry-run] | status | restart | uninstall   (launchd/systemd user)\n"
         "  guest-link create <thread-id> [hours] | list | revoke <token>   (read-only links for serve)\n"
         "  workflow run <file.json|toml> | run --due | list | show <run-id>\n"
@@ -58,6 +59,8 @@ void print_usage() {
         "      --backend <name>      external backend (default: native)\n"
         "      --mode <mode>         ask | full | plan | readonly\n"
         "      --cwd <dir>           working directory\n"
+        "      --tls-cert <path>     serve HTTPS certificate (requires --tls-key)\n"
+        "      --tls-key <path>      serve HTTPS private key (requires --tls-cert)\n"
         "  -v, --version             print version and exit\n"
         "  -h, --help                show this help\n"
         "\n"
@@ -82,6 +85,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; i++) args.emplace_back(argv[i]);
 
     std::vector<std::string> positionals;
+    std::vector<std::string> serve_tls_args;
     bool flags_done = false;
     for (size_t i = 0; i < args.size(); i++) {
         const std::string& a = args[i];
@@ -117,6 +121,34 @@ int main(int argc, char** argv) {
                 auto v = need_value("--export");
                 if (!v.has_value()) return 2;
                 opts.export_path = *v;
+            } else if (a == "--tls-cert" || a.rfind("--tls-cert=", 0) == 0) {
+                std::optional<std::string> v;
+                if (a == "--tls-cert") {
+                    v = need_value("--tls-cert");
+                } else {
+                    v = a.substr(a.find('=') + 1);
+                    if (v->empty()) {
+                        std::fprintf(stderr, "greencode-cli: --tls-cert requires a value\n");
+                        return 2;
+                    }
+                }
+                if (!v.has_value()) return 2;
+                serve_tls_args.emplace_back("--tls-cert");
+                serve_tls_args.emplace_back(*v);
+            } else if (a == "--tls-key" || a.rfind("--tls-key=", 0) == 0) {
+                std::optional<std::string> v;
+                if (a == "--tls-key") {
+                    v = need_value("--tls-key");
+                } else {
+                    v = a.substr(a.find('=') + 1);
+                    if (v->empty()) {
+                        std::fprintf(stderr, "greencode-cli: --tls-key requires a value\n");
+                        return 2;
+                    }
+                }
+                if (!v.has_value()) return 2;
+                serve_tls_args.emplace_back("--tls-key");
+                serve_tls_args.emplace_back(*v);
             } else if (a == "--port") {
                 auto v = need_value("--port");
                 if (!v.has_value()) return 2;
@@ -201,6 +233,14 @@ int main(int argc, char** argv) {
         }
         opts.subcommand = positionals[0];
         opts.sub_args.assign(positionals.begin() + 1, positionals.end());
+    }
+
+    if (!serve_tls_args.empty()) {
+        if (opts.subcommand != "serve") {
+            std::fprintf(stderr, "greencode-cli: --tls-cert/--tls-key are only valid for serve\n");
+            return 2;
+        }
+        opts.sub_args.insert(opts.sub_args.end(), serve_tls_args.begin(), serve_tls_args.end());
     }
 
     if (opts.version) {
