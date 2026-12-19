@@ -617,6 +617,7 @@ void slash_help(TuiState& st) {
         "/clear - start a fresh session (the old one stays resumable)",
         "/resume [id] - list recent sessions or resume one",
         "/fork - fork the current session",
+        "/retry - re-run the last failed turn (rewinds the transcript and resends the failed prompt)",
         "/quit, /exit - leave the TUI",
         "/queue | /queue clear | /queue remove <n> | /queue edit <n> <text> | /queue steer <n> - manage queued follow-ups",
         "/steer <text> - inject text into the running turn (while a turn runs)",
@@ -694,6 +695,92 @@ void slash_clear(TuiState& st) {
     st.lines.clear();
     st.usage = Usage{};
     push_line(st, LineKind::Info, "new session " + short_id(meta.id));
+}
+
+// Flat text of a message's text blocks (tool payloads skipped); used by
+// /retry to recover the exact prompt of the failed turn.
+std::string message_flat_text(const Message& m) {
+    std::string out;
+    for (const auto& b : m.content) {
+        if (b.kind != Block::Kind::Text) continue;
+        if (!out.empty()) out += '\n';
+        out += b.text;
+    }
+    return out;
+}
+
+// /retry: re-run the last failed turn of the current thread. Finds the last
+// persisted failed-turn annotation (an assistant-role message with empty
+// content and a non-empty error string, see append_message_lines), locates
+// the user message that produced it, rewinds the transcript to that message
+// (dropping it and everything after, including the annotation), rebuilds the
+// in-memory line list from the truncated transcript so no stale
+// error/assistant lines remain, and resends the same text. Refuses while a
+// turn is running, while queued turns are pending (the rewind truncates
+// everything after the index and would silently wipe the queue), and when no
+// failed turn or preceding user message exists.
+void slash_retry(TuiState& st) {
+    if (st.running) {
+        push_line(st, LineKind::Error, "cannot retry while a turn is running - wait for it to finish");
+        return;
+    }
+    st.session->wait_idle();
+    if (!st.session->queued_turns().empty()) {
+        push_line(st, LineKind::Error,
+                  "cannot retry with queued turns pending - clear or remove them first (/queue clear)");
+        return;
+    }
+    const auto msgs = st.session->messages();
+    size_t err_idx = std::string::npos;
+    for (size_t i = msgs.size(); i-- > 0;) {
+        if (!msgs[i].error.empty()) {
+            err_idx = i;
+            break;
+        }
+    }
+    if (err_idx == std::string::npos) {
+        push_line(st, LineKind::Error, "no failed turn to retry");
+        return;
+    }
+    // The user message that produced the failed turn: the nearest preceding
+    // user-role message (partial assistant content may sit in between).
+    size_t user_idx = std::string::npos;
+    for (size_t i = err_idx; i-- > 0;) {
+        if (msgs[i].role == Role::User) {
+            user_idx = i;
+            break;
+        }
+    }
+    if (user_idx == std::string::npos) {
+        push_line(st, LineKind::Error, "no user message found for the failed turn");
+        return;
+    }
+    const std::string text = message_flat_text(msgs[user_idx]);
+    if (trim_copy(text).empty()) {
+        push_line(st, LineKind::Error, "the failed turn's user message has no text to resend");
+        return;
+    }
+    auto rewound = st.session->rewind_to(user_idx);
+    if (!rewound.ok) {
+        push_line(st, LineKind::Error, "retry failed: " + rewound.err);
+        return;
+    }
+    // The rewind truncated the persisted transcript from user_idx on. Rebuild
+    // the in-memory lines from the truncated transcript (the same reload path
+    // SessionSwitch uses) so the stale user/error/assistant lines are gone;
+    // the resend below then shows exactly one user message for the retried turn.
+    st.lines.clear();
+    st.stream_assistant = false;
+    st.stream_thinking = false;
+    for (const auto& m : st.session->messages()) append_message_lines(st, m);
+    push_line(st, LineKind::Info, "retrying last failed turn...");
+    push_line(st, LineKind::User, text);
+    auto res = st.session->send_prompt(text);
+    if (!res.ok) {
+        push_line(st, LineKind::Error, "retry send failed: " + res.err);
+        return;
+    }
+    st.running = true;
 }
 
 // Shared /queue handling for both the idle slash path and the mid-turn
@@ -1074,6 +1161,12 @@ void handle_slash(TuiState& st, const std::string& text) {
         slash_compact(st);
     } else if (cmd == "clear") {
         slash_clear(st);
+    } else if (cmd == "retry") {
+        if (!arg.empty()) {
+            push_line(st, LineKind::Error, "usage: /retry - re-run the last failed turn (no arguments)");
+            return;
+        }
+        slash_retry(st);
     } else if (cmd == "quit" || cmd == "exit") {
         st.quit = true;
     } else if (cmd == "queue") {
@@ -1144,6 +1237,14 @@ void submit_draft(TuiState& st) {
             // mid-turn (list, clear) and adds remove/edit/steer management.
             const std::string arg = text == "/queue" ? "" : trim_copy(text.substr(7));
             handle_queue_arg(st, arg, /*running=*/true);
+            st.dirty = true;
+            return;
+        }
+        if (text == "/retry" || text.rfind("/retry ", 0) == 0) {
+            // /retry rewinds the transcript and needs an idle session; refuse
+            // mid-turn with retry-specific wording rather than the generic
+            // "commands cannot be queued" guard below.
+            push_line(st, LineKind::Error, "cannot retry while a turn is running - wait for it to finish");
             st.dirty = true;
             return;
         }
