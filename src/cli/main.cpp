@@ -1,6 +1,7 @@
 #include "internal.hpp"
 #include "monitors.hpp"
 #include "pr_watch.hpp"
+#include "hubs.hpp"
 
 #include <cstdio>
 #include <ctime>
@@ -14,6 +15,40 @@ std::optional<std::string> g_workflow_cron;
 }  // namespace greencode::cli
 
 namespace {
+
+bool is_hub_command_name(const std::string& arg) {
+    return arg == "hubs" || arg == "hub";
+}
+
+bool global_flag_takes_value(const std::string& arg) {
+    for (const std::string_view flag : {"-p", "--prompt", "--resume", "--export", "--port", "--every",
+                                        "--at", "--cron", "--name", "--choice", "--reason", "--model",
+                                        "--backend", "--mode", "--cwd", "--tls-cert", "--tls-key"}) {
+        if (arg == flag) return true;
+    }
+    return false;
+}
+
+// Find hubs before the legacy parser rejects its appearance flags. Existing
+// pr-watch/monitor early dispatch above remains untouched, and global values
+// (including TLS paths) are skipped so they cannot be mistaken for commands.
+std::optional<size_t> early_hub_command_index(const std::vector<std::string>& args) {
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::string& arg = args[i];
+        if (arg == "--") {
+            if (i + 1 < args.size() && is_hub_command_name(args[i + 1])) return i + 1;
+            return std::nullopt;
+        }
+        if (arg == "-v" || arg == "--version") return std::nullopt;
+        if (arg.size() > 1 && arg[0] == '-') {
+            if (global_flag_takes_value(arg) && i + 1 < args.size()) ++i;
+            continue;
+        }
+        if (is_hub_command_name(arg)) return i;
+        return std::nullopt;
+    }
+    return std::nullopt;
+}
 
 void print_usage() {
     std::printf(
@@ -35,6 +70,10 @@ void print_usage() {
         "          token-authenticated JSON API on 127.0.0.1 (plain HTTP by default)\n"
         "  service install [--dry-run] | status | restart | uninstall   (launchd/systemd user)\n"
         "  guest-link create <thread-id> [hours] | list | revoke <token>   (read-only links for serve)\n"
+        "  hubs create <project-dir> [--name <n>] [--icon <key>] [--color <key>] [--json]\n"
+        "       bind <project-dir> <thread-id> [--name <n>] [--icon <key>] [--color <key>] [--json]\n"
+        "       list|ls [--json] | remove <project-dir> [--json]\n"
+        "                                                  (one persistent coordinator thread per project)\n"
         "  workflow run <file.json|toml> | run --due | list | show <run-id>\n"
         "          schedule add <file> (--every <dur> | --at <HH:MM> | --cron <expr>) [--name <n>]\n"
         "          schedule list | schedule remove <id>\n"
@@ -95,6 +134,27 @@ int main(int argc, char** argv) {
 
     std::vector<std::string> args;
     for (int i = 1; i < argc; i++) args.emplace_back(argv[i]);
+
+    const auto load_config = [] {
+        Config cfg = Config::defaults();
+        auto loaded = Config::load();
+        if (loaded.ok) {
+            cfg = loaded.value();
+        } else {
+            std::fprintf(stderr, "greencode-cli: warning: using default config (%s)\n", loaded.err.c_str());
+        }
+        return cfg;
+    };
+
+    // Keep hub-specific flags away from the legacy parser while preserving
+    // the existing pr-watch, monitor, and serve/TLS dispatch paths above/below.
+    if (const auto hub_index = early_hub_command_index(args); hub_index.has_value()) {
+        const Config cfg = load_config();
+        std::vector<std::string> hub_args;
+        hub_args.insert(hub_args.end(), args.begin(), args.begin() + static_cast<std::ptrdiff_t>(*hub_index));
+        hub_args.insert(hub_args.end(), args.begin() + static_cast<std::ptrdiff_t>(*hub_index + 1), args.end());
+        return run_hubs_command(hub_args, opts.cwd, cfg);
+    }
 
     std::vector<std::string> positionals;
     std::vector<std::string> serve_tls_args;
@@ -231,7 +291,10 @@ int main(int argc, char** argv) {
     }
 
     if (!positionals.empty()) {
-        static const char* kKnown[] = {"auth", "thread", "config", "triage", "serve", "service", "guest-link", "workflow", "orchestrate", "update", "acp", "mcp", "mcp-computer"};
+        static const char* kKnown[] = {
+            "auth", "thread", "config", "triage", "serve", "service", "guest-link",
+            "hubs", "hub", "workflow", "orchestrate", "update", "acp", "mcp", "mcp-computer",
+        };
         bool known = false;
         for (const char* k : kKnown) {
             if (positionals[0] == k) {
@@ -264,13 +327,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    Config cfg = Config::defaults();
-    auto loaded = Config::load();
-    if (loaded.ok) {
-        cfg = loaded.value();
-    } else {
-        std::fprintf(stderr, "greencode-cli: warning: using default config (%s)\n", loaded.err.c_str());
-    }
+    Config cfg = load_config();
 
     if (opts.model.has_value()) cfg.model = *opts.model;
     if (opts.mode.has_value()) cfg.mode = *opts.mode;
@@ -331,6 +388,7 @@ int main(int argc, char** argv) {
         if (opts.subcommand == "mcp-computer") return run_mcp_computer_server(opts, cfg);
         if (opts.subcommand == "serve") return run_serve(opts, cfg);
         if (opts.subcommand == "service") return run_service(opts, cfg);
+        if (opts.subcommand == "hubs" || opts.subcommand == "hub") return run_hubs(opts, cfg);
         return run_subcommand(opts, cfg);
     }
 

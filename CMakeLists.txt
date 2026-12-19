@@ -129,6 +129,7 @@ set(GREENCODE_CORE_SOURCES
     src/core/export.cpp
     src/core/guest_links.cpp
     src/core/monitors.cpp
+    src/core/hubs.cpp
 )
 
 if(APPLE)
@@ -177,6 +178,7 @@ set(GREENCODE_CLI_SOURCES
     src/cli/serve.cpp
     src/cli/service.cpp
     src/cli/monitors.cpp
+    src/cli/hubs.cpp
 )
 
 add_executable(greencode-cli ${GREENCODE_CLI_SOURCES})
