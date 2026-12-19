@@ -16,8 +16,11 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <thread>
 #include <tuple>
 #include <utility>
+
+#include "greencode/core/workflow.hpp"
 
 namespace greencode::ui {
 namespace {
@@ -98,6 +101,41 @@ bool book_consume_commit(AppState* st, const std::string& id) {
         --fit->second;
     }
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Per-instance "Needs you" approval book (workflow runs awaiting an answer)
+//
+// Same frozen-header constraint as g_books: the state lives in a file-local
+// registry keyed by AppState*. Detached answer workers hold a shared_ptr to
+// the book, so a worker can never touch a destroyed AppState; ~AppState flags
+// destroyed and erases the registry entry.
+// ---------------------------------------------------------------------------
+
+struct ApprovalBook {
+    std::mutex mu;
+    std::vector<PendingApprovalRow> rows;
+    uint64_t last_refresh_ms = 0;
+    bool loaded = false;
+    std::set<std::string> in_flight;               // run ids with a worker out
+    std::vector<ApprovalAnswerResult> completed;   // drained on the UI tick
+    std::atomic<bool> destroyed{false};
+};
+
+std::mutex g_approval_mu;
+std::map<const AppState*, std::shared_ptr<ApprovalBook>> g_approvals;
+
+std::shared_ptr<ApprovalBook> approval_book(const AppState* st) {
+    std::lock_guard<std::mutex> lk(g_approval_mu);
+    auto& p = g_approvals[st];
+    if (!p) p = std::make_shared<ApprovalBook>();
+    return p;
+}
+
+std::shared_ptr<ApprovalBook> find_approval_book(const AppState* st) {
+    std::lock_guard<std::mutex> lk(g_approval_mu);
+    auto it = g_approvals.find(st);
+    return it != g_approvals.end() ? it->second : nullptr;
 }
 
 // ---------------------------------------------------------------------------
@@ -389,6 +427,16 @@ AppState::~AppState() {
         if (rt->running && rt->agent) rt->agent->cancel();
     }
     runtimes.clear();
+    // In-flight approval workers hold a shared_ptr to their book, so teardown
+    // only has to flag it: they must never touch the window or this state
+    // afterwards (the book itself dies with the last worker).
+    if (auto book = find_approval_book(this)) {
+        book->destroyed.store(true, std::memory_order_release);
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_approval_mu);
+        g_approvals.erase(this);
+    }
     std::lock_guard<std::mutex> lk(g_book_mu);
     g_books.erase(this);
 }
@@ -410,6 +458,9 @@ void AppState::reload_sessions() {
     }
     // Wake any thread whose snooze time passed while the list was away.
     (void)sweep_expired_snoozes(*this, unix_time_ms());
+    // Refresh the "Needs you" approval list (covers window focus / manual
+    // reload paths that call reload_sessions).
+    (void)refresh_pending_approvals(*this, true);
     rebuild_projects(*this);
 }
 
@@ -802,6 +853,167 @@ bool snooze_action_apply(AppState& st, const std::string& id, const std::string&
     }
     return snooze_thread(st, id, until);
 }
+
+// ---------------------------------------------------------------------------
+// "Needs you" — workflow runs waiting on human approval (t3code parity)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Worker entry for all three dispatch kinds. answer_workflow_approval()
+// resumes the run synchronously (provider calls, potentially long), so it
+// never runs on the UI thread; the outcome is posted to the book and toasted
+// by the UI tick in poll_pending_approvals.
+void approval_worker(std::shared_ptr<ApprovalBook> book, const Config& cfg,
+                     PlatformWindow* win, const std::string& run_id, ApprovalAction action) {
+    ApprovalAnswerResult result;
+    result.run_id = run_id;
+    result.action = action;
+    // The CLI/TUI/serve/MCP callers all pass a null EventQueue and the desktop
+    // app has no app-global queue, so nullptr matches existing usage.
+    Result<WorkflowRunRecord> res =
+        action == ApprovalAction::Cancel
+            ? cancel_workflow_run(run_id, "cancelled from the desktop app")
+            : answer_workflow_approval(run_id, action == ApprovalAction::Approve, "", cfg, nullptr);
+    if (res.ok) {
+        result.ok = true;
+        result.workflow_name = res.value().workflow_name;
+        result.status = workflow_run_status_to_str(res.value().status);
+        result.error = res.value().error;
+    } else {
+        result.error = res.err;
+    }
+    {
+        std::lock_guard<std::mutex> lk(book->mu);
+        book->completed.push_back(std::move(result));
+        book->in_flight.erase(run_id);
+    }
+    // Wake the UI so the toast + row update appear without waiting for the
+    // next 50 ms tick; never touch a torn-down app.
+    if (!book->destroyed.load(std::memory_order_acquire) && win) win->request_redraw();
+}
+
+bool dispatch_approval_action(AppState& st, const std::string& run_id, ApprovalAction action) {
+    if (run_id.empty()) return false;
+    auto book = approval_book(&st);
+    {
+        std::lock_guard<std::mutex> lk(book->mu);
+        if (book->destroyed.load(std::memory_order_acquire)) return false;
+        if (!book->in_flight.insert(run_id).second) return false;  // already in flight
+    }
+    // Same Config source as every other app operation (st.cfg), copied for
+    // the worker so the UI thread keeps sole ownership of the live config.
+    Config cfg = st.cfg;
+    PlatformWindow* win = st.window;
+    std::thread([book = std::move(book), cfg = std::move(cfg), win, run_id, action]() mutable {
+        approval_worker(std::move(book), cfg, win, run_id, action);
+    }).detach();
+    return true;
+}
+
+}  // namespace
+
+bool refresh_pending_approvals(AppState& st, bool force) {
+    auto book = approval_book(&st);
+    const uint64_t now = unix_time_ms();
+    {
+        std::lock_guard<std::mutex> lk(book->mu);
+        if (!force && book->loaded && now - book->last_refresh_ms < shell::kApprovalRefreshMs) {
+            return false;  // throttled: the 50 ms tick is too hot for disk reads
+        }
+        book->last_refresh_ms = now;
+        book->loaded = true;
+    }
+    auto res = list_pending_approvals();
+    if (!res.ok) return false;  // keep showing the last good list
+    std::vector<PendingApprovalRow> rows;
+    rows.reserve(res.value().size());
+    for (const auto& rec : res.value()) {
+        PendingApprovalRow row;
+        row.run_id = rec.run_id;
+        row.workflow_name = rec.workflow_name;
+        row.question = rec.pending_approval_question;
+        row.step = rec.pending_approval_step;
+        row.approval_requested_at = rec.approval_requested_at;
+        rows.push_back(std::move(row));
+    }
+    std::lock_guard<std::mutex> lk(book->mu);
+    const bool changed = rows != book->rows;
+    book->rows = std::move(rows);
+    return changed;
+}
+
+std::vector<PendingApprovalRow> pending_approval_rows(const AppState& st) {
+    auto book = find_approval_book(&st);
+    if (!book) return {};
+    std::lock_guard<std::mutex> lk(book->mu);
+    return book->rows;
+}
+
+bool approval_answer_in_flight(const AppState& st, const std::string& run_id) {
+    auto book = find_approval_book(&st);
+    if (!book) return false;
+    std::lock_guard<std::mutex> lk(book->mu);
+    return book->in_flight.count(run_id) != 0;
+}
+
+bool answer_approval_async(AppState& st, const std::string& run_id, bool approve) {
+    return dispatch_approval_action(st, run_id,
+                                    approve ? ApprovalAction::Approve : ApprovalAction::Reject);
+}
+
+bool cancel_approval_async(AppState& st, const std::string& run_id) {
+    return dispatch_approval_action(st, run_id, ApprovalAction::Cancel);
+}
+
+bool poll_pending_approvals(AppState& st) {
+    auto book = approval_book(&st);
+    bool changed = false;
+
+    // Drain finished worker outcomes into toasts (UI thread only).
+    std::vector<ApprovalAnswerResult> done;
+    {
+        std::lock_guard<std::mutex> lk(book->mu);
+        done.swap(book->completed);
+    }
+    for (const auto& res : done) {
+        changed = true;
+        const std::string name = res.workflow_name.empty() ? res.run_id : res.workflow_name;
+        std::string title;
+        switch (res.action) {
+            case ApprovalAction::Approve: title = "Approved " + name; break;
+            case ApprovalAction::Reject:  title = "Rejected " + name; break;
+            case ApprovalAction::Cancel:  title = "Cancelled " + name; break;
+        }
+        bool is_error = !res.ok;
+        std::string detail;
+        if (!res.ok) {
+            title = res.action == ApprovalAction::Approve   ? "Approval failed"
+                    : res.action == ApprovalAction::Reject  ? "Reject failed"
+                                                            : "Cancel failed";
+            detail = res.error;
+        } else if (res.status == "failed") {
+            // The answer landed but the resumed run itself failed.
+            is_error = true;
+            detail = res.error.empty() ? "Run failed" : res.error;
+        } else if (res.status == "waiting_for_approval") {
+            detail = "Run paused on the next approval gate";
+        } else {
+            detail = "Run " + res.status;
+        }
+        st.push_toast(std::move(title), std::move(detail), is_error);
+    }
+    if (!done.empty()) {
+        // An answer changed run states on disk; refresh right away.
+        (void)refresh_pending_approvals(st, true);
+    }
+
+    // Throttled periodic refresh so runs answered from CLI/serve/MCP in
+    // another process appear without restarting the GUI.
+    if (refresh_pending_approvals(st, false)) changed = true;
+    return changed;
+}
+
 
 void AppState::open_thread(const std::string& session_id) {
     if (session_id.empty()) return;
@@ -1366,6 +1578,10 @@ bool AppState::poll_agent_events() {
 
     // Auto-wake threads whose snooze time has arrived (50 ms UI tick).
     if (sweep_expired_snoozes(*this, now) > 0) changed = true;
+
+    // "Needs you": drain finished approval answers into toasts + throttled
+    // (3 s) refresh of the waiting-runs list — disk reads, not every tick.
+    if (poll_pending_approvals(*this)) changed = true;
 
     std::vector<std::string> evict_after;
     for (auto& [sid, rt] : runtimes) {

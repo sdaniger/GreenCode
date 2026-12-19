@@ -68,6 +68,7 @@ struct MenuItem {
 
 constexpr const char* kChatsKey = "__chats__";
 constexpr const char* kSnoozedKey = "__snoozed__";
+constexpr const char* kNeedsYouKey = "__needs_you__";
 
 }  // namespace
 
@@ -321,6 +322,76 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
         y += row.h;
     };
 
+    // One "Needs you" row: workflow name + clipped pending question, a
+    // waiting-time label, and hover actions (Approve / Reject / Cancel).
+    // While an answer is in flight the row shows a spinner and the buttons
+    // are greyed out and inert (no hit regions registered).
+    auto render_approval_row = [&](float row_x, float row_w, const PendingApprovalRow& row,
+                                   uint64_t now_ms) {
+        constexpr float kRowH = 44.f;
+        const Rect rc{row_x, y, row_w, kRowH};
+        const bool hovered = rc.contains(mp);
+        const bool in_flight = approval_answer_in_flight(st, row.run_id);
+        if (hovered) r.push_quad(rc, tk.list_hover, metrics::RADIUS_MD);
+
+        // Leading glyph: animated spinner while the answer is in flight.
+        const Rect badge{rc.x + 6.f, rc.y + (rc.h - 14.f) * 0.5f, 14.f, 14.f};
+        if (in_flight) {
+            r.draw_icon(IconId::Spinner, badge, tk.accent, r.animation_time() * 1.6f);
+        } else {
+            r.draw_icon(IconId::Workflows, badge, tk.warning);
+        }
+        const float text_x = badge.right() + 6.f;
+
+        // Trailing cluster: hover actions replace the waiting-time label.
+        float trailing = rc.right() - 6.f;
+        if (hovered) {
+            const Rect cancel_rc{trailing - 22.f, rc.y + (rc.h - 22.f) * 0.5f, 22.f, 22.f};
+            const Rect reject_rc{cancel_rc.x - 24.f, cancel_rc.y, 22.f, 22.f};
+            const Rect approve_rc{reject_rc.x - 24.f, reject_rc.y, 22.f, 22.f};
+            auto draw_btn = [&](Rect brc, IconId icon, Color lit,
+                                std::vector<shell::ShellHits::KeyedHit>& out) {
+                const bool over = !in_flight && brc.contains(mp);
+                if (over) r.push_quad(brc, tk.list_active, metrics::RADIUS_SM);
+                const Color c = in_flight ? tk.text_tertiary : (over ? lit : tk.text_tertiary);
+                r.draw_icon(icon, shell::centered_rect(brc, 13.f, 13.f), c);
+                if (!in_flight) out.push_back({brc, row.run_id});
+            };
+            draw_btn(approve_rc, IconId::Check, tk.success, H.sidebar_approval_approve);
+            draw_btn(reject_rc, IconId::Close, tk.destructive, H.sidebar_approval_reject);
+            draw_btn(cancel_rc, IconId::StopSquare, tk.foreground, H.sidebar_approval_cancel);
+            trailing = approve_rc.x - 2.f;
+        } else {
+            const std::string label =
+                in_flight ? std::string("answering...")
+                          : format_waiting_since(row.approval_requested_at, now_ms);
+            if (!label.empty()) {
+                const float lw = r.measure_text(label, metrics::TEXT_UI_SM, FontStyle::Ui).w;
+                r.push_clipped_text(label, {trailing - lw - 2.f, rc.y + 3.f, lw + 2.f, 16.f},
+                                    metrics::TEXT_UI_SM, tk.text_tertiary, FontStyle::Ui, true);
+            }
+        }
+
+        // Two text lines: workflow name, then the pending question clipped.
+        const float text_w = std::max(0.f, trailing - 4.f - text_x);
+        if (text_w > 4.f) {
+            const std::string name = row.workflow_name.empty() ? row.run_id : row.workflow_name;
+            r.push_clipped_text(
+                shell::ellipsize(r, name, text_w, metrics::TEXT_UI, FontStyle::UiMedium),
+                {text_x, rc.y + 3.f, text_w, 18.f}, metrics::TEXT_UI,
+                in_flight ? tk.text_tertiary : tk.text_secondary, FontStyle::UiMedium, true);
+            std::string question = row.question.empty() ? row.step : row.question;
+            question = shell::one_line(std::move(question));
+            if (!question.empty()) {
+                r.push_clipped_text(
+                    shell::ellipsize(r, question, text_w, metrics::TEXT_UI_SM, FontStyle::Ui),
+                    {text_x, rc.y + 23.f, text_w, 16.f}, metrics::TEXT_UI_SM,
+                    tk.text_tertiary, FontStyle::Ui, true);
+            }
+        }
+        y += rc.h;
+    };
+
     auto render_show_more = [&](float row_x, float row_w, const std::string& key, bool expanded) {
         const Rect more{row_x, y, row_w, 24.f};
         const bool hovered = more.contains(mp);
@@ -417,6 +488,40 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
         }
         if (visible_chats.size() > shell::kSidebarThreadPreview) {
             render_show_more(x + 4.f, w - 4.f, kChatsKey, expanded);
+        }
+        y += 4.f;
+    }
+
+    // ── Needs you section: workflow runs waiting on human approval ────────
+    // (t3code "Needs you"; listed above Snoozed because an approval question
+    // is actionable while a snoozed thread is deliberately parked.)
+    const std::vector<PendingApprovalRow> approval_rows = pending_approval_rows(st);
+    if (!approval_rows.empty()) {
+        // Default-expanded (unlike Snoozed): the questions show without an
+        // extra click; the header click toggles like every other section.
+        const auto exp_it = st.expanded_projects.find(kNeedsYouKey);
+        const bool expanded = exp_it == st.expanded_projects.end() ? true : exp_it->second;
+        const Rect header{x, y, w, shell::kSidebarRowHeight};
+        const bool hovered = header.contains(mp);
+        if (hovered) r.push_quad(header, tk.list_hover, metrics::RADIUS_SM);
+        r.draw_icon(IconId::Workflows,
+                    {header.x + 4.f, header.y + (header.h - 13.f) * 0.5f, 13.f, 13.f},
+                    hovered ? tk.text_secondary : tk.text_tertiary);
+        r.push_clipped_text("Needs you", {header.x + 22.f, header.y, w - 64.f, header.h},
+                            metrics::TEXT_UI_SM, tk.text_tertiary, FontStyle::UiSemiBold, true);
+        const std::string count = std::to_string(approval_rows.size());
+        const float cw = r.measure_text(count, metrics::TEXT_UI_SM, FontStyle::UiSemiBold).w;
+        r.push_clipped_text(count, {header.right() - 36.f - cw, header.y, cw + 2.f, header.h},
+                            metrics::TEXT_UI_SM, tk.warning, FontStyle::UiSemiBold, true);
+        r.draw_icon(expanded ? IconId::ChevronDown : IconId::ChevronRightSm,
+                    {header.right() - 20.f, header.y + (header.h - 12.f) * 0.5f, 12.f, 12.f},
+                    tk.text_tertiary);
+        H.sidebar_needs_you_header = header;
+        y += header.h;
+        if (expanded) {
+            for (const auto& row : approval_rows) {
+                render_approval_row(x + 4.f, w - 4.f, row, now_ms);
+            }
         }
         y += 4.f;
     }
@@ -609,6 +714,31 @@ bool ShellView::Impl::event_sidebar(const InputEvent& ev) {
             }
             if (H.sidebar_snoozed_header.contains(p)) {
                 st.expanded_projects[kSnoozedKey] = !st.expanded_projects[kSnoozedKey];
+                return true;
+            }
+            for (const auto& h : H.sidebar_approval_approve) {
+                if (h.rect.contains(p)) {
+                    (void)answer_approval_async(st, h.key, true);
+                    return true;
+                }
+            }
+            for (const auto& h : H.sidebar_approval_reject) {
+                if (h.rect.contains(p)) {
+                    (void)answer_approval_async(st, h.key, false);
+                    return true;
+                }
+            }
+            for (const auto& h : H.sidebar_approval_cancel) {
+                if (h.rect.contains(p)) {
+                    (void)cancel_approval_async(st, h.key);
+                    return true;
+                }
+            }
+            if (H.sidebar_needs_you_header.contains(p)) {
+                // Default-expanded section: an absent key means expanded.
+                const auto it = st.expanded_projects.find(kNeedsYouKey);
+                const bool cur = it == st.expanded_projects.end() ? true : it->second;
+                st.expanded_projects[kNeedsYouKey] = !cur;
                 return true;
             }
             if (H.settings_back.contains(p)) {

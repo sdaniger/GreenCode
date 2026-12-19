@@ -6751,6 +6751,66 @@ TEST(shell_desktop_snooze_helpers) {
     ASSERT_FALSE(ui::unsnooze_thread(state, "zzzzzzzz"));
 }
 
+TEST(shell_desktop_needs_you_helpers) {
+    TestHomeGuard home("gc_needs_you");
+    const uint64_t now = unix_time_ms();
+
+    // Waiting-time labels (floor semantics, mirroring format_snooze_until).
+    ASSERT_EQ(ui::format_waiting_since(0, now), "");
+    ASSERT_EQ(ui::format_waiting_since(now + 1000, now), "");  // future: ""
+    ASSERT_EQ(ui::format_waiting_since(now - 1, now), "waiting <1m");
+    ASSERT_EQ(ui::format_waiting_since(now - 45ull * 1000, now), "waiting <1m");
+    ASSERT_EQ(ui::format_waiting_since(now - 5ull * 60 * 1000, now), "waiting 5m");
+    ASSERT_EQ(ui::format_waiting_since(now - 3ull * 3600 * 1000, now), "waiting 3h");
+    ASSERT_EQ(ui::format_waiting_since(now - 2ull * 86400 * 1000, now), "waiting 2d");
+
+    // Seed a real waiting run through the core (pauses before the gate; the
+    // unknown provider means zero network traffic).
+    Config cfg = Config::defaults();
+    cfg.model = "zzunknownprovider/model-x";
+    const fs::path gated = home.dir / "gated.json";
+    {
+        std::ofstream out(gated);
+        out << "{\"name\":\"needs-you-wf\",\"steps\":["
+               "{\"id\":\"s1\",\"prompt\":\"p1\",\"model\":\"zzunknownprovider/model-x\","
+               "\"approval\":\"Ship the release?\"},"
+               "{\"id\":\"s2\",\"prompt\":\"p2\",\"model\":\"zzunknownprovider/model-x\","
+               "\"depends_on\":[\"s1\"]}]}";
+    }
+    auto ex = load_workflow_file_ex(gated);
+    ASSERT_OK(ex);
+    auto rec = execute_workflow_persisted(ex.value().def, gated.string(), cfg, nullptr, nullptr, "manual", "");
+    ASSERT_OK(rec);
+    ASSERT_TRUE(rec.value().status == WorkflowRunStatus::WaitingForApproval);
+    const std::string run_id = rec.value().run_id;
+
+    // Refresh against a real AppState picks the run up; rows carry the record
+    // fields. (The AppState constructor already ran reload_sessions -> a forced
+    // refresh, so the row may be loaded before our explicit call; refresh
+    // returns whether the visible row set CHANGED, not whether it succeeded.)
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(cfg, store, nullptr);
+    state.active_cwd = home.dir;
+    ASSERT_FALSE(ui::approval_answer_in_flight(state, run_id));
+    (void)ui::refresh_pending_approvals(state, true);
+    auto rows = ui::pending_approval_rows(state);
+    ASSERT_EQ(rows.size(), 1u);
+    ASSERT_EQ(rows[0].run_id, run_id);
+    ASSERT_EQ(rows[0].workflow_name, "needs-you-wf");
+    ASSERT_EQ(rows[0].question, "Ship the release?");
+    ASSERT_EQ(rows[0].step, "s1");
+    ASSERT_TRUE(rows[0].approval_requested_at > 0);
+    ASSERT_FALSE(ui::refresh_pending_approvals(state, false));  // throttled
+    ASSERT_EQ(ui::pending_approval_rows(state).size(), 1u);     // last good list kept
+
+    // Answering from "another process" (here: the core directly) disappears on
+    // the next forced refresh.
+    auto answered = answer_workflow_approval(run_id, false, "not now", cfg, nullptr);
+    ASSERT_OK(answered);
+    ASSERT_TRUE(ui::refresh_pending_approvals(state, true));
+    ASSERT_EQ(ui::pending_approval_rows(state).size(), 0u);
+}
+
 TEST(message_error_annotation_roundtrip) {
     // to_json/from_json preserve the annotation; omitted entirely when empty.
     Message m = Message::assistant_text("partial reply");

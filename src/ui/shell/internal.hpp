@@ -85,6 +85,10 @@ inline constexpr size_t kToastMaxVisible = 4;
 inline constexpr uint64_t kToastLifetimeMs = 4000;
 inline constexpr size_t kMaxLiveRuntimes = 6;
 
+// "Needs you" approval-list refresh throttle: list_pending_approvals() reads
+// workflow-runs/*.json from disk, far too hot for the 50 ms UI tick.
+inline constexpr uint64_t kApprovalRefreshMs = 3000;
+
 // ---------------------------------------------------------------------------
 // Synara chrome surface tokens
 // The Theme struct declares these fields but theme.cpp does not populate them,
@@ -436,7 +440,11 @@ struct ShellHits {
     std::vector<KeyedHit> sidebar_thread_archive{};
     std::vector<KeyedHit> sidebar_thread_unsnooze{};  // hover wake action on snoozed rows
     Rect sidebar_rename_field{};
-    Rect sidebar_snoozed_header{};  // collapsible "Snoozed" section header
+    Rect sidebar_snoozed_header{};     // collapsible "Snoozed" section header
+    Rect sidebar_needs_you_header{};   // collapsible "Needs you" section header
+    std::vector<KeyedHit> sidebar_approval_approve{};  // key = workflow run id
+    std::vector<KeyedHit> sidebar_approval_reject{};   // hover actions on "Needs you" rows
+    std::vector<KeyedHit> sidebar_approval_cancel{};
     Rect thread_menu_card{};
     std::vector<KeyedHit> thread_menu_items{};  // key = action id
     Rect thread_menu_custom_field{};            // custom snooze duration input
@@ -658,6 +666,73 @@ bool snooze_action_apply(AppState& st, const std::string& id, const std::string&
 void partition_snoozed_sessions(const AppState& st, uint64_t now_ms,
                                 std::vector<const SessionMeta*>& active,
                                 std::vector<const SessionMeta*>& snoozed);
+
+// ---------------------------------------------------------------------------
+// "Needs you" — durable workflow runs waiting on human approval
+// (t3code "Needs you" / workflow questions parity; defined in app_state.cpp +
+// sidebar.cpp)
+//
+// The CORE owns the durable state (include/greencode/core/workflow.hpp):
+// list_pending_approvals() reads home_dir()/workflow-runs/*.json, and
+// answer_workflow_approval() resumes a run SYNCHRONOUSLY (provider calls), so
+// the UI never calls it on the UI thread:
+//   PendingApprovalRow        — one cached sidebar row (copied record fields).
+//   ApprovalAction            — Approve / Reject / Cancel dispatch kinds.
+//   ApprovalAnswerResult      — worker-thread outcome, drained on the UI tick.
+//   refresh_pending_approvals — disk refresh; force=false throttles to
+//                               shell::kApprovalRefreshMs. Returns true when
+//                               the visible row set changed (redraw hint).
+//   pending_approval_rows     — copy of the cached rows (longest-waiting first).
+//   approval_answer_in_flight — true while a run's answer is on a worker.
+//   answer_approval_async     — dispatch Approve/Reject on a detached worker;
+//                               the outcome is toasted from poll_agent_events.
+//   cancel_approval_async     — same for Cancel (withdraws a waiting run).
+//   poll_pending_approvals    — UI-tick integration: drain finished answers
+//                               into toasts + throttled refresh; called from
+//                               AppState::poll_agent_events. Reload paths
+//                               (reload_sessions) call refresh force=true.
+//   format_waiting_since      — "waiting 5m" trailing label for rows.
+// ---------------------------------------------------------------------------
+struct PendingApprovalRow {
+    std::string run_id;
+    std::string workflow_name;
+    std::string question;               // pending_approval_question ("" when unset)
+    std::string step;                   // pending_approval_step (fallback label)
+    uint64_t approval_requested_at = 0;  // unix ms
+    bool operator==(const PendingApprovalRow&) const = default;
+};
+
+enum class ApprovalAction : uint8_t { Approve, Reject, Cancel };
+
+struct ApprovalAnswerResult {
+    std::string run_id;
+    std::string workflow_name;
+    ApprovalAction action = ApprovalAction::Approve;
+    bool ok = false;        // the core call itself succeeded
+    std::string status;     // resulting run status (when ok)
+    std::string error;      // call failure, or the record error when status is "failed"
+};
+
+// "waiting <1m" / "waiting 5m" / "waiting 3h" / "waiting 2d" trailing label
+// for approval rows ("" when the timestamp is missing or in the future).
+// Floor semantics mirror format_snooze_until / format_relative_time.
+inline std::string format_waiting_since(uint64_t since_ms, uint64_t now_ms) {
+    if (since_ms == 0 || since_ms > now_ms) return {};
+    const uint64_t sec = (now_ms - since_ms) / 1000;
+    if (sec < 60) return "waiting <1m";
+    const uint64_t min = sec / 60;
+    if (min < 60) return "waiting " + std::to_string(min) + "m";
+    const uint64_t hr = min / 60;
+    if (hr < 24) return "waiting " + std::to_string(hr) + "h";
+    return "waiting " + std::to_string(hr / 24) + "d";
+}
+
+bool refresh_pending_approvals(AppState& st, bool force = false);
+std::vector<PendingApprovalRow> pending_approval_rows(const AppState& st);
+bool approval_answer_in_flight(const AppState& st, const std::string& run_id);
+bool answer_approval_async(AppState& st, const std::string& run_id, bool approve);
+bool cancel_approval_async(AppState& st, const std::string& run_id);
+bool poll_pending_approvals(AppState& st);
 
 // ---------------------------------------------------------------------------
 // Last pointer-event modifiers (defined in top_strip.cpp)
