@@ -6710,7 +6710,8 @@ TEST(shell_desktop_snooze_helpers) {
     ASSERT_TRUE(tonight <= now + 24ull * 3600 * 1000);
     const uint64_t tomorrow = ui::snooze_preset_until_ms(ui::SnoozePreset::TomorrowMorning, now);
     ASSERT_TRUE(tomorrow > now);
-    ASSERT_TRUE(tomorrow <= now + 26ull * 3600 * 1000);
+    // Next-day 09:00 can be nearly 33h away just after midnight (longer across DST).
+    ASSERT_TRUE(tomorrow <= now + 48ull * 3600 * 1000);
 
     // snooze / partition / sweep / unsnooze against a real AppState.
     auto store = std::make_shared<SessionStore>(2);
