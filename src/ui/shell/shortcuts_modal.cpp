@@ -48,6 +48,34 @@ const std::vector<ShortcutSection>& shortcut_sections() {
     return kSections;
 }
 
+// Truncate with a trailing "..." so the text fits max_width pixels, cutting at
+// a WORD boundary so a description never ends mid-word (e.g. "...the follow_up
+// s..."). shell::ellipsize cuts at an arbitrary codepoint; this backs off to
+// the last space first. Only when a single word alone exceeds the width do we
+// fall back to a hard cut (unavoidable, and not hit by any current row).
+std::string ellipsize_at_word(IRenderer& r, std::string_view text, float max_width, float size_px,
+                              FontStyle style) {
+    if (text.empty() || max_width <= 0.f) return {};
+    if (r.measure_text(text, size_px, style).w <= max_width) return std::string(text);
+    static const std::string kEllipsis = "...";
+    const float ell_w = r.measure_text(kEllipsis, size_px, style).w;
+    if (max_width <= ell_w + 2.f) return {};
+    // Longest prefix that still fits once the ellipsis is appended.
+    std::string cut(text);
+    while (!cut.empty()) {
+        shell::utf8_pop_back(cut);
+        if (r.measure_text(cut, size_px, style).w + ell_w <= max_width) break;
+    }
+    // Back off to the last word boundary so the cut never splits a word.
+    const size_t sp = cut.find_last_of(" \t");
+    if (sp != std::string::npos && sp > 0) {
+        cut.erase(sp);
+        while (!cut.empty() && (cut.back() == ' ' || cut.back() == '\t')) cut.pop_back();
+    }
+    cut += kEllipsis;
+    return cut;
+}
+
 }  // namespace
 
 void ShellView::Impl::render_shortcuts_modal(IRenderer& r) {
@@ -164,14 +192,15 @@ void ShellView::Impl::render_shortcuts_modal(IRenderer& r) {
             const bool hovered = row_rc.contains(mp);
             if (hovered) r.push_quad(row_rc, tk.list_hover, metrics::RADIUS_SM);
 
-            // Label + description on the left.
+            // Label + description on the left. Both ellipsize at a word
+            // boundary so a long description never ends mid-word.
             const float text_w = row_rc.w - 220.f;
-            r.push_clipped_text(shell::ellipsize(r, row->label, text_w, metrics::TEXT_UI,
-                                                 FontStyle::UiMedium),
+            r.push_clipped_text(ellipsize_at_word(r, row->label, text_w, metrics::TEXT_UI,
+                                                  FontStyle::UiMedium),
                                 {row_rc.x + 10.f, row_rc.y + 4.f, text_w, 18.f},
                                 metrics::TEXT_UI, tk.foreground, FontStyle::UiMedium, true);
-            r.push_clipped_text(shell::ellipsize(r, row->description, text_w,
-                                                 metrics::TEXT_UI_XS, FontStyle::Ui),
+            r.push_clipped_text(ellipsize_at_word(r, row->description, text_w,
+                                                  metrics::TEXT_UI_XS, FontStyle::Ui),
                                 {row_rc.x + 10.f, row_rc.y + 22.f, text_w, 16.f},
                                 metrics::TEXT_UI_XS, tk.text_tertiary, FontStyle::Ui, true);
 

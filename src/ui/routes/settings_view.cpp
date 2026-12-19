@@ -419,9 +419,66 @@ void draw_dropdown_row(Card& c, IRenderer& r, const std::string& id, std::string
 // Reasoning-effort segmented control
 // ---------------------------------------------------------------------------
 
+// Resolves the harness id whose defaulting rules apply, mirroring the composer
+// footer's current_effort() (chat/composer.cpp): the active thread's
+// backend/model when a runtime exists, else the configured active
+// backend/model; a "native" backend falls back to the model's provider prefix.
+std::string active_effort_harness(AppState& state) {
+    std::string model = state.cfg.model;
+    std::string backend = state.active_backend.empty() ? "native" : state.active_backend;
+    if (auto rt = state.active_runtime(); rt && rt->agent) {
+        model = rt->agent->meta().model;
+        backend = rt->agent->meta().backend;
+    }
+    std::string active_h = backend;
+    if (active_h.empty() || active_h == "native") {
+        const size_t slash = model.find('/');
+        const std::string prov = (slash != std::string::npos) ? model.substr(0, slash) : "";
+        if (!prov.empty()) active_h = prov;
+    }
+    return active_h;
+}
+
+// The effort level the "Default" segment inherits: the harness-scoped override
+// when present, else the harness default. This is the value the composer footer
+// shows while "Default" is selected (cfg.effort == nullopt), computed from the
+// same Config defaulting rules (Config::default_harness_settings /
+// Config::effective_effort) but excluding the global override, since "Default"
+// means "no global override".
+std::optional<std::string> default_inherited_effort(const Config& cfg,
+                                                    const std::string& harness) {
+    const auto it = cfg.harness_settings.find(harness);
+    if (it != cfg.harness_settings.end() && it->second.effort.has_value()) {
+        return it->second.effort;
+    }
+    return Config::default_harness_settings(harness).effort;
+}
+
+// Builds the five segment labels; the "Default" segment shows the effort it
+// inherits so the control never contradicts the footer's effective value.
+void build_effort_labels(AppState& state, std::string out[5]) {
+    const std::string harness = active_effort_harness(state);
+    out[0] = settings::default_effort_label(default_inherited_effort(state.cfg, harness));
+    out[1] = "Low";
+    out[2] = "Medium";
+    out[3] = "High";
+    out[4] = "Max";
+}
+
+// Total pixel width of the segmented control for these labels (segments are
+// label width + 20px padding, plus 4px gaps).
+float effort_segmented_width(IRenderer& r, const std::string labels[5]) {
+    float total = 4.f * 4.f;
+    for (int i = 0; i < 5; ++i) {
+        total += r.measure_text(labels[i], metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 20.f;
+    }
+    return total;
+}
+
 void draw_effort_segmented(IRenderer& r, Rect row, AppState& state, float right) {
     auto& th = r.theme();
-    static const char* kLabels[] = {"Default", "Low", "Medium", "High", "Max"};
+    std::string labels[5];
+    build_effort_labels(state, labels);
     static const char* kValues[] = {"", "low", "medium", "high", "max"};
     const std::string current = state.cfg.effort.value_or("");
 
@@ -430,7 +487,7 @@ void draw_effort_segmented(IRenderer& r, Rect row, AppState& state, float right)
     float widths[5];
     float total = 0.f;
     for (int i = 0; i < 5; ++i) {
-        widths[i] = r.measure_text(kLabels[i], metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 20.f;
+        widths[i] = r.measure_text(labels[i], metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 20.f;
         total += widths[i];
     }
     total += gap * 4.f;
@@ -447,7 +504,7 @@ void draw_effort_segmented(IRenderer& r, Rect row, AppState& state, float right)
         } else if (hover) {
             r.push_quad(seg, th.list_hover, metrics::RADIUS_SM);
         }
-        text_centered(r, kLabels[i], seg, metrics::TEXT_UI_XS,
+        text_centered(r, labels[i], seg, metrics::TEXT_UI_XS,
                       sel ? th.foreground : (hover ? th.text_secondary : th.text_tertiary),
                       FontStyle::UiMedium);
         const std::string val = kValues[i];
@@ -459,6 +516,21 @@ void draw_effort_segmented(IRenderer& r, Rect row, AppState& state, float right)
             save_cfg(st);
         });
     }
+}
+
+// Draws the reasoning-effort row: title + description on the left, segmented
+// control on the right. The description column reserves exactly the width the
+// control needs (capped so the title keeps a readable minimum) so the wider
+// "Default (<effort>)" segment never overlaps the title.
+void draw_effort_row(IRenderer& r, Card& c, AppState& state, std::string_view title) {
+    Rect row = card_row(c);
+    std::string labels[5];
+    build_effort_labels(state, labels);
+    const float ctrl_w = effort_segmented_width(r, labels);
+    const float max_reserve = std::max(0.f, row.w - 2.f * kCardPadX - 120.f);
+    const float reserve = std::min(ctrl_w + 20.f, max_reserve);
+    draw_row_text(r, row, title, "API models only", 0.f, reserve);
+    draw_effort_segmented(r, row, state, row.right() - kCardPadX);
 }
 
 // ---------------------------------------------------------------------------
@@ -476,9 +548,7 @@ void render_general(IRenderer& r, Rect column, AppState& state, float& y) {
         draw_dropdown_row(c, r, "subagent_model", "Subagent model",
                           "For delegated tasks",
                           cfg.subagent_model.value_or(kSameAsActive));
-        Rect row = card_row(c);
-        draw_row_text(r, row, "Reasoning effort", "API models only", 0.f, 260.f);
-        draw_effort_segmented(r, row, state, row.right() - kCardPadX);
+        draw_effort_row(r, c, state, "Reasoning effort");
         y = c.bottom();
     }
     y += kSectionGap;
@@ -760,9 +830,7 @@ void render_models(IRenderer& r, Rect column, AppState& state, float& y) {
     draw_section_header(r, y, column, "Reasoning effort");
     {
         Card c = card_begin(r, column, y, 1);
-        Rect row = card_row(c);
-        draw_row_text(r, row, "Effort", "API models only", 0.f, 260.f);
-        draw_effort_segmented(r, row, state, row.right() - kCardPadX);
+        draw_effort_row(r, c, state, "Effort");
         y = c.bottom();
     }
     y += kSectionGap;

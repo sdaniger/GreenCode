@@ -93,4 +93,22 @@ inline std::string filter_input(std::string_view editor_key, std::string_view te
     return out;
 }
 
+// "high" -> "High" (first ASCII letter uppercased); empty stays empty.
+inline std::string effort_display_name(std::string_view effort) {
+    std::string out(effort);
+    if (!out.empty() && out[0] >= 'a' && out[0] <= 'z') {
+        out[0] = static_cast<char>(out[0] - 'a' + 'A');
+    }
+    return out;
+}
+
+// Label for the "Default" reasoning-effort segment. Makes the inheritance
+// explicit by showing the level "Default" falls back to, e.g. "Default (High)",
+// so the control never contradicts the effective value shown in the window
+// footer. Plain "Default" when there is no effective value to show.
+inline std::string default_effort_label(const std::optional<std::string>& inherited_effort) {
+    if (!inherited_effort.has_value() || inherited_effort->empty()) return "Default";
+    return "Default (" + effort_display_name(*inherited_effort) + ")";
+}
+
 }  // namespace greencode::ui::settings
