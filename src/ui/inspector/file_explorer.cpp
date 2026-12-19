@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <set>
 
+#include "../shell/internal.hpp"  // shell::ellipsize
+
 #include "greencode/ui/app.hpp"
 
 namespace greencode::ui::inspector {
@@ -187,11 +189,16 @@ void FileExplorer::render(IRenderer& r, Rect bounds) {
                     icon_rect, icon_color);
         icon_x += kIconSize + 6.f;
 
-        // Label.
+        // Label — ellipsized with a trailing "..." rather than clipped
+        // mid-word, so file names stay readable at narrow dock widths.
         Rect label_rect = {icon_x, row.y, row.right() - icon_x - 4.f, kRowHeight};
         Color text_color = node->is_dir ? th.foreground : th.text_secondary;
-        r.push_clipped_text(node->display_name, label_rect, metrics::TEXT_UI_SM,
-                            text_color, FontStyle::Ui, true);
+        if (label_rect.w > 4.f) {
+            const std::string shown = shell::ellipsize(r, node->display_name, label_rect.w,
+                                                       metrics::TEXT_UI_SM, FontStyle::Ui);
+            r.push_clipped_text(shown, label_rect, metrics::TEXT_UI_SM,
+                                text_color, FontStyle::Ui, true);
+        }
 
         y += kRowHeight;
     }

@@ -48,6 +48,109 @@ void draw_strip_divider(IRenderer& r, float x, const Rect& strip, float height, 
 
 }  // namespace
 
+namespace shell {
+
+// Thread-tab strip geometry — declared in internal.hpp. Pure layout: no
+// drawing, no hit registration; render_top_strip consumes the entries, and
+// the headless harness verifies the narrow-width behavior directly.
+std::vector<TabStripEntry> layout_thread_tabs(const AppState& st, IRenderer& r,
+                                              float tabs_left, float tabs_right,
+                                              float strip_y, float strip_h) {
+    std::vector<TabStripEntry> out;
+    const size_t n = st.tabs.size();
+    if (n == 0) return out;
+
+    const float pill_y = strip_y + (strip_h - kTabHeight) * 0.5f;
+    const float limit = tabs_right - kTabStripTrailingWidth;  // pills must end here
+    const float avail = std::max(0.f, limit - tabs_left);
+
+    const auto is_active = [&](size_t i) {
+        return st.route == RouteKind::Thread && st.active_session_id == st.tabs[i].session_id;
+    };
+
+    // Desired widths (the wide-layout sizes).
+    std::vector<float> widths(n);
+    float total = 0.f;
+    for (size_t i = 0; i < n; ++i) {
+        const TabItem& tab = st.tabs[i];
+        const std::string title = tab.title.empty() ? "New thread" : tab.title;
+        const float title_w = r.measure_text(title, metrics::TEXT_UI_SM, FontStyle::Ui).w;
+        // badge(14) + gap(6) + title + gap(6) + close(16) + padding(14)
+        const float w = 14.f + 14.f + 6.f + title_w + 6.f + 16.f + 8.f;
+        widths[i] = std::clamp(w, kTabMinWidth, kTabMaxWidth);
+        total += widths[i];
+    }
+    if (n > 1) total += kTabGap * static_cast<float>(n - 1);
+
+    // Over budget: shrink widest-first. Inactive tabs yield down to
+    // kTabNarrowMinWidth first; the active tab keeps kTabActiveMinWidth and
+    // yields last so it always stays clearly labeled.
+    if (total > avail) {
+        for (int iter = 0; iter < 512 && total > avail; ++iter) {
+            size_t widest = n;  // n == "none"
+            for (size_t i = 0; i < n; ++i) {
+                if (is_active(i) || widths[i] <= kTabNarrowMinWidth + 0.01f) continue;
+                if (widest == n || widths[i] > widths[widest]) widest = i;
+            }
+            if (widest == n) {
+                for (size_t i = 0; i < n; ++i) {
+                    if (!is_active(i) || widths[i] <= kTabActiveMinWidth + 0.01f) continue;
+                    if (widest == n || widths[i] > widths[widest]) widest = i;
+                }
+            }
+            if (widest == n) break;
+            const float floor_w = is_active(widest) ? kTabActiveMinWidth : kTabNarrowMinWidth;
+            const float delta = std::min(widths[widest] - floor_w, total - avail);
+            widths[widest] -= delta;
+            total -= delta;
+        }
+    }
+
+    // Lay out left-to-right. Pills that no longer fit are hidden (reachable
+    // via the overflow chevron / command palette) instead of collapsing into
+    // unlabeled icons; the active tab is never hidden — it is clamped into
+    // the remaining space.
+    float tx = tabs_left;
+    for (size_t i = 0; i < n; ++i) {
+        const TabItem& tab = st.tabs[i];
+        TabStripEntry e;
+        e.index = i;
+        e.session_id = tab.session_id;
+        e.title = tab.title.empty() ? "New thread" : tab.title;
+        e.active = is_active(i);
+        float w = widths[i];
+        if (tx + w > limit + 0.5f) {
+            if (!e.active) {
+                e.hidden = true;
+                out.push_back(std::move(e));
+                continue;
+            }
+            w = std::max(0.f, limit - tx);
+            if (w < 24.f) {
+                e.hidden = true;
+                out.push_back(std::move(e));
+                continue;
+            }
+        }
+        e.compact = w < kTabCompactWidth;
+        e.pill = {tx, pill_y, w, kTabHeight};
+        e.close = {e.pill.right() - 20.f, e.pill.y + (e.pill.h - 14.f) * 0.5f, 14.f, 14.f};
+        // Title area. Normal pills reserve badge(27) + close(24); compact
+        // pills drop the badge and keep the same stable close reserve, so
+        // hovering never re-clips the label.
+        const float title_x = e.pill.x + (e.compact ? 8.f : 27.f);
+        const float title_w = std::max(0.f, e.pill.right() - 24.f - title_x);
+        if (title_w > 4.f) {
+            e.shown_title = ellipsize(r, e.title, title_w, metrics::TEXT_UI_SM, FontStyle::Ui);
+        }
+        out.push_back(std::move(e));
+        tx += w + kTabGap;
+    }
+    return out;
+}
+
+}  // namespace shell
+
 // ---------------------------------------------------------------------------
 // ShellView lifecycle
 // ---------------------------------------------------------------------------
@@ -73,6 +176,8 @@ void ShellView::render_frame(IRenderer& r, Size viewport, Rect& out_main_rect,
 
     impl.layout = shell::compute_layout(st, viewport);
     impl.hits = shell::ShellHits{};
+    impl.tooltip_text.clear();
+    impl.tooltip_anchor = Rect{};
     impl.hits.top_strip = impl.layout.top_strip;
     impl.hits.sidebar_panel = impl.layout.sidebar;
     impl.hits.sidebar_seam = impl.layout.sidebar_seam;
@@ -160,6 +265,58 @@ void ShellView::render_overlays(IRenderer& r, Size viewport) {
         impl.render_shortcuts_modal(r);
     } else {
         impl.shortcuts_was_open = false;
+    }
+    impl.render_tooltip(r);
+}
+
+// ---------------------------------------------------------------------------
+// Hover tooltip (full thread title on truncated tabs, full question text on
+// "Needs you" rows). Drawn last so it floats above the frame.
+// ---------------------------------------------------------------------------
+
+void ShellView::Impl::render_tooltip(IRenderer& r) {
+    if (tooltip_text.empty()) return;
+    AppState& st = state;
+    // Never over modal overlays or open menus/popovers.
+    if (st.command_palette_open || st.shortcuts_modal_open || !menu_thread_id.empty() ||
+        !open_usage_provider.empty()) {
+        return;
+    }
+    const Theme& tk = r.theme();
+    const Size vp = layout.viewport;
+    if (vp.w <= 0.f || vp.h <= 0.f) return;
+
+    const float pad_x = 10.f;
+    const float pad_y = 7.f;
+    const float max_box_w = std::min(420.f, vp.w - 16.f);
+    const float text_w = std::max(40.f, max_box_w - 2.f * pad_x);
+    const auto lines = r.wrap_text(tooltip_text, text_w, metrics::TEXT_UI_SM, FontStyle::Ui);
+    const float lh = r.line_height(metrics::TEXT_UI_SM, FontStyle::Ui);
+    const size_t line_count = std::min(lines.size(), static_cast<size_t>(8));
+    if (line_count == 0) return;
+
+    float box_w = 48.f;
+    for (size_t i = 0; i < line_count; ++i) {
+        const std::string_view seg(tooltip_text.data() + lines[i].start,
+                                   lines[i].end - lines[i].start);
+        box_w = std::max(
+            box_w, r.measure_text(seg, metrics::TEXT_UI_SM, FontStyle::Ui).w + 2.f * pad_x);
+    }
+    box_w = std::min(box_w, max_box_w);
+    const float box_h = static_cast<float>(line_count) * lh + 2.f * pad_y;
+
+    float x = std::clamp(tooltip_anchor.x, 8.f, std::max(8.f, vp.w - box_w - 8.f));
+    float y = tooltip_anchor.bottom() + 6.f;
+    if (y + box_h > vp.h - 8.f) y = tooltip_anchor.y - box_h - 6.f;  // flip above the anchor
+    if (y < 8.f) y = 8.f;
+
+    const Rect box{x, y, box_w, box_h};
+    r.push_quad_radii(box, tk.editor_bg, Radii::all(8.f), 1.f, tk.border);
+    for (size_t i = 0; i < line_count; ++i) {
+        const std::string_view seg(tooltip_text.data() + lines[i].start,
+                                   lines[i].end - lines[i].start);
+        r.push_text(seg, {x + pad_x, y + pad_y + static_cast<float>(i) * lh},
+                    metrics::TEXT_UI_SM, tk.foreground, FontStyle::Ui);
     }
 }
 
@@ -627,8 +784,10 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
     // ── Zone B: thread tabs + trailing toolbar ─────────────────────────────
     const float tabs_left = zone_b_x + 14.f;
 
-    // Trailing toolbar, right-aligned before zone_c_x: GitBranch, Diff,
-    // Terminal, SplitPane (toggle dock), Sun/Moon theme.
+    // Trailing toolbar, right-aligned before zone_c_x: Sun/Moon theme +
+    // SplitPane (toggle dock) always stay reachable; GitBranch/Diff/Terminal
+    // duplicate the dock tabs in Zone C, so they are dropped first when the
+    // strip is too narrow — the thread tabs keep their room.
     float rx = zone_c_x - 8.f;
 
     Rect theme{rx - shell::kTopButtonSize, cy, shell::kTopButtonSize, shell::kTopButtonSize};
@@ -652,111 +811,81 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
     }
     rx = split.x - 2.f;
 
-    Rect term{rx - shell::kTopButtonSize, cy, shell::kTopButtonSize, shell::kTopButtonSize};
-    {
-        const bool active = st.right_dock_open && st.right_tab == RightTab::Terminal;
-        const bool hovered = term.contains(m);
-        const Color fg =
-            active ? tk.foreground : (hovered ? tk.foreground : tk.text_tertiary);
-        draw_chrome_button(r, tk, term, IconId::Terminal, hovered, fg, active);
-        H.toolbar_terminal = term;
-    }
-    rx = term.x - 2.f;
-
-    Rect diff{rx - shell::kTopButtonSize, cy, shell::kTopButtonSize, shell::kTopButtonSize};
-    {
-        const bool active = st.right_dock_open && st.right_tab == RightTab::Diff;
-        const bool hovered = diff.contains(m);
-        const Color fg =
-            active ? tk.foreground : (hovered ? tk.foreground : tk.text_tertiary);
-        draw_chrome_button(r, tk, diff, IconId::Diff, hovered, fg, active);
-        H.toolbar_diff = diff;
-    }
-    rx = diff.x - 2.f;
-
-    Rect git{rx - shell::kTopButtonSize, cy, shell::kTopButtonSize, shell::kTopButtonSize};
-    {
-        const bool hovered = git.contains(m);
-        draw_chrome_button(r, tk, git, IconId::GitBranch, hovered,
-                           hovered ? tk.foreground : tk.text_tertiary, false);
-        H.toolbar_git = git;
-    }
-    const float toolbar_left = git.x - 10.f;
-
-    // Thread tab pills between tabs_left and toolbar_left.
-    const float tabs_right = toolbar_left;
-    const size_t n = st.tabs.size();
-
-    // Reserve space for overflow chevron + new-tab button after the pills.
-    const float overflow_w = 24.f;
-    const float new_tab_w = shell::kTopButtonSize;
-    const float trailing_tabs_w = overflow_w + 2.f + new_tab_w + 4.f;
-    const float avail = std::max(0.f, tabs_right - tabs_left - trailing_tabs_w);
-
-    std::vector<float> widths(n);
-    float total = 0.f;
-    for (size_t i = 0; i < n; ++i) {
-        const TabItem& tab = st.tabs[i];
-        const std::string title = tab.title.empty() ? "New thread" : tab.title;
-        const float title_w = r.measure_text(title, metrics::TEXT_UI_SM, FontStyle::Ui).w;
-        // badge(14) + gap(6) + title + gap(6) + close(16) + padding(14)
-        const float w = 14.f + 14.f + 6.f + title_w + 6.f + 16.f + 8.f;
-        widths[i] = std::clamp(w, shell::kTabMinWidth, shell::kTabMaxWidth);
-        total += widths[i];
-    }
-    if (n > 1) total += shell::kTabGap * static_cast<float>(n - 1);
-    if (total > avail && n > 0) {
-        const float floor_w = 48.f;
-        for (int iter = 0; iter < 512 && total > avail; ++iter) {
-            size_t widest = 0;
-            for (size_t i = 1; i < n; ++i) {
-                if (widths[i] > widths[widest]) widest = i;
-            }
-            if (widths[widest] <= floor_w) break;
-            const float delta = std::min(widths[widest] - floor_w, total - avail);
-            widths[widest] -= delta;
-            total -= delta;
+    // Optional toolbar buttons may only take space that still leaves the tab
+    // strip room for the trailing buttons + a clearly-labeled active tab +
+    // one labeled inactive tab (mirrors kTopStripZoneBMinWidth in
+    // compute_layout's narrow-dock cap).
+    const float min_tabs_zone = shell::kTabStripTrailingWidth + shell::kTabActiveMinWidth +
+                                shell::kTabGap + shell::kTabNarrowMinWidth;
+    auto place_optional = [&](IconId icon, Rect& hit, bool active) {
+        if (rx - shell::kTopButtonSize < tabs_left + min_tabs_zone) {
+            hit = Rect{};
+            return;
         }
-    }
+        const Rect btn{rx - shell::kTopButtonSize, cy, shell::kTopButtonSize,
+                       shell::kTopButtonSize};
+        const bool hovered = btn.contains(m);
+        const Color fg =
+            active ? tk.foreground : (hovered ? tk.foreground : tk.text_tertiary);
+        draw_chrome_button(r, tk, btn, icon, hovered, fg, active);
+        hit = btn;
+        rx = btn.x - 2.f;
+    };
+    place_optional(IconId::Terminal, H.toolbar_terminal,
+                   st.right_dock_open && st.right_tab == RightTab::Terminal);
+    place_optional(IconId::Diff, H.toolbar_diff,
+                   st.right_dock_open && st.right_tab == RightTab::Diff);
+    place_optional(IconId::GitBranch, H.toolbar_git, false);
+    const float toolbar_left = rx - 8.f;
+
+    // Thread tab pills between tabs_left and toolbar_left. Geometry is
+    // factored into shell::layout_thread_tabs (headlessly verifiable):
+    // narrow strips keep ellipsized labels with sensible min widths instead
+    // of collapsing into unlabeled diamond icons.
+    const float tabs_right = toolbar_left;
+    const std::vector<shell::TabStripEntry> tab_entries =
+        shell::layout_thread_tabs(st, r, tabs_left, tabs_right, strip.y, strip.h);
 
     r.push_clip({tabs_left, strip.y, std::max(0.f, tabs_right - tabs_left), strip.h});
     float tx = tabs_left;
-    const float pill_y = strip.y + (strip.h - shell::kTabHeight) * 0.5f;
     bool prev_active = false;
-    for (size_t i = 0; i < n; ++i) {
-        const TabItem& tab = st.tabs[i];
-        const bool active =
-            st.route == RouteKind::Thread && st.active_session_id == tab.session_id;
+    bool any_drawn = false;
+    for (const auto& e : tab_entries) {
+        if (e.hidden) continue;
+        const TabItem& tab = st.tabs[e.index];
 
         // 1px x 18px divider between adjacent inactive tabs.
-        if (i > 0 && !prev_active && !active) {
-            const float div_x = tx - shell::kTabGap * 0.5f - 0.5f;
+        if (any_drawn && !prev_active && !e.active) {
+            const float div_x = e.pill.x - shell::kTabGap * 0.5f - 0.5f;
             const float div_y = strip.y + (strip.h - 18.f) * 0.5f;
             r.push_quad({div_x, div_y, 1.f, 18.f}, chrome.chrome_divider);
         }
 
-        const Rect pill{tx, pill_y, widths[i], shell::kTabHeight};
+        const Rect& pill = e.pill;
         const bool hovered = pill.contains(m);
 
-        if (active) {
+        if (e.active) {
             r.push_quad(pill, chrome.tab_active_bg, shell::kTabRadius, 0.5f,
                         tk.rail_inset_border);
         } else if (hovered) {
             r.push_quad(pill, tk.list_hover, shell::kTabRadius);
         }
 
-        // Provider badge (14x14) or spinner while running.
-        const Rect badge_rc{pill.x + 7.f, pill.y + (pill.h - 14.f) * 0.5f, 14.f, 14.f};
-        if (tab.running) {
-            r.draw_icon(IconId::Spinner, badge_rc, tk.accent, r.animation_time() * 1.6f);
-        } else {
-            const Color accent = shell::provider_accent_color(tab.provider_hint, tk);
-            r.draw_provider_badge(tab.provider_hint, badge_rc, accent);
+        // Provider badge (14x14) or spinner while running. Compact pills drop
+        // the badge so the title label always has room.
+        if (!e.compact) {
+            const Rect badge_rc{pill.x + 7.f, pill.y + (pill.h - 14.f) * 0.5f, 14.f, 14.f};
+            if (tab.running) {
+                r.draw_icon(IconId::Spinner, badge_rc, tk.accent, r.animation_time() * 1.6f);
+            } else {
+                const Color accent = shell::provider_accent_color(tab.provider_hint, tk);
+                r.draw_provider_badge(tab.provider_hint, badge_rc, accent);
+            }
         }
 
         // Trailing affordance: close on hover/active, unread dot otherwise.
-        const Rect close_rc{pill.right() - 20.f, pill.y + (pill.h - 14.f) * 0.5f, 14.f, 14.f};
-        if (hovered || active) {
+        const Rect& close_rc = e.close;
+        if (hovered || e.active) {
             const bool close_hovered = close_rc.contains(m);
             r.draw_icon(IconId::Close, close_rc.inset(2.f),
                         close_hovered ? tk.foreground : tk.text_tertiary);
@@ -765,41 +894,48 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
                         3.f);
         }
 
-        // Truncated title (12px).
-        const float title_x = badge_rc.right() + 6.f;
-        const float title_w = std::max(0.f, close_rc.x - 4.f - title_x);
-        if (title_w > 4.f) {
-            const std::string title = tab.title.empty() ? "New thread" : tab.title;
-            const std::string shown =
-                shell::ellipsize(r, title, title_w, metrics::TEXT_UI_SM, FontStyle::Ui);
-            const Color title_fg = active ? tk.foreground : tk.text_secondary;
-            r.push_clipped_text(shown, {title_x, pill.y, title_w, pill.h}, metrics::TEXT_UI_SM,
-                                title_fg, FontStyle::Ui, true);
+        // Ellipsized title — drawn whenever it fits, so narrow tabs stay
+        // distinguishable instead of collapsing to unlabeled icons.
+        if (!e.shown_title.empty()) {
+            const float title_x = pill.x + (e.compact ? 8.f : 27.f);
+            const float title_w = std::max(0.f, pill.right() - 24.f - title_x);
+            const Color title_fg = e.active ? tk.foreground : tk.text_secondary;
+            r.push_clipped_text(e.shown_title, {title_x, pill.y, title_w, pill.h},
+                                metrics::TEXT_UI_SM, title_fg, FontStyle::Ui, true);
         }
 
-        H.tabs.push_back({pill, close_rc, i, tab.session_id});
-        tx += widths[i] + shell::kTabGap;
-        prev_active = active;
+        // Hover tooltip with the full thread title whenever the label is
+        // truncated (narrow strips).
+        if (hovered && e.shown_title != e.title) {
+            tooltip_text = e.title;
+            tooltip_anchor = pill;
+        }
+
+        H.tabs.push_back({pill, close_rc, e.index, e.session_id});
+        tx = pill.right() + shell::kTabGap;
+        prev_active = e.active;
+        any_drawn = true;
     }
     r.pop_clip();
 
     // Overflow chevron + new-tab button after the pills.
-    const float after_tabs_x = std::min(tx, tabs_right - trailing_tabs_w);
+    const float after_tabs_x = std::min(tx, tabs_right - shell::kTabStripTrailingWidth);
 
-    Rect overflow{after_tabs_x, cy, overflow_w, shell::kTopButtonSize};
-    if (overflow.x + overflow_w <= tabs_right) {
+    Rect overflow{after_tabs_x, cy, 24.f, shell::kTopButtonSize};
+    if (after_tabs_x >= tabs_left - 0.5f && overflow.x + 24.f <= tabs_right + 0.5f) {
         const bool hovered = overflow.contains(m);
         draw_chrome_button(r, tk, overflow, IconId::ChevronDown, hovered,
                            hovered ? tk.foreground : tk.text_tertiary, false, 13.f);
         H.tab_overflow = overflow;
     }
 
-    Rect new_tab{overflow.x + overflow_w + 2.f, cy, new_tab_w, new_tab_w};
-    if (n == 0) new_tab.x = tabs_left;
-    if (new_tab.x + new_tab_w > tabs_right) {
-        new_tab.x = std::max(tabs_left, tabs_right - new_tab_w);
+    Rect new_tab{overflow.x + 24.f + 2.f, cy, shell::kTopButtonSize, shell::kTopButtonSize};
+    if (st.tabs.empty()) new_tab.x = tabs_left;
+    if (new_tab.x + shell::kTopButtonSize > tabs_right) {
+        new_tab.x = std::max(tabs_left, tabs_right - shell::kTopButtonSize);
     }
-    {
+    if (new_tab.x >= tabs_left - 0.5f &&
+        new_tab.x + shell::kTopButtonSize <= tabs_right + 0.5f) {
         const bool hovered = new_tab.contains(m);
         draw_chrome_button(r, tk, new_tab, IconId::Plus, hovered,
                            hovered ? tk.foreground : tk.text_tertiary, false);

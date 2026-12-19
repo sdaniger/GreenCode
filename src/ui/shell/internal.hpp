@@ -42,6 +42,27 @@ inline constexpr float kTabMaxWidth = 205.f;
 inline constexpr float kTabMinWidth = 130.f;
 inline constexpr float kTabGap = 4.f;
 
+// Narrow-width tab behavior: below kTabCompactWidth a pill drops the provider
+// badge and keeps a stable close-button reserve, so the ellipsized title is
+// always drawn and never re-clips on hover. kTabNarrowMinWidth is the shrink
+// floor for inactive tabs; the active tab yields last and keeps
+// kTabActiveMinWidth so it stays clearly labeled. Pills that still do not fit
+// are hidden (reachable via the overflow chevron / command palette) instead of
+// collapsing into unlabeled icons.
+inline constexpr float kTabCompactWidth = 120.f;
+inline constexpr float kTabNarrowMinWidth = 72.f;
+inline constexpr float kTabActiveMinWidth = 100.f;
+
+// Top-strip Zone B minimums, shared by compute_layout (narrow-dock width cap)
+// and render_top_strip (responsive toolbar) so the right dock and the thread
+// tabs never fight over the same pixels at narrow window widths.
+inline constexpr float kTabStripTrailingWidth = 24.f + 2.f + kTopButtonSize + 4.f;  // overflow + new-tab
+inline constexpr float kTopStripToolbarMinWidth =  // right margin + theme + gap + split + left margin
+    8.f + kTopButtonSize + 2.f + kTopButtonSize + 10.f;
+inline constexpr float kTopStripZoneBMinWidth =
+    kTopStripToolbarMinWidth + kTabStripTrailingWidth + kTabActiveMinWidth + kTabGap +
+    kTabNarrowMinWidth;
+
 // Rail buttons (Synara: 36x36, r=8, gap=4)
 inline constexpr float kRailButtonSize = 36.f;
 inline constexpr float kRailButtonRadius = 8.f;
@@ -315,6 +336,11 @@ struct FrameLayout {
     Rect inspector_seam{};  // 6px drag seam centered on the main/inspector split
     bool sidebar_open = false;
     bool inspector_open = false;
+    // True when the dock floats OVER the main column (narrow windows): the
+    // inspector keeps a usable width and main keeps the full card rect, with
+    // the dock painting an opaque surface on top. Hit-testing must prefer the
+    // inspector inside its rect (see main.cpp).
+    bool inspector_overlay = false;
 };
 
 inline FrameLayout compute_layout(const AppState& st, Size viewport) {
@@ -349,19 +375,39 @@ inline FrameLayout compute_layout(const AppState& st, Size viewport) {
     if (st.right_dock_open && card_w > 0.f) {
         float inspector_w = std::clamp(st.right_dock_width, metrics::INSPECTOR_MIN_WIDTH,
                                        metrics::INSPECTOR_MAX_WIDTH);
-        // Never squeeze the main column below a usable width when space is tight.
-        const float max_inspector =
-            std::max(0.f, card_w - metrics::MAIN_CONTENT_MIN_WIDTH);
-        inspector_w = std::min(inspector_w, max_inspector);
-        if (inspector_w > 0.f) {
-            L.inspector = {card_x + card_w - inspector_w, card_y, inspector_w, card_h};
-            L.inspector_seam = {L.inspector.x - kInspectorResizeSeam * 0.5f, card_y,
-                                kInspectorResizeSeam, card_h};
+        const float card_right = card_x + card_w;
+        const float max_split = card_w - metrics::MAIN_CONTENT_MIN_WIDTH;
+        if (max_split >= metrics::INSPECTOR_MIN_WIDTH) {
+            // Wide enough for a side-by-side split; the dock keeps at least its
+            // usable min width (identical to the legacy behavior whenever the
+            // legacy clamp stayed >= INSPECTOR_MIN_WIDTH).
+            inspector_w = std::min(inspector_w, max_split);
+            L.inspector = {card_right - inspector_w, card_y, inspector_w, card_h};
+        } else {
+            // Narrow window: never squeeze the dock below its usable min width
+            // into an unreadable sliver (clipped file names, lost header).
+            // Float it OVER the main column instead; main keeps the full card
+            // rect and the dock paints an opaque surface on top.
+            const float min_w = std::min(metrics::INSPECTOR_MIN_WIDTH, card_w);
+            // Cap the width so the top strip keeps its thread-tab zone (Zone B)
+            // alive; when the window is too narrow for both, the dock's usable
+            // min width wins and the tabs yield (overflow chevron / cmd+k).
+            const float zone_a_end =
+                metrics::TRAFFIC_LIGHT_GUTTER + 3.f * kTopButtonSize + 2.f * 2.f;
+            const float zone_b_x =
+                st.sidebar_open ? metrics::RAIL_WIDTH + sidebar_w : zone_a_end + 14.f;
+            const float min_zone_c_x = zone_b_x + 14.f + kTopStripZoneBMinWidth;
+            const float cap = std::max(min_w, card_right - min_zone_c_x);
+            inspector_w = std::clamp(inspector_w, min_w, std::min(cap, card_w));
+            L.inspector = {card_right - inspector_w, card_y, inspector_w, card_h};
+            L.inspector_overlay = true;
         }
+        L.inspector_seam = {L.inspector.x - kInspectorResizeSeam * 0.5f, card_y,
+                            kInspectorResizeSeam, card_h};
     }
 
     const float main_right =
-        L.inspector.empty() ? card_x + card_w : L.inspector.x;
+        (L.inspector.empty() || L.inspector_overlay) ? card_x + card_w : L.inspector.x;
     L.main = {card_x, card_y, std::max(0.f, main_right - card_x), card_h};
     return L;
 }
@@ -499,6 +545,30 @@ inline const std::string* hit_key(const std::vector<ShellHits::KeyedHit>& hits, 
     }
     return nullptr;
 }
+
+// ---------------------------------------------------------------------------
+// Thread-tab strip geometry (top-strip Zone B), factored out of
+// render_top_strip so the narrow-width layout logic is verifiable headlessly.
+// All pill widths/positions/labels are computed here; rendering and hit
+// registration consume the result. Defined in top_strip.cpp.
+// ---------------------------------------------------------------------------
+struct TabStripEntry {
+    Rect pill{};
+    Rect close{};
+    size_t index = 0;
+    std::string session_id;
+    std::string title;        // full thread title
+    std::string shown_title;  // ellipsized label actually drawn ("" when none fits)
+    bool active = false;
+    bool hidden = false;      // no room in the strip; reachable via overflow/cmd+k
+    bool compact = false;     // narrow rendering: no badge, stable close reserve
+};
+
+// Computes the thread-tab pills between tabs_left and tabs_right (the toolbar
+// edge). strip_y/strip_h position the pills vertically within the top strip.
+std::vector<TabStripEntry> layout_thread_tabs(const AppState& st, IRenderer& r,
+                                              float tabs_left, float tabs_right,
+                                              float strip_y, float strip_h);
 
 // ---------------------------------------------------------------------------
 // Command palette model
@@ -838,6 +908,13 @@ struct ShellView::Impl {
     Point mouse{-10000.f, -10000.f};
     CursorStyle last_cursor = CursorStyle::Arrow;
 
+    // Hover tooltip (full thread title on truncated tabs, full question text
+    // on "Needs you" rows). Set during render passes, drawn by
+    // render_overlays via render_tooltip; cleared at the start of every
+    // render_frame.
+    std::string tooltip_text;
+    Rect tooltip_anchor{};
+
     // Pane resize drag state.
     bool dragging_sidebar = false;
     bool dragging_inspector = false;
@@ -897,6 +974,7 @@ struct ShellView::Impl {
     void render_palette(IRenderer& r);
     void render_toasts(IRenderer& r);
     void render_shortcuts_modal(IRenderer& r);
+    void render_tooltip(IRenderer& r);  // top_strip.cpp — hover tooltip (M7/M8)
 
     // Event handling per region.
     bool event_top_strip(const InputEvent& ev);

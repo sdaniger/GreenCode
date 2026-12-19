@@ -387,13 +387,22 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
             }
         }
 
-        // Trailing cluster on the name line: binary gates keep the hover
-        // ✓/✗/■ actions; every row shows its waiting/timeout label otherwise.
-        float trailing = rc.right() - 6.f;
+        // Trailing action cluster: binary gates keep the hover ✓/✗/■ actions
+        // (spanning BOTH text lines, y+11..y+33); every row shows its
+        // waiting/timeout label on the NAME line otherwise. The cluster width
+        // is RESERVED for binary rows whether hovered or not, so both text
+        // lines keep the exact same width while the user moves onto the
+        // buttons — hovering never re-clips the text mid-decision, and the
+        // buttons never overlay it.
+        constexpr float kBtnSize = 22.f;
+        constexpr float kBtnStep = 24.f;  // button pitch (22px button + 2px gap)
+        constexpr float kClusterW = 3.f * kBtnSize + 2.f * (kBtnStep - kBtnSize);  // 70
+        float label_x = 0.f;  // left edge of the waiting/timeout label (0 = none drawn)
         if (hovered && !has_choices) {
-            const Rect cancel_rc{trailing - 22.f, rc.y + (kTextH - 22.f) * 0.5f, 22.f, 22.f};
-            const Rect reject_rc{cancel_rc.x - 24.f, cancel_rc.y, 22.f, 22.f};
-            const Rect approve_rc{reject_rc.x - 24.f, reject_rc.y, 22.f, 22.f};
+            const Rect cancel_rc{rc.right() - 6.f - kBtnSize,
+                                 rc.y + (kTextH - kBtnSize) * 0.5f, kBtnSize, kBtnSize};
+            const Rect reject_rc{cancel_rc.x - kBtnStep, cancel_rc.y, kBtnSize, kBtnSize};
+            const Rect approve_rc{reject_rc.x - kBtnStep, reject_rc.y, kBtnSize, kBtnSize};
             auto draw_btn = [&](Rect brc, IconId icon, Color lit,
                                 std::vector<shell::ShellHits::KeyedHit>& out) {
                 const bool over = !in_flight && brc.contains(mp);
@@ -405,7 +414,6 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
             draw_btn(approve_rc, IconId::Check, tk.success, H.sidebar_approval_approve);
             draw_btn(reject_rc, IconId::Close, tk.destructive, H.sidebar_approval_reject);
             draw_btn(cancel_rc, IconId::StopSquare, tk.foreground, H.sidebar_approval_cancel);
-            trailing = approve_rc.x - 2.f;
         } else {
             std::string label;
             Color label_color = tk.text_tertiary;
@@ -420,23 +428,52 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
             }
             if (!label.empty()) {
                 const float lw = r.measure_text(label, metrics::TEXT_UI_SM, FontStyle::Ui).w;
-                r.push_clipped_text(label, {trailing - lw - 2.f, rc.y + 3.f, lw + 2.f, 16.f},
+                label_x = rc.right() - 6.f - lw - 2.f;
+                r.push_clipped_text(label, {label_x, rc.y + 3.f, lw + 2.f, 16.f},
                                     metrics::TEXT_UI_SM, label_color, FontStyle::Ui, true);
             }
+        }
+
+        // Text-line widths. The two lines have different right boundaries:
+        //  - the hover ✓/✗/■ cluster (binary rows) spans y+11..y+33 and so
+        //    overlaps BOTH the name line (y+3..y+21) and the question line
+        //    (y+23..y+39): both lines keep the cluster reserve, hovered or
+        //    not, so hovering never re-clips the question mid-decision;
+        //  - the waiting/timeout label sits on the NAME line only
+        //    (y+3..y+19): its reserve applies to the name line only. Choice
+        //    rows keep the question line at its full previous width (the
+        //    label never conflicted with it).
+        const float full_w = std::max(0.f, rc.right() - 6.f - 4.f - text_x);
+        float name_w = full_w;
+        float question_w = full_w;
+        if (!has_choices) {
+            const float cluster_w =
+                std::max(0.f, rc.right() - 6.f - kClusterW - 6.f - 4.f - text_x);
+            name_w = std::min(name_w, cluster_w);
+            question_w = std::min(question_w, cluster_w);
+        }
+        if (label_x > 0.f) {
+            name_w = std::min(name_w, std::max(0.f, label_x - 8.f - text_x));
         }
 
         // Two text lines: workflow name, then the pending question — or the
         // hovered choice's description (pill tooltip line), or the reason
         // hint while the inline reason input is open.
-        const float text_w = std::max(0.f, trailing - 4.f - text_x);
-        if (text_w > 4.f) {
+        std::string shown_name;
+        std::string shown_question;
+        std::string full_question;
+        if (name_w > 4.f) {
             const std::string name = row.workflow_name.empty() ? row.run_id : row.workflow_name;
-            r.push_clipped_text(
-                shell::ellipsize(r, name, text_w, metrics::TEXT_UI, FontStyle::UiMedium),
-                {text_x, rc.y + 3.f, text_w, 18.f}, metrics::TEXT_UI,
-                in_flight ? tk.text_tertiary : tk.text_secondary, FontStyle::UiMedium, true);
+            shown_name =
+                shell::ellipsize(r, name, name_w, metrics::TEXT_UI, FontStyle::UiMedium);
+            r.push_clipped_text(shown_name, {text_x, rc.y + 3.f, name_w, 18.f}, metrics::TEXT_UI,
+                                in_flight ? tk.text_tertiary : tk.text_secondary,
+                                FontStyle::UiMedium, true);
+        }
+        if (question_w > 4.f) {
             std::string question = row.question.empty() ? row.step : row.question;
             question = shell::one_line(std::move(question));
+            full_question = question;
             Color q_color = tk.text_tertiary;
             if (reason_open) {
                 question = "Reason required for '" + approval_reason_choice + "'";
@@ -446,10 +483,25 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
                 q_color = tk.text_secondary;
             }
             if (!question.empty()) {
-                r.push_clipped_text(
-                    shell::ellipsize(r, question, text_w, metrics::TEXT_UI_SM, FontStyle::Ui),
-                    {text_x, rc.y + 23.f, text_w, 16.f}, metrics::TEXT_UI_SM, q_color,
-                    FontStyle::Ui, true);
+                shown_question =
+                    shell::ellipsize(r, question, question_w, metrics::TEXT_UI_SM, FontStyle::Ui);
+                r.push_clipped_text(shown_question, {text_x, rc.y + 23.f, question_w, 16.f},
+                                    metrics::TEXT_UI_SM, q_color, FontStyle::Ui, true);
+            }
+        }
+        // Hover tooltip supplement: the full question (or workflow name)
+        // whenever the ellipsized lines truncate it. The primary fix above is
+        // the stable reserved text region; this guarantees the full text
+        // stays readable while the user decides.
+        if (hovered && !in_flight) {
+            const std::string name = row.workflow_name.empty() ? row.run_id : row.workflow_name;
+            if (!reason_open && !hovered_pill && !full_question.empty() &&
+                shown_question != full_question) {
+                tooltip_text = full_question;
+                tooltip_anchor = rc;
+            } else if (shown_name != name) {
+                tooltip_text = name;
+                tooltip_anchor = rc;
             }
         }
 

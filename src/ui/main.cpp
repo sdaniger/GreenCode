@@ -102,7 +102,9 @@ int main(int argc, char* argv[]) {
     win_cfg.title = "GreenCode";
     win_cfg.width = 1440.f;
     win_cfg.height = 900.f;
-    win_cfg.min_width = 860.f;
+    // Narrow windows (~700px) are supported: the shell switches the right
+    // dock to an overlay and compacts the top strip instead of clipping.
+    win_cfg.min_width = 680.f;
     win_cfg.min_height = 560.f;
     win_cfg.dark = (cfg.theme != "light");
 
@@ -201,6 +203,24 @@ int main(int argc, char* argv[]) {
 
             // Right inspector dock.
             if (state.right_dock_open && !layout->inspector_rect.empty()) {
+                // Narrow overlay mode (compute_layout): the dock floats OVER
+                // the main column — the inspector rect overlaps the main rect.
+                // Paint an opaque surface + left hairline under the dock so
+                // the content below doesn't show through. In split mode the
+                // rects only touch at the seam and this is skipped, leaving
+                // wide-width rendering untouched.
+                if (layout->inspector_rect.x < layout->main_rect.right() - 0.5f) {
+                    // Opaque (alpha forced to 1): the card surface is 0.95
+                    // translucent for the vibrancy effect, but an overlay
+                    // panel must not let the content beneath show through.
+                    r.push_quad_radii(layout->inspector_rect,
+                                      r.theme().chat_surface_bg.with_alpha(1.f),
+                                      Radii{0.f, metrics::INSET_RADIUS, metrics::INSET_RADIUS,
+                                            0.f});
+                    r.push_quad({layout->inspector_rect.x, layout->inspector_rect.y, 1.f,
+                                 layout->inspector_rect.h},
+                                r.theme().surface_divider);
+                }
                 inspector.render(r, layout->inspector_rect);
             }
 
@@ -261,8 +281,19 @@ int main(int argc, char* argv[]) {
                 handled = inspector.handle_event(ev, layout->inspector_rect);
             }
 
-            // 5. Main content (Chat or Routes).
-            if (!handled && !layout->main_rect.empty()) {
+            // 5. Main content (Chat or Routes). At narrow widths the inspector
+            //    dock floats OVER the main column (overlay mode), so pointer
+            //    events inside the dock's rect must not leak through to the
+            //    content below. In split mode the rects do not overlap and
+            //    this guard is a no-op.
+            const bool over_inspector =
+                state.right_dock_open && !layout->inspector_rect.empty() &&
+                (ev.type == InputEvent::Type::MouseDown ||
+                 ev.type == InputEvent::Type::MouseUp ||
+                 ev.type == InputEvent::Type::MouseMove ||
+                 ev.type == InputEvent::Type::Scroll) &&
+                layout->inspector_rect.contains(ev.pos);
+            if (!handled && !over_inspector && !layout->main_rect.empty()) {
                 if (state.route == RouteKind::Home ||
                     state.route == RouteKind::Thread) {
                     handled = chat.handle_event(ev, layout->main_rect);

@@ -1,5 +1,7 @@
 #include "internal.hpp"
 
+#include "../shell/internal.hpp"  // shell::ellipsize
+
 #include "greencode/ui/app.hpp"
 
 namespace greencode::ui {
@@ -201,66 +203,86 @@ void InspectorDock::render(IRenderer& r, Rect bounds) {
     Rect hairline = {bounds.x, header.bottom() - 1.f, bounds.w, 1.f};
     r.push_quad(hairline, th.surface_divider);
 
-    // Left side: breadcrumb segments.
+    // Right-side actions: the full set on wide docks; a compact set (refresh
+    // + icon-only Open pill) on narrow docks so the breadcrumb title keeps
+    // room. The ellipsis button duplicates the Open chevron's action and is
+    // the first to go.
+    const bool compact_header = bounds.w < 400.f;
+    const float open_pill_w = compact_header ? 50.f : kOpenPillWidth;
+    const float buttons_w =
+        compact_header
+            ? (kIconButtonSize + kButtonGap + open_pill_w)
+            : (kIconButtonSize * 2.f + kButtonGap * 2.f + kOpenPillWidth + kButtonGap);
+
+    // Left side: breadcrumb segments. The FINAL segment (the title) is
+    // guaranteed room — earlier segments yield first and the title is always
+    // drawn, ellipsized into whatever remains, so the header never loses its
+    // title at narrow widths.
     auto segments = build_breadcrumb(state, impl.cwd);
     float bx = bounds.x + 12.f;
     const float text_y = header.y + (kSubHeaderHeight - metrics::TEXT_UI_SM) * 0.5f - 1.f;
-    const float max_breadcrumb_w = bounds.w - 12.f - kRightMargin -
-                                   (kIconButtonSize * 2.f + kButtonGap * 2.f +
-                                    kOpenPillWidth + kButtonGap) - 8.f;
+    const float max_breadcrumb_w =
+        std::max(0.f, bounds.w - 12.f - kRightMargin - buttons_w - 8.f);
 
-    float consumed = 0.f;
-    for (size_t i = 0; i < segments.size(); ++i) {
-        const auto& [text, is_final] = segments[i];
-        if (consumed > max_breadcrumb_w) break;
+    if (!segments.empty() && max_breadcrumb_w > 8.f) {
+        const char* sep = "  >  ";
+        const float sep_w = r.measure_text(sep, metrics::TEXT_UI_SM, FontStyle::Ui).w;
+        const std::string& title = segments.back().first;
+        const float title_full_w =
+            r.measure_text(title, metrics::TEXT_UI_SM, FontStyle::UiMedium).w;
+        const float title_reserve =
+            std::min(title_full_w, std::max(56.f, max_breadcrumb_w * 0.5f));
+        const float prefix_budget = std::max(
+            0.f, max_breadcrumb_w - title_reserve - (segments.size() > 1 ? sep_w : 0.f));
 
-        Color seg_color = is_final ? th.foreground : th.text_tertiary;
-        FontStyle seg_style = is_final ? FontStyle::UiMedium : FontStyle::Ui;
-
-        Size seg_size = r.measure_text(text, metrics::TEXT_UI_SM, seg_style);
-        float avail = max_breadcrumb_w - consumed;
-        if (seg_size.w > avail && !is_final) {
-            // Truncate non-final segments aggressively.
-            break;
+        float consumed = 0.f;
+        for (size_t i = 0; i + 1 < segments.size(); ++i) {
+            const std::string& text = segments[i].first;
+            const Size seg_size = r.measure_text(text, metrics::TEXT_UI_SM, FontStyle::Ui);
+            // Draw a prefix segment only together with its trailing separator,
+            // so the title never butts up against a truncated prefix.
+            if (consumed + seg_size.w + sep_w > prefix_budget) break;
+            r.push_text(text, {bx, text_y}, metrics::TEXT_UI_SM, th.text_tertiary, FontStyle::Ui);
+            bx += seg_size.w;
+            consumed += seg_size.w;
+            r.push_text(sep, {bx, text_y}, metrics::TEXT_UI_SM, th.text_tertiary, FontStyle::Ui);
+            bx += sep_w;
+            consumed += sep_w;
         }
 
-        r.push_text(text, {bx, text_y}, metrics::TEXT_UI_SM, seg_color, seg_style);
-        bx += seg_size.w;
-        consumed += seg_size.w;
-
-        if (i + 1 < segments.size()) {
-            const char* sep = "  >  ";
-            Size sep_size = r.measure_text(sep, metrics::TEXT_UI_SM, FontStyle::Ui);
-            if (consumed + sep_size.w > max_breadcrumb_w) break;
-            r.push_text(sep, {bx, text_y}, metrics::TEXT_UI_SM, th.text_tertiary,
-                        FontStyle::Ui);
-            bx += sep_size.w;
-            consumed += sep_size.w;
+        // Title segment: always drawn, ellipsized into the remaining space.
+        const float title_w = std::max(0.f, max_breadcrumb_w - consumed);
+        if (title_w > 4.f) {
+            const std::string shown =
+                shell::ellipsize(r, title, title_w, metrics::TEXT_UI_SM, FontStyle::UiMedium);
+            r.push_clipped_text(shown, {bx, header.y, title_w, kSubHeaderHeight},
+                                metrics::TEXT_UI_SM, th.foreground, FontStyle::UiMedium, true);
         }
     }
 
     // Right side: action buttons (right-aligned with 10px margin).
     float rx = bounds.right() - kRightMargin;
 
-    // Open split pill button [📁 Open | ▾].
-    Rect open_pill = {rx - kOpenPillWidth,
+    // Open split pill button [📁 Open | ▾] (icon-only when compact).
+    Rect open_pill = {rx - open_pill_w,
                       header.y + (kSubHeaderHeight - kOpenPillHeight) * 0.5f,
-                      kOpenPillWidth, kOpenPillHeight};
+                      open_pill_w, kOpenPillHeight};
     r.push_quad(open_pill, th.open_btn_bg, kOpenPillRadius, 1.f, th.open_btn_border);
 
-    // Left portion: folder icon + "Open" label.
+    // Left portion: folder icon (+ "Open" label when not compact).
     Rect open_left = {open_pill.x, open_pill.y, open_pill.w - 24.f, open_pill.h};
     r.draw_icon(IconId::FolderOpen,
                 {open_left.x + 8.f, open_left.y + (open_left.h - 13.f) * 0.5f, 13.f, 13.f},
                 th.foreground);
-    r.push_clipped_text("Open",
-                        {open_left.x + 25.f, open_left.y, open_left.w - 27.f, open_left.h},
-                        metrics::TEXT_UI_SM, th.foreground, FontStyle::UiMedium, true);
-
-    // Faint vertical divider inside the pill.
-    Rect pill_divider = {open_pill.right() - 24.f, open_pill.y + 6.f, 1.f,
-                         open_pill.h - 12.f};
-    r.push_quad(pill_divider, th.surface_divider);
+    if (!compact_header) {
+        r.push_clipped_text("Open",
+                            {open_left.x + 25.f, open_left.y, open_left.w - 27.f, open_left.h},
+                            metrics::TEXT_UI_SM, th.foreground, FontStyle::UiMedium, true);
+        // Faint vertical divider inside the pill.
+        Rect pill_divider = {open_pill.right() - 24.f, open_pill.y + 6.f, 1.f,
+                             open_pill.h - 12.f};
+        r.push_quad(pill_divider, th.surface_divider);
+    }
 
     // Right chevron.
     Rect chevron_rect = {open_pill.right() - 22.f,
@@ -271,17 +293,22 @@ void InspectorDock::render(IRenderer& r, Rect bounds) {
     impl.hit_open_chevron = {open_pill.right() - 24.f, open_pill.y, 24.f, open_pill.h};
     rx = open_pill.x - kButtonGap;
 
-    // Ellipsis icon button (open cwd in Finder).
-    Rect ellipsis_btn = {rx - kIconButtonSize,
-                         header.y + (kSubHeaderHeight - kIconButtonSize) * 0.5f,
-                         kIconButtonSize, kIconButtonSize};
-    r.draw_icon(IconId::Ellipsis,
-                {ellipsis_btn.x + (kIconButtonSize - kIconSize) * 0.5f,
-                 ellipsis_btn.y + (kIconButtonSize - kIconSize) * 0.5f,
-                 kIconSize, kIconSize},
-                th.text_secondary);
-    impl.hit_ellipsis = ellipsis_btn;
-    rx = ellipsis_btn.x - kButtonGap;
+    // Ellipsis icon button (open cwd in Finder) — full header only; the Open
+    // chevron covers the same action on compact headers.
+    if (!compact_header) {
+        Rect ellipsis_btn = {rx - kIconButtonSize,
+                             header.y + (kSubHeaderHeight - kIconButtonSize) * 0.5f,
+                             kIconButtonSize, kIconButtonSize};
+        r.draw_icon(IconId::Ellipsis,
+                    {ellipsis_btn.x + (kIconButtonSize - kIconSize) * 0.5f,
+                     ellipsis_btn.y + (kIconButtonSize - kIconSize) * 0.5f,
+                     kIconSize, kIconSize},
+                    th.text_secondary);
+        impl.hit_ellipsis = ellipsis_btn;
+        rx = ellipsis_btn.x - kButtonGap;
+    } else {
+        impl.hit_ellipsis = Rect{};
+    }
 
     // Refresh icon button.
     Rect refresh_btn = {rx - kIconButtonSize,
