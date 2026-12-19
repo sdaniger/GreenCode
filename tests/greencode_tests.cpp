@@ -6764,6 +6764,42 @@ TEST(shell_desktop_needs_you_helpers) {
     ASSERT_EQ(ui::format_waiting_since(now - 3ull * 3600 * 1000, now), "waiting 3h");
     ASSERT_EQ(ui::format_waiting_since(now - 2ull * 86400 * 1000, now), "waiting 2d");
 
+    // Approval-timeout labels (rich object-form gates; floor semantics).
+    ASSERT_EQ(ui::format_approval_timeout_left(0, 30ull * 60 * 1000, now), "");   // no requested-at
+    ASSERT_EQ(ui::format_approval_timeout_left(now, 0, now), "");                  // no timeout
+    ASSERT_EQ(ui::format_approval_timeout_left(now - 1000, 30ull * 60 * 1000, now), "times out in 29m");
+    ASSERT_EQ(ui::format_approval_timeout_left(now - 45ull * 1000, 60ull * 1000, now), "times out in <1m");
+    ASSERT_EQ(ui::format_approval_timeout_left(now - 3600ull * 1000, 2ull * 3600 * 1000, now), "times out in 1h");
+    ASSERT_EQ(ui::format_approval_timeout_left(now - 25ull * 3600 * 1000, 48ull * 3600 * 1000, now), "times out in 23h");
+    ASSERT_EQ(ui::format_approval_timeout_left(now - 3ull * 86400 * 1000, 5ull * 86400 * 1000, now), "times out in 2d");
+    ASSERT_EQ(ui::format_approval_timeout_left(now - 31ull * 60 * 1000, 30ull * 60 * 1000, now), "timeout due");
+    ASSERT_EQ(ui::format_approval_timeout_left(now - 30ull * 60 * 1000, 30ull * 60 * 1000, now), "timeout due");
+
+    // PendingApprovalRow equality includes the gate's choices + timeout, so a
+    // refresh that only changes choices/timeout still reports "changed".
+    {
+        ui::PendingApprovalRow a;
+        a.run_id = "r1";
+        a.workflow_name = "wf";
+        a.question = "q";
+        a.step = "s1";
+        a.approval_requested_at = now;
+        ui::PendingApprovalRow b = a;
+        ASSERT_TRUE(a == b);
+        b.approval_timeout_ms = 60000;
+        ASSERT_FALSE(a == b);
+        b = a;
+        WorkflowApprovalChoice c;
+        c.value = "ship";
+        c.description = "Ship now";
+        b.choices.push_back(c);
+        ASSERT_FALSE(a == b);
+        a.choices.push_back(c);
+        ASSERT_TRUE(a == b);
+        b.choices[0].require_reason = true;
+        ASSERT_FALSE(a == b);
+    }
+
     // Seed a real waiting run through the core (pauses before the gate; the
     // unknown provider means zero network traffic).
     Config cfg = Config::defaults();

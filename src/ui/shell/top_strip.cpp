@@ -222,6 +222,11 @@ bool ShellView::handle_event(const InputEvent& ev, Size viewport) {
         (ev.type == InputEvent::Type::KeyDown || ev.type == InputEvent::Type::TextInput)) {
         return impl.event_sidebar(ev);
     }
+    // Inline approval-reason input captures typing while open (same pattern).
+    if (!impl.approval_reason_run_id.empty() &&
+        (ev.type == InputEvent::Type::KeyDown || ev.type == InputEvent::Type::TextInput)) {
+        return impl.event_sidebar(ev);
+    }
 
     // Rail provider usage popover (dismisses on Escape or outside click).
     if (!impl.open_usage_provider.empty() && impl.event_usage_popover(ev)) {
@@ -390,6 +395,13 @@ bool ShellView::Impl::over_shell_button(Point p) const {
     }
     for (const auto& h : H.sidebar_show_more) {
         if (h.rect.contains(p)) return true;
+    }
+    for (const auto& h : H.sidebar_approval_choices) {
+        if (h.rect.contains(p)) return true;
+    }
+    if (!H.sidebar_approval_reason_field.empty() &&
+        H.sidebar_approval_reason_field.contains(p)) {
+        return true;
     }
     for (const auto& h : H.settings_rows) {
         if (h.rect.contains(p)) return true;

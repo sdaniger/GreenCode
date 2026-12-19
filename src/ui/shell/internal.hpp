@@ -21,6 +21,7 @@
 #include <string_view>
 #include <vector>
 
+#include "greencode/core/workflow.hpp"  // WorkflowApprovalChoice (rich object-form gates)
 #include "greencode/ui/app.hpp"
 
 namespace greencode::ui {
@@ -445,6 +446,16 @@ struct ShellHits {
     std::vector<KeyedHit> sidebar_approval_approve{};  // key = workflow run id
     std::vector<KeyedHit> sidebar_approval_reject{};   // hover actions on "Needs you" rows
     std::vector<KeyedHit> sidebar_approval_cancel{};
+    // Rich object-form gates: one hit per declared choice pill, plus the
+    // inline reason input while a requireReason answer is being edited.
+    struct ApprovalChoiceHit {
+        Rect rect{};
+        std::string run_id;
+        std::string choice_value;
+        bool require_reason = false;
+    };
+    std::vector<ApprovalChoiceHit> sidebar_approval_choices{};
+    Rect sidebar_approval_reason_field{};  // inline reason input (requireReason)
     Rect thread_menu_card{};
     std::vector<KeyedHit> thread_menu_items{};  // key = action id
     Rect thread_menu_custom_field{};            // custom snooze duration input
@@ -676,8 +687,9 @@ void partition_snoozed_sessions(const AppState& st, uint64_t now_ms,
 // list_pending_approvals() reads home_dir()/workflow-runs/*.json, and
 // answer_workflow_approval() resumes a run SYNCHRONOUSLY (provider calls), so
 // the UI never calls it on the UI thread:
-//   PendingApprovalRow        — one cached sidebar row (copied record fields).
-//   ApprovalAction            — Approve / Reject / Cancel dispatch kinds.
+//   PendingApprovalRow        — one cached sidebar row (copied record fields,
+//                               incl. the gate's choices + timeout).
+//   ApprovalAction            — Approve / Reject / Cancel / Choice dispatch kinds.
 //   ApprovalAnswerResult      — worker-thread outcome, drained on the UI tick.
 //   refresh_pending_approvals — disk refresh; force=false throttles to
 //                               shell::kApprovalRefreshMs. Returns true when
@@ -686,12 +698,17 @@ void partition_snoozed_sessions(const AppState& st, uint64_t now_ms,
 //   approval_answer_in_flight — true while a run's answer is on a worker.
 //   answer_approval_async     — dispatch Approve/Reject on a detached worker;
 //                               the outcome is toasted from poll_agent_events.
+//   answer_approval_choice_async — same for an object-form gate choice
+//                               (answer_workflow_approval_choice); the caller
+//                               validates requireReason before dispatching.
 //   cancel_approval_async     — same for Cancel (withdraws a waiting run).
 //   poll_pending_approvals    — UI-tick integration: drain finished answers
 //                               into toasts + throttled refresh; called from
 //                               AppState::poll_agent_events. Reload paths
 //                               (reload_sessions) call refresh force=true.
 //   format_waiting_since      — "waiting 5m" trailing label for rows.
+//   format_approval_timeout_left — "times out in 25m" trailing label for rows
+//                               whose gate declared a timeout.
 // ---------------------------------------------------------------------------
 struct PendingApprovalRow {
     std::string run_id;
@@ -699,15 +716,39 @@ struct PendingApprovalRow {
     std::string question;               // pending_approval_question ("" when unset)
     std::string step;                   // pending_approval_step (fallback label)
     uint64_t approval_requested_at = 0;  // unix ms
-    bool operator==(const PendingApprovalRow&) const = default;
+    // Object-form gate extras, captured at pause time (empty choices =
+    // binary yes/no gate, which keeps the hover ✓/✗/■ actions).
+    std::vector<WorkflowApprovalChoice> choices;  // declared answers
+    uint64_t approval_timeout_ms = 0;             // gate timeout; 0 = none
+    // Hand-written (not defaulted): WorkflowApprovalChoice declares no
+    // operator== and the core header is frozen for this feature.
+    bool operator==(const PendingApprovalRow& o) const {
+        if (run_id != o.run_id || workflow_name != o.workflow_name || question != o.question ||
+            step != o.step || approval_requested_at != o.approval_requested_at ||
+            approval_timeout_ms != o.approval_timeout_ms ||
+            choices.size() != o.choices.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < choices.size(); ++i) {
+            const WorkflowApprovalChoice& a = choices[i];
+            const WorkflowApprovalChoice& b = o.choices[i];
+            if (a.value != b.value || a.description != b.description ||
+                a.require_reason != b.require_reason) {
+                return false;
+            }
+        }
+        return true;
+    }
 };
 
-enum class ApprovalAction : uint8_t { Approve, Reject, Cancel };
+enum class ApprovalAction : uint8_t { Approve, Reject, Cancel, Choice };
 
 struct ApprovalAnswerResult {
     std::string run_id;
     std::string workflow_name;
     ApprovalAction action = ApprovalAction::Approve;
+    std::string choice_value;  // the picked choice when action == Choice
+    std::string reason;        // reason text submitted with the answer ("" when none)
     bool ok = false;        // the core call itself succeeded
     std::string status;     // resulting run status (when ok)
     std::string error;      // call failure, or the record error when status is "failed"
@@ -727,11 +768,37 @@ inline std::string format_waiting_since(uint64_t since_ms, uint64_t now_ms) {
     return "waiting " + std::to_string(hr / 24) + "d";
 }
 
+// "times out in <1m" / "times out in 25m" / "times out in 2h" trailing label
+// for approval rows whose gate declared a timeout ("": no timeout, or the
+// requested-at timestamp is missing). "timeout due" once the deadline has
+// passed — sweep_timed_out_approvals cancels the run; the label flags the
+// overdue row until the next refresh drops it. Floor semantics mirror
+// format_waiting_since / format_snooze_until.
+inline std::string format_approval_timeout_left(uint64_t requested_at_ms, uint64_t timeout_ms,
+                                                uint64_t now_ms) {
+    if (timeout_ms == 0 || requested_at_ms == 0) return {};
+    const uint64_t due = requested_at_ms + timeout_ms;
+    if (due <= now_ms) return "timeout due";
+    const uint64_t sec = (due - now_ms) / 1000;
+    if (sec < 60) return "times out in <1m";
+    const uint64_t min = sec / 60;
+    if (min < 60) return "times out in " + std::to_string(min) + "m";
+    const uint64_t hr = min / 60;
+    if (hr < 24) return "times out in " + std::to_string(hr) + "h";
+    return "times out in " + std::to_string(hr / 24) + "d";
+}
+
 bool refresh_pending_approvals(AppState& st, bool force = false);
 std::vector<PendingApprovalRow> pending_approval_rows(const AppState& st);
 bool approval_answer_in_flight(const AppState& st, const std::string& run_id);
 bool answer_approval_async(AppState& st, const std::string& run_id, bool approve);
 bool cancel_approval_async(AppState& st, const std::string& run_id);
+// Object-form gate answer: dispatches answer_workflow_approval_choice(run_id,
+// choice_value, reason) on a detached worker (same in-flight guard + toast
+// drain as the binary path). The caller validates requireReason before
+// dispatching — an empty reason must never reach the worker.
+bool answer_approval_choice_async(AppState& st, const std::string& run_id,
+                                  const std::string& choice_value, const std::string& reason);
 bool poll_pending_approvals(AppState& st);
 
 // ---------------------------------------------------------------------------
@@ -799,6 +866,12 @@ struct ShellView::Impl {
     std::string snooze_buf;
     std::string renaming_id;
     std::string rename_buf;
+    // Inline approval-reason input (sidebar.cpp): opened by clicking a
+    // requireReason choice pill on a "Needs you" row; Enter submits the
+    // choice + reason, Esc cancels. approval_reason_run_id == "" = closed.
+    std::string approval_reason_run_id;
+    std::string approval_reason_choice;
+    std::string approval_reason_buf;
     Rect open_usage_anchor{};
     std::shared_ptr<shell::QuotaCache> quota_cache = std::make_shared<shell::QuotaCache>();
 
@@ -824,6 +897,7 @@ struct ShellView::Impl {
     void thread_action(const std::string& id, const std::string& action);
     void close_thread_menu();
     void commit_rename();
+    void close_approval_reason();
     bool event_sidebar(const InputEvent& ev);
     bool event_palette(const InputEvent& ev);
     bool event_toasts(const InputEvent& ev);

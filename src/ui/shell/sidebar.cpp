@@ -323,19 +323,27 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
     };
 
     // One "Needs you" row: workflow name + clipped pending question, a
-    // waiting-time label, and hover actions (Approve / Reject / Cancel).
-    // While an answer is in flight the row shows a spinner and the buttons
-    // are greyed out and inert (no hit regions registered).
+    // waiting-time (or timeout) label, and actions. Binary gates keep the
+    // hover ✓/✗/■ cluster; object-form gates render one pill PER DECLARED
+    // CHOICE in a strip below the text (a requireReason pill carries a " *"
+    // marker + amber outline and opens an inline reason input instead of
+    // dispatching). While an answer is in flight the row shows a spinner and
+    // every action is greyed out and inert (no hit regions registered).
     auto render_approval_row = [&](float row_x, float row_w, const PendingApprovalRow& row,
                                    uint64_t now_ms) {
-        constexpr float kRowH = 44.f;
-        const Rect rc{row_x, y, row_w, kRowH};
-        const bool hovered = rc.contains(mp);
+        constexpr float kTextH = 44.f;   // name + question block (binary row height)
+        constexpr float kStripH = 24.f;  // choice-pill / reason-input band
+        constexpr float kPillH = 20.f;
+        const bool has_choices = !row.choices.empty();
         const bool in_flight = approval_answer_in_flight(st, row.run_id);
+        const bool reason_open = has_choices && !in_flight && !approval_reason_run_id.empty() &&
+                                 approval_reason_run_id == row.run_id;
+        const Rect rc{row_x, y, row_w, kTextH + (has_choices ? kStripH : 0.f)};
+        const bool hovered = rc.contains(mp);
         if (hovered) r.push_quad(rc, tk.list_hover, metrics::RADIUS_MD);
 
         // Leading glyph: animated spinner while the answer is in flight.
-        const Rect badge{rc.x + 6.f, rc.y + (rc.h - 14.f) * 0.5f, 14.f, 14.f};
+        const Rect badge{rc.x + 6.f, rc.y + (kTextH - 14.f) * 0.5f, 14.f, 14.f};
         if (in_flight) {
             r.draw_icon(IconId::Spinner, badge, tk.accent, r.animation_time() * 1.6f);
         } else {
@@ -343,10 +351,47 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
         }
         const float text_x = badge.right() + 6.f;
 
-        // Trailing cluster: hover actions replace the waiting-time label.
+        // ── Choice strip geometry (computed before the text lines: line 2
+        //    shows the hovered pill's description as its tooltip line) ──
+        struct PillGeom {
+            Rect rc;
+            const WorkflowApprovalChoice* choice;
+        };
+        std::vector<PillGeom> pills;
+        Rect strip_cancel{};
+        Rect reason_field{};
+        const float strip_y = rc.y + kTextH + 2.f;
+        if (has_choices && reason_open) {
+            reason_field = {text_x, strip_y, rc.right() - 6.f - text_x, kPillH};
+        } else if (has_choices) {
+            // Compact cancel (withdraw) button at the strip's right end.
+            strip_cancel = {rc.right() - 6.f - kPillH, strip_y, kPillH, kPillH};
+            float px = text_x;
+            const float max_right = strip_cancel.x - 6.f;
+            for (const auto& c : row.choices) {
+                const std::string label = c.value + (c.require_reason ? " *" : "");
+                const float tw = r.measure_text(label, metrics::TEXT_UI_SM, FontStyle::Ui).w;
+                const float pw = std::min(tw + 12.f, max_right - px);
+                if (pw < 16.f) break;  // no room for another pill
+                pills.push_back({{px, strip_y, pw, kPillH}, &c});
+                px += pw + 4.f;
+            }
+        }
+        const WorkflowApprovalChoice* hovered_pill = nullptr;
+        if (!in_flight && !reason_open) {
+            for (const auto& p : pills) {
+                if (p.rc.contains(mp)) {
+                    hovered_pill = p.choice;
+                    break;
+                }
+            }
+        }
+
+        // Trailing cluster on the name line: binary gates keep the hover
+        // ✓/✗/■ actions; every row shows its waiting/timeout label otherwise.
         float trailing = rc.right() - 6.f;
-        if (hovered) {
-            const Rect cancel_rc{trailing - 22.f, rc.y + (rc.h - 22.f) * 0.5f, 22.f, 22.f};
+        if (hovered && !has_choices) {
+            const Rect cancel_rc{trailing - 22.f, rc.y + (kTextH - 22.f) * 0.5f, 22.f, 22.f};
             const Rect reject_rc{cancel_rc.x - 24.f, cancel_rc.y, 22.f, 22.f};
             const Rect approve_rc{reject_rc.x - 24.f, reject_rc.y, 22.f, 22.f};
             auto draw_btn = [&](Rect brc, IconId icon, Color lit,
@@ -362,17 +407,27 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
             draw_btn(cancel_rc, IconId::StopSquare, tk.foreground, H.sidebar_approval_cancel);
             trailing = approve_rc.x - 2.f;
         } else {
-            const std::string label =
-                in_flight ? std::string("answering...")
-                          : format_waiting_since(row.approval_requested_at, now_ms);
+            std::string label;
+            Color label_color = tk.text_tertiary;
+            if (in_flight) {
+                label = "answering...";
+            } else if (row.approval_timeout_ms > 0) {
+                label = format_approval_timeout_left(row.approval_requested_at,
+                                                     row.approval_timeout_ms, now_ms);
+                label_color = tk.warning;
+            } else {
+                label = format_waiting_since(row.approval_requested_at, now_ms);
+            }
             if (!label.empty()) {
                 const float lw = r.measure_text(label, metrics::TEXT_UI_SM, FontStyle::Ui).w;
                 r.push_clipped_text(label, {trailing - lw - 2.f, rc.y + 3.f, lw + 2.f, 16.f},
-                                    metrics::TEXT_UI_SM, tk.text_tertiary, FontStyle::Ui, true);
+                                    metrics::TEXT_UI_SM, label_color, FontStyle::Ui, true);
             }
         }
 
-        // Two text lines: workflow name, then the pending question clipped.
+        // Two text lines: workflow name, then the pending question — or the
+        // hovered choice's description (pill tooltip line), or the reason
+        // hint while the inline reason input is open.
         const float text_w = std::max(0.f, trailing - 4.f - text_x);
         if (text_w > 4.f) {
             const std::string name = row.workflow_name.empty() ? row.run_id : row.workflow_name;
@@ -382,11 +437,73 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
                 in_flight ? tk.text_tertiary : tk.text_secondary, FontStyle::UiMedium, true);
             std::string question = row.question.empty() ? row.step : row.question;
             question = shell::one_line(std::move(question));
+            Color q_color = tk.text_tertiary;
+            if (reason_open) {
+                question = "Reason required for '" + approval_reason_choice + "'";
+                q_color = tk.warning;
+            } else if (hovered_pill && !hovered_pill->description.empty()) {
+                question = shell::one_line(hovered_pill->description);
+                q_color = tk.text_secondary;
+            }
             if (!question.empty()) {
                 r.push_clipped_text(
                     shell::ellipsize(r, question, text_w, metrics::TEXT_UI_SM, FontStyle::Ui),
-                    {text_x, rc.y + 23.f, text_w, 16.f}, metrics::TEXT_UI_SM,
-                    tk.text_tertiary, FontStyle::Ui, true);
+                    {text_x, rc.y + 23.f, text_w, 16.f}, metrics::TEXT_UI_SM, q_color,
+                    FontStyle::Ui, true);
+            }
+        }
+
+        // ── Choice strip: one pill per declared choice (+ cancel), or the
+        //    inline reason input while a requireReason answer is edited ──
+        if (has_choices) {
+            if (reason_open) {
+                // Inline reason input (same pattern as the snooze custom
+                // duration field): Enter submits, Esc cancels.
+                r.push_quad(reason_field, tk.editor_bg, metrics::RADIUS_SM, 1.f, tk.border_focus);
+                const bool empty = approval_reason_buf.empty();
+                const std::string shown = empty ? "Reason text (Enter sends)"
+                                                : approval_reason_buf;
+                const Color fg = empty ? tk.text_tertiary : tk.foreground;
+                r.push_clipped_text(shown,
+                                    {reason_field.x + 6.f, reason_field.y, reason_field.w - 12.f,
+                                     reason_field.h},
+                                    metrics::TEXT_UI_SM, fg, FontStyle::Ui, true);
+                if (std::fmod(r.animation_time(), 1.f) < 0.5f) {
+                    const float tw = r.measure_text(approval_reason_buf, metrics::TEXT_UI_SM,
+                                                    FontStyle::Ui)
+                                         .w;
+                    r.push_quad({std::min(reason_field.x + 6.f + tw, reason_field.right() - 4.f),
+                                 reason_field.y + 4.f, 1.5f, reason_field.h - 8.f},
+                                tk.accent);
+                }
+                if (st.window) st.window->set_ime_rect(reason_field);
+                H.sidebar_approval_reason_field = reason_field;
+            } else {
+                for (const auto& p : pills) {
+                    const bool over = !in_flight && p.rc.contains(mp);
+                    const bool req = p.choice->require_reason;
+                    r.push_quad(p.rc, over ? tk.list_active : tk.list_hover, metrics::RADIUS_SM,
+                                1.f, req ? tk.warning : tk.border);
+                    std::string label = p.choice->value + (req ? " *" : "");
+                    label = shell::ellipsize(r, label, p.rc.w - 10.f, metrics::TEXT_UI_SM,
+                                             FontStyle::Ui);
+                    const Color fg = in_flight ? tk.text_tertiary
+                                    : over    ? tk.foreground
+                                              : tk.text_secondary;
+                    r.push_clipped_text(label, {p.rc.x + 5.f, p.rc.y, p.rc.w - 10.f, p.rc.h},
+                                        metrics::TEXT_UI_SM, fg, FontStyle::Ui, true);
+                    if (!in_flight) {
+                        H.sidebar_approval_choices.push_back(
+                            {p.rc, row.run_id, p.choice->value, req});
+                    }
+                }
+                // Compact cancel (withdraw) at the strip's right end.
+                const bool over_cancel = !in_flight && strip_cancel.contains(mp);
+                if (over_cancel) r.push_quad(strip_cancel, tk.list_active, metrics::RADIUS_SM);
+                r.draw_icon(IconId::StopSquare, shell::centered_rect(strip_cancel, 11.f, 11.f),
+                            in_flight ? tk.text_tertiary
+                                      : (over_cancel ? tk.foreground : tk.text_tertiary));
+                if (!in_flight) H.sidebar_approval_cancel.push_back({strip_cancel, row.run_id});
             }
         }
         y += rc.h;
@@ -518,6 +635,15 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
                     tk.text_tertiary);
         H.sidebar_needs_you_header = header;
         y += header.h;
+        // A reason input whose run left the waiting list (answered from
+        // another process, timed out) closes instead of dangling.
+        if (!approval_reason_run_id.empty() &&
+            std::none_of(approval_rows.begin(), approval_rows.end(),
+                         [&](const PendingApprovalRow& r) {
+                             return r.run_id == approval_reason_run_id;
+                         })) {
+            close_approval_reason();
+        }
         if (expanded) {
             for (const auto& row : approval_rows) {
                 render_approval_row(x + 4.f, w - 4.f, row, now_ms);
@@ -718,21 +844,43 @@ bool ShellView::Impl::event_sidebar(const InputEvent& ev) {
             }
             for (const auto& h : H.sidebar_approval_approve) {
                 if (h.rect.contains(p)) {
+                    close_approval_reason();
                     (void)answer_approval_async(st, h.key, true);
                     return true;
                 }
             }
             for (const auto& h : H.sidebar_approval_reject) {
                 if (h.rect.contains(p)) {
+                    close_approval_reason();
                     (void)answer_approval_async(st, h.key, false);
                     return true;
                 }
             }
             for (const auto& h : H.sidebar_approval_cancel) {
                 if (h.rect.contains(p)) {
+                    close_approval_reason();
                     (void)cancel_approval_async(st, h.key);
                     return true;
                 }
+            }
+            for (const auto& h : H.sidebar_approval_choices) {
+                if (h.rect.contains(p)) {
+                    close_approval_reason();
+                    if (h.require_reason) {
+                        // requireReason: open the inline reason input instead
+                        // of dispatching; Enter submits, Esc cancels.
+                        approval_reason_run_id = h.run_id;
+                        approval_reason_choice = h.choice_value;
+                        approval_reason_buf.clear();
+                    } else {
+                        (void)answer_approval_choice_async(st, h.run_id, h.choice_value, "");
+                    }
+                    return true;
+                }
+            }
+            if (!approval_reason_run_id.empty() &&
+                H.sidebar_approval_reason_field.contains(p)) {
+                return true;  // click inside the open reason field keeps focus
             }
             if (H.sidebar_needs_you_header.contains(p)) {
                 // Default-expanded section: an absent key means expanded.
@@ -784,6 +932,40 @@ bool ShellView::Impl::event_sidebar(const InputEvent& ev) {
             }
             return false;
         case InputEvent::Type::KeyDown:
+            if (!approval_reason_run_id.empty()) {
+                // Inline approval-reason input captures all typing while open.
+                if (ev.key == KeyCode::Escape) {
+                    close_approval_reason();
+                } else if (ev.key == KeyCode::Enter) {
+                    std::string reason = approval_reason_buf;
+                    const size_t first = reason.find_first_not_of(" \t\r\n");
+                    const size_t last = reason.find_last_not_of(" \t\r\n");
+                    reason = first == std::string::npos
+                                 ? ""
+                                 : reason.substr(first, last - first + 1);
+                    if (reason.empty()) {
+                        // Never dispatch an empty reason on a requireReason
+                        // choice (the core would refuse too — don't rely on
+                        // it): hint and keep the field open.
+                        st.push_toast("Reason required",
+                                      "Choice '" + approval_reason_choice +
+                                          "' needs a reason before it can be sent",
+                                      true);
+                    } else {
+                        const std::string run_id = approval_reason_run_id;
+                        const std::string choice = approval_reason_choice;
+                        close_approval_reason();
+                        (void)answer_approval_choice_async(st, run_id, choice, reason);
+                    }
+                } else if (ev.key == KeyCode::Backspace) {
+                    shell::utf8_pop_back(approval_reason_buf);
+                } else if (shell::is_cmd_key(ev, 'v') && st.window) {
+                    std::string clip = st.window->clipboard_get();
+                    std::replace(clip.begin(), clip.end(), '\n', ' ');
+                    approval_reason_buf += clip;
+                }
+                return true;  // consume other keys while the field is focused
+            }
             if (!renaming_id.empty()) {
                 if (ev.key == KeyCode::Escape) {
                     renaming_id.clear();
@@ -815,6 +997,10 @@ bool ShellView::Impl::event_sidebar(const InputEvent& ev) {
             }
             return false;
         case InputEvent::Type::TextInput:
+            if (!approval_reason_run_id.empty()) {
+                approval_reason_buf += ev.text;
+                return true;
+            }
             if (!renaming_id.empty()) {
                 rename_buf += ev.text;
                 return true;
@@ -868,6 +1054,12 @@ void ShellView::Impl::close_thread_menu() {
     menu_snooze_mode = false;
     menu_snooze_custom = false;
     snooze_buf.clear();
+}
+
+void ShellView::Impl::close_approval_reason() {
+    approval_reason_run_id.clear();
+    approval_reason_choice.clear();
+    approval_reason_buf.clear();
 }
 
 void ShellView::Impl::render_thread_menu(IRenderer& r) {

@@ -860,21 +860,27 @@ bool snooze_action_apply(AppState& st, const std::string& id, const std::string&
 
 namespace {
 
-// Worker entry for all three dispatch kinds. answer_workflow_approval()
-// resumes the run synchronously (provider calls, potentially long), so it
-// never runs on the UI thread; the outcome is posted to the book and toasted
-// by the UI tick in poll_pending_approvals.
+// Worker entry for all four dispatch kinds. answer_workflow_approval() /
+// answer_workflow_approval_choice() resume the run synchronously (provider
+// calls, potentially long), so they never run on the UI thread; the outcome
+// is posted to the book and toasted by the UI tick in poll_pending_approvals.
 void approval_worker(std::shared_ptr<ApprovalBook> book, const Config& cfg,
-                     PlatformWindow* win, const std::string& run_id, ApprovalAction action) {
+                     PlatformWindow* win, const std::string& run_id, ApprovalAction action,
+                     const std::string& choice_value, const std::string& reason) {
     ApprovalAnswerResult result;
     result.run_id = run_id;
     result.action = action;
+    result.choice_value = choice_value;
+    result.reason = reason;
     // The CLI/TUI/serve/MCP callers all pass a null EventQueue and the desktop
     // app has no app-global queue, so nullptr matches existing usage.
     Result<WorkflowRunRecord> res =
         action == ApprovalAction::Cancel
             ? cancel_workflow_run(run_id, "cancelled from the desktop app")
-            : answer_workflow_approval(run_id, action == ApprovalAction::Approve, "", cfg, nullptr);
+            : action == ApprovalAction::Choice
+                  ? answer_workflow_approval_choice(run_id, choice_value, reason, cfg, nullptr)
+                  : answer_workflow_approval(run_id, action == ApprovalAction::Approve, "", cfg,
+                                             nullptr);
     if (res.ok) {
         result.ok = true;
         result.workflow_name = res.value().workflow_name;
@@ -893,8 +899,11 @@ void approval_worker(std::shared_ptr<ApprovalBook> book, const Config& cfg,
     if (!book->destroyed.load(std::memory_order_acquire) && win) win->request_redraw();
 }
 
-bool dispatch_approval_action(AppState& st, const std::string& run_id, ApprovalAction action) {
+bool dispatch_approval_action(AppState& st, const std::string& run_id, ApprovalAction action,
+                              const std::string& choice_value = "",
+                              const std::string& reason = "") {
     if (run_id.empty()) return false;
+    if (action == ApprovalAction::Choice && choice_value.empty()) return false;
     auto book = approval_book(&st);
     {
         std::lock_guard<std::mutex> lk(book->mu);
@@ -905,8 +914,9 @@ bool dispatch_approval_action(AppState& st, const std::string& run_id, ApprovalA
     // the worker so the UI thread keeps sole ownership of the live config.
     Config cfg = st.cfg;
     PlatformWindow* win = st.window;
-    std::thread([book = std::move(book), cfg = std::move(cfg), win, run_id, action]() mutable {
-        approval_worker(std::move(book), cfg, win, run_id, action);
+    std::thread([book = std::move(book), cfg = std::move(cfg), win, run_id, action, choice_value,
+                 reason]() mutable {
+        approval_worker(std::move(book), cfg, win, run_id, action, choice_value, reason);
     }).detach();
     return true;
 }
@@ -935,6 +945,8 @@ bool refresh_pending_approvals(AppState& st, bool force) {
         row.question = rec.pending_approval_question;
         row.step = rec.pending_approval_step;
         row.approval_requested_at = rec.approval_requested_at;
+        row.choices = rec.pending_approval_choices;
+        row.approval_timeout_ms = rec.pending_approval_timeout_ms;
         rows.push_back(std::move(row));
     }
     std::lock_guard<std::mutex> lk(book->mu);
@@ -966,6 +978,11 @@ bool cancel_approval_async(AppState& st, const std::string& run_id) {
     return dispatch_approval_action(st, run_id, ApprovalAction::Cancel);
 }
 
+bool answer_approval_choice_async(AppState& st, const std::string& run_id,
+                                  const std::string& choice_value, const std::string& reason) {
+    return dispatch_approval_action(st, run_id, ApprovalAction::Choice, choice_value, reason);
+}
+
 bool poll_pending_approvals(AppState& st) {
     auto book = approval_book(&st);
     bool changed = false;
@@ -984,13 +1001,15 @@ bool poll_pending_approvals(AppState& st) {
             case ApprovalAction::Approve: title = "Approved " + name; break;
             case ApprovalAction::Reject:  title = "Rejected " + name; break;
             case ApprovalAction::Cancel:  title = "Cancelled " + name; break;
+            case ApprovalAction::Choice:  title = "Answered " + name; break;
         }
         bool is_error = !res.ok;
         std::string detail;
         if (!res.ok) {
             title = res.action == ApprovalAction::Approve   ? "Approval failed"
                     : res.action == ApprovalAction::Reject  ? "Reject failed"
-                                                            : "Cancel failed";
+                    : res.action == ApprovalAction::Cancel  ? "Cancel failed"
+                                                            : "Answer failed";
             detail = res.error;
         } else if (res.status == "failed") {
             // The answer landed but the resumed run itself failed.
@@ -1000,6 +1019,12 @@ bool poll_pending_approvals(AppState& st) {
             detail = "Run paused on the next approval gate";
         } else {
             detail = "Run " + res.status;
+        }
+        if (res.action == ApprovalAction::Choice && !res.choice_value.empty()) {
+            // Surface the picked value (and reason) in the toast detail.
+            detail = "Choice '" + res.choice_value + "'" +
+                     (res.reason.empty() ? "" : " — \"" + res.reason + "\"") +
+                     (detail.empty() ? "" : " · " + detail);
         }
         st.push_toast(std::move(title), std::move(detail), is_error);
     }
