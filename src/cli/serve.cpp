@@ -11,6 +11,8 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <set>
+#include <sstream>
 #include <thread>
 
 #include "greencode/core/crypto.hpp"
@@ -69,6 +71,198 @@ uint64_t now_ms() {
     return static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
             .count());
+}
+
+// ---------------------------------------------------------------------------
+// Webhook trigger registry (t3code parity: webhook triggers). Persisted hook
+// registrations that fire workflow runs via a secret-bearing URL. Files live
+// at <home>/workflow-webhooks/<id>.json:
+//   {id, secret, workflow_file, created_at, last_run_id, last_status, run_count}
+// Management routes (create/list/delete) are master-token only like the
+// orchestration routes; the fire route authenticates by the secret in the
+// URL path alone (timing-safe lookup, 404 on mismatch so hook existence is
+// never revealed to unauthenticated callers).
+// ---------------------------------------------------------------------------
+
+struct HookRecord {
+    std::string id;
+    std::string secret;
+    std::string workflow_file;
+    uint64_t created_at = 0;
+    std::string last_run_id;
+    std::string last_status;
+    uint64_t run_count = 0;
+
+    Json to_json() const {
+        Json j = Json::object();
+        j["id"] = id;
+        j["secret"] = secret;
+        j["workflow_file"] = workflow_file;
+        j["created_at"] = static_cast<int64_t>(created_at);
+        j["last_run_id"] = last_run_id;
+        j["last_status"] = last_status;
+        j["run_count"] = static_cast<int64_t>(run_count);
+        return j;
+    }
+
+    static HookRecord from_json(const Json& j) {
+        HookRecord r;
+        r.id = j.get_str("id");
+        r.secret = j.get_str("secret");
+        r.workflow_file = j.get_str("workflow_file");
+        r.created_at = static_cast<uint64_t>(j.get_int("created_at", 0));
+        r.last_run_id = j.get_str("last_run_id");
+        r.last_status = j.get_str("last_status");
+        r.run_count = static_cast<uint64_t>(j.get_int("run_count", 0));
+        return r;
+    }
+
+    // Listing view: everything except the secret.
+    Json to_json_public() const {
+        Json j = Json::object();
+        j["id"] = id;
+        j["workflow_file"] = workflow_file;
+        j["created_at"] = static_cast<int64_t>(created_at);
+        j["last_run_id"] = last_run_id;
+        j["last_status"] = last_status;
+        j["run_count"] = static_cast<int64_t>(run_count);
+        return j;
+    }
+};
+
+std::mutex g_hooks_mu;
+std::set<std::string> g_hook_in_flight;  // hook ids with a fire worker out
+
+fs::path workflow_webhooks_dir() {
+    return home_dir() / "workflow-webhooks";
+}
+
+// Constant-time string equality for secret lookup: comparison time must not
+// depend on how many leading bytes match.
+bool constant_time_equal(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) return false;
+    size_t diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        diff |= static_cast<size_t>(a[i]) ^ static_cast<size_t>(b[i]);
+    }
+    return diff == 0;
+}
+
+Result<void> write_hook_json_atomic(const fs::path& path, const Json& j) {
+    std::error_code ec;
+    fs::create_directories(path.parent_path(), ec);
+    if (ec) {
+        return Result<void>::failure("cannot create directory " + path.parent_path().string() + ": " + ec.message());
+    }
+    const fs::path tmp = fs::path(path.string() + ".tmp");
+    {
+        std::ofstream out(tmp, std::ios::trunc);
+        if (!out) return Result<void>::failure("cannot write " + tmp.string());
+        out << j.dump(2);
+        out.flush();
+        if (!out.good()) {
+            fs::remove(tmp, ec);
+            return Result<void>::failure("cannot write " + tmp.string());
+        }
+    }
+    fs::rename(tmp, path, ec);
+    if (ec) {
+        fs::remove(tmp, ec);
+        return Result<void>::failure("cannot rename " + tmp.string() + " to " + path.string() + ": " + ec.message());
+    }
+    return Result<void>::success();
+}
+
+Result<void> save_hook_record(const HookRecord& rec) {
+    if (rec.id.empty()) return Result<void>::failure("cannot save a hook with an empty id");
+    return write_hook_json_atomic(workflow_webhooks_dir() / (rec.id + ".json"), rec.to_json());
+}
+
+Result<std::vector<HookRecord>> list_hook_records() {
+    std::vector<HookRecord> out;
+    const fs::path dir = workflow_webhooks_dir();
+    std::error_code ec;
+    if (!fs::exists(dir, ec)) return Result<std::vector<HookRecord>>::success(std::move(out));
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        if (ec) break;
+        if (entry.path().extension() != ".json") continue;
+        std::ifstream in(entry.path(), std::ios::binary);
+        if (!in) continue;
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        std::string error;
+        const auto j = Json::parse(ss.str(), &error);
+        if (!j.has_value()) continue;
+        HookRecord rec = HookRecord::from_json(*j);
+        if (rec.id.empty()) rec.id = entry.path().stem().string();
+        out.push_back(std::move(rec));
+    }
+    std::sort(out.begin(), out.end(), [](const HookRecord& a, const HookRecord& b) {
+        return a.created_at > b.created_at;  // newest first
+    });
+    return Result<std::vector<HookRecord>>::success(std::move(out));
+}
+
+Result<HookRecord> load_hook_record(const std::string& id) {
+    const fs::path path = workflow_webhooks_dir() / (id + ".json");
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return Result<HookRecord>::failure("unknown hook");
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    std::string error;
+    const auto j = Json::parse(ss.str(), &error);
+    if (!j.has_value()) return Result<HookRecord>::failure("corrupt hook record: " + error);
+    return Result<HookRecord>::success(HookRecord::from_json(*j));
+}
+
+// Finds a hook by secret using constant-time comparison against every
+// registered secret. Returns nullopt when no hook matches; the caller
+// responds 404 either way so existence is never revealed.
+std::optional<HookRecord> find_hook_by_secret(const std::string& secret) {
+    if (secret.empty()) return std::nullopt;
+    auto all = list_hook_records();
+    if (!all.ok) return std::nullopt;
+    for (const auto& rec : all.value()) {
+        if (constant_time_equal(rec.secret, secret)) return rec;
+    }
+    return std::nullopt;
+}
+
+// Detached-worker entry for POST /api/hooks/fire/<secret>. Loads the hook
+// record and workflow file, executes via execute_workflow_persisted (which
+// persists the run record under <home>/workflow-runs/ with trigger
+// "webhook"), then updates the hook record's last_run_* bookkeeping and
+// clears the in-flight guard. Mirrors the desktop board's WorkflowRunBook
+// worker (src/ui/routes/secondary_views.cpp).
+void hook_fire_worker(const std::string& hook_id, Config cfg) {
+    auto hook = load_hook_record(hook_id);
+    if (hook.ok) {
+        std::string run_id;
+        std::string status;
+        auto wf = load_workflow_file(hook.value().workflow_file);
+        if (!wf.ok) {
+            status = "failed";
+        } else {
+            // trigger "webhook": execute_workflow_persisted accepts a
+            // free-form trigger string; existing values are "manual",
+            // "schedule", and "api" (POST /api/workflows/run). "webhook" is
+            // the honest value for a secret-URL firing.
+            auto rec = execute_workflow_persisted(wf.value(), hook.value().workflow_file, cfg,
+                                                   nullptr, nullptr, "webhook", "");
+            if (rec.ok) {
+                run_id = rec.value().run_id;
+                status = workflow_run_status_to_str(rec.value().status);
+            } else {
+                status = "failed";
+            }
+        }
+        hook.value().last_run_id = run_id;
+        hook.value().last_status = status;
+        hook.value().run_count += 1;
+        (void)save_hook_record(hook.value());
+    }
+    std::lock_guard<std::mutex> lock(g_hooks_mu);
+    g_hook_in_flight.erase(hook_id);
 }
 
 // Best-effort "is a turn running on this thread" across this process
@@ -409,9 +603,49 @@ std::string queue_post_or_apply(SessionStore& store, const std::string& id, cons
     return "";
 }
 
+// POST /api/hooks/fire/<secret> handler — secret-in-URL auth, called before
+// the master/guest check so external services can fire without the master
+// token. Returns {ok, hook_id, status: "started"}; the run_id lands in the
+// hook record's last_run_id once the detached worker finishes (poll
+// GET /api/hooks or GET /api/workflows/runs).
+void handle_hook_fire(int fd, const Config& cfg, const std::string& secret) {
+    const auto hook = find_hook_by_secret(secret);
+    if (!hook.has_value()) {
+        // 404 whether the secret is wrong or unknown — never reveal existence.
+        send_json(fd, 404, "{\"error\":\"not found\"}");
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_hooks_mu);
+        if (!g_hook_in_flight.insert(hook->id).second) {
+            send_json(fd, 409, "{\"error\":\"a run is already in flight for this hook\"}");
+            return;
+        }
+    }
+    std::thread([hook_id = hook->id, cfg]() { hook_fire_worker(hook_id, cfg); }).detach();
+    Json root = Json::object();
+    root["ok"] = true;
+    root["hook_id"] = hook->id;
+    root["status"] = "started";
+    send_json(fd, 200, root.dump());
+}
+
 void handle_connection(int fd, const Config& cfg, const std::string& token) {
     Request req;
     if (!read_request(fd, req)) {
+        ::close(fd);
+        return;
+    }
+    // Webhook fire: the secret in the URL path is the credential. Handled
+    // before the master/guest auth so external services can fire hooks
+    // without holding the master token. Wrong method -> 405; wrong or
+    // unknown secret -> 404 (never reveal existence).
+    if (req.path.rfind("/api/hooks/fire/", 0) == 0) {
+        if (req.method != "POST") {
+            send_json(fd, 405, "{\"error\":\"method or route not allowed\"}");
+        } else {
+            handle_hook_fire(fd, cfg, req.path.substr(std::string("/api/hooks/fire/").size()));
+        }
         ::close(fd);
         return;
     }
@@ -1110,6 +1344,86 @@ void handle_connection(int fd, const Config& cfg, const std::string& token) {
         } else {
             send_json(fd, 200, result.value().to_json().dump());
         }
+    } else if (req.method == "POST" && req.path == "/api/hooks") {
+        // Register a webhook trigger: {"workflow_file": "<abs path>", "secret": "..."}
+        // (secret optional; auto-generated when omitted). Returns {id, secret}
+        // once — the secret is never returned again (GET /api/hooks omits it).
+        // Master token only.
+        if (guest.has_value()) {
+            forbid_guest();
+            return;
+        }
+        std::string error;
+        const auto body = Json::parse(req.body, &error);
+        const std::string file = body.has_value() ? body->get_str("workflow_file") : "";
+        if (file.empty()) {
+            send_json(fd, 400, "{\"error\":\"missing 'workflow_file' (absolute path to a workflow JSON/TOML)\"}");
+            ::close(fd);
+            return;
+        }
+        // Validate the workflow file parses before registering.
+        const auto wf = load_workflow_file(file);
+        if (!wf.ok) {
+            send_json(fd, 400, "{\"error\":" + json_string(wf.err) + "}");
+            ::close(fd);
+            return;
+        }
+        HookRecord rec;
+        rec.id = "wfhook-" + crypto::random_hex(8);
+        const std::string secret_arg = body.has_value() ? body->get_str("secret") : "";
+        rec.secret = secret_arg.empty() ? crypto::random_hex(24) : secret_arg;
+        rec.workflow_file = file;
+        rec.created_at = now_ms();
+        const auto saved = save_hook_record(rec);
+        if (!saved.ok) {
+            send_json(fd, 500, "{\"error\":" + json_string(saved.err) + "}");
+        } else {
+            Json root = Json::object();
+            root["id"] = rec.id;
+            root["secret"] = rec.secret;
+            root["workflow_file"] = rec.workflow_file;
+            send_json(fd, 200, root.dump());
+        }
+    } else if (req.method == "GET" && req.path == "/api/hooks") {
+        // List registered hooks WITHOUT secrets (master only).
+        if (guest.has_value()) {
+            forbid_guest();
+            return;
+        }
+        auto hooks = list_hook_records();
+        if (!hooks.ok) {
+            send_json(fd, 500, "{\"error\":" + json_string(hooks.err) + "}");
+        } else {
+            Json arr = Json::array();
+            for (const auto& h : hooks.value()) arr.push_back(h.to_json_public());
+            Json root = Json::object();
+            root["hooks"] = std::move(arr);
+            send_json(fd, 200, root.dump());
+        }
+    } else if (req.method == "DELETE" && req.path.rfind("/api/hooks/", 0) == 0) {
+        // Delete a hook registration by id (master only).
+        if (guest.has_value()) {
+            forbid_guest();
+            return;
+        }
+        const std::string id = req.path.substr(std::string("/api/hooks/").size());
+        if (id.empty() || id.find('/') != std::string::npos) {
+            send_json(fd, 400, "{\"error\":\"missing or invalid hook id\"}");
+            ::close(fd);
+            return;
+        }
+        const fs::path path = workflow_webhooks_dir() / (id + ".json");
+        std::error_code ec;
+        if (!fs::exists(path, ec)) {
+            send_json(fd, 404, "{\"error\":\"unknown hook\"}");
+        } else {
+            fs::remove(path, ec);
+            if (ec) {
+                send_json(fd, 500, "{\"error\":" + json_string(ec.message()) + "}");
+            } else {
+                send_json(fd, 200, "{\"ok\":true}");
+            }
+        }
     } else if (req.path.rfind("/api/", 0) == 0) {
         send_json(fd, 405, "{\"error\":\"method or route not allowed\"}");
     } else {
@@ -1169,6 +1483,9 @@ int run_serve(const CliOptions& opts, const Config& cfg) {
     std::printf("Workflows: POST /api/workflows/run {\"file\":\"<abs path>\"} | "
                 "GET /api/workflows/runs | GET /api/workflows/runs/<id> | "
                 "GET /api/workflows/approvals | POST /api/workflows/runs/<id>/approve|cancel\n");
+    std::printf("Webhooks: POST /api/hooks {\"workflow_file\":\"<abs path>\",\"secret\":\"...\"} | "
+                "GET /api/hooks | DELETE /api/hooks/<id> | "
+                "POST /api/hooks/fire/<secret> (secret auth, no token needed)\n");
     std::fflush(stdout);
 
     for (;;) {
