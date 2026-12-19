@@ -1412,6 +1412,149 @@ bool delete_queued(AppState& st, size_t index) {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Failed-turn TRUE RETRY (rewind + resend)
+//
+// Free function rather than an AppState member: the AppState header is
+// frozen, so the declaration lives in shell/internal.hpp (redeclared for the
+// chat TUs in chat/internal.hpp) — the same pattern as the queued strip
+// actions above. Wired to the "Retry" button on the last error annotation's
+// hover strip (chat/transcript.cpp + chat_view.cpp).
+//
+// TRUE RETRY = AgentSession::rewind_to(index of the persisted user message
+// that produced the last failed turn) + resend the same prompt text through
+// the existing send_user_prompt path. The rewind truncates the persisted
+// transcript from that user message onward (the failed turn's error
+// annotation included) and resets the backend so the next send restarts from
+// the truncated transcript; because the old user message is gone, the resend
+// duplicates nothing. The runtime's display-turn cache is then reloaded from
+// the truncated store BEFORE the resend, so the next frame drops the
+// truncated turns — no stale error box, no duplicated user bubble, no ghost
+// messages (rewrite_messages keeps the store's LRU cache coherent, so the
+// reload reads the truncated transcript straight back).
+//
+// The recovery target is resolved on the PERSISTED messages, not the display
+// turns: turns_from_messages merges consecutive assistant messages and skips
+// pure tool-result messages, so a display-turn index is not a message index.
+// The scan mirrors find_last_error_recovery (last error annotation, nearest
+// preceding user prompt) and turns_from_messages (what counts as a prompt).
+//
+// Refuses with a clear toast — never silently — when (a) the agent is
+// running, (b) no failed turn / no preceding user message exists, or
+// (c) queued or steering turns are pending (the rewind truncates EVERYTHING
+// after the index; a pending queue must never be wiped from under the user).
+// Image attachments are not resent: the retry resends the prompt TEXT, so an
+// images-only failed prompt is refused rather than retried without its
+// images. Returns true when a new turn started.
+// ---------------------------------------------------------------------------
+bool retry_failed_turn(AppState& st, const std::string& sid) {
+    if (sid.empty() || st.route != RouteKind::Thread || sid != st.active_session_id) {
+        st.push_toast("Nothing to retry", "Open the failed thread first", true);
+        return false;
+    }
+    auto rt = st.active_runtime();
+    if (!rt || !rt->agent) {
+        st.push_toast("Nothing to retry", "The thread is not loaded", true);
+        return false;
+    }
+    if (rt->running || rt->agent->is_running()) {
+        st.push_toast("Turn in progress", "Wait for the current turn to finish before retrying", true);
+        return false;
+    }
+    if (!rt->agent->queued_turns().empty() || !rt->agent->pending_steers().empty()) {
+        st.push_toast("Queued turns pending",
+                      "Retry rewinds the transcript; clear the waiting turns first", true);
+        return false;
+    }
+    if (!st.store) {
+        st.push_toast("Retry failed", "No session store available", true);
+        return false;
+    }
+    auto full = st.store->load_full(sid);
+    if (!full) {
+        st.push_toast("Retry failed", full.err, true);
+        return false;
+    }
+    const std::vector<Message>& messages = full.value().messages;
+
+    // The failed turn: the last persisted error annotation (an assistant-role
+    // message with empty content carrying the error text), scanning from the
+    // tail — the same target find_last_error_recovery picks on the display
+    // turns, resolved here on the persisted messages so the rewind index is
+    // exact.
+    size_t error_idx = std::string::npos;
+    for (size_t i = messages.size(); i-- > 0;) {
+        if (!messages[i].error.empty()) {
+            error_idx = i;
+            break;
+        }
+    }
+    if (error_idx == std::string::npos) {
+        st.push_toast("Nothing to retry", "This thread has no failed turn", true);
+        return false;
+    }
+
+    // The prompt that failed: the nearest preceding user message with
+    // displayable content. The extraction mirrors turns_from_messages exactly
+    // (text blocks joined with newlines; pure tool-result messages are not
+    // prompts and are skipped). Never scans past a displayable prompt: an
+    // images-only prompt has no text to resend and is refused below rather
+    // than silently retrying an older, different prompt.
+    size_t user_idx = std::string::npos;
+    std::string prompt;
+    for (size_t j = error_idx; j-- > 0;) {
+        const Message& m = messages[j];
+        if (m.role != Role::User) continue;
+        std::string text;
+        uint32_t image_count = 0;
+        for (const Block& b : m.content) {
+            if (b.kind == Block::Kind::Text) {
+                if (!text.empty()) text += "\n";
+                text += b.text;
+            } else if (b.kind == Block::Kind::Image) {
+                ++image_count;
+            }
+        }
+        if (text.empty() && image_count == 0) continue;  // pure tool-result message
+        if (text.empty()) {
+            st.push_toast("Nothing to retry",
+                          "The failed prompt has no text to resend (images are not retried)", true);
+            return false;
+        }
+        user_idx = j;
+        prompt = std::move(text);
+        break;
+    }
+    if (user_idx == std::string::npos) {
+        st.push_toast("Nothing to retry", "No user message before the failed turn", true);
+        return false;
+    }
+
+    auto rewound = rt->agent->rewind_to(user_idx);
+    if (!rewound) {
+        st.push_toast("Retry failed", rewound.err, true);
+        return false;
+    }
+
+    // Drop the truncated turns from the runtime's display cache: reload from
+    // the (now truncated) store so the next frame renders no stale error box
+    // and no duplicated user bubble before the resend appends its fresh
+    // optimistic bubble.
+    auto truncated = st.store->load_full(sid);
+    if (truncated) {
+        rt->turns = turns_from_messages(truncated.value().messages);
+    } else {
+        rt->turns.clear();
+    }
+
+    st.push_toast("Retrying…", "Re-running the failed turn", false);
+    // Resend through the existing send path: it appends the fresh optimistic
+    // user bubble, sets the running state + commit bookkeeping and surfaces a
+    // synchronous send failure as an error toast itself.
+    st.send_user_prompt(prompt);
+    return rt->running;
+}
+
 void AppState::cancel_active_turn() {
     auto rt = active_runtime();
     if (!rt || !rt->agent) return;

@@ -689,6 +689,30 @@ std::optional<std::string> edit_queued(AppState& st, size_t index);
 bool delete_queued(AppState& st, size_t index);
 
 // ---------------------------------------------------------------------------
+// Failed-turn TRUE RETRY (defined in app_state.cpp)
+//
+// The "Retry" button on the last error annotation's hover strip
+// (chat/transcript.cpp + chat_view.cpp): rewinds the persisted transcript to
+// the user message that produced the last failed turn
+// (AgentSession::rewind_to truncates from that message onward, error
+// annotation included, and resets the backend so the next send restarts from
+// the truncated transcript) and resends the same prompt text through
+// AppState::send_user_prompt, so the failed turn re-runs in place without
+// duplicating the user message. The runtime's display-turn cache is reloaded
+// from the truncated store before the resend, so the UI drops the truncated
+// turns (no stale error box, no duplicated bubble, no ghost messages).
+// Refuses with a clear toast — never silently — when (a) the agent is
+// running, (b) no failed turn / no preceding user message exists, or
+// (c) queued or steering turns are pending (the rewind truncates EVERYTHING
+// after the index; a pending queue must never be wiped from under the user).
+// Declared here because the AppState header is frozen; the chat TUs see a
+// matching declaration via chat/internal.hpp. `sid` must be the active
+// thread (the button only exists on the active thread's transcript, and the
+// resend lands in the active thread). Returns true when a new turn started.
+// ---------------------------------------------------------------------------
+bool retry_failed_turn(AppState& st, const std::string& sid);
+
+// ---------------------------------------------------------------------------
 // Model-picker fan-out launch (defined in app_state.cpp)
 //
 // t3code parity ("same prompt, multiple models"): the desktop model picker's

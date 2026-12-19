@@ -39,6 +39,13 @@ std::string launch_model_fanout(
     AppState& st, const std::string& goal,
     const std::vector<std::pair<std::string, std::string>>& backend_models);
 
+// Failed-turn TRUE RETRY (defined in shell/app_state.cpp; canonical
+// declaration in shell/internal.hpp). Rewind + resend behind the "Retry"
+// button on the last error annotation's hover strip: truncates the
+// persisted transcript back to the failed prompt and resends it through
+// the existing send path. Returns true when a new turn started.
+bool retry_failed_turn(AppState& st, const std::string& sid);
+
 // Last pointer-event modifiers (defined in shell/top_strip.cpp; canonical
 // declaration in shell/internal.hpp). The model picker's shift-click fan-out
 // falls back to these when the live window-server modifier poll cannot see
@@ -271,6 +278,7 @@ enum class HitKind : uint8_t {
     ErrorBoxHover,     // probe over the whole error box; hover-reveal only, never consumes clicks
     ErrorRecall,       // "Edit & resend": a = error turn index, payload = failed prompt (stale guard)
     ErrorCopy,         // "Copy error": a = error turn index, payload = error text (stale guard)
+    ErrorRetry,        // "Retry": a = error turn index, payload = failed prompt (stale guard)
 };
 
 struct HitRegion {
@@ -546,10 +554,10 @@ struct ChatCtx {
 
     // Last-error-annotation recovery buttons (hover-revealed): the turn index
     // whose error box the pointer is over (-1 = none) and the hot button
-    // (turn*2 + {0 recall, 1 copy}, -1 = box body / none). Set by
+    // (turn*3 + {0 recall, 1 copy, 2 retry}, -1 = box body / none). Set by
     // ChatView::handle_event's MouseMove scan; render reads them.
     int hovered_error_turn = -1;
-    int hovered_error_action = -1;  // turn*2 + {0 recall, 1 copy}; -1 = box body / none
+    int hovered_error_action = -1;  // turn*3 + {0 recall, 1 copy, 2 retry}; -1 = box body / none
 
     // Expansion state (stable keys)
     std::set<std::string> expanded_outputs;  // WorkLogEntry.id

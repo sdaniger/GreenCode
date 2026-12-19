@@ -215,6 +215,27 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             st.push_toast("Error copied");
             return true;
         }
+        case HitKind::ErrorRetry: {
+            // Stale-frame guard, same shape as ErrorRecall: re-resolve the
+            // live recovery target and require the same error turn + prompt
+            // text this frame rendered.
+            const chat::ErrorRecoveryTarget target = chat::find_last_error_recovery(st);
+            if (!rt || target.error_turn != hit.a || target.user_turn == std::string::npos ||
+                target.error_turn >= rt->turns.size() || target.user_turn >= rt->turns.size()) {
+                return true;
+            }
+            if (rt->turns[target.user_turn].text != hit.payload) return true;
+            // True retry: rewind + resend through the existing send path.
+            // Unlike ErrorRecall this never touches the composer draft.
+            if (retry_failed_turn(st, st.active_session_id)) {
+                // The transcript was truncated and a fresh turn started:
+                // drop the hover state so buttons reappear only under the
+                // pointer on a later MouseMove, never from stale state.
+                ctx.hovered_error_turn = -1;
+                ctx.hovered_error_action = -1;
+            }
+            return true;
+        }
         case HitKind::None:
             return false;
     }
@@ -306,10 +327,13 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
                             hovered_err_turn = static_cast<int>(it->a);
                         } else if (it->kind == chat::HitKind::ErrorRecall) {
                             hovered_err_turn = static_cast<int>(it->a);
-                            hovered_err_action = static_cast<int>(it->a) * 2;
+                            hovered_err_action = static_cast<int>(it->a) * 3;
                         } else if (it->kind == chat::HitKind::ErrorCopy) {
                             hovered_err_turn = static_cast<int>(it->a);
-                            hovered_err_action = static_cast<int>(it->a) * 2 + 1;
+                            hovered_err_action = static_cast<int>(it->a) * 3 + 1;
+                        } else if (it->kind == chat::HitKind::ErrorRetry) {
+                            hovered_err_turn = static_cast<int>(it->a);
+                            hovered_err_action = static_cast<int>(it->a) * 3 + 2;
                         }
                         break;
                     }

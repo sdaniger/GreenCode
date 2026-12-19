@@ -270,9 +270,9 @@ void render_turn(IRenderer& r, ChatCtx& ctx, size_t idx, Point origin, float col
         }
         // Recovery affordances on the LAST error annotation only: a hover
         // probe over the whole box (never consumes clicks, so the box body
-        // keeps its click-through behavior) plus, while hovered, "Edit &
-        // resend" / "Copy error" buttons in the strip the layout reserved.
-        // Older error annotations register nothing and stay clean.
+        // keeps its click-through behavior) plus, while hovered, "Retry" /
+        // "Edit & resend" / "Copy error" buttons in the strip the layout
+        // reserved. Older error annotations register nothing and stay clean.
         if (recovery.error_turn == idx) {
             ctx.add_hit_clipped(box, view, HitKind::ErrorBoxHover, static_cast<uint32_t>(idx));
             if (ctx.hovered_error_turn == static_cast<int>(idx)) {
@@ -281,13 +281,15 @@ void render_turn(IRenderer& r, ChatCtx& ctx, size_t idx, Point origin, float col
                 const float btn_size = metrics::TEXT_UI_XS;
                 const float strip_y = box.y + box.h - 8.f - kErrorBtnH;
                 float right = box.x + box.w - kErrorPad;
-                // Right-aligned, placed right-to-left: [Edit & resend] [Copy error].
+                // Right-aligned, placed right-to-left: [Retry] [Edit & resend]
+                // [Copy error]. "Retry" is drawn last so it lands leftmost and
+                // the two pre-existing buttons keep their exact geometry.
                 auto draw_btn = [&](const char* label, HitKind kind, const std::string& payload, int slot) {
                     const float w = text_width(r, label, btn_size, FontStyle::UiMedium) + 2.f * kErrorBtnPadX;
                     right -= w;
                     const Rect btn{right, strip_y, w, kErrorBtnH};
                     right -= kErrorBtnGap;
-                    const bool hot = ctx.hovered_error_action == static_cast<int>(idx) * 2 + slot;
+                    const bool hot = ctx.hovered_error_action == static_cast<int>(idx) * 3 + slot;
                     if (hot) r.push_quad(btn, tk.list_hover, metrics::RADIUS_SM);
                     const float tw = text_width(r, label, btn_size, FontStyle::UiMedium);
                     draw_text(r, label, btn.x + (btn.w - tw) * 0.5f,
@@ -298,6 +300,10 @@ void render_turn(IRenderer& r, ChatCtx& ctx, size_t idx, Point origin, float col
                 draw_btn("Copy error", HitKind::ErrorCopy, t.error, 1);
                 if (can_recall) {
                     draw_btn("Edit & resend", HitKind::ErrorRecall, rt->turns[recovery.user_turn].text, 0);
+                    // True retry (rewind + resend via retry_failed_turn) needs
+                    // the failed prompt too, so it shows under the same
+                    // condition as "Edit & resend".
+                    draw_btn("Retry", HitKind::ErrorRetry, rt->turns[recovery.user_turn].text, 2);
                 }
             }
         }
