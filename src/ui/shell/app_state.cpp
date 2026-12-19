@@ -10,7 +10,9 @@
 #include "internal.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
+#include <ctime>
 #include <map>
 #include <mutex>
 #include <set>
@@ -406,6 +408,8 @@ void AppState::reload_sessions() {
                       });
         }
     }
+    // Wake any thread whose snooze time passed while the list was away.
+    (void)sweep_expired_snoozes(*this, unix_time_ms());
     rebuild_projects(*this);
 }
 
@@ -632,6 +636,171 @@ std::string launch_model_fanout(
     st.push_toast("Fan-out launched",
                   std::to_string(backend_models.size()) + " models (" + run_id + ")");
     return run_id;
+}
+
+// ---------------------------------------------------------------------------
+// Thread snooze (t3code / Synara parity)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Local wall-clock hh:mm on the day `day_offset` days from now_ms (0 = today),
+// as unix ms; 0 when mktime fails. tm_isdst = -1 lets mktime resolve DST for
+// the target day so a snooze crossing a DST boundary stays wall-clock exact.
+uint64_t local_wallclock_ms(uint64_t now_ms, int hour, int minute, int day_offset) {
+    const std::time_t t = static_cast<std::time_t>(now_ms / 1000);
+    std::tm tmv {};
+    localtime_r(&t, &tmv);
+    tmv.tm_hour = hour;
+    tmv.tm_min = minute;
+    tmv.tm_sec = 0;
+    tmv.tm_mday += day_offset;
+    tmv.tm_isdst = -1;
+    const std::time_t out = std::mktime(&tmv);
+    if (out == static_cast<std::time_t>(-1)) return 0;
+    return static_cast<uint64_t>(out) * 1000;
+}
+
+SessionMeta* find_session_mut(AppState& st, const std::string& id) {
+    for (auto& m : st.sessions) {
+        if (m.id == id) return &m;
+    }
+    return nullptr;
+}
+
+}  // namespace
+
+uint64_t snooze_preset_until_ms(SnoozePreset preset, uint64_t now_ms) {
+    constexpr uint64_t kHourMs = 3600000;
+    constexpr uint64_t kDayMs = 86400000;
+    switch (preset) {
+        case SnoozePreset::OneHour:
+            return now_ms + kHourMs;
+        case SnoozePreset::ThreeHours:
+            return now_ms + 3 * kHourMs;
+        case SnoozePreset::NextWeek:
+            return now_ms + 7 * kDayMs;
+        case SnoozePreset::Tonight: {
+            // Today 21:00 local; once that has passed, degrade to the nearest
+            // sensible wake (one hour out) rather than yesterday's 21:00.
+            uint64_t until = local_wallclock_ms(now_ms, 21, 0, 0);
+            if (until == 0 || until <= now_ms) until = now_ms + kHourMs;
+            return until;
+        }
+        case SnoozePreset::TomorrowMorning: {
+            uint64_t until = local_wallclock_ms(now_ms, 9, 0, 1);
+            if (until == 0) until = now_ms + kDayMs;
+            return until;
+        }
+    }
+    return now_ms + kHourMs;
+}
+
+bool parse_snooze_duration(std::string_view text, uint64_t now_ms, uint64_t& out_until_ms) {
+    // Compact durations: "90m", "3h", "2d", "45s", "1h30m", or a bare number
+    // meaning minutes ("45" = 45m). Rejects empty / zero / junk / overlong.
+    size_t i = 0;
+    const size_t n = text.size();
+    auto skip_ws = [&] {
+        while (i < n && (text[i] == ' ' || text[i] == '\t')) ++i;
+    };
+    skip_ws();
+    if (i >= n) return false;
+    uint64_t total_ms = 0;
+    bool any = false;
+    while (i < n) {
+        skip_ws();
+        if (i >= n) break;
+        if (!std::isdigit(static_cast<unsigned char>(text[i]))) return false;
+        uint64_t value = 0;
+        while (i < n && std::isdigit(static_cast<unsigned char>(text[i]))) {
+            const unsigned d = static_cast<unsigned>(text[i] - '0');
+            if (value > (UINT64_MAX - d) / 10) return false;  // overflow
+            value = value * 10 + d;
+            ++i;
+        }
+        uint64_t unit_ms = 60000;  // a bare trailing number means minutes
+        if (i < n && std::isalpha(static_cast<unsigned char>(text[i]))) {
+            switch (std::tolower(static_cast<unsigned char>(text[i]))) {
+                case 's': unit_ms = 1000; break;
+                case 'm': unit_ms = 60000; break;
+                case 'h': unit_ms = 3600000; break;
+                case 'd': unit_ms = 86400000; break;
+                default: return false;
+            }
+            ++i;
+        }
+        if (value > UINT64_MAX / unit_ms) return false;
+        total_ms += value * unit_ms;
+        any = true;
+    }
+    constexpr uint64_t kMaxMs = 365ULL * 86400000ULL;  // cap at one year
+    if (!any || total_ms == 0 || total_ms > kMaxMs) return false;
+    if (now_ms > UINT64_MAX - total_ms) return false;
+    out_until_ms = now_ms + total_ms;
+    return true;
+}
+
+bool snooze_thread(AppState& st, const std::string& id, uint64_t until_ms) {
+    if (until_ms == 0) return false;
+    SessionMeta* m = find_session_mut(st, id);
+    if (!m) return false;
+    m->snoozed_until = until_ms;
+    if (st.store) (void)st.store->save_meta(*m);
+    const std::string when = format_snooze_until(until_ms, unix_time_ms());
+    st.push_toast("Thread snoozed", m->title.empty() ? when : m->title + " · " + when);
+    return true;
+}
+
+bool unsnooze_thread(AppState& st, const std::string& id) {
+    SessionMeta* m = find_session_mut(st, id);
+    if (!m || m->snoozed_until == 0) return false;
+    m->snoozed_until = 0;
+    if (st.store) (void)st.store->save_meta(*m);
+    st.push_toast("Thread awake", m->title);
+    return true;
+}
+
+size_t sweep_expired_snoozes(AppState& st, uint64_t now_ms) {
+    size_t woken = 0;
+    std::string first_title;
+    for (auto& m : st.sessions) {
+        if (m.snoozed_until == 0 || m.snoozed_until > now_ms) continue;
+        m.snoozed_until = 0;
+        m.unread = true;  // Synara: a snooze return stays "unseen" until visited.
+        if (st.store) (void)st.store->save_meta(m);
+        if (woken == 0) first_title = m.title;
+        ++woken;
+    }
+    if (woken == 1) {
+        st.push_toast("Thread awake", first_title);
+    } else if (woken > 1) {
+        st.push_toast(std::to_string(woken) + " threads awake",
+                      "Snooze times passed while you were away");
+    }
+    return woken;
+}
+
+bool snooze_action_apply(AppState& st, const std::string& id, const std::string& action) {
+    if (action == "unsnooze") return unsnooze_thread(st, id);
+    if (action.rfind("snooze:", 0) != 0) return false;
+    const std::string which = action.substr(std::string("snooze:").size());
+    const uint64_t now = unix_time_ms();
+    uint64_t until = 0;
+    if (which == "1h") {
+        until = snooze_preset_until_ms(SnoozePreset::OneHour, now);
+    } else if (which == "3h") {
+        until = snooze_preset_until_ms(SnoozePreset::ThreeHours, now);
+    } else if (which == "tonight") {
+        until = snooze_preset_until_ms(SnoozePreset::Tonight, now);
+    } else if (which == "tomorrow") {
+        until = snooze_preset_until_ms(SnoozePreset::TomorrowMorning, now);
+    } else if (which == "week") {
+        until = snooze_preset_until_ms(SnoozePreset::NextWeek, now);
+    } else {
+        return false;
+    }
+    return snooze_thread(st, id, until);
 }
 
 void AppState::open_thread(const std::string& session_id) {
@@ -1194,6 +1363,9 @@ bool AppState::poll_agent_events() {
                      toasts.end());
         if (toasts.size() != before) changed = true;
     }
+
+    // Auto-wake threads whose snooze time has arrived (50 ms UI tick).
+    if (sweep_expired_snoozes(*this, now) > 0) changed = true;
 
     std::vector<std::string> evict_after;
     for (auto& [sid, rt] : runtimes) {

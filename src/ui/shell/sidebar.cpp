@@ -20,25 +20,27 @@ struct ProjectGroup {
     std::vector<const SessionMeta*> threads;
 };
 
-// Assign each session to the first project whose path contains its cwd;
-// everything else lands in the unassigned ("Chats") bucket.
-void group_sessions(const AppState& st, std::vector<ProjectGroup>& groups,
+// Assign each active session to the first project whose path contains its
+// cwd; everything else lands in the unassigned ("Chats") bucket. Snoozed
+// threads are partitioned out beforehand (partition_snoozed_sessions).
+void group_sessions(const AppState& st, const std::vector<const SessionMeta*>& active,
+                    std::vector<ProjectGroup>& groups,
                     std::vector<const SessionMeta*>& unassigned) {
     groups.clear();
     unassigned.clear();
     for (const auto& p : st.projects) {
         groups.push_back(ProjectGroup{p, shell::path_key(p), {}});
     }
-    for (const auto& meta : st.sessions) {
+    for (const SessionMeta* meta : active) {
         bool placed = false;
         for (auto& g : groups) {
-            if (shell::path_within(meta.cwd, g.path)) {
-                g.threads.push_back(&meta);
+            if (shell::path_within(meta->cwd, g.path)) {
+                g.threads.push_back(meta);
                 placed = true;
                 break;
             }
         }
-        if (!placed) unassigned.push_back(&meta);
+        if (!placed) unassigned.push_back(meta);
     }
     // Pinned threads float to the top of their group (Synara).
     auto pinned_first = [](std::vector<const SessionMeta*>& v) {
@@ -65,8 +67,31 @@ struct MenuItem {
 };
 
 constexpr const char* kChatsKey = "__chats__";
+constexpr const char* kSnoozedKey = "__snoozed__";
 
 }  // namespace
+
+// Split the session list into active vs snoozed for the sidebar (snoozed
+// sorted by soonest wake first, mirroring Synara's snoozed shelf). Exposed
+// outside the anonymous namespace so the headless harness can exercise the
+// exact filtering the sidebar renders.
+void partition_snoozed_sessions(const AppState& st, uint64_t now_ms,
+                                std::vector<const SessionMeta*>& active,
+                                std::vector<const SessionMeta*>& snoozed) {
+    active.clear();
+    snoozed.clear();
+    for (const auto& meta : st.sessions) {
+        if (thread_is_snoozed(meta, now_ms)) {
+            snoozed.push_back(&meta);
+        } else {
+            active.push_back(&meta);
+        }
+    }
+    std::sort(snoozed.begin(), snoozed.end(),
+              [](const SessionMeta* a, const SessionMeta* b) {
+                  return a->snoozed_until < b->snoozed_until;
+              });
+}
 
 // ---------------------------------------------------------------------------
 // Sidebar frame
@@ -181,6 +206,9 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
                                                 st.sidebar_filter);
     };
 
+    // One clock read per frame drives every snooze decision below.
+    const uint64_t now_ms = unix_time_ms();
+
     auto render_section_header = [&](const char* label) {
         r.push_clipped_text(label, {x + 4.f, y, w - 8.f, 18.f}, metrics::TEXT_UI_SM,
                             tk.text_tertiary, FontStyle::UiSemiBold, true);
@@ -206,6 +234,7 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
         bool running = false;
         const auto rit = st.runtimes.find(meta.id);
         if (rit != st.runtimes.end() && rit->second) running = rit->second->running;
+        const bool snoozed = thread_is_snoozed(meta, now_ms);
         if (running) {
             r.draw_icon(IconId::Spinner, badge_rc, tk.accent, r.animation_time() * 1.6f);
         } else {
@@ -235,8 +264,17 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
         }
 
         // Hover actions (Pin / Archive), otherwise pin marker and unread dot.
+        // Snoozed rows swap the hover actions for a one-click wake (Sun).
         float trailing = row.right() - 6.f;
-        if (hovered && !running) {
+        if (hovered && !running && snoozed) {
+            const Rect wake{trailing - 22.f, row.y + (row.h - 22.f) * 0.5f, 22.f, 22.f};
+            const bool over = wake.contains(mp);
+            if (over) r.push_quad(wake, tk.list_active, metrics::RADIUS_SM);
+            r.draw_icon(IconId::Sun, shell::centered_rect(wake, 13.f, 13.f),
+                        over ? tk.foreground : tk.text_tertiary);
+            H.sidebar_thread_unsnooze.push_back({wake, meta.id});
+            trailing = wake.x - 2.f;
+        } else if (hovered && !running) {
             const Rect arch{trailing - 22.f, row.y + (row.h - 22.f) * 0.5f, 22.f, 22.f};
             const Rect pin{arch.x - 24.f, arch.y, 22.f, 22.f};
             for (auto [rc, icon, list] :
@@ -254,6 +292,16 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
             r.draw_icon(IconId::Pin, {trailing - 13.f, row.y + (row.h - 13.f) * 0.5f, 13.f, 13.f},
                         tk.text_tertiary);
             trailing -= 17.f;
+        }
+        if (snoozed && !hovered) {
+            // Wake-time label ("in 2h"), right-aligned ahead of the unread dot.
+            const std::string when = format_snooze_until(meta.snoozed_until, now_ms);
+            if (!when.empty()) {
+                const float ww = r.measure_text(when, metrics::TEXT_UI_SM, FontStyle::Ui).w;
+                r.push_clipped_text(when, {trailing - ww - 2.f, row.y, ww + 2.f, row.h},
+                                    metrics::TEXT_UI_SM, tk.text_tertiary, FontStyle::Ui, true);
+                trailing -= ww + 8.f;
+            }
         }
         if (!running && meta.unread && !hovered) {
             r.push_quad({trailing - 8.f, row.y + row.h * 0.5f - 3.f, 6.f, 6.f}, tk.accent, 3.f);
@@ -285,10 +333,13 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
         y += more.h;
     };
 
-    // ── Group sessions under projects ──────────────────────────────────────
+    // ── Group sessions under projects (snoozed threads parked separately) ──
     std::vector<ProjectGroup> groups;
     std::vector<const SessionMeta*> unassigned;
-    group_sessions(st, groups, unassigned);
+    std::vector<const SessionMeta*> active_ptrs;
+    std::vector<const SessionMeta*> snoozed_ptrs;
+    partition_snoozed_sessions(st, now_ms, active_ptrs, snoozed_ptrs);
+    group_sessions(st, active_ptrs, groups, unassigned);
 
     // Projects section.
     render_section_header("Projects");
@@ -369,6 +420,38 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
         }
         y += 4.f;
     }
+
+    // ── Snoozed section: parked threads, collapsed with a count badge ──────
+    std::vector<const SessionMeta*> visible_snoozed;
+    for (const SessionMeta* meta : snoozed_ptrs) {
+        if (thread_visible(*meta)) visible_snoozed.push_back(meta);
+    }
+    if (!visible_snoozed.empty()) {
+        const bool expanded = st.expanded_projects[kSnoozedKey];
+        const Rect header{x, y, w, shell::kSidebarRowHeight};
+        const bool hovered = header.contains(mp);
+        if (hovered) r.push_quad(header, tk.list_hover, metrics::RADIUS_SM);
+        r.draw_icon(IconId::Clock,
+                    {header.x + 4.f, header.y + (header.h - 13.f) * 0.5f, 13.f, 13.f},
+                    hovered ? tk.text_secondary : tk.text_tertiary);
+        r.push_clipped_text("Snoozed", {header.x + 22.f, header.y, w - 64.f, header.h},
+                            metrics::TEXT_UI_SM, tk.text_tertiary, FontStyle::UiSemiBold, true);
+        const std::string count = std::to_string(visible_snoozed.size());
+        const float cw = r.measure_text(count, metrics::TEXT_UI_SM, FontStyle::UiSemiBold).w;
+        r.push_clipped_text(count, {header.right() - 36.f - cw, header.y, cw + 2.f, header.h},
+                            metrics::TEXT_UI_SM, tk.text_tertiary, FontStyle::UiSemiBold, true);
+        r.draw_icon(expanded ? IconId::ChevronDown : IconId::ChevronRightSm,
+                    {header.right() - 20.f, header.y + (header.h - 12.f) * 0.5f, 12.f, 12.f},
+                    tk.text_tertiary);
+        H.sidebar_snoozed_header = header;
+        y += header.h;
+        if (expanded) {
+            for (const SessionMeta* meta : visible_snoozed) {
+                render_thread_row(x + 4.f, w - 4.f, *meta);
+            }
+        }
+        y += 4.f;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -443,9 +526,9 @@ bool ShellView::Impl::event_sidebar(const InputEvent& ev) {
             if (ev.button == 1) {
                 for (const auto& h : H.sidebar_threads) {
                     if (h.rect.contains(p)) {
+                        close_thread_menu();
                         menu_thread_id = h.key;
                         menu_pos = p;
-                        menu_confirm_delete = false;
                         return true;
                     }
                 }
@@ -453,6 +536,12 @@ bool ShellView::Impl::event_sidebar(const InputEvent& ev) {
             }
             if (ev.button != 0) return false;
             if (H.sidebar_rename_field.contains(p)) return true;
+            for (const auto& h : H.sidebar_thread_unsnooze) {
+                if (h.rect.contains(p)) {
+                    thread_action(h.key, "unsnooze");
+                    return true;
+                }
+            }
             for (const auto& h : H.sidebar_thread_pin) {
                 if (h.rect.contains(p)) {
                     thread_action(h.key, "pin");
@@ -516,6 +605,10 @@ bool ShellView::Impl::event_sidebar(const InputEvent& ev) {
             }
             if (H.sidebar_chats_header.contains(p)) {
                 st.expanded_projects[kChatsKey] = !st.expanded_projects[kChatsKey];
+                return true;
+            }
+            if (H.sidebar_snoozed_header.contains(p)) {
+                st.expanded_projects[kSnoozedKey] = !st.expanded_projects[kSnoozedKey];
                 return true;
             }
             if (H.settings_back.contains(p)) {
@@ -618,28 +711,78 @@ const char* menu_label(const std::string& id, const SessionMeta& m, bool confirm
     if (id == "pin") return m.pinned ? "Unpin" : "Pin";
     if (id == "rename") return "Rename";
     if (id == "unread") return m.unread ? "Mark as read" : "Mark as unread";
+    if (id == "snooze") return "Snooze…";
+    if (id == "unsnooze") return "Unsnooze";
+    if (id == "snooze:back") return "Back";
+    if (id == "snooze:1h") return "In 1 hour";
+    if (id == "snooze:3h") return "In 3 hours";
+    if (id == "snooze:tonight") return "Tonight";
+    if (id == "snooze:tomorrow") return "Tomorrow morning";
+    if (id == "snooze:week") return "Next week";
+    if (id == "snooze:custom") return "Custom…";
     if (id == "copy_id") return "Copy thread ID";
     if (id == "archive") return "Archive";
     if (id == "delete") return confirm_delete ? "Click again to delete" : "Delete";
     return "";
 }
+
+// Separator hairline above these rows (visual grouping inside the menu).
+bool menu_separator_before(const std::string& id) {
+    return id == "archive" || id == "snooze:1h";
+}
 }  // namespace
+
+void ShellView::Impl::close_thread_menu() {
+    menu_thread_id.clear();
+    menu_confirm_delete = false;
+    menu_snooze_mode = false;
+    menu_snooze_custom = false;
+    snooze_buf.clear();
+}
 
 void ShellView::Impl::render_thread_menu(IRenderer& r) {
     const Theme& tk = r.theme();
     shell::ShellHits& H = hits;
     H.thread_menu_items.clear();
+    H.thread_menu_custom_field = Rect{};
     const SessionMeta* meta = find_meta(state, menu_thread_id);
     if (!meta) {
-        menu_thread_id.clear();
+        close_thread_menu();
         return;
     }
-    static const MenuItem kItems[] = {
-        {"open", IconId::ExternalOpen}, {"pin", IconId::Pin},       {"rename", IconId::NewThread},
-        {"unread", IconId::Eye},        {"copy_id", IconId::Copy},  {"archive", IconId::Archive},
-        {"delete", IconId::Close},
-    };
-    const float h = 8.f + kMenuRowH * 7.f + 9.f;  // + separator before Archive
+    const bool snoozed = thread_is_snoozed(*meta, unix_time_ms());
+
+    // Row list for the current menu level: main actions, the snooze preset
+    // drill-in, or (menu_snooze_custom) an inline duration input instead.
+    std::vector<MenuItem> items;
+    if (menu_snooze_mode) {
+        items = {
+            {"snooze:back", IconId::ChevronLeft}, {"snooze:1h", IconId::Clock},
+            {"snooze:3h", IconId::Clock},         {"snooze:tonight", IconId::Moon},
+            {"snooze:tomorrow", IconId::Sun},     {"snooze:week", IconId::Clock},
+            {"snooze:custom", IconId::MoreDots},
+        };
+    } else {
+        items = {
+            {"open", IconId::ExternalOpen}, {"pin", IconId::Pin},
+            {"rename", IconId::NewThread},  {"unread", IconId::Eye},
+            {"snooze", IconId::Clock},
+        };
+        if (snoozed) items.push_back({"unsnooze", IconId::Sun});
+        items.push_back({"copy_id", IconId::Copy});
+        items.push_back({"archive", IconId::Archive});
+        items.push_back({"delete", IconId::Close});
+    }
+
+    float h = 8.f;  // 4px top + 4px bottom padding
+    if (menu_snooze_custom) {
+        h += 18.f + 26.f + 4.f + 16.f;  // label + input + gap + hint
+    } else {
+        for (const auto& item : items) {
+            if (menu_separator_before(item.id)) h += 9.f;
+            h += kMenuRowH;
+        }
+    }
     Rect card{menu_pos.x, menu_pos.y, kMenuW, h};
     const Size vp = layout.viewport;
     if (card.right() > vp.w - 8.f) card.x = vp.w - 8.f - card.w;
@@ -648,9 +791,36 @@ void ShellView::Impl::render_thread_menu(IRenderer& r) {
     H.thread_menu_card = card;
 
     float y = card.y + 4.f;
-    for (const auto& item : kItems) {
+    if (menu_snooze_custom) {
+        // Custom duration input (same inline-edit pattern as thread rename).
+        r.push_clipped_text("Snooze duration", {card.x + 12.f, y, card.w - 24.f, 16.f},
+                            metrics::TEXT_UI_SM, tk.text_tertiary, FontStyle::UiSemiBold, true);
+        y += 18.f;
+        const Rect field{card.x + 8.f, y, card.w - 16.f, 26.f};
+        r.push_quad(field, tk.editor_bg, metrics::RADIUS_SM, 1.f, tk.border_focus);
+        const bool empty = snooze_buf.empty();
+        const std::string shown = empty ? "e.g. 90m, 3h, 1h30m, 2d" : snooze_buf;
+        const Color fg = empty ? tk.text_tertiary : tk.foreground;
+        r.push_clipped_text(shown, {field.x + 6.f, field.y, field.w - 12.f, field.h},
+                            metrics::TEXT_UI_SM, fg, FontStyle::Ui, true);
+        if (std::fmod(r.animation_time(), 1.f) < 0.5f) {
+            const float tw = r.measure_text(snooze_buf, metrics::TEXT_UI_SM, FontStyle::Ui).w;
+            r.push_quad({std::min(field.x + 6.f + tw, field.right() - 4.f), field.y + 4.f, 1.5f,
+                         field.h - 8.f},
+                        tk.accent);
+        }
+        if (state.window) state.window->set_ime_rect(field);
+        H.thread_menu_custom_field = field;
+        y += field.h + 4.f;
+        r.push_clipped_text("Enter to snooze · Esc to cancel",
+                            {card.x + 12.f, y, card.w - 24.f, 16.f}, metrics::TEXT_UI_SM,
+                            tk.text_tertiary, FontStyle::Ui, true);
+        return;
+    }
+
+    for (const auto& item : items) {
         const std::string id = item.id;
-        if (id == "archive") {
+        if (menu_separator_before(id)) {
             r.push_quad({card.x + 8.f, y + 4.f, card.w - 16.f, 1.f}, tk.border);
             y += 9.f;
         }
@@ -669,23 +839,81 @@ void ShellView::Impl::render_thread_menu(IRenderer& r) {
 
 bool ShellView::Impl::event_thread_menu(const InputEvent& ev) {
     shell::ShellHits& H = hits;
+
+    // Custom snooze duration input captures all typing while open.
+    if (menu_snooze_custom) {
+        switch (ev.type) {
+            case InputEvent::Type::TextInput:
+                snooze_buf += ev.text;
+                return true;
+            case InputEvent::Type::KeyDown:
+                if (ev.key == KeyCode::Escape) {
+                    menu_snooze_custom = false;
+                    snooze_buf.clear();
+                    return true;
+                }
+                if (ev.key == KeyCode::Enter) {
+                    uint64_t until = 0;
+                    if (parse_snooze_duration(snooze_buf, unix_time_ms(), until)) {
+                        const std::string id = menu_thread_id;
+                        close_thread_menu();
+                        snooze_thread(state, id, until);
+                    } else {
+                        state.push_toast("Couldn't parse snooze duration",
+                                         "Try 90m, 3h, 1h30m or 2d", true);
+                    }
+                    return true;
+                }
+                if (ev.key == KeyCode::Backspace) {
+                    shell::utf8_pop_back(snooze_buf);
+                    return true;
+                }
+                return true;  // consume other keys while the field is focused
+            case InputEvent::Type::MouseDown:
+                if (ev.button == 0 && !H.thread_menu_card.contains(ev.pos)) {
+                    close_thread_menu();
+                }
+                return true;
+            default:
+                return false;
+        }
+    }
+
     if (ev.type == InputEvent::Type::KeyDown && ev.key == KeyCode::Escape) {
-        menu_thread_id.clear();
+        if (menu_snooze_mode) {
+            menu_snooze_mode = false;  // back to the main menu level
+        } else {
+            close_thread_menu();
+        }
         return true;
     }
     if (ev.type != InputEvent::Type::MouseDown) return false;
     for (const auto& h : H.thread_menu_items) {
         if (!h.rect.contains(ev.pos)) continue;
+        // Drill-in navigation keeps the menu open on the same thread.
+        if (h.key == "snooze") {
+            menu_snooze_mode = true;
+            return true;
+        }
+        if (h.key == "snooze:back") {
+            menu_snooze_mode = false;
+            return true;
+        }
+        if (h.key == "snooze:custom") {
+            menu_snooze_custom = true;
+            snooze_buf.clear();
+            return true;
+        }
         if (h.key == "delete" && !menu_confirm_delete) {
             menu_confirm_delete = true;  // destructive: require a second click
             return true;
         }
         const std::string id = menu_thread_id;
-        menu_thread_id.clear();
+        close_thread_menu();
         thread_action(id, h.key);
         return true;
     }
-    menu_thread_id.clear();  // click outside closes the menu and is consumed
+    close_thread_menu();  // click outside closes the menu and is consumed
     return true;
 }
 
@@ -710,6 +938,9 @@ void ShellView::Impl::thread_action(const std::string& id, const std::string& ac
     } else if (action == "copy_id") {
         if (st.window) st.window->clipboard_set(id);
         st.push_toast("Copied thread ID");
+    } else if (action == "unsnooze" || action.rfind("snooze:", 0) == 0) {
+        // Snooze presets / wake: mutate + persist via the shared helpers.
+        snooze_action_apply(st, id, action);
     } else if (action == "archive" || action == "delete") {
         if (thread_running(st, id)) {
             st.push_toast("Stop the thread first", "", true);

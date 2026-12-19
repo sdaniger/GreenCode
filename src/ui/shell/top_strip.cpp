@@ -139,8 +139,10 @@ void ShellView::render_overlays(IRenderer& r, Size viewport) {
     if (!impl.menu_thread_id.empty()) {
         impl.render_thread_menu(r);
     } else {
+        impl.close_thread_menu();  // also resets the snooze drill-in state
         impl.hits.thread_menu_card = Rect{};
         impl.hits.thread_menu_items.clear();
+        impl.hits.thread_menu_custom_field = Rect{};
     }
     if (!impl.open_usage_provider.empty()) {
         impl.render_usage_popover(r);

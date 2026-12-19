@@ -434,9 +434,12 @@ struct ShellHits {
     std::vector<KeyedHit> sidebar_threads{};  // key = session id
     std::vector<KeyedHit> sidebar_thread_pin{};
     std::vector<KeyedHit> sidebar_thread_archive{};
+    std::vector<KeyedHit> sidebar_thread_unsnooze{};  // hover wake action on snoozed rows
     Rect sidebar_rename_field{};
+    Rect sidebar_snoozed_header{};  // collapsible "Snoozed" section header
     Rect thread_menu_card{};
     std::vector<KeyedHit> thread_menu_items{};  // key = action id
+    Rect thread_menu_custom_field{};            // custom snooze duration input
     std::vector<KeyedHit> sidebar_show_more{};
     Rect sidebar_chats_header{};
     Rect settings_back{};
@@ -607,6 +610,56 @@ std::string launch_model_fanout(
     const std::vector<std::pair<std::string, std::string>>& backend_models);
 
 // ---------------------------------------------------------------------------
+// Thread snooze (t3code / Synara parity; defined in app_state.cpp + sidebar.cpp)
+//
+// A thread with SessionMeta::snoozed_until != 0 is "snoozed": hidden from the
+// active sidebar lists and parked in a collapsed "Snoozed" section until its
+// wake time arrives (auto-wake sweep runs in AppState::poll_agent_events on
+// the 50 ms UI tick and in reload_sessions) or the user unsnoozes it.
+// snoozed_until is a unix-ms timestamp, same units as created/updated.
+//   snooze_preset_until_ms  — wall-clock preset math (local time; "tonight" =
+//                             21:00 today, "tomorrow" = 09:00 next day).
+//   parse_snooze_duration   — "90m" / "3h" / "1h30m" / "2d" / bare minutes.
+//   snooze_thread           — set snoozed_until + store->save_meta + toast.
+//   unsnooze_thread         — clear snoozed_until + save_meta + toast.
+//   sweep_expired_snoozes   — wake every thread whose time arrived (clears,
+//                             persists, marks unread, toasts); returns count.
+//   snooze_action_apply     — thread_action dispatch for "unsnooze" and
+//                             "snooze:<preset>" action ids.
+//   partition_snoozed_sessions — sidebar list split: active vs snoozed
+//                             (snoozed sorted by soonest wake first).
+// ---------------------------------------------------------------------------
+enum class SnoozePreset : uint8_t { OneHour, ThreeHours, Tonight, TomorrowMorning, NextWeek };
+
+// True while the snooze is still in effect at now_ms. Boundary: a snooze whose
+// time has arrived counts as awake even before the sweep persists the clear.
+inline bool thread_is_snoozed(const SessionMeta& m, uint64_t now_ms) {
+    return m.snoozed_until != 0 && m.snoozed_until > now_ms;
+}
+
+// "in 45m" / "in 3h" / "in 2d" trailing label for snoozed rows ("" when awake).
+inline std::string format_snooze_until(uint64_t until_ms, uint64_t now_ms) {
+    if (until_ms == 0 || until_ms <= now_ms) return {};
+    const uint64_t sec = (until_ms - now_ms) / 1000;
+    if (sec < 60) return "in <1m";
+    const uint64_t min = sec / 60;
+    if (min < 60) return "in " + std::to_string(min) + "m";
+    const uint64_t hr = min / 60;
+    if (hr < 24) return "in " + std::to_string(hr) + "h";
+    return "in " + std::to_string(hr / 24) + "d";
+}
+
+uint64_t snooze_preset_until_ms(SnoozePreset preset, uint64_t now_ms);
+bool parse_snooze_duration(std::string_view text, uint64_t now_ms, uint64_t& out_until_ms);
+bool snooze_thread(AppState& st, const std::string& id, uint64_t until_ms);
+bool unsnooze_thread(AppState& st, const std::string& id);
+size_t sweep_expired_snoozes(AppState& st, uint64_t now_ms);
+bool snooze_action_apply(AppState& st, const std::string& id, const std::string& action);
+void partition_snoozed_sessions(const AppState& st, uint64_t now_ms,
+                                std::vector<const SessionMeta*>& active,
+                                std::vector<const SessionMeta*>& snoozed);
+
+// ---------------------------------------------------------------------------
 // Last pointer-event modifiers (defined in top_strip.cpp)
 //
 // The shell's event handler records the mods of every MouseMove/MouseDown/
@@ -666,6 +719,9 @@ struct ShellView::Impl {
     std::string menu_thread_id;
     Point menu_pos{};
     bool menu_confirm_delete = false;
+    bool menu_snooze_mode = false;    // menu drilled into the snooze preset list
+    bool menu_snooze_custom = false;  // ... and then into the custom duration input
+    std::string snooze_buf;
     std::string renaming_id;
     std::string rename_buf;
     Rect open_usage_anchor{};
@@ -691,6 +747,7 @@ struct ShellView::Impl {
     bool event_usage_popover(const InputEvent& ev);
     bool event_thread_menu(const InputEvent& ev);
     void thread_action(const std::string& id, const std::string& action);
+    void close_thread_menu();
     void commit_rename();
     bool event_sidebar(const InputEvent& ev);
     bool event_palette(const InputEvent& ev);

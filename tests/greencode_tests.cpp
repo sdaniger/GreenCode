@@ -6499,6 +6499,94 @@ TEST(workflow_approval_gates_pause_answer_cancel) {
     ASSERT_TRUE(resumed.value().status == WorkflowRunStatus::Failed);  // provider fail after resume
 }
 
+TEST(shell_desktop_snooze_helpers) {
+    TestHomeGuard home("gc_snooze");
+    const uint64_t now = unix_time_ms();
+
+    // thread_is_snoozed boundary: arrived means awake.
+    SessionMeta m = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_FALSE(ui::thread_is_snoozed(m, now));
+    m.snoozed_until = now + 1000;
+    ASSERT_TRUE(ui::thread_is_snoozed(m, now));
+    ASSERT_FALSE(ui::thread_is_snoozed(m, now + 1000));
+    ASSERT_FALSE(ui::thread_is_snoozed(m, now + 5000));
+
+    // Wake-time labels.
+    ASSERT_EQ(ui::format_snooze_until(0, now), "");
+    ASSERT_EQ(ui::format_snooze_until(now - 1, now), "");
+    ASSERT_EQ(ui::format_snooze_until(now + 30ull * 1000, now), "in <1m");
+    ASSERT_EQ(ui::format_snooze_until(now + 45ull * 60 * 1000, now), "in 45m");
+    ASSERT_EQ(ui::format_snooze_until(now + 3ull * 3600 * 1000, now), "in 3h");
+    ASSERT_EQ(ui::format_snooze_until(now + 2ull * 86400 * 1000, now), "in 2d");
+
+    // Duration parsing: units, compound, bare minutes; rejects junk/zero/long.
+    uint64_t until = 0;
+    ASSERT_TRUE(ui::parse_snooze_duration("90m", now, until));
+    ASSERT_EQ(until, now + 90ull * 60 * 1000);
+    ASSERT_TRUE(ui::parse_snooze_duration("3h", now, until));
+    ASSERT_EQ(until, now + 3ull * 3600 * 1000);
+    ASSERT_TRUE(ui::parse_snooze_duration("1h30m", now, until));
+    ASSERT_EQ(until, now + 90ull * 60 * 1000);
+    ASSERT_TRUE(ui::parse_snooze_duration("2d", now, until));
+    ASSERT_EQ(until, now + 2ull * 86400 * 1000);
+    ASSERT_TRUE(ui::parse_snooze_duration("45s", now, until));
+    ASSERT_EQ(until, now + 45ull * 1000);
+    ASSERT_TRUE(ui::parse_snooze_duration("45", now, until));  // bare = minutes
+    ASSERT_EQ(until, now + 45ull * 60 * 1000);
+    for (const char* bad : {"", "abc", "0m", "-5m", "1y", "999d"}) {
+        ASSERT_FALSE(ui::parse_snooze_duration(bad, now, until));
+    }
+
+    // Preset math: relative presets exact; wall-clock presets bounded.
+    ASSERT_EQ(ui::snooze_preset_until_ms(ui::SnoozePreset::OneHour, now), now + 3600ull * 1000);
+    ASSERT_EQ(ui::snooze_preset_until_ms(ui::SnoozePreset::ThreeHours, now), now + 3ull * 3600 * 1000);
+    ASSERT_EQ(ui::snooze_preset_until_ms(ui::SnoozePreset::NextWeek, now), now + 7ull * 86400 * 1000);
+    const uint64_t tonight = ui::snooze_preset_until_ms(ui::SnoozePreset::Tonight, now);
+    ASSERT_TRUE(tonight > now);
+    ASSERT_TRUE(tonight <= now + 24ull * 3600 * 1000);
+    const uint64_t tomorrow = ui::snooze_preset_until_ms(ui::SnoozePreset::TomorrowMorning, now);
+    ASSERT_TRUE(tomorrow > now);
+    ASSERT_TRUE(tomorrow <= now + 26ull * 3600 * 1000);
+
+    // snooze / partition / sweep / unsnooze against a real AppState.
+    auto store = std::make_shared<SessionStore>(2);
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_TRUE(store->save_meta(meta).ok);
+    ui::AppState state(Config::defaults(), store, nullptr);
+    state.active_cwd = home.dir;
+    state.reload_sessions();
+
+    ASSERT_TRUE(ui::snooze_thread(state, meta.id, now + 60000));
+    auto loaded_meta = store->load_meta(meta.id);
+    ASSERT_OK(loaded_meta);
+    ASSERT_EQ(loaded_meta.value().snoozed_until, now + 60000);
+
+    std::vector<const SessionMeta*> active, snoozed;
+    ui::partition_snoozed_sessions(state, now, active, snoozed);
+    ASSERT_EQ(active.size(), 0u);
+    ASSERT_EQ(snoozed.size(), 1u);
+    ui::partition_snoozed_sessions(state, now + 60000, active, snoozed);  // arrived -> active
+    ASSERT_EQ(active.size(), 1u);
+    ASSERT_EQ(snoozed.size(), 0u);
+
+    // Sweep: nothing before expiry; at expiry wakes, persists, marks unread.
+    ASSERT_EQ(ui::sweep_expired_snoozes(state, now + 1000), 0u);
+    ASSERT_EQ(ui::sweep_expired_snoozes(state, now + 60000), 1u);
+    loaded_meta = store->load_meta(meta.id);
+    ASSERT_OK(loaded_meta);
+    ASSERT_EQ(loaded_meta.value().snoozed_until, 0u);
+    ASSERT_TRUE(loaded_meta.value().unread);
+
+    // Unsnooze clears and persists; unknown ids refuse.
+    ASSERT_TRUE(ui::snooze_thread(state, meta.id, now + 60000));
+    ASSERT_TRUE(ui::unsnooze_thread(state, meta.id));
+    loaded_meta = store->load_meta(meta.id);
+    ASSERT_OK(loaded_meta);
+    ASSERT_EQ(loaded_meta.value().snoozed_until, 0u);
+    ASSERT_FALSE(ui::snooze_thread(state, "zzzzzzzz", now + 1000));
+    ASSERT_FALSE(ui::unsnooze_thread(state, "zzzzzzzz"));
+}
+
 TEST(message_error_annotation_roundtrip) {
     // to_json/from_json preserve the annotation; omitted entirely when empty.
     Message m = Message::assistant_text("partial reply");
