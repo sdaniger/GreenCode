@@ -33,6 +33,14 @@ std::vector<shell::PaletteEntry> ShellView::Impl::build_palette_entries() const 
         {shell::PaletteAction::NewWorktreeThread, "New worktree thread", "", IconId::GitBranch},
         {shell::PaletteAction::ForkThread, "Fork active thread", "", IconId::SplitPane},
         {shell::PaletteAction::OpenOrchestration, "Orchestration & Workflows", "", IconId::Workflows},
+        // Rail routes that had no palette action; icons mirror rail.cpp's
+        // kRailRoutes so each entry matches its rail button.
+        {shell::PaletteAction::OpenHome, "Home", "", IconId::Home},
+        {shell::PaletteAction::OpenInbox, "Inbox", "", IconId::Inbox},
+        {shell::PaletteAction::OpenProjects, "Projects", "", IconId::Projects},
+        {shell::PaletteAction::OpenTasks, "Tasks", "", IconId::Tasks},
+        {shell::PaletteAction::OpenPullRequests, "Pull Requests", "", IconId::CodeReview},
+        {shell::PaletteAction::OpenPlugins, "Plugins", "", IconId::Grid},
         {shell::PaletteAction::ToggleSidebar, "Toggle sidebar", "⌘B", IconId::SidebarToggle},
         {shell::PaletteAction::ToggleInspector, "Toggle inspector", "⌘J", IconId::Grid},
         {shell::PaletteAction::ToggleTheme, "Toggle theme", "", IconId::Sun},
@@ -51,37 +59,10 @@ std::vector<shell::PaletteEntry> ShellView::Impl::build_palette_entries() const 
         out.push_back(std::move(e));
     }
 
-    // Goal-driven orchestration launches: when the user has typed something,
-    // offer to launch a pipeline / fan-out with that text as the goal. These
-    // come AFTER the static actions so an exact label match (e.g. searching
-    // "orchestration" to open the board) still wins on Enter; when the query
-    // matches nothing else they are the only entries and launch directly.
-    if (!q.empty()) {
-        std::string goal = palette_query;
-        const size_t first = goal.find_first_not_of(" \t\n\r");
-        const size_t last = goal.find_last_not_of(" \t\n\r");
-        goal = (first == std::string::npos) ? "" : goal.substr(first, last - first + 1);
-        if (!goal.empty()) {
-            const std::string short_goal =
-                goal.size() > 60 ? goal.substr(0, 57) + "..." : goal;
-            shell::PaletteEntry pe;
-            pe.action = shell::PaletteAction::LaunchPipeline;
-            pe.label = "Launch pipeline with goal: " + short_goal;
-            pe.hint = "Planner → Worker → Reviewer";
-            pe.section = "Actions";
-            pe.icon = IconId::Workflows;
-            out.push_back(std::move(pe));
-            shell::PaletteEntry fe;
-            fe.action = shell::PaletteAction::LaunchFanout;
-            fe.label = "Launch fan-out with goal: " + short_goal;
-            fe.hint = "Parallel agents + synthesizer";
-            fe.section = "Actions";
-            fe.icon = IconId::Sparkles;
-            out.push_back(std::move(fe));
-        }
-    }
-
-    // Recent threads (sessions are kept sorted by recency).
+    // Recent threads (sessions are kept sorted by recency). Ranked after the
+    // static actions but BEFORE the goal-launch entries below, so typing a
+    // thread's name pre-selects the thread (Enter opens it) instead of an
+    // orchestration launch with that text as the goal.
     size_t count = 0;
     for (const auto& meta : st.sessions) {
         if (count >= 8) break;
@@ -108,6 +89,42 @@ std::vector<shell::PaletteEntry> ShellView::Impl::build_palette_entries() const 
         e.hint = std::move(hint);
         out.push_back(std::move(e));
         ++count;
+    }
+
+    // Goal-driven orchestration launches: when the user has typed something,
+    // offer to launch a pipeline / fan-out with that text as the goal.
+    //
+    // Ranking rationale (top to bottom): static actions > thread matches >
+    // goal launches. Static actions come first so an exact label match (e.g.
+    // searching "orchestration" to open the board) still wins on Enter.
+    // Thread matches come before the goal launches so searching a thread
+    // never pre-selects an orchestration launch. The goal-launch entries
+    // stay present whenever the query is non-empty: when nothing else
+    // matches they are the only entries and launch directly, as before.
+    if (!q.empty()) {
+        std::string goal = palette_query;
+        const size_t first = goal.find_first_not_of(" \t\n\r");
+        const size_t last = goal.find_last_not_of(" \t\n\r");
+        goal = (first == std::string::npos) ? "" : goal.substr(first, last - first + 1);
+        if (!goal.empty()) {
+            const std::string short_goal =
+                goal.size() > 60 ? goal.substr(0, 57) + "..." : goal;
+            shell::PaletteEntry pe;
+            pe.action = shell::PaletteAction::LaunchPipeline;
+            pe.label = "Launch pipeline with goal: " + short_goal;
+            pe.hint = "Planner → Worker → Reviewer";
+            pe.section = "Launch";  // own section: entries sit after Threads, so
+            // reusing "Actions" would render that header twice
+            pe.icon = IconId::Workflows;
+            out.push_back(std::move(pe));
+            shell::PaletteEntry fe;
+            fe.action = shell::PaletteAction::LaunchFanout;
+            fe.label = "Launch fan-out with goal: " + short_goal;
+            fe.hint = "Parallel agents + synthesizer";
+            fe.section = "Launch";
+            fe.icon = IconId::Sparkles;
+            out.push_back(std::move(fe));
+        }
     }
     return out;
 }
@@ -149,6 +166,24 @@ void ShellView::Impl::run_palette_action(const shell::PaletteEntry& entry) {
             break;
         case shell::PaletteAction::OpenOrchestration:
             st.navigate(RouteKind::Workflows);
+            break;
+        case shell::PaletteAction::OpenHome:
+            st.navigate(RouteKind::Home);
+            break;
+        case shell::PaletteAction::OpenInbox:
+            st.navigate(RouteKind::Inbox);
+            break;
+        case shell::PaletteAction::OpenProjects:
+            st.navigate(RouteKind::Projects);
+            break;
+        case shell::PaletteAction::OpenTasks:
+            st.navigate(RouteKind::Tasks);
+            break;
+        case shell::PaletteAction::OpenPullRequests:
+            st.navigate(RouteKind::PullRequests);
+            break;
+        case shell::PaletteAction::OpenPlugins:
+            st.navigate(RouteKind::Plugins);
             break;
         case shell::PaletteAction::LaunchPipeline:
         case shell::PaletteAction::LaunchFanout: {

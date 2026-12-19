@@ -518,6 +518,15 @@ enum class PaletteAction : uint8_t {
     OpenSettings,
     OpenShortcuts,
     OpenThread,
+    // Rail routes that previously had no palette action (rail.cpp kRailRoutes:
+    // Home, Inbox, Projects, Tasks, PullRequests, Plugins). Appended after the
+    // existing enumerators so their values stay stable.
+    OpenHome,
+    OpenInbox,
+    OpenProjects,
+    OpenTasks,
+    OpenPullRequests,
+    OpenPlugins,
 };
 
 struct PaletteEntry {
