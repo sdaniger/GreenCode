@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include "monitors.hpp"
 
 #include <cstdio>
 #include <ctime>
@@ -38,6 +39,8 @@ void print_usage() {
         "          approve <run-id> (--yes | --no | --choice <value>) [--reason <text>]\n"
         "                                                       (answer an approval gate)\n"
         "          cancel <run-id> [--reason <text>]      (withdraw a waiting run)\n"
+        "  monitor list | add (--interval <dur> | --once) [options] <command...>\n"
+        "          remove <id> | run-due [--now <ms>]      (durable local monitors; leading --json only)\n"
         "  orchestrate pipeline|fanout <goal...> | list | show <run-id>   (multi-agent runs)\n"
         "  acp                       run the ACP JSON-RPC stdio server\n"
         "  mcp                       run the MCP JSON-RPC stdio server\n"
@@ -67,6 +70,10 @@ void print_usage() {
 int main(int argc, char** argv) {
     using namespace greencode;
     using namespace greencode::cli;
+
+    if (greencode::cli::monitor_command_index(argc, argv) > 0) {
+        return greencode::cli::run_monitors_command(argc, argv);
+    }
 
     CliOptions opts;
     opts.cwd = std::filesystem::current_path();
