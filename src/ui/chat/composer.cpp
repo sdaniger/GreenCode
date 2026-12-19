@@ -56,6 +56,7 @@ const SlashCmd kSlashCmds[] = {
     {"plan", "Switch to plan mode"},
     {"full", "Switch to full access"},
     {"ask", "Ask before edits"},
+    {"readonly", "Switch to read-only mode"},
     {"model", "Open the model picker"},
     {"new", "Start a new thread"},
     {"fork", "Fork this thread"},
@@ -66,6 +67,25 @@ std::string lower_copy(std::string_view s) {
     std::string out(s);
     for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return out;
+}
+
+// Recognition test for the composer_send() slash guard (expects a lowercased
+// name without the leading '/'). Covers only the commands run_slash_command()
+// dispatches in the UI: a name is recognized if it is listed in the popup
+// table (kSlashCmds) or handled by that dispatcher's if-chain. Keep
+// kDispatchedCmds in sync with the if-chain so a dispatcher-only command is
+// never mistaken for unknown text. The core's own local commands
+// (AgentSession::is_slash_command) are checked separately in composer_send().
+bool slash_command_recognized(std::string_view name) {
+    static const char* kDispatchedCmds[] = {"help", "new", "clear", "fork", "plan",
+                                            "full", "ask", "readonly", "model", "compact"};
+    for (const char* d : kDispatchedCmds) {
+        if (name == d) return true;
+    }
+    for (size_t k = 0; k < kSlashCmdCount; ++k) {
+        if (name == kSlashCmds[k].name) return true;
+    }
+    return false;
 }
 
 bool heavy_dir(const std::string& name) {
@@ -1598,6 +1618,46 @@ void composer_send(ChatCtx& ctx, FollowUp follow_up) {
     ComposerState& c = ctx.composer;
     std::string text = trim_copy(c.text);
     if (text.empty() && c.images.empty()) return;
+
+    // Slash-command guard: text starting with '/' is a command invocation
+    // attempt and must never be silently sent as a chat message.
+    if (!text.empty() && text.front() == '/') {
+        const size_t tok_end = text.find_first_of(" \t\n");
+        const std::string cmd =
+            lower_copy(text.substr(1, tok_end == std::string::npos ? std::string::npos : tok_end - 1));
+        if (slash_command_recognized(cmd)) {
+            if (tok_end == std::string::npos) {
+                // The entire trimmed text is exactly one "/cmd" token: execute
+                // it instead of sending, mirroring accept_slash() (popup pick).
+                // Rule: a recognized command followed by more text (e.g.
+                // "/help me") is NOT treated as a command here — it keeps the
+                // current behavior and is sent as a normal chat message (falls
+                // through below).
+                c.text.clear();
+                c.cursor = 0;
+                c.clear_selection();
+                c.hist_pos = std::string::npos;
+                c.at_open = false;
+                c.slash_open = false;
+                c.ime_active = false;
+                run_slash_command(ctx, cmd);
+                update_popups(ctx);
+                return;
+            }
+            // Recognized command + trailing text: fall through, send as a message.
+        } else if (!AgentSession::is_slash_command(text)) {
+            // Unknown to both the UI dispatcher and the core's own local command
+            // set: do not send (it would burn a turn). The draft (and any
+            // attachments) stay untouched so the user can edit them.
+            ctx.state.push_toast("Unknown command '/" + cmd + "'",
+                                 "Pick a command from the slash popup, or type /help", true);
+            return;
+        }
+        // Core-local commands (AgentSession::is_slash_command — /usage, /models,
+        // /mode, /thinking, /export, /resume, ...) fall through: send_user_prompt
+        // routes them to the agent, which runs them locally with no model call
+        // and no persisted user message, so they must not be blocked here.
+    }
     // Steering is text-only: keep the draft when images are attached mid-turn
     // (send_user_prompt rejects this combination on the active thread).
     if (!c.images.empty() && ctx.state.route == RouteKind::Thread) {
