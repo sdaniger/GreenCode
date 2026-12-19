@@ -623,8 +623,8 @@ void slash_help(TuiState& st) {
         "/queue <text> - enqueue text as the next turn (while a turn runs, overrides follow_up = steer)",
         "/workflows [n] - list the n most recent workflow runs (default 10)",
         "/schedules - list workflow schedules (next due, run count, last status)",
-        "/questions - list workflow runs waiting for human approval",
-        "/approve <run-id> yes|no [reason] - answer a waiting workflow run (yes resumes it)",
+        "/questions - list workflow runs waiting for human approval (choices + timeout shown)",
+        "/approve <run-id> yes|no|<choice> [reason] - answer a waiting workflow run (yes resumes, no rejects, <choice> picks a declared choice)",
         "/wf-cancel <run-id> [reason] - withdraw a workflow run waiting for approval",
         "keys: Enter send (follow_up setting decides queue vs steer while a turn runs) | Alt+Enter or Ctrl+J newline | Alt+Up recall last queued into draft | Up/Down history | Esc cancel turn | Ctrl+C clear draft (twice to quit)",
     };
@@ -853,6 +853,56 @@ void slash_schedules(TuiState& st) {
     }
 }
 
+// Renders one declared approval choice as "value (description, reason required)";
+// the parenthetical is omitted when the choice carries neither.
+std::string approval_choice_label(const WorkflowApprovalChoice& c) {
+    std::string note = c.description;
+    if (c.require_reason) {
+        if (!note.empty()) note += ", ";
+        note += "reason required";
+    }
+    return note.empty() ? c.value : c.value + " (" + note + ")";
+}
+
+// Joins a gate's declared choices for display:
+// "ship (Ship now) | hold (Hold, reason required)".
+std::string approval_choices_summary(const std::vector<WorkflowApprovalChoice>& choices) {
+    std::string out;
+    for (const auto& c : choices) {
+        if (!out.empty()) out += " | ";
+        out += approval_choice_label(c);
+    }
+    return out;
+}
+
+// Human countdown for an approval timeout: largest whole unit, floored.
+std::string format_countdown_ms(uint64_t ms) {
+    if (ms >= 86400000ULL) return std::to_string(ms / 86400000ULL) + "d";
+    if (ms >= 3600000ULL) return std::to_string(ms / 3600000ULL) + "h";
+    if (ms >= 60000ULL) return std::to_string(ms / 60000ULL) + "m";
+    if (ms >= 1000ULL) return std::to_string(ms / 1000ULL) + "s";
+    return std::to_string(ms) + "ms";
+}
+
+// Pushes a waiting run's object-form gate extras: the declared choices and the
+// timeout countdown (approval_requested_at + pending_approval_timeout_ms vs
+// now). Binary yes/no gates have neither, so this pushes nothing for them.
+void push_pending_gate_extras(TuiState& st, const WorkflowRunRecord& r) {
+    if (!r.pending_approval_choices.empty()) {
+        push_line(st, LineKind::Info, "  choices: " + approval_choices_summary(r.pending_approval_choices));
+    }
+    if (r.pending_approval_timeout_ms != 0) {
+        std::string line = "  timeout " + format_interval_ms(r.pending_approval_timeout_ms);
+        if (r.approval_requested_at != 0) {
+            const uint64_t due = r.approval_requested_at + r.pending_approval_timeout_ms;
+            const uint64_t now = unix_time_ms();
+            line += due > now ? " - times out in " + format_countdown_ms(due - now) : " - timed out";
+            line += " (due " + format_timestamp_ms(due) + ")";
+        }
+        push_line(st, LineKind::Info, line);
+    }
+}
+
 void slash_questions(TuiState& st) {
     const auto pending = list_pending_approvals();  // longest-waiting first
     if (!pending.ok) {
@@ -871,9 +921,10 @@ void slash_questions(TuiState& st) {
             line += " | " + first_line(r.pending_approval_question, 60);
         }
         push_line(st, LineKind::Info, line);
+        push_pending_gate_extras(st, r);
     }
     push_line(st, LineKind::Info,
-              "answer with: /approve <run-id> yes|no [reason] | withdraw with: /wf-cancel <run-id> [reason]");
+              "answer with: /approve <run-id> yes|no|<choice> [reason] | withdraw with: /wf-cancel <run-id> [reason]");
 }
 
 void slash_approve(TuiState& st, const std::string& arg) {
@@ -883,13 +934,21 @@ void slash_approve(TuiState& st, const std::string& arg) {
     const size_t sp2 = rest.find(' ');
     const std::string answer = sp2 == std::string::npos ? rest : rest.substr(0, sp2);
     const std::string reason = sp2 == std::string::npos ? "" : trim_copy(rest.substr(sp2 + 1));
-    if (run_id.empty() || (answer != "yes" && answer != "no")) {
-        push_line(st, LineKind::Error, "usage: /approve <run-id> yes|no [reason]");
+    if (run_id.empty() || answer.empty()) {
+        push_line(st, LineKind::Error, "usage: /approve <run-id> yes|no|<choice> [reason]");
         return;
     }
-    // yes resumes the run synchronously from the gated step (same semantics as
-    // `workflow approve --yes`); no records the rejection and cancels the run.
-    const auto rec = answer_workflow_approval(run_id, answer == "yes", reason, st.cfg, nullptr);
+    // yes/no keep the binary path (same semantics as `workflow approve
+    // --yes|--no`: yes resumes the run synchronously from the gated step, no
+    // records the rejection and cancels it). Any other token answers an
+    // object-form gate with that declared choice value (same semantics as
+    // `workflow approve --choice <value>`): the core validates it against the
+    // gate's declared choices and enforces requireReason, refusing with a
+    // descriptive error that leaves the run waiting. Binary gates accept only
+    // yes/no through either path.
+    const bool binary = answer == "yes" || answer == "no";
+    const auto rec = binary ? answer_workflow_approval(run_id, answer == "yes", reason, st.cfg, nullptr)
+                            : answer_workflow_approval_choice(run_id, answer, reason, st.cfg, nullptr);
     if (!rec.ok) {
         push_line(st, LineKind::Error, "approve: " + rec.err);
         return;
@@ -903,7 +962,12 @@ void slash_approve(TuiState& st, const std::string& arg) {
         if (!r.pending_approval_question.empty()) {
             push_line(st, LineKind::Info, "question: " + first_line(r.pending_approval_question, 80));
         }
-        push_line(st, LineKind::Info, "answer with: /approve " + r.run_id + " yes|no [reason]");
+        push_pending_gate_extras(st, r);
+        if (r.pending_approval_choices.empty()) {
+            push_line(st, LineKind::Info, "answer with: /approve " + r.run_id + " yes|no [reason]");
+        } else {
+            push_line(st, LineKind::Info, "answer with: /approve " + r.run_id + " <choice> [reason]");
+        }
         return;
     }
     if (r.status == WorkflowRunStatus::Completed) {
