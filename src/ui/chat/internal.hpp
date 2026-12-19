@@ -267,6 +267,10 @@ enum class HitKind : uint8_t {
     QueuedSteer,       // a = queue index, payload = queued text (stale-frame guard)
     QueuedEdit,        // a = queue index, payload = queued text
     QueuedDelete,      // a = queue index, payload = queued text
+    // Failed-turn recovery affordances (last error annotation only):
+    ErrorBoxHover,     // probe over the whole error box; hover-reveal only, never consumes clicks
+    ErrorRecall,       // "Edit & resend": a = error turn index, payload = failed prompt (stale guard)
+    ErrorCopy,         // "Copy error": a = error turn index, payload = error text (stale guard)
 };
 
 struct HitRegion {
@@ -540,6 +544,13 @@ struct ChatCtx {
     std::vector<std::string> queued_preview;
     int hovered_queue_action = -1;  // row hover: index*3 + {0 steer, 1 edit, 2 delete}
 
+    // Last-error-annotation recovery buttons (hover-revealed): the turn index
+    // whose error box the pointer is over (-1 = none) and the hot button
+    // (turn*2 + {0 recall, 1 copy}, -1 = box body / none). Set by
+    // ChatView::handle_event's MouseMove scan; render reads them.
+    int hovered_error_turn = -1;
+    int hovered_error_action = -1;  // turn*2 + {0 recall, 1 copy}; -1 = box body / none
+
     // Expansion state (stable keys)
     std::set<std::string> expanded_outputs;  // WorkLogEntry.id
     std::set<size_t> expanded_thinking;      // turn index
@@ -564,6 +575,17 @@ void render_work_log(IRenderer& r, ChatCtx& ctx, TranscriptTurn& t, const TurnLa
 
 // transcript.cpp
 void render_transcript(IRenderer& r, ChatCtx& ctx, Rect area);
+
+// Recovery target for failed-turn error annotations (defined in
+// transcript.cpp): the LAST turn of the active thread with a non-empty error
+// plus the nearest User turn at or before it — the prompt that failed, which
+// "Edit & resend" recalls into the composer. Fields are npos when the active
+// thread has no error annotation (or no user prompt before it).
+struct ErrorRecoveryTarget {
+    size_t error_turn = std::string::npos;
+    size_t user_turn = std::string::npos;
+};
+ErrorRecoveryTarget find_last_error_recovery(AppState& st);
 
 // composer.cpp
 // Measures the bottom block (permission banner + composer card + control

@@ -175,6 +175,46 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             }
             return true;
         }
+        case HitKind::ErrorBoxHover:
+            // Hover probe for the last error annotation's recovery buttons:
+            // never consumes clicks, so the error box body keeps its existing
+            // click-through behavior (unfocus composer, dismiss popovers).
+            return false;
+        case HitKind::ErrorRecall: {
+            // Stale-frame guard: re-resolve the live recovery target and
+            // require the same error turn + prompt text this frame rendered.
+            const chat::ErrorRecoveryTarget target = chat::find_last_error_recovery(st);
+            if (!rt || target.error_turn != hit.a || target.user_turn == std::string::npos ||
+                target.error_turn >= rt->turns.size() || target.user_turn >= rt->turns.size()) {
+                return true;
+            }
+            const std::string& prompt = rt->turns[target.user_turn].text;
+            if (prompt != hit.payload) return true;
+            // Mirror the Alt+Up recall: never clobber an in-progress draft.
+            chat::ComposerState& c = ctx.composer;
+            if (!chat::trim_copy(c.text).empty() || !c.images.empty()) {
+                st.push_toast("Draft in progress",
+                              "Clear the draft before recalling the failed prompt", true);
+                return true;
+            }
+            c.text = prompt;
+            c.cursor = c.text.size();
+            c.clear_selection();
+            c.hist_pos = std::string::npos;
+            c.focused = true;
+            st.push_toast("Draft recalled", "Edit and press Enter to resend", false);
+            return true;
+        }
+        case HitKind::ErrorCopy: {
+            // Stale-frame guard, same shape as ErrorRecall.
+            const chat::ErrorRecoveryTarget target = chat::find_last_error_recovery(st);
+            if (!rt || target.error_turn != hit.a || target.error_turn >= rt->turns.size()) return true;
+            const std::string& err = rt->turns[target.error_turn].error;
+            if (err != hit.payload) return true;
+            if (st.window) st.window->clipboard_set(err);
+            st.push_toast("Error copied");
+            return true;
+        }
         case HitKind::None:
             return false;
     }
@@ -206,6 +246,8 @@ void ChatView::render(IRenderer& r, Rect bounds) {
         ctx.expanded_thinking.clear();
         ctx.model_picker.scroll = 0.f;
         ctx.hovered_queue_action = -1;
+        ctx.hovered_error_turn = -1;
+        ctx.hovered_error_action = -1;
     }
 
     // Bottom block first: the transcript viewport is whatever remains above it.
@@ -233,10 +275,18 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
                 CursorStyle cur = CursorStyle::Arrow;
                 int hovered_bar = -1;
                 int hovered_q = -1;
+                int hovered_err_turn = -1;
+                int hovered_err_action = -1;
                 for (auto it = ctx.hits.rbegin(); it != ctx.hits.rend(); ++it) {
                     if (it->rect.contains(ev.pos)) {
-                        cur = (it->kind == chat::HitKind::ComposerArea) ? CursorStyle::IBeam
-                                                                       : CursorStyle::PointingHand;
+                        if (it->kind == chat::HitKind::ComposerArea) {
+                            cur = CursorStyle::IBeam;
+                        } else if (it->kind == chat::HitKind::ErrorBoxHover) {
+                            // Probe only: the error box body is not clickable.
+                            cur = CursorStyle::Arrow;
+                        } else {
+                            cur = CursorStyle::PointingHand;
+                        }
                         if (it->kind == chat::HitKind::EffortBarClick) {
                             hovered_bar = static_cast<int>(it->a);
                         }
@@ -252,6 +302,15 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
                             ctx.model_picker.active = it->a;
                             ctx.state.window->request_redraw();
                         }
+                        if (it->kind == chat::HitKind::ErrorBoxHover) {
+                            hovered_err_turn = static_cast<int>(it->a);
+                        } else if (it->kind == chat::HitKind::ErrorRecall) {
+                            hovered_err_turn = static_cast<int>(it->a);
+                            hovered_err_action = static_cast<int>(it->a) * 2;
+                        } else if (it->kind == chat::HitKind::ErrorCopy) {
+                            hovered_err_turn = static_cast<int>(it->a);
+                            hovered_err_action = static_cast<int>(it->a) * 2 + 1;
+                        }
                         break;
                     }
                 }
@@ -261,6 +320,12 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
                 }
                 if (hovered_q != ctx.hovered_queue_action) {
                     ctx.hovered_queue_action = hovered_q;
+                    if (ctx.state.window) ctx.state.window->request_redraw();
+                }
+                if (hovered_err_turn != ctx.hovered_error_turn ||
+                    hovered_err_action != ctx.hovered_error_action) {
+                    ctx.hovered_error_turn = hovered_err_turn;
+                    ctx.hovered_error_action = hovered_err_action;
                     if (ctx.state.window) ctx.state.window->request_redraw();
                 }
                 ctx.state.window->set_cursor(cur);
