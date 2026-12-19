@@ -564,7 +564,7 @@ bool ShellView::Impl::over_shell_button(Point p) const {
         if (h.rect.contains(p)) return true;
     }
     for (const auto& t : H.toasts) {
-        if (t.close.contains(p)) return true;
+        if (t.close.contains(p) || (!t.action.empty() && t.action.contains(p))) return true;
     }
     if (state.command_palette_open) {
         for (const auto& rc : H.palette_rows) {

@@ -94,6 +94,43 @@ void partition_snoozed_sessions(const AppState& st, uint64_t now_ms,
               });
 }
 
+// L14: the exact "unsaved draft" predicate the sidebar render applies (see
+// internal.hpp). Exposed outside the anonymous namespace so the headless
+// harness can exercise the same filtering the sidebar renders.
+bool session_is_empty_draft(const AppState& st, const SessionMeta& meta) {
+    // A titled thread is a real thread, never an empty draft.
+    if (!meta.title.empty()) return false;
+    // The active thread always stays visible: it is where the user is working
+    // and where the first message will be sent.
+    if (st.route == RouteKind::Thread && st.active_session_id == meta.id) return false;
+
+    // Live runtime first: ensure_runtime hydrates the transcript from disk and
+    // every optimistic/committed turn lands in rt->turns, so a non-empty
+    // transcript proves messages exist without any disk I/O.
+    const auto rit = st.runtimes.find(meta.id);
+    if (rit != st.runtimes.end() && rit->second && !rit->second->turns.empty()) {
+        return false;
+    }
+
+    // No live transcript: fall back to the on-disk transcript. Sessions listed
+    // with an empty title come from <id>.meta.json (legacy .jsonl imports
+    // always receive an "Untitled thread" title, so they never reach here);
+    // their messages live in <id>.jsonl, one line per message, created by the
+    // first append_message. A missing or zero-byte jsonl means nothing was
+    // ever persisted.
+    if (!st.store) return false;  // cannot prove emptiness; fail visible
+    const std::filesystem::path dir = SessionStore::sessions_dir();
+    std::error_code ec;
+    const uintmax_t jsonl_size = std::filesystem::file_size(dir / (meta.id + ".jsonl"), ec);
+    if (!ec && jsonl_size > 0) return false;  // persisted messages exist
+    // Conservative legacy fallback: a pre-jsonl <id>.json transcript may still
+    // hold messages; when one is present, treat the thread as non-empty (fail
+    // visible rather than hide a real thread).
+    ec.clear();
+    if (std::filesystem::exists(dir / (meta.id + ".json"), ec) && !ec) return false;
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // Sidebar frame
 // ---------------------------------------------------------------------------
@@ -579,6 +616,19 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
     std::vector<const SessionMeta*> active_ptrs;
     std::vector<const SessionMeta*> snoozed_ptrs;
     partition_snoozed_sessions(st, now_ms, active_ptrs, snoozed_ptrs);
+    // L14: keep unsaved "New thread" drafts (no title, no messages) out of the
+    // sidebar lists unless one is the active thread. Drafts stay on disk and
+    // remain reachable via the command palette / their tab; they reappear here
+    // once a first message or a title exists.
+    auto hide_empty_drafts = [&](std::vector<const SessionMeta*>& v) {
+        v.erase(std::remove_if(v.begin(), v.end(),
+                               [&](const SessionMeta* m) {
+                                   return session_is_empty_draft(st, *m);
+                               }),
+                v.end());
+    };
+    hide_empty_drafts(active_ptrs);
+    hide_empty_drafts(snoozed_ptrs);
     group_sessions(st, active_ptrs, groups, unassigned);
 
     // Projects section.

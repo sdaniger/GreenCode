@@ -534,6 +534,7 @@ struct ShellHits {
         Rect card{};
         Rect close{};
         uint64_t id = 0;
+        Rect action{};  // optional action button (snooze-toast Undo); empty when none
     };
     std::vector<ToastHit> toasts{};
 };
@@ -756,6 +757,50 @@ bool snooze_action_apply(AppState& st, const std::string& id, const std::string&
 void partition_snoozed_sessions(const AppState& st, uint64_t now_ms,
                                 std::vector<const SessionMeta*>& active,
                                 std::vector<const SessionMeta*>& snoozed);
+
+// ---------------------------------------------------------------------------
+// Sidebar draft filtering (L14; defined in sidebar.cpp)
+//
+// Clicking "New thread" persists a SessionMeta immediately, so an empty
+// unsaved draft would otherwise appear in the sidebar project list before any
+// message is sent. session_is_empty_draft is the exact predicate the sidebar
+// render applies: true when the session has no title AND no messages (live
+// runtime transcript or on-disk transcript) AND is not the active thread.
+// The sidebar hides such drafts from the Projects / Chats / Snoozed lists;
+// they stay on disk, remain reachable via the command palette and their tab,
+// and reappear once a first message (or a title) exists. Exposed outside the
+// anonymous namespace so the headless harness can exercise the exact filtering
+// the sidebar renders.
+// ---------------------------------------------------------------------------
+bool session_is_empty_draft(const AppState& st, const SessionMeta& meta);
+
+// ---------------------------------------------------------------------------
+// Toast actions (L15: snooze-toast Undo; defined in app_state.cpp)
+//
+// ToastItem lives in the frozen AppState header (include/greencode/ui/app.hpp)
+// and carries no action field, so the optional per-toast action lives in a
+// file-local registry keyed by AppState* + toast id (the same frozen-header
+// pattern as the runtime/approval books). snooze_thread attaches an
+// UnsnoozeThread action to its "Thread snoozed" toast; toasts.cpp renders the
+// action button next to the close button and dispatches it from event_toasts
+// (unsnooze_thread for the target thread; the action's own "Thread awake"
+// toast confirms). Toasts without a registered action render and behave
+// exactly as before.
+// ---------------------------------------------------------------------------
+enum class ToastActionKind : uint8_t { UnsnoozeThread };
+
+struct ToastAction {
+    ToastActionKind kind = ToastActionKind::UnsnoozeThread;
+    std::string label;      // button label ("Undo")
+    std::string target_id;  // session id for UnsnoozeThread
+};
+
+void toast_set_action(AppState& st, uint64_t toast_id, ToastAction action);
+std::optional<ToastAction> toast_get_action(const AppState& st, uint64_t toast_id);
+void toast_clear_action(AppState& st, uint64_t toast_id);
+// Drops registry entries whose toast is no longer in st.toasts (auto-expiry or
+// the push_toast cap trim); called from those paths in app_state.cpp.
+void toast_prune_actions(AppState& st);
 
 // ---------------------------------------------------------------------------
 // "Needs you" — durable workflow runs waiting on human approval

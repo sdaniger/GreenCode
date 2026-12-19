@@ -38,10 +38,25 @@ void ShellView::Impl::render_toasts(IRenderer& r) {
         // Semantic accent stripe on the left edge.
         r.push_quad({card.x + 1.f, card.y + 10.f, 3.f, card.h - 20.f}, accent, 1.5f);
 
+        // L15: optional action button (snooze-toast Undo), rendered as a text
+        // pill immediately left of the close button. Toasts without a
+        // registered action keep the exact previous geometry.
+        const std::optional<ToastAction> action = toast_get_action(st, toast.id);
+        Rect action_rc{};
+        float action_reserve = 0.f;
+        if (action) {
+            const float label_w =
+                r.measure_text(action->label, metrics::TEXT_UI_SM, FontStyle::UiMedium).w;
+            const float pill_w = label_w + 16.f;
+            action_rc = {card.right() - 30.f - 6.f - pill_w, card.y + 8.f, pill_w, 20.f};
+            action_reserve = pill_w + 6.f;
+        }
+        const float title_w = std::max(0.f, card.w - 56.f - action_reserve);
+
         r.push_clipped_text(
-            shell::ellipsize(r, toast.title, card.w - 56.f, metrics::TEXT_UI,
+            shell::ellipsize(r, toast.title, title_w, metrics::TEXT_UI,
                              FontStyle::UiMedium),
-            {card.x + 16.f, card.y + 8.f, card.w - 56.f, 20.f}, metrics::TEXT_UI,
+            {card.x + 16.f, card.y + 8.f, title_w, 20.f}, metrics::TEXT_UI,
             tk.foreground, FontStyle::UiMedium, true);
         if (!toast.detail.empty()) {
             r.push_clipped_text(
@@ -51,12 +66,21 @@ void ShellView::Impl::render_toasts(IRenderer& r) {
                 metrics::TEXT_UI_SM, tk.text_secondary, FontStyle::Ui, false);
         }
 
+        if (action) {
+            const bool over = action_rc.contains(mp);
+            if (over) r.push_quad(action_rc, tk.list_hover, metrics::RADIUS_SM);
+            r.push_clipped_text(action->label,
+                                {action_rc.x + 8.f, action_rc.y, action_rc.w - 16.f, action_rc.h},
+                                metrics::TEXT_UI_SM, over ? tk.foreground : tk.accent,
+                                FontStyle::UiMedium, true);
+        }
+
         const Rect close_rc{card.right() - 30.f, card.y + 8.f, 20.f, 20.f};
         const bool hovered = close_rc.contains(mp);
         if (hovered) r.push_quad(close_rc, tk.list_hover, metrics::RADIUS_SM);
         r.draw_icon(IconId::Close, close_rc.inset(4.f),
                     hovered ? tk.foreground : tk.text_tertiary);
-        H.toasts.push_back({card, close_rc, toast.id});
+        H.toasts.push_back({card, close_rc, toast.id, action_rc});
     }
 }
 
@@ -68,6 +92,26 @@ bool ShellView::Impl::event_toasts(const InputEvent& ev) {
             toasts.erase(std::remove_if(toasts.begin(), toasts.end(),
                                         [&](const ToastItem& x) { return x.id == t.id; }),
                          toasts.end());
+            toast_clear_action(state, t.id);  // L15: drop any registered action too
+            return true;
+        }
+        if (!t.action.empty() && t.action.contains(ev.pos)) {
+            // L15: toast action button (snooze Undo). Dismiss the toast, then
+            // run the action; the action's own toast (e.g. "Thread awake"
+            // from unsnooze_thread) confirms the result.
+            const std::optional<ToastAction> action = toast_get_action(state, t.id);
+            auto& toasts = state.toasts;
+            toasts.erase(std::remove_if(toasts.begin(), toasts.end(),
+                                        [&](const ToastItem& x) { return x.id == t.id; }),
+                         toasts.end());
+            toast_clear_action(state, t.id);
+            if (action) {
+                switch (action->kind) {
+                    case ToastActionKind::UnsnoozeThread:
+                        (void)unsnooze_thread(state, action->target_id);
+                        break;
+                }
+            }
             return true;
         }
         if (t.card.contains(ev.pos)) return true;  // swallow clicks on the card body

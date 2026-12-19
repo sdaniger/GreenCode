@@ -139,6 +139,23 @@ std::shared_ptr<ApprovalBook> find_approval_book(const AppState* st) {
 }
 
 // ---------------------------------------------------------------------------
+// Per-instance toast-action registry (L15: snooze-toast Undo)
+//
+// Same frozen-header constraint as g_books/g_approvals: ToastItem (app.hpp)
+// cannot grow an action field, so the optional action attached to a toast
+// lives in a file-local registry keyed by AppState* + toast id. ~AppState
+// tears the entry down; toast_prune_actions drops entries whose toast expired
+// or was trimmed by the push_toast cap.
+// ---------------------------------------------------------------------------
+
+struct ToastBook {
+    std::map<uint64_t, ToastAction> actions;  // keyed by toast id
+};
+
+std::mutex g_toast_mu;
+std::map<const AppState*, ToastBook> g_toast_books;
+
+// ---------------------------------------------------------------------------
 // Session / tab / runtime helpers
 // ---------------------------------------------------------------------------
 
@@ -437,8 +454,14 @@ AppState::~AppState() {
         std::lock_guard<std::mutex> lk(g_approval_mu);
         g_approvals.erase(this);
     }
-    std::lock_guard<std::mutex> lk(g_book_mu);
-    g_books.erase(this);
+    {
+        std::lock_guard<std::mutex> lk(g_book_mu);
+        g_books.erase(this);
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_toast_mu);
+        g_toast_books.erase(this);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -800,6 +823,13 @@ bool snooze_thread(AppState& st, const std::string& id, uint64_t until_ms) {
     if (st.store) (void)st.store->save_meta(*m);
     const std::string when = format_snooze_until(until_ms, unix_time_ms());
     st.push_toast("Thread snoozed", m->title.empty() ? when : m->title + " · " + when);
+    // L15: attach an Undo action to the toast just pushed (push_toast appends,
+    // so the new toast is at the back of the list). The toast's action button
+    // wakes the thread again via unsnooze_thread (dispatched in event_toasts).
+    if (!st.toasts.empty()) {
+        toast_set_action(st, st.toasts.back().id,
+                         ToastAction{ToastActionKind::UnsnoozeThread, "Undo", id});
+    }
     return true;
 }
 
@@ -1476,6 +1506,48 @@ void AppState::toggle_theme() {
 // Toasts, links & previews
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Toast actions (L15) — registry backed, see the ToastBook above.
+// ---------------------------------------------------------------------------
+
+void toast_set_action(AppState& st, uint64_t toast_id, ToastAction action) {
+    std::lock_guard<std::mutex> lk(g_toast_mu);
+    g_toast_books[&st].actions[toast_id] = std::move(action);
+}
+
+std::optional<ToastAction> toast_get_action(const AppState& st, uint64_t toast_id) {
+    std::lock_guard<std::mutex> lk(g_toast_mu);
+    const auto bit = g_toast_books.find(&st);
+    if (bit == g_toast_books.end()) return std::nullopt;
+    const auto it = bit->second.actions.find(toast_id);
+    if (it == bit->second.actions.end()) return std::nullopt;
+    return it->second;
+}
+
+void toast_clear_action(AppState& st, uint64_t toast_id) {
+    std::lock_guard<std::mutex> lk(g_toast_mu);
+    const auto bit = g_toast_books.find(&st);
+    if (bit == g_toast_books.end()) return;
+    bit->second.actions.erase(toast_id);
+}
+
+void toast_prune_actions(AppState& st) {
+    std::lock_guard<std::mutex> lk(g_toast_mu);
+    const auto bit = g_toast_books.find(&st);
+    if (bit == g_toast_books.end()) return;
+    auto& actions = bit->second.actions;
+    for (auto it = actions.begin(); it != actions.end();) {
+        const uint64_t id = it->first;
+        const bool live = std::any_of(st.toasts.begin(), st.toasts.end(),
+                                      [id](const ToastItem& t) { return t.id == id; });
+        if (live) {
+            ++it;
+        } else {
+            it = actions.erase(it);
+        }
+    }
+}
+
 void AppState::push_toast(std::string title, std::string detail, bool is_error) {
     ToastItem toast;
     toast.id = next_toast_id++;
@@ -1487,6 +1559,7 @@ void AppState::push_toast(std::string title, std::string detail, bool is_error) 
     constexpr size_t kMaxStoredToasts = 8;
     if (toasts.size() > kMaxStoredToasts) {
         toasts.erase(toasts.begin(), toasts.end() - static_cast<std::ptrdiff_t>(kMaxStoredToasts));
+        toast_prune_actions(*this);  // L15: trimmed toasts lose their actions
     }
 }
 
@@ -1598,7 +1671,10 @@ bool AppState::poll_agent_events() {
                                         return t.expires_at_ms != 0 && now >= t.expires_at_ms;
                                     }),
                      toasts.end());
-        if (toasts.size() != before) changed = true;
+        if (toasts.size() != before) {
+            toast_prune_actions(*this);  // L15: expired toasts lose their actions
+            changed = true;
+        }
     }
 
     // Auto-wake threads whose snooze time has arrived (50 ms UI tick).
