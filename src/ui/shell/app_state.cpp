@@ -1509,7 +1509,8 @@ bool send_oldest_queued(AppState& st) {
 // Refuses with a clear toast — never silently — when (a) the agent is
 // running, (b) no failed turn / no preceding user message exists, or
 // (c) queued or steering turns are pending (the rewind truncates EVERYTHING
-// after the index; a pending queue must never be wiped from under the user).
+// after the index; a pending queue must never be wiped from under the user),
+// or (d) the nearest prompt is the synthetic summary anchor left by compaction.
 // Image attachments are not resent: the retry resends the prompt TEXT, so an
 // images-only failed prompt is refused rather than retried without its
 // images. Returns true when a new turn started.
@@ -1594,6 +1595,17 @@ bool retry_failed_turn(AppState& st, const std::string& sid) {
     }
     if (user_idx == std::string::npos) {
         st.push_toast("Nothing to retry", "No user message before the failed turn", true);
+        return false;
+    }
+    // Summary compaction preserves old error annotations but replaces their
+    // original prompt with a synthetic user message. Never rewind to that
+    // anchor: doing so would delete the compacted transcript and resend the
+    // summary as though it were the user's prompt.
+    if (!is_retry_anchor_valid(messages[user_idx])) {
+        st.push_toast("Retry unavailable",
+                      "The failed turn is anchored to a synthetic conversation summary; "
+                      "no messages were changed",
+                      true);
         return false;
     }
 

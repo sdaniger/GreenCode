@@ -4,6 +4,7 @@
 
 #include <charconv>
 #include <chrono>
+#include <cctype>
 #include <map>
 #include <sstream>
 #include <thread>
@@ -370,6 +371,31 @@ std::unique_ptr<ITool> make_delegate_tool(const std::shared_ptr<DelegateState>& 
 }
 
 }  // namespace
+
+bool is_synthetic_summary_anchor(std::string_view text) noexcept {
+    constexpr std::string_view marker = "[Conversation summary]";
+    if (!text.starts_with(marker)) return false;
+    // compact.cpp writes marker + '\n' at byte zero. Treat the marker alone,
+    // CRLF, and other whitespace boundaries as synthetic too (fail closed for
+    // malformed/hand-edited handoffs), but do not reject a longer word such as
+    // "[Conversation summary]ish" or marker-like prose later in a prompt.
+    if (text.size() == marker.size()) return true;
+    return std::isspace(static_cast<unsigned char>(text[marker.size()])) != 0;
+}
+
+bool is_retry_anchor_valid(std::string_view text) noexcept {
+    return !is_synthetic_summary_anchor(text);
+}
+
+bool is_retry_anchor_valid(const Message& message) {
+    std::string text;
+    for (const Block& block : message.content) {
+        if (block.kind != Block::Kind::Text) continue;
+        if (!text.empty()) text += '\n';
+        text += block.text;
+    }
+    return is_retry_anchor_valid(text);
+}
 
 AgentSession::AgentSession(Config cfg, SessionMeta meta, std::shared_ptr<SessionStore> store)
     : cfg_(std::move(cfg)), meta_(std::move(meta)), store_(std::move(store)) {

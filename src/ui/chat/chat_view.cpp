@@ -192,10 +192,15 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             // Stale-frame guard: re-resolve the live recovery target and
             // require the same error turn + prompt text this frame rendered.
             const chat::ErrorRecoveryTarget target = chat::find_last_error_recovery(st);
-            if (!rt || target.error_turn != hit.a || target.user_turn == std::string::npos ||
-                target.error_turn >= rt->turns.size() || target.user_turn >= rt->turns.size()) {
+            if (!rt || target.error_turn != hit.a || target.error_turn >= rt->turns.size()) return true;
+            if (target.user_turn != std::string::npos && !target.anchor_valid) {
+                st.push_toast("Edit & resend unavailable",
+                              "The failed turn is anchored to a synthetic conversation summary; "
+                              "draft and transcript unchanged",
+                              true);
                 return true;
             }
+            if (target.user_turn == std::string::npos || target.user_turn >= rt->turns.size()) return true;
             const std::string& prompt = rt->turns[target.user_turn].text;
             if (prompt != hit.payload) return true;
             // Mirror the Alt+Up recall: never clobber an in-progress draft.
@@ -229,10 +234,15 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             // live recovery target and require the same error turn + prompt
             // text this frame rendered.
             const chat::ErrorRecoveryTarget target = chat::find_last_error_recovery(st);
-            if (!rt || target.error_turn != hit.a || target.user_turn == std::string::npos ||
-                target.error_turn >= rt->turns.size() || target.user_turn >= rt->turns.size()) {
+            if (!rt || target.error_turn != hit.a || target.error_turn >= rt->turns.size()) return true;
+            if (target.user_turn != std::string::npos && !target.anchor_valid) {
+                st.push_toast("Retry unavailable",
+                              "The failed turn is anchored to a synthetic conversation summary; "
+                              "no messages were changed",
+                              true);
                 return true;
             }
+            if (target.user_turn == std::string::npos || target.user_turn >= rt->turns.size()) return true;
             if (rt->turns[target.user_turn].text != hit.payload) return true;
             // True retry: rewind + resend through the existing send path.
             // Unlike ErrorRecall this never touches the composer draft.

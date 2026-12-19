@@ -622,10 +622,14 @@ void render_transcript(IRenderer& r, ChatCtx& ctx, Rect area);
 // transcript.cpp): the LAST turn of the active thread with a non-empty error
 // plus the nearest User turn at or before it — the prompt that failed, which
 // "Edit & resend" recalls into the composer. Fields are npos when the active
-// thread has no error annotation (or no user prompt before it).
+// thread has no error annotation (or no user prompt before it). anchor_valid
+// is false for a missing anchor and for the synthetic summary anchor created
+// by compaction; Retry and Edit & resend are hidden in either case, while Copy
+// error remains available whenever error_turn is set.
 struct ErrorRecoveryTarget {
     size_t error_turn = std::string::npos;
     size_t user_turn = std::string::npos;
+    bool anchor_valid = false;
 };
 ErrorRecoveryTarget find_last_error_recovery(AppState& st);
 

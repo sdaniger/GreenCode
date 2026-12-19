@@ -27,6 +27,16 @@ struct SlashCommandInfo {
     std::string description;  // one line shown by /help
 };
 
+// Summary compaction inserts a synthetic user message whose text starts with
+// "[Conversation summary]\n". It is context for the next model turn, not a
+// real prompt that can be rewound and resent. These shared predicates let all
+// frontends fail closed for that anchor without matching marker-like prose in
+// the middle of an ordinary prompt. The Message overload flattens text blocks
+// exactly as the retry paths do (joined with newlines).
+bool is_synthetic_summary_anchor(std::string_view text) noexcept;
+bool is_retry_anchor_valid(std::string_view text) noexcept;
+bool is_retry_anchor_valid(const Message& message);
+
 struct ModelHandoffReport {
     std::string session_id;
     std::string previous_model;

@@ -270,13 +270,15 @@ void render_turn(IRenderer& r, ChatCtx& ctx, size_t idx, Point origin, float col
         }
         // Recovery affordances on the LAST error annotation only: a hover
         // probe over the whole box (never consumes clicks, so the box body
-        // keeps its click-through behavior) plus, while hovered, "Retry" /
-        // "Edit & resend" / "Copy error" buttons in the strip the layout
-        // reserved. Older error annotations register nothing and stay clean.
+        // keeps its click-through behavior) plus, while hovered, recovery
+        // buttons in the strip the layout reserved. "Copy error" is always
+        // available; "Retry" and "Edit & resend" require a valid real-prompt
+        // anchor. Older error annotations register nothing and stay clean.
         if (recovery.error_turn == idx) {
             ctx.add_hit_clipped(box, view, HitKind::ErrorBoxHover, static_cast<uint32_t>(idx));
             if (ctx.hovered_error_turn == static_cast<int>(idx)) {
-                const bool can_recall = recovery.user_turn != std::string::npos &&
+                const bool can_recall = recovery.anchor_valid &&
+                                        recovery.user_turn != std::string::npos &&
                                         recovery.user_turn < rt->turns.size();
                 const float btn_size = metrics::TEXT_UI_XS;
                 const float strip_y = box.y + box.h - 8.f - kErrorBtnH;
@@ -422,6 +424,10 @@ ErrorRecoveryTarget find_last_error_recovery(AppState& st) {
         for (size_t j = i + 1; j-- > 0;) {
             if (turns[j].kind == TranscriptTurn::Kind::User) {
                 out.user_turn = j;
+                // A compacted summary is not a recoverable user prompt. Keep
+                // the index for diagnostics/stale-hit checks, but mark the
+                // anchor invalid so only Copy error is offered.
+                out.anchor_valid = is_retry_anchor_valid(turns[j].text);
                 break;
             }
         }

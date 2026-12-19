@@ -717,8 +717,9 @@ std::string message_flat_text(const Message& m) {
 // in-memory line list from the truncated transcript so no stale
 // error/assistant lines remain, and resends the same text. Refuses while a
 // turn is running, while queued turns are pending (the rewind truncates
-// everything after the index and would silently wipe the queue), and when no
-// failed turn or preceding user message exists.
+// everything after the index and would silently wipe the queue), when no
+// failed turn or preceding user message exists, or when that message is the
+// synthetic summary anchor left by compaction.
 void slash_retry(TuiState& st) {
     if (st.running) {
         push_line(st, LineKind::Error, "cannot retry while a turn is running - wait for it to finish");
@@ -753,6 +754,15 @@ void slash_retry(TuiState& st) {
     }
     if (user_idx == std::string::npos) {
         push_line(st, LineKind::Error, "no user message found for the failed turn");
+        return;
+    }
+    // A summary handoff can preserve an old error annotation next to the
+    // synthetic summary user message. Rewinding to that anchor would erase the
+    // whole compacted transcript and resend summary text as a new prompt.
+    if (!is_retry_anchor_valid(msgs[user_idx])) {
+        push_line(st, LineKind::Error,
+                  "cannot retry: the failed turn is anchored to a synthetic conversation summary; "
+                  "transcript unchanged");
         return;
     }
     const std::string text = message_flat_text(msgs[user_idx]);
