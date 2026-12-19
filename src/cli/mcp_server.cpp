@@ -6,6 +6,8 @@
 #include <fstream>
 #include <thread>
 
+#include "greencode/core/workflow.hpp"
+
 namespace greencode::cli {
 namespace {
 
@@ -17,7 +19,8 @@ namespace fs = std::filesystem;
 // back to the native implementations below.
 const char* kSafeTools[] = {"read", "write", "edit", "glob", "grep", "ls", "git_status", "git_diff",
                             "search_threads", "wait_thread", "stop_thread", "queue_list", "queue_add",
-                            "queue_remove", "queue_edit", "queue_clear", "queue_steer"};
+                            "queue_remove", "queue_edit", "queue_clear", "queue_steer", "workflow_runs",
+                            "workflow_questions", "workflow_approve", "workflow_cancel"};
 
 struct McpToolEntry {
     ToolDef def;
@@ -592,7 +595,85 @@ ToolOutput native_queue_steer(const Json& args) {
                                            queue_short_id(*id));
 }
 
-ToolOutput call_native_tool(const std::string& name, const Json& args, const fs::path& cwd) {
+// ---------------------------------------------------------------------------
+// Workflow tools (durable runs, schedules' output, human approvals) — the
+// agent-facing counterpart of the `workflow` CLI and the serve routes.
+// ---------------------------------------------------------------------------
+
+// Full run ids are printed (never truncated): agents pass them straight back
+// to workflow_approve / workflow_cancel, and prefix matching only works when
+// the prefix is unambiguous.
+ToolOutput native_workflow_runs(const Json& args) {
+    const int64_t limit_arg = args.get_int("limit", 10);
+    const size_t limit = static_cast<size_t>(std::max<int64_t>(1, std::min<int64_t>(limit_arg, 50)));
+    auto runs = list_workflow_runs();
+    if (!runs.ok) return ToolOutput{"workflow_runs: " + runs.err, true};
+    if (runs.value().empty()) return ToolOutput{"no workflow runs recorded yet", false};
+    std::string out;
+    size_t n = 0;
+    for (const auto& r : runs.value()) {
+        if (n++ >= limit) break;
+        out += r.run_id + "  " + workflow_run_status_to_str(r.status) + "  " +
+               r.trigger + "  " + r.workflow_name;
+        if (!r.error.empty()) {
+            std::string err = r.error;
+            if (err.size() > 120) err = err.substr(0, 120) + "...";
+            out += "  — " + err;
+        }
+        out += "\n";
+    }
+    if (runs.value().size() > limit)
+        out += "... " + std::to_string(runs.value().size() - limit) + " more (pass a larger limit)\n";
+    return ToolOutput{out, false};
+}
+
+ToolOutput native_workflow_questions(const Json& args) {
+    (void)args;
+    auto pending = list_pending_approvals();
+    if (!pending.ok) return ToolOutput{"workflow_questions: " + pending.err, true};
+    if (pending.value().empty()) return ToolOutput{"no workflows waiting for approval", false};
+    const uint64_t now = unix_time_ms();
+    std::string out;
+    for (const auto& r : pending.value()) {
+        const uint64_t waited_min = r.approval_requested_at > 0 && now > r.approval_requested_at
+                                        ? (now - r.approval_requested_at) / 60000
+                                        : 0;
+        out += r.run_id + "  " + r.workflow_name + "  step '" + r.pending_approval_step +
+               "'  waiting " + std::to_string(waited_min) + "m\n  question: " + r.pending_approval_question +
+               "\n  answer with: workflow_approve {id, approve: true|false, reason?}\n";
+    }
+    return ToolOutput{out, false};
+}
+
+ToolOutput native_workflow_approve(const Json& args, const Config& cfg) {
+    const std::string id = args.get_str("id");
+    if (id.empty()) return ToolOutput{"workflow_approve: missing 'id' (run id or prefix)", true};
+    if (!args.contains("approve"))
+        return ToolOutput{"workflow_approve: missing 'approve' (true to resume, false to reject) — never defaults", true};
+    const bool approve = args.get_bool("approve", false);
+    const std::string reason = args.get_str("reason");
+    auto rec = answer_workflow_approval(id, approve, reason, cfg, nullptr);
+    if (!rec.ok) return ToolOutput{"workflow_approve: " + rec.err, true};
+    std::string out = "run " + rec.value().run_id + " -> " +
+                      workflow_run_status_to_str(rec.value().status);
+    if (!rec.value().error.empty()) out += " — " + rec.value().error;
+    if (rec.value().status == WorkflowRunStatus::WaitingForApproval)
+        out += "\nstill waiting on step '" + rec.value().pending_approval_step + "' (chained gate)";
+    return ToolOutput{out, false};  // the run status is in the text; the call itself succeeded
+}
+
+ToolOutput native_workflow_cancel(const Json& args) {
+    const std::string id = args.get_str("id");
+    if (id.empty()) return ToolOutput{"workflow_cancel: missing 'id' (run id or prefix)", true};
+    auto rec = cancel_workflow_run(id, args.get_str("reason"));
+    if (!rec.ok) return ToolOutput{"workflow_cancel: " + rec.err, true};
+    return ToolOutput{"run " + rec.value().run_id + " cancelled" +
+                          (rec.value().error.empty() ? "" : " — " + rec.value().error),
+                      false};
+}
+
+ToolOutput call_native_tool(const std::string& name, const Json& args, const fs::path& cwd,
+                            const Config& cfg) {
     if (name == "read") return native_read(args, cwd);
     if (name == "write") return native_write(args, cwd);
     if (name == "edit") return native_edit(args, cwd);
@@ -610,6 +691,10 @@ ToolOutput call_native_tool(const std::string& name, const Json& args, const fs:
     if (name == "queue_edit") return native_queue_edit(args);
     if (name == "queue_clear") return native_queue_clear(args);
     if (name == "queue_steer") return native_queue_steer(args);
+    if (name == "workflow_runs") return native_workflow_runs(args);
+    if (name == "workflow_questions") return native_workflow_questions(args);
+    if (name == "workflow_approve") return native_workflow_approve(args, cfg);
+    if (name == "workflow_cancel") return native_workflow_cancel(args);
     return ToolOutput{"unknown tool: " + name, true};
 }
 
@@ -782,6 +867,43 @@ ToolDef native_definition(const std::string& name) {
             })},
             {"required", json_arr({"id"})}
         });
+    } else if (name == "workflow_runs") {
+        d.description = "List recent GreenCode workflow run records (newest first): run id, status, trigger, workflow name and error snippet. Durable runs persist across restarts.";
+        d.schema = json_obj({
+            {"type", "object"},
+            {"properties", json_obj({
+                {"limit", prop_schema("integer", "Max runs to list (1-50, default 10)")}
+            })},
+            {"required", json_arr({})}
+        });
+    } else if (name == "workflow_questions") {
+        d.description = "List GreenCode workflow runs waiting for human approval (t3code 'Needs you'): run id, workflow, gated step, the question and how long it has been waiting. Answer with workflow_approve.";
+        d.schema = json_obj({
+            {"type", "object"},
+            {"properties", Json::object()},
+            {"required", json_arr({})}
+        });
+    } else if (name == "workflow_approve") {
+        d.description = "Answer a GreenCode workflow run's pending human-approval question. approve=true resumes the run from the gated step (completed steps are not re-executed; a later chained gate may pause again); approve=false rejects and cancels the run. 'approve' is REQUIRED — it never defaults. Fails closed if the workflow file changed incompatibly while waiting.";
+        d.schema = json_obj({
+            {"type", "object"},
+            {"properties", json_obj({
+                {"id", prop_schema("string", "Run id or unambiguous prefix (from workflow_questions)")},
+                {"approve", prop_schema("boolean", "true to resume, false to reject and cancel (required)")},
+                {"reason", prop_schema("string", "Optional reason recorded with the decision")}
+            })},
+            {"required", json_arr({"id", "approve"})}
+        });
+    } else if (name == "workflow_cancel") {
+        d.description = "Withdraw a GreenCode workflow run that is waiting for human approval (mirrors t3code withdraw+cancel). Refuses runs in any other status.";
+        d.schema = json_obj({
+            {"type", "object"},
+            {"properties", json_obj({
+                {"id", prop_schema("string", "Run id or unambiguous prefix")},
+                {"reason", prop_schema("string", "Optional cancellation reason")}
+            })},
+            {"required", json_arr({"id"})}
+        });
     } else {
         d.description = "Workspace tool.";
         d.schema = json_obj({{"type", "object"}, {"properties", Json::object()}});
@@ -842,7 +964,7 @@ void handle_message(McpServer& srv, const std::string& line) {
             out = srv.registry->invoke(name, arguments, srv.ctx);
             srv.events.drain();  // no UI attached; drop tool events
         } else {
-            out = call_native_tool(name, arguments, srv.cwd);
+            out = call_native_tool(name, arguments, srv.cwd, srv.cfg);
         }
         Json content = json_arr({json_obj({{"type", "text"}, {"text", out.content}})});
         rpc_send_response(id, json_obj({{"content", content}, {"isError", out.is_error}}));
