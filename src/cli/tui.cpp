@@ -1,5 +1,7 @@
 #include "internal.hpp"
 
+#include "greencode/core/workflow.hpp"
+
 #include <cstdio>
 #include <signal.h>
 #include <sys/ioctl.h>
@@ -619,6 +621,11 @@ void slash_help(TuiState& st) {
         "/queue | /queue clear | /queue remove <n> | /queue edit <n> <text> | /queue steer <n> - manage queued follow-ups",
         "/steer <text> - inject text into the running turn (while a turn runs)",
         "/queue <text> - enqueue text as the next turn (while a turn runs, overrides follow_up = steer)",
+        "/workflows [n] - list the n most recent workflow runs (default 10)",
+        "/schedules - list workflow schedules (next due, run count, last status)",
+        "/questions - list workflow runs waiting for human approval",
+        "/approve <run-id> yes|no [reason] - answer a waiting workflow run (yes resumes it)",
+        "/wf-cancel <run-id> [reason] - withdraw a workflow run waiting for approval",
         "keys: Enter send (follow_up setting decides queue vs steer while a turn runs) | Alt+Enter or Ctrl+J newline | Alt+Up recall last queued into draft | Up/Down history | Esc cancel turn | Ctrl+C clear draft (twice to quit)",
     };
     for (const char* line : kLines) push_line(st, LineKind::Info, line);
@@ -781,6 +788,153 @@ void handle_queue_arg(TuiState& st, const std::string& arg, bool running) {
     usage();
 }
 
+// ---------------------------------------------------------------------------
+// Workflow slash commands: durable run records, schedules, and human-approval
+// gates (mirrors `greencode-cli workflow list|schedule list|questions|
+// approve|cancel`; run-id prefixes resolve in the core functions).
+// ---------------------------------------------------------------------------
+
+void slash_workflows(TuiState& st, const std::string& arg) {
+    size_t limit = 10;
+    if (!arg.empty()) {
+        int n = 0;
+        try {
+            n = std::stoi(arg);
+        } catch (...) {
+            n = 0;
+        }
+        if (n < 1) {
+            push_line(st, LineKind::Error, "usage: /workflows [n] - list the n most recent workflow runs");
+            return;
+        }
+        limit = static_cast<size_t>(n);
+    }
+    const auto runs = list_workflow_runs();  // newest first
+    if (!runs.ok) {
+        push_line(st, LineKind::Error, "workflows: " + runs.err);
+        return;
+    }
+    if (runs.value().empty()) {
+        push_line(st, LineKind::Info, "no workflow runs");
+        return;
+    }
+    size_t shown = 0;
+    for (const auto& r : runs.value()) {
+        if (shown >= limit) break;
+        std::string line = r.run_id + " " + workflow_run_status_to_str(r.status) + " " + r.trigger + " " +
+                           truncate_text(r.workflow_name, 24) + " " + format_timestamp_ms(r.created_at);
+        if (!r.error.empty()) line += " | " + first_line(r.error, 80);
+        push_line(st, LineKind::Info, line);
+        ++shown;
+    }
+    if (shown < runs.value().size()) {
+        push_line(st, LineKind::Info,
+                  "... " + std::to_string(runs.value().size() - shown) + " older (use /workflows <n>)");
+    }
+}
+
+void slash_schedules(TuiState& st) {
+    const auto scheds = list_workflow_schedules();  // by next_due_at
+    if (!scheds.ok) {
+        push_line(st, LineKind::Error, "schedules: " + scheds.err);
+        return;
+    }
+    if (scheds.value().empty()) {
+        push_line(st, LineKind::Info, "no workflow schedules");
+        return;
+    }
+    for (const auto& s : scheds.value()) {
+        const std::string when = s.kind == "daily" ? "daily " + s.daily_hhmm
+                                                   : s.kind + " every " + format_interval_ms(s.interval_ms);
+        push_line(st, LineKind::Info,
+                  s.id + " " + truncate_text(s.name, 20) + " " + when + " next " +
+                      format_timestamp_ms(s.next_due_at) + " runs " + std::to_string(s.run_count) + " last " +
+                      (s.last_status.empty() ? "-" : s.last_status));
+    }
+}
+
+void slash_questions(TuiState& st) {
+    const auto pending = list_pending_approvals();  // longest-waiting first
+    if (!pending.ok) {
+        push_line(st, LineKind::Error, "questions: " + pending.err);
+        return;
+    }
+    if (pending.value().empty()) {
+        push_line(st, LineKind::Info, "no workflows waiting for approval");
+        return;
+    }
+    for (const auto& r : pending.value()) {
+        std::string line = r.run_id + " " + truncate_text(r.workflow_name, 20) + " step " +
+                           truncate_text(r.pending_approval_step, 16) + " since " +
+                           format_timestamp_ms(r.approval_requested_at);
+        if (!r.pending_approval_question.empty()) {
+            line += " | " + first_line(r.pending_approval_question, 60);
+        }
+        push_line(st, LineKind::Info, line);
+    }
+    push_line(st, LineKind::Info,
+              "answer with: /approve <run-id> yes|no [reason] | withdraw with: /wf-cancel <run-id> [reason]");
+}
+
+void slash_approve(TuiState& st, const std::string& arg) {
+    const size_t sp = arg.find(' ');
+    const std::string run_id = sp == std::string::npos ? arg : arg.substr(0, sp);
+    const std::string rest = sp == std::string::npos ? "" : trim_copy(arg.substr(sp + 1));
+    const size_t sp2 = rest.find(' ');
+    const std::string answer = sp2 == std::string::npos ? rest : rest.substr(0, sp2);
+    const std::string reason = sp2 == std::string::npos ? "" : trim_copy(rest.substr(sp2 + 1));
+    if (run_id.empty() || (answer != "yes" && answer != "no")) {
+        push_line(st, LineKind::Error, "usage: /approve <run-id> yes|no [reason]");
+        return;
+    }
+    // yes resumes the run synchronously from the gated step (same semantics as
+    // `workflow approve --yes`); no records the rejection and cancels the run.
+    const auto rec = answer_workflow_approval(run_id, answer == "yes", reason, st.cfg, nullptr);
+    if (!rec.ok) {
+        push_line(st, LineKind::Error, "approve: " + rec.err);
+        return;
+    }
+    const WorkflowRunRecord& r = rec.value();
+    if (r.status == WorkflowRunStatus::WaitingForApproval) {
+        // A later gate in the chain paused the resumed run again.
+        push_line(st, LineKind::Info,
+                  "run " + r.run_id + " paused again before step '" + r.pending_approval_step +
+                      "' waiting for approval");
+        if (!r.pending_approval_question.empty()) {
+            push_line(st, LineKind::Info, "question: " + first_line(r.pending_approval_question, 80));
+        }
+        push_line(st, LineKind::Info, "answer with: /approve " + r.run_id + " yes|no [reason]");
+        return;
+    }
+    if (r.status == WorkflowRunStatus::Completed) {
+        push_line(st, LineKind::Info, "run " + r.run_id + " completed");
+        return;
+    }
+    push_line(st, r.status == WorkflowRunStatus::Failed ? LineKind::Error : LineKind::Info,
+              "run " + r.run_id + " " + workflow_run_status_to_str(r.status) +
+                  (r.error.empty() ? "" : ": " + first_line(r.error, 80)));
+}
+
+void slash_wf_cancel(TuiState& st, const std::string& arg) {
+    const size_t sp = arg.find(' ');
+    const std::string run_id = sp == std::string::npos ? arg : arg.substr(0, sp);
+    const std::string reason = sp == std::string::npos ? "" : trim_copy(arg.substr(sp + 1));
+    if (run_id.empty()) {
+        push_line(st, LineKind::Error, "usage: /wf-cancel <run-id> [reason]");
+        return;
+    }
+    const auto rec = cancel_workflow_run(run_id, reason);
+    if (!rec.ok) {
+        push_line(st, LineKind::Error, "wf-cancel: " + rec.err);
+        return;
+    }
+    push_line(st, LineKind::Info,
+              "cancelled run " + rec.value().run_id + " (" + rec.value().workflow_name + ")");
+    if (!rec.value().error.empty()) {
+        push_line(st, LineKind::Info, "reason: " + first_line(rec.value().error, 80));
+    }
+}
+
 void handle_slash(TuiState& st, const std::string& text) {
     size_t sp = text.find(' ');
     std::string cmd = text.substr(1, sp == std::string::npos ? std::string::npos : sp - 1);
@@ -863,6 +1017,16 @@ void handle_slash(TuiState& st, const std::string& text) {
         return;
     } else if (cmd == "steer") {
         push_line(st, LineKind::Info, "/steer <text> injects into the running turn - only meaningful while a turn runs");
+    } else if (cmd == "workflows") {
+        slash_workflows(st, arg);
+    } else if (cmd == "schedules") {
+        slash_schedules(st);
+    } else if (cmd == "questions") {
+        slash_questions(st);
+    } else if (cmd == "approve") {
+        slash_approve(st, arg);
+    } else if (cmd == "wf-cancel") {
+        slash_wf_cancel(st, arg);
     } else if (AgentSession::is_slash_command(text)) {
         // Core-handled command (e.g. /usage, /export): run it through the session;
         // the event pump renders the Notify/Error output as lines.
