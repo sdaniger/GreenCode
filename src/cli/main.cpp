@@ -3,6 +3,14 @@
 #include <cstdio>
 #include <ctime>
 
+namespace greencode::cli {
+// Set when --cron <expr> is parsed in main() below; consumed by
+// cmd_workflow_schedule in subcommands.cpp. Kept as a namespace-scope
+// variable (instead of a CliOptions field) because src/cli/internal.hpp is
+// outside the cron feature's file scope.
+std::optional<std::string> g_workflow_cron;
+}  // namespace greencode::cli
+
 namespace {
 
 void print_usage() {
@@ -21,8 +29,11 @@ void print_usage() {
         "  service install [--dry-run] | status | restart | uninstall   (launchd/systemd user)\n"
         "  guest-link create <thread-id> [hours] | list | revoke <token>   (read-only links for serve)\n"
         "  workflow run <file.json|toml> | run --due | list | show <run-id>\n"
-        "          schedule add <file> (--every <dur> | --at <HH:MM>) [--name <n>]\n"
-        "          schedule list | schedule remove <id>   (durable runs + schedules)\n"
+        "          schedule add <file> (--every <dur> | --at <HH:MM> | --cron <expr>) [--name <n>]\n"
+        "          schedule list | schedule remove <id>\n"
+        "                                              (durable runs + schedules; --cron takes a\n"
+        "                                              5-field expression: minute hour day-of-month\n"
+        "                                              month day-of-week, matched in local time)\n"
         "          questions [--json]                     (runs waiting for human approval)\n"
         "          approve <run-id> (--yes | --no | --choice <value>) [--reason <text>]\n"
         "                                                       (answer an approval gate)\n"
@@ -117,6 +128,10 @@ int main(int argc, char** argv) {
                 auto v = need_value("--at");
                 if (!v.has_value()) return 2;
                 opts.workflow_at = *v;
+            } else if (a == "--cron") {
+                auto v = need_value("--cron");
+                if (!v.has_value()) return 2;
+                g_workflow_cron = *v;
             } else if (a == "--name") {
                 auto v = need_value("--name");
                 if (!v.has_value()) return 2;

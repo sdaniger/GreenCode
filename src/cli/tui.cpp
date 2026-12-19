@@ -932,6 +932,7 @@ void slash_schedules(TuiState& st) {
     }
     for (const auto& s : scheds.value()) {
         const std::string when = s.kind == "daily" ? "daily " + s.daily_hhmm
+                                 : s.kind == "cron" ? "cron " + s.cron_expr
                                                    : s.kind + " every " + format_interval_ms(s.interval_ms);
         push_line(st, LineKind::Info,
                   s.id + " " + truncate_text(s.name, 20) + " " + when + " next " +

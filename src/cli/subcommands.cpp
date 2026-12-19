@@ -11,6 +11,11 @@
 #include "greencode/core/workflow.hpp"
 
 namespace greencode::cli {
+
+// Defined in main.cpp: set when --cron <expr> is parsed (kept out of
+// CliOptions because src/cli/internal.hpp is outside the cron file scope).
+extern std::optional<std::string> g_workflow_cron;
+
 namespace {
 
 namespace fs = std::filesystem;
@@ -470,12 +475,16 @@ int usage_workflow() {
     std::fprintf(stderr,
                  "usage: greencode-cli workflow run <file.json|toml> | run --due [--json]\n"
                  "       greencode-cli workflow list [--json] | show <run-id> [--json]\n"
-                 "       greencode-cli workflow schedule add <file> (--every <dur> | --at <HH:MM>) [--name <n>]\n"
+                 "       greencode-cli workflow schedule add <file> (--every <dur> | --at <HH:MM> | --cron <expr>) [--name <n>]\n"
                  "       greencode-cli workflow schedule list [--json] | schedule remove <id>\n"
                  "       greencode-cli workflow questions [--json]\n"
                  "       greencode-cli workflow approve <run-id> (--yes | --no | --choice <value>) [--reason <text>] [--json]\n"
                  "       greencode-cli workflow cancel <run-id> [--reason <text>] [--json]\n"
                  "durations accept 500ms | 30s | 5m | 2h | 1d (a bare number is seconds).\n"
+                 "cron expressions have 5 fields (minute hour day-of-month month day-of-week)\n"
+                 "and support *, */n steps, lists, ranges and 3-letter month/day names\n"
+                 "(jan..dec, sun..sat); day-of-week takes 0-7 with 0 and 7 = Sunday. fields\n"
+                 "match in local time; L, W, #, ? and @macros are rejected.\n"
                  "schedules fire only when a `workflow run --due` sweep executes them;\n"
                  "no system scheduler is installed. runs and schedules persist under the\n"
                  "GreenCode home (workflow-runs/, workflow-schedules/).\n"
@@ -850,9 +859,10 @@ int cmd_workflow_schedule(const std::vector<std::string>& args, const CliOptions
         const std::string& file = args[1];
         const bool have_every = opts.workflow_every.has_value();
         const bool have_at = opts.workflow_at.has_value();
-        if (have_every == have_at) {
+        const bool have_cron = g_workflow_cron.has_value();
+        if (static_cast<int>(have_every) + static_cast<int>(have_at) + static_cast<int>(have_cron) != 1) {
             std::fprintf(stderr,
-                         "workflow schedule add: pass exactly one of --every <dur> or --at <HH:MM>\n");
+                         "workflow schedule add: pass exactly one of --every <dur>, --at <HH:MM> or --cron <expr>\n");
             return 2;
         }
         const auto wf = load_workflow_file(file);
@@ -863,6 +873,7 @@ int cmd_workflow_schedule(const std::vector<std::string>& args, const CliOptions
         std::string kind;
         uint64_t interval_ms = 0;
         std::string daily_hhmm;
+        std::string cron_expr;
         if (have_every) {
             const auto parsed = parse_interval_ms(*opts.workflow_every);
             if (!parsed.ok) {
@@ -871,7 +882,7 @@ int cmd_workflow_schedule(const std::vector<std::string>& args, const CliOptions
             }
             kind = "interval";
             interval_ms = parsed.value();
-        } else {
+        } else if (have_at) {
             const auto parsed = parse_daily_hhmm(*opts.workflow_at);
             if (!parsed.ok) {
                 std::fprintf(stderr, "workflow schedule add: %s\n", parsed.err.c_str());
@@ -881,11 +892,19 @@ int cmd_workflow_schedule(const std::vector<std::string>& args, const CliOptions
             std::snprintf(buf, sizeof buf, "%02d:%02d", parsed.value().first, parsed.value().second);
             kind = "daily";
             daily_hhmm = buf;
+        } else {
+            const auto parsed = parse_cron_expression(*g_workflow_cron);
+            if (!parsed.ok) {
+                std::fprintf(stderr, "workflow schedule add: %s\n", parsed.err.c_str());
+                return 2;
+            }
+            kind = "cron";
+            cron_expr = parsed.value().source;
         }
         const std::string name =
             opts.workflow_name.has_value() ? *opts.workflow_name : wf.value().name;
         const auto sched =
-            add_workflow_schedule(workflow_abs_path(file), name, kind, interval_ms, daily_hhmm);
+            add_workflow_schedule(workflow_abs_path(file), name, kind, interval_ms, daily_hhmm, cron_expr);
         if (!sched.ok) {
             std::fprintf(stderr, "workflow schedule add: %s\n", sched.err.c_str());
             return 1;
@@ -894,6 +913,8 @@ int cmd_workflow_schedule(const std::vector<std::string>& args, const CliOptions
         std::printf("workflow: %s\n", sched.value().workflow_file.c_str());
         if (sched.value().kind == "daily") {
             std::printf("daily:    %s local\n", sched.value().daily_hhmm.c_str());
+        } else if (sched.value().kind == "cron") {
+            std::printf("cron:     %s local\n", sched.value().cron_expr.c_str());
         } else {
             std::printf("every:    %s\n", format_interval_ms(sched.value().interval_ms).c_str());
         }
@@ -918,13 +939,14 @@ int cmd_workflow_schedule(const std::vector<std::string>& args, const CliOptions
             std::printf("no workflow schedules\n");
             return 0;
         }
-        std::printf("%-24s %-20s %-14s %-16s %5s %s\n", "id", "name", "when", "next due", "runs",
+        std::printf("%-24s %-20s %-24s %-16s %5s %s\n", "id", "name", "when", "next due", "runs",
                     "last");
         for (const auto& s : scheds.value()) {
             const std::string when = s.kind == "daily" ? "daily " + s.daily_hhmm
+                                     : s.kind == "cron" ? "cron " + s.cron_expr
                                                        : "every " + format_interval_ms(s.interval_ms);
-            std::printf("%-24s %-20s %-14s %-16s %5llu %s\n", s.id.c_str(),
-                        truncate_text(s.name, 20).c_str(), truncate_text(when, 14).c_str(),
+            std::printf("%-24s %-20s %-24s %-16s %5llu %s\n", s.id.c_str(),
+                        truncate_text(s.name, 20).c_str(), truncate_text(when, 24).c_str(),
                         format_timestamp_ms(s.next_due_at).c_str(),
                         static_cast<unsigned long long>(s.run_count),
                         s.last_status.empty() ? "-" : s.last_status.c_str());

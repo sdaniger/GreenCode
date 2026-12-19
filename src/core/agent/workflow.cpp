@@ -781,6 +781,9 @@ Json WorkflowSchedule::to_json() const {
     j["kind"] = kind;
     j["interval_ms"] = static_cast<int64_t>(interval_ms);
     j["daily_hhmm"] = daily_hhmm;
+    // Emitted only for cron schedules so interval/daily records stay
+    // byte-identical to the pre-cron format.
+    if (kind == "cron") j["cron_expr"] = cron_expr;
     j["created_at"] = static_cast<int64_t>(created_at);
     j["next_due_at"] = static_cast<int64_t>(next_due_at);
     j["last_run_at"] = static_cast<int64_t>(last_run_at);
@@ -799,6 +802,7 @@ WorkflowSchedule WorkflowSchedule::from_json(const Json& j) {
     s.kind = j.get_str("kind", "interval");
     s.interval_ms = static_cast<uint64_t>(j.get_int("interval_ms", 0));
     s.daily_hhmm = j.get_str("daily_hhmm");
+    s.cron_expr = j.get_str("cron_expr");  // absent on pre-cron records: ""
     s.created_at = static_cast<uint64_t>(j.get_int("created_at", 0));
     s.next_due_at = static_cast<uint64_t>(j.get_int("next_due_at", 0));
     s.last_run_at = static_cast<uint64_t>(j.get_int("last_run_at", 0));
@@ -881,11 +885,359 @@ uint64_t next_daily_occurrence_ms(int hour, int minute, uint64_t now_ms) {
     return now_ms + 86400ull * 1000ull;  // mktime failure fallback: retry in 24h
 }
 
+namespace {
+
+// ---------------------------------------------------------------------------
+// Standard 5-field cron expressions (see workflow.hpp).
+// ---------------------------------------------------------------------------
+
+// One cron field's parsing rule.
+struct CronFieldSpec {
+    const char* name;               // used in error messages
+    int min_value;
+    int max_value;
+    const char* const* names;       // nullptr = numeric only
+    int name_count;
+    int name_base;                  // value of names[0]
+    bool dow_sunday_7;              // day-of-week: value 7 normalizes to 0 (Sunday)
+};
+
+const char* const kCronMonthNames[] = {"jan", "feb", "mar", "apr", "may", "jun",
+                                       "jul", "aug", "sep", "oct", "nov", "dec"};
+const char* const kCronDowNames[] = {"sun", "mon", "tue", "wed", "thu", "fri", "sat"};
+
+// Largest step accepted after '/': far beyond any field range, but rejects
+// absurd values (and keeps the int cast safe).
+constexpr uint64_t kCronMaxStep = 100000;
+
+// Search cap for next_cron_occurrence_ms, in days. Four years covers the
+// longest gap between two real occurrences (Feb 29 -> Feb 29 is at most 1461
+// days outside century years); impossible dates (Feb 30) exhaust the cap and
+// yield 0 ("never due").
+constexpr uint64_t kCronSearchCapDays = 4 * 366;
+
+// Error for a known unsupported cron modifier, or nullopt when `c` is not
+// one. Only uppercase L/W count as modifiers: names are matched first (and
+// case-insensitively), so "jul"/"wed" never reach this check, while a bare
+// lowercase letter reports as a generic bad character instead.
+std::optional<std::string> cron_unsupported_modifier(char c, const char* field_name) {
+    const char* what = nullptr;
+    switch (c) {
+        case 'L': what = "'L' (last)"; break;
+        case 'W': what = "'W' (nearest weekday)"; break;
+        case '#': what = "'#' (nth weekday)"; break;
+        case '?': what = "'?' (no specific value)"; break;
+        default: return std::nullopt;
+    }
+    return std::string("unsupported modifier ") + what + " in the " + field_name +
+           " field; standard 5-field cron supports only '*', steps, lists, ranges and names";
+}
+
+// Matches a 3-letter field name (case-insensitive) at `pos`. The name must be
+// exactly three letters: a longer alphabetic run is not a valid name. Returns
+// the field value or -1; sets `consumed` on success.
+int match_cron_name(const std::string& text, size_t pos, const CronFieldSpec& spec, size_t& consumed) {
+    if (spec.names == nullptr || pos + 3 > text.size()) return -1;
+    for (size_t i = 0; i < 3; ++i) {
+        const char c = text[pos + i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) return -1;
+    }
+    if (pos + 3 < text.size()) {
+        const char n = text[pos + 3];
+        if ((n >= 'a' && n <= 'z') || (n >= 'A' && n <= 'Z')) return -1;  // longer alpha run
+    }
+    const std::string name = lower_copy(text.substr(pos, 3));
+    for (int i = 0; i < spec.name_count; ++i) {
+        if (name == spec.names[i]) {
+            consumed = 3;
+            return spec.name_base + i;
+        }
+    }
+    return -1;
+}
+
+// Parses one value (number or name) at `pos`; advances pos past it.
+bool parse_cron_value(const std::string& text, size_t& pos, const CronFieldSpec& spec,
+                      int& value_out, std::string& error) {
+    if (pos >= text.size()) {
+        error = std::string("missing value in the ") + spec.name + " field";
+        return false;
+    }
+    const char c = text[pos];
+    if (c >= '0' && c <= '9') {
+        uint64_t v = 0;
+        while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+            const uint64_t d = static_cast<uint64_t>(text[pos] - '0');
+            if (v > (UINT64_MAX - d) / 10) {
+                error = std::string("value too large in the ") + spec.name + " field";
+                return false;
+            }
+            v = v * 10 + d;
+            ++pos;
+        }
+        if (v < static_cast<uint64_t>(spec.min_value) || v > static_cast<uint64_t>(spec.max_value)) {
+            error = std::string("value ") + std::to_string(v) + " out of range " +
+                    std::to_string(spec.min_value) + "-" + std::to_string(spec.max_value) + " in the " +
+                    spec.name + " field";
+            return false;
+        }
+        value_out = static_cast<int>(v);
+        return true;
+    }
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+        size_t consumed = 0;
+        const int named = match_cron_name(text, pos, spec, consumed);
+        if (named >= 0) {
+            pos += consumed;
+            value_out = named;
+            return true;
+        }
+        if (const auto mod = cron_unsupported_modifier(c, spec.name)) {
+            error = *mod;
+            return false;
+        }
+        if (spec.names != nullptr) {
+            error = std::string("unknown name in the ") + spec.name +
+                    " field (expected a 3-letter abbreviation)";
+        } else {
+            error = std::string("unexpected character '") + c + "' in the " + spec.name +
+                    " field (numeric values only)";
+        }
+        return false;
+    }
+    if (const auto mod = cron_unsupported_modifier(c, spec.name)) {
+        error = *mod;
+        return false;
+    }
+    error = std::string("unexpected character '") + c + "' in the " + spec.name + " field";
+    return false;
+}
+
+// Parses a step number after '/' at `pos`; advances pos past it.
+bool parse_cron_step(const std::string& text, size_t& pos, const CronFieldSpec& spec,
+                     int& step_out, std::string& error) {
+    if (pos >= text.size() || text[pos] < '0' || text[pos] > '9') {
+        error = std::string("expected a step number after '/' in the ") + spec.name + " field";
+        return false;
+    }
+    uint64_t v = 0;
+    while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+        const uint64_t d = static_cast<uint64_t>(text[pos] - '0');
+        if (v > (UINT64_MAX - d) / 10) {
+            error = std::string("step too large in the ") + spec.name + " field";
+            return false;
+        }
+        v = v * 10 + d;
+        ++pos;
+    }
+    if (v == 0) {
+        error = std::string("step must be at least 1 in the ") + spec.name + " field";
+        return false;
+    }
+    if (v > kCronMaxStep) {
+        error = std::string("step ") + std::to_string(v) + " too large in the " + spec.name +
+                " field (max " + std::to_string(kCronMaxStep) + ")";
+        return false;
+    }
+    step_out = static_cast<int>(v);
+    return true;
+}
+
+void set_cron_bit(uint64_t& bits, const CronFieldSpec& spec, int value) {
+    int v = value;
+    if (spec.dow_sunday_7 && v == 7) v = 0;  // day-of-week: 7 = Sunday = 0
+    bits |= (1ull << v);
+}
+
+// Parses one field (comma-separated items) into a bitmap. `star_out` receives
+// whether the field text begins with '*' (the standard DOM_STAR/DOW_STAR
+// convention behind the day-of-month/day-of-week matching rule).
+bool parse_cron_field(const std::string& text, const CronFieldSpec& spec,
+                      uint64_t& bits_out, bool& star_out, std::string& error) {
+    star_out = !text.empty() && text[0] == '*';
+    uint64_t bits = 0;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        if (text[pos] == '*') {
+            ++pos;
+            int step = 1;
+            if (pos < text.size() && text[pos] == '/') {
+                ++pos;
+                if (!parse_cron_step(text, pos, spec, step, error)) return false;
+            }
+            for (int v = spec.min_value; v <= spec.max_value; v += step) set_cron_bit(bits, spec, v);
+        } else {
+            int low = 0;
+            if (!parse_cron_value(text, pos, spec, low, error)) return false;
+            int high = low;
+            bool ranged = false;
+            if (pos < text.size() && text[pos] == '-') {
+                ++pos;
+                ranged = true;
+                if (!parse_cron_value(text, pos, spec, high, error)) return false;
+                if (high < low) {
+                    error = std::string("range ") + std::to_string(low) + "-" + std::to_string(high) +
+                            " is reversed in the " + spec.name + " field";
+                    return false;
+                }
+            }
+            int step = 1;
+            if (pos < text.size() && text[pos] == '/') {
+                ++pos;
+                if (!parse_cron_step(text, pos, spec, step, error)) return false;
+                if (!ranged) high = spec.max_value;  // "a/n" means "a-max/n"
+            }
+            for (int v = low; v <= high; v += step) set_cron_bit(bits, spec, v);
+        }
+        if (pos >= text.size()) break;
+        if (text[pos] == ',') {
+            ++pos;
+            if (pos >= text.size()) {
+                error = std::string("empty list item in the ") + spec.name + " field (trailing ',')";
+                return false;
+            }
+            continue;
+        }
+        if (const auto mod = cron_unsupported_modifier(text[pos], spec.name)) {
+            error = *mod;
+            return false;
+        }
+        error = std::string("unexpected character '") + text[pos] + "' in the " + spec.name + " field";
+        return false;
+    }
+    if (bits == 0) {
+        error = std::string("empty ") + spec.name + " field";
+        return false;
+    }
+    bits_out = bits;
+    return true;
+}
+
+// True when the day-of-month/day-of-week of `tm` match the expression under
+// the standard cron rule: when BOTH fields are restricted (neither begins
+// with '*') a day matches when EITHER field matches; when one field is '*',
+// both must match.
+bool cron_day_matches(const CronExpression& cron, const std::tm& tm) {
+    const bool dom_match = ((cron.days_of_month >> tm.tm_mday) & 1ull) != 0;
+    const bool dow_match = ((cron.days_of_week >> tm.tm_wday) & 1ull) != 0;
+    if (cron.dom_star || cron.dow_star) return dom_match && dow_match;
+    return dom_match || dow_match;
+}
+
+bool cron_matches(const CronExpression& cron, const std::tm& tm) {
+    if (((cron.minutes >> tm.tm_min) & 1ull) == 0) return false;
+    if (((cron.hours >> tm.tm_hour) & 1ull) == 0) return false;
+    if (((cron.months >> (tm.tm_mon + 1)) & 1ull) == 0) return false;  // tm_mon is 0-based
+    return cron_day_matches(cron, tm);
+}
+
+}  // namespace
+
+Result<CronExpression> parse_cron_expression(const std::string& text) {
+    const std::string trimmed = strip_copy(text);
+    if (trimmed.empty()) {
+        return Result<CronExpression>::failure(
+            "empty cron expression (expected 5 fields: minute hour day-of-month month day-of-week)");
+    }
+    if (trimmed[0] == '@') {
+        return Result<CronExpression>::failure(
+            "cron macros like '" + trimmed + "' are not supported; pass a standard 5-field expression "
+            "(minute hour day-of-month month day-of-week)");
+    }
+    const auto is_space = [](char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+    };
+    std::vector<std::string> fields;
+    size_t i = 0;
+    while (i < trimmed.size()) {
+        while (i < trimmed.size() && is_space(trimmed[i])) ++i;
+        if (i >= trimmed.size()) break;
+        const size_t start = i;
+        while (i < trimmed.size() && !is_space(trimmed[i])) ++i;
+        fields.push_back(trimmed.substr(start, i - start));
+    }
+    if (fields.size() != 5) {
+        return Result<CronExpression>::failure(
+            "expected 5 cron fields (minute hour day-of-month month day-of-week), got " +
+            std::to_string(fields.size()) + " in '" + trimmed + "'");
+    }
+    static const CronFieldSpec kSpecs[5] = {
+        {"minute", 0, 59, nullptr, 0, 0, false},
+        {"hour", 0, 23, nullptr, 0, 0, false},
+        {"day-of-month", 1, 31, nullptr, 0, 0, false},
+        {"month", 1, 12, kCronMonthNames, 12, 1, false},
+        {"day-of-week", 0, 7, kCronDowNames, 7, 0, true},
+    };
+    CronExpression out;
+    uint64_t bits[5] = {0, 0, 0, 0, 0};
+    bool stars[5] = {false, false, false, false, false};
+    for (int f = 0; f < 5; ++f) {
+        std::string error;
+        if (!parse_cron_field(fields[f], kSpecs[f], bits[f], stars[f], error)) {
+            return Result<CronExpression>::failure("invalid cron " + std::string(kSpecs[f].name) +
+                                                   " field '" + fields[f] + "': " + error);
+        }
+    }
+    out.minutes = bits[0];
+    out.hours = bits[1];
+    out.days_of_month = bits[2];
+    out.months = bits[3];
+    out.days_of_week = bits[4];
+    out.dom_star = stars[2];
+    out.dow_star = stars[4];
+    std::string source;
+    for (const auto& field : fields) {
+        if (!source.empty()) source += ' ';
+        source += field;
+    }
+    out.source = std::move(source);
+    return Result<CronExpression>::success(std::move(out));
+}
+
+uint64_t next_cron_occurrence_ms(const CronExpression& cron, uint64_t now_ms) {
+    // First candidate: the next whole minute strictly after now_ms (same
+    // strictly-after semantics as next_daily_occurrence_ms).
+    uint64_t t = (now_ms / 60000ull + 1ull) * 60000ull;
+    const uint64_t cap = t + kCronSearchCapDays * 86400ull * 1000ull;
+    while (t <= cap) {
+        const std::time_t sec = static_cast<std::time_t>(t / 1000ull);
+        std::tm tm {};
+        localtime_r(&sec, &tm);
+        const bool day_ok = ((cron.months >> (tm.tm_mon + 1)) & 1ull) != 0 && cron_day_matches(cron, tm);
+        if (day_ok) {
+            if (cron_matches(cron, tm)) return t;
+            t += 60000ull;  // minute-step within a day that can match
+            continue;
+        }
+        // This day cannot match: skip to the next local midnight (mktime
+        // resolves DST and month/year rollover, mirroring
+        // next_daily_occurrence_ms).
+        std::tm next = tm;
+        next.tm_hour = 0;
+        next.tm_min = 0;
+        next.tm_sec = 0;
+        next.tm_mday += 1;
+        next.tm_isdst = -1;
+        const std::time_t nt = std::mktime(&next);
+        if (nt == static_cast<std::time_t>(-1)) return 0;
+        const uint64_t nt_ms = static_cast<uint64_t>(nt) * 1000ull;
+        t = nt_ms > t ? nt_ms : t + 60000ull;  // always make progress
+    }
+    return 0;
+}
+
 uint64_t schedule_next_due_after(const WorkflowSchedule& sched, uint64_t now_ms) {
     if (sched.kind == "daily") {
         const auto hm = parse_daily_hhmm(sched.daily_hhmm);
         if (hm.ok) return next_daily_occurrence_ms(hm.value().first, hm.value().second, now_ms);
         return now_ms + 86400ull * 1000ull;  // corrupt record: retry tomorrow
+    }
+    if (sched.kind == "cron") {
+        const auto parsed = parse_cron_expression(sched.cron_expr);
+        if (!parsed.ok) return now_ms + 86400ull * 1000ull;  // corrupt record: retry tomorrow
+        // 0 = no occurrence within the search cap: the sweep reads
+        // next_due_at == 0 as "never due".
+        return next_cron_occurrence_ms(parsed.value(), now_ms);
     }
     const uint64_t interval = sched.interval_ms;
     if (interval == 0) return now_ms + 60000;  // corrupt record: retry in a minute
@@ -1014,7 +1366,8 @@ Result<WorkflowSchedule> add_workflow_schedule(const std::string& workflow_file_
                                                const std::string& name,
                                                const std::string& kind,
                                                uint64_t interval_ms,
-                                               const std::string& daily_hhmm) {
+                                               const std::string& daily_hhmm,
+                                               const std::string& cron_expr) {
     WorkflowSchedule s;
     s.id = make_workflow_id("wfsched");
     s.name = name;
@@ -1035,9 +1388,21 @@ Result<WorkflowSchedule> add_workflow_schedule(const std::string& workflow_file_
         std::snprintf(buf, sizeof buf, "%02d:%02d", hm.value().first, hm.value().second);
         s.daily_hhmm = buf;
         s.next_due_at = next_daily_occurrence_ms(hm.value().first, hm.value().second, now);
+    } else if (kind == "cron") {
+        const auto parsed = parse_cron_expression(cron_expr);
+        if (!parsed.ok) return Result<WorkflowSchedule>::failure(parsed.err);
+        s.cron_expr = parsed.value().source;
+        const uint64_t next = next_cron_occurrence_ms(parsed.value(), now);
+        if (next == 0) {
+            return Result<WorkflowSchedule>::failure(
+                "cron expression '" + s.cron_expr + "' has no occurrence within the next " +
+                std::to_string(kCronSearchCapDays) +
+                " days (impossible date, e.g. February 30)");
+        }
+        s.next_due_at = next;
     } else {
         return Result<WorkflowSchedule>::failure("unknown schedule kind '" + kind +
-                                                 "' (expected interval or daily)");
+                                                 "' (expected interval, daily or cron)");
     }
     const auto saved = save_workflow_schedule(s);
     if (!saved.ok) return Result<WorkflowSchedule>::failure(saved.err);

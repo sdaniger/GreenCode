@@ -124,16 +124,41 @@ struct WorkflowRunRecord {
     static WorkflowRunRecord from_json(const Json& j);
 };
 
+// A parsed standard 5-field cron expression (minute hour day-of-month month
+// day-of-week), matched against LOCAL time (same convention as the "daily"
+// kind). Each field is a bitmap of allowed values. Supported syntax per
+// field: "*", "*/n" steps, comma lists, "a-b" ranges, "a-b/n" stepped ranges,
+// "a/n" (a-max/n), and 3-letter month/day names (jan..dec, sun..sat,
+// case-insensitive). Day-of-week accepts 0-7 with 0 and 7 both meaning
+// Sunday. Modifiers outside standard 5-field cron (L, W, #, ?, @macros) are
+// rejected by parse_cron_expression with explicit errors.
+//
+// Day matching follows the standard cron rule: when BOTH day-of-month and
+// day-of-week are restricted (neither field text begins with '*'), a day
+// matches when EITHER field matches; when one field is "*", both must match.
+struct CronExpression {
+    uint64_t minutes = 0;        // bit m set: minute m allowed (0-59)
+    uint64_t hours = 0;          // bit h set: hour h allowed (0-23)
+    uint64_t days_of_month = 0;  // bit d set: day-of-month d allowed (1-31)
+    uint64_t months = 0;         // bit m set: month m allowed (1-12)
+    uint64_t days_of_week = 0;   // bit d set: day-of-week d allowed (0-6; 0 = Sunday)
+    bool dom_star = false;       // day-of-month field text begins with '*'
+    bool dow_star = false;       // day-of-week field text begins with '*'
+    std::string source;          // normalized expression text (fields joined by single spaces)
+};
+
 // A persisted schedule that triggers `workflow run <file>` when due.
-// kind is "interval" (fires every interval_ms) or "daily" (fires every day at
-// daily_hhmm local time, mirroring t3code's every()/daily() triggers).
+// kind is "interval" (fires every interval_ms), "daily" (fires every day at
+// daily_hhmm local time, mirroring t3code's every()/daily() triggers), or
+// "cron" (fires at every local time matching the 5-field cron_expr).
 struct WorkflowSchedule {
     std::string id;
     std::string name;
     std::string workflow_file;   // absolute path
-    std::string kind;            // "interval" | "daily"
+    std::string kind;            // "interval" | "daily" | "cron"
     uint64_t interval_ms = 0;    // kind == "interval"
     std::string daily_hhmm;      // kind == "daily", normalized "HH:MM" 24h local
+    std::string cron_expr;       // kind == "cron", normalized 5-field expression
     uint64_t created_at = 0;
     uint64_t next_due_at = 0;
     uint64_t last_run_at = 0;
@@ -183,9 +208,23 @@ Result<uint64_t> parse_interval_ms(const std::string& text);
 Result<std::pair<int, int>> parse_daily_hhmm(const std::string& text);
 // Next occurrence of hh:mm local time strictly after now_ms.
 uint64_t next_daily_occurrence_ms(int hour, int minute, uint64_t now_ms);
+// Parses and validates a standard 5-field cron expression (minute hour
+// day-of-month month day-of-week). Rejects bad field counts, out-of-range
+// values, empty list items, reversed ranges, zero/oversized steps, and
+// unsupported modifiers (L, W, #, ?, @macros) with explicit error messages.
+Result<CronExpression> parse_cron_expression(const std::string& text);
+// Next local time strictly after now_ms whose minute/hour/day/month match the
+// expression, found by minute-step iteration (non-matching days are skipped
+// whole). The search is capped at 4 years (1464 days): that covers the
+// longest gap between two real occurrences (Feb 29 -> Feb 29 is at most 1461
+// days outside century years). Returns 0 when nothing matches within the cap
+// (impossible dates such as Feb 30) — callers treat 0 as "never due".
+uint64_t next_cron_occurrence_ms(const CronExpression& cron, uint64_t now_ms);
 // Next due time after a run fired at now_ms. Interval schedules keep their
 // phase and skip occurrences missed while no sweep ran (never a catch-up
-// burst); daily schedules advance to the next local occurrence.
+// burst); daily schedules advance to the next local occurrence; cron
+// schedules advance to the next local time matching the expression (0 when
+// none exists within the search cap, which the sweep reads as "never due").
 uint64_t schedule_next_due_after(const WorkflowSchedule& sched, uint64_t now_ms);
 
 // Persists a record (atomic tmp+rename, mirroring Orchestrator::save_run_locked).
@@ -202,12 +241,16 @@ Result<WorkflowSchedule> load_workflow_schedule(const std::string& id_or_prefix)
 // success(false) = no match; failure = ambiguous prefix or I/O error.
 Result<bool> remove_workflow_schedule(const std::string& id_or_prefix);
 // Builds, persists and returns a new schedule for an already-validated
-// workflow file. kind is "interval" (interval_ms > 0) or "daily" (daily_hhmm).
+// workflow file. kind is "interval" (interval_ms > 0), "daily" (daily_hhmm),
+// or "cron" (cron_expr; validated with parse_cron_expression, and rejected
+// when it has no occurrence within the next_cron_occurrence_ms search cap).
+// cron_expr defaults to "" so existing interval/daily callers are unchanged.
 Result<WorkflowSchedule> add_workflow_schedule(const std::string& workflow_file_abs,
                                                const std::string& name,
                                                const std::string& kind,
                                                uint64_t interval_ms,
-                                               const std::string& daily_hhmm);
+                                               const std::string& daily_hhmm,
+                                               const std::string& cron_expr = "");
 
 // Runs an already-loaded workflow and persists the run-record transition
 // running -> completed | failed | cancelled | waiting_for_approval.
