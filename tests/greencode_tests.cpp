@@ -35,6 +35,7 @@
 #include "greencode/core/tools.hpp"
 #include "greencode/core/toml.hpp"
 #include "greencode/core/types.hpp"
+#include "greencode/core/workflow.hpp"
 #include "greencode/core/workspace_meta.hpp"
 #include "greencode/ui/engine.hpp"
 
@@ -6118,6 +6119,190 @@ TEST(agent_resyncs_queue_from_external_meta_write) {
     ASSERT_OK(loaded);
     ASSERT_EQ(loaded.value().queue.size(), 3u);
     ASSERT_EQ(loaded.value().queue[2], "fourth external");
+}
+
+TEST(workflow_parse_interval_and_daily) {
+    ASSERT_EQ(parse_interval_ms("500ms").value(), 500u);
+    ASSERT_EQ(parse_interval_ms("30s").value(), 30000u);
+    ASSERT_EQ(parse_interval_ms("5m").value(), 300000u);
+    ASSERT_EQ(parse_interval_ms("2h").value(), 7200000u);
+    ASSERT_EQ(parse_interval_ms("1d").value(), 86400000u);
+    ASSERT_EQ(parse_interval_ms("1 day").value(), 86400000u);
+    ASSERT_EQ(parse_interval_ms("90").value(), 90000u);       // bare seconds
+    ASSERT_EQ(parse_interval_ms(" 5M ").value(), 300000u);     // case + whitespace
+    ASSERT_EQ(parse_interval_ms("2 hours").value(), 7200000u);
+    for (const char* bad : {"", "0", "0s", "abc", "5x", "-5m", "1.5h"}) {
+        ASSERT_FALSE(parse_interval_ms(bad).ok);
+    }
+    ASSERT_FALSE(parse_interval_ms("999999999999999999999d").ok);  // overflow
+
+    const auto hm = parse_daily_hhmm("09:30");
+    ASSERT_OK(hm);
+    ASSERT_EQ(hm.value().first, 9);
+    ASSERT_EQ(hm.value().second, 30);
+    ASSERT_EQ(parse_daily_hhmm("23:59").value().first, 23);
+    ASSERT_EQ(parse_daily_hhmm("00:00").value().second, 0);
+    for (const char* bad : {"24:00", "12:60", "9:30:00", "0930", "", "ab:cd", "-1:30"}) {
+        ASSERT_FALSE(parse_daily_hhmm(bad).ok);
+    }
+}
+
+TEST(workflow_daily_occurrence_and_next_due) {
+    const uint64_t now = unix_time_ms();
+    // Strictly-after semantics hold for any wall-clock time, in any timezone.
+    for (int h : {0, 9, 23}) {
+        const uint64_t occ = next_daily_occurrence_ms(h, 30, now);
+        ASSERT_TRUE(occ > now);
+        ASSERT_TRUE(occ <= now + 25ull * 3600ull * 1000ull);
+        // The occurrence after an occurrence is strictly later (~24h).
+        const uint64_t next = next_daily_occurrence_ms(h, 30, occ);
+        ASSERT_TRUE(next > occ);
+        ASSERT_TRUE(next - occ >= 23ull * 3600ull * 1000ull);
+        ASSERT_TRUE(next - occ <= 25ull * 3600ull * 1000ull);
+    }
+
+    // Interval schedules keep their phase and skip missed occurrences.
+    WorkflowSchedule s;
+    s.kind = "interval";
+    s.interval_ms = 60000;
+    s.next_due_at = 1000;
+    ASSERT_EQ(schedule_next_due_after(s, 1000), 61000u);            // due exactly now
+    ASSERT_EQ(schedule_next_due_after(s, 211000), 241000u);         // 3.5 intervals late
+    ASSERT_EQ((241000u - 1000u) % 60000u, 0u);                      // phase preserved
+    s.next_due_at = now + 60000;                                     // not yet due
+    ASSERT_EQ(schedule_next_due_after(s, now), now + 60000u);
+    s.interval_ms = 0;                                               // corrupt record
+    ASSERT_EQ(schedule_next_due_after(s, now), now + 60000u);
+
+    // Daily schedules advance to the next local occurrence.
+    WorkflowSchedule d;
+    d.kind = "daily";
+    d.daily_hhmm = "09:30";
+    ASSERT_EQ(schedule_next_due_after(d, now), next_daily_occurrence_ms(9, 30, now));
+    d.daily_hhmm = "99:99";                                          // corrupt record
+    ASSERT_EQ(schedule_next_due_after(d, now), now + 86400000u);
+}
+
+TEST(workflow_run_record_roundtrip) {
+    WorkflowRunRecord rec;
+    rec.run_id = "wfrun-0123456789abcdef";
+    rec.workflow_name = "nightly";
+    rec.workflow_file = "/tmp/wf.json";
+    rec.schedule_id = "wfsched-aa";
+    rec.trigger = "schedule";
+    rec.status = WorkflowRunStatus::Failed;
+    rec.created_at = 1000;
+    rec.started_at = 1001;
+    rec.finished_at = 1002;
+    rec.error = "unknown provider: zzunknownprovider";
+    rec.step_outputs["s1"] = "partial output";
+    const WorkflowRunRecord back = WorkflowRunRecord::from_json(rec.to_json());
+    ASSERT_EQ(back.run_id, rec.run_id);
+    ASSERT_EQ(back.workflow_name, rec.workflow_name);
+    ASSERT_EQ(back.workflow_file, rec.workflow_file);
+    ASSERT_EQ(back.schedule_id, rec.schedule_id);
+    ASSERT_EQ(back.trigger, rec.trigger);
+    ASSERT_TRUE(back.status == WorkflowRunStatus::Failed);
+    ASSERT_EQ(back.created_at, 1000u);
+    ASSERT_EQ(back.finished_at, 1002u);
+    ASSERT_EQ(back.error, rec.error);
+    ASSERT_EQ(back.step_outputs.at("s1"), "partial output");
+    ASSERT_EQ(workflow_run_status_to_str(WorkflowRunStatus::Running), std::string("running"));
+    ASSERT_TRUE(workflow_run_status_from_str("cancelled") == WorkflowRunStatus::Cancelled);
+    ASSERT_TRUE(workflow_run_status_from_str("bogus") == WorkflowRunStatus::Running);  // safe default
+}
+
+TEST(workflow_schedule_persistence_and_sweep) {
+    TestHomeGuard home("gc_wf_sched");
+    // A one-step workflow that fails fast on the unknown provider (no network).
+    const fs::path wf_path = home.dir / "wf.json";
+    {
+        std::ofstream out(wf_path);
+        out << "{\"name\":\"t\",\"steps\":[{\"id\":\"s1\",\"prompt\":\"hello\","
+               "\"model\":\"zzunknownprovider/model-x\"}]}";
+    }
+    Config cfg = Config::defaults();
+    cfg.model = "zzunknownprovider/model-x";
+
+    // Add an interval schedule; it persists under the isolated home.
+    auto added = add_workflow_schedule(wf_path.string(), "nightly", "interval", 60000, "");
+    ASSERT_OK(added);
+    ASSERT_TRUE(added.value().id.rfind("wfsched-", 0) == 0);
+    ASSERT_TRUE(added.value().next_due_at > 0);
+    auto listed = list_workflow_schedules();
+    ASSERT_OK(listed);
+    ASSERT_EQ(listed.value().size(), 1u);
+    // Prefix resolution.
+    auto loaded = load_workflow_schedule(added.value().id.substr(0, 12));
+    ASSERT_OK(loaded);
+    ASSERT_EQ(loaded.value().id, added.value().id);
+
+    // Force it due, then sweep: the run fires, fails fast on the unknown
+    // provider, and both the run record and the schedule state persist.
+    WorkflowSchedule due = added.value();
+    due.next_due_at = unix_time_ms() - 1000;
+    ASSERT_OK(save_workflow_schedule(due));
+    const uint64_t now = unix_time_ms();
+    auto swept = run_due_workflow_schedules(cfg, nullptr, now);
+    ASSERT_OK(swept);
+    ASSERT_EQ(swept.value().size(), 1u);
+    ASSERT_TRUE(swept.value()[0].fired);
+    ASSERT_TRUE(swept.value()[0].record.status == WorkflowRunStatus::Failed);
+    ASSERT_TRUE(swept.value()[0].record.error.find("zzunknownprovider") != std::string::npos);
+    ASSERT_EQ(swept.value()[0].record.trigger, std::string("schedule"));
+    // Schedule state advanced.
+    auto after = load_workflow_schedule(added.value().id);
+    ASSERT_OK(after);
+    ASSERT_EQ(after.value().run_count, 1u);
+    ASSERT_EQ(after.value().last_status, std::string("failed"));
+    ASSERT_TRUE(after.value().next_due_at > now);
+    // The run record persisted and reads back.
+    auto runs = list_workflow_runs();
+    ASSERT_OK(runs);
+    ASSERT_EQ(runs.value().size(), 1u);
+    ASSERT_EQ(runs.value()[0].run_id, swept.value()[0].record.run_id);
+    // An immediate re-sweep fires nothing (next_due moved to the future).
+    auto again = run_due_workflow_schedules(cfg, nullptr, unix_time_ms());
+    ASSERT_OK(again);
+    ASSERT_FALSE(again.value()[0].fired);
+
+    // Manual runs persist with trigger "manual".
+    auto wf = load_workflow_file(wf_path);
+    ASSERT_OK(wf);
+    auto manual = execute_workflow_persisted(wf.value(), wf_path.string(), cfg, nullptr, nullptr,
+                                             "manual", "");
+    ASSERT_OK(manual);
+    ASSERT_TRUE(manual.value().status == WorkflowRunStatus::Failed);
+    ASSERT_EQ(manual.value().trigger, std::string("manual"));
+    runs = list_workflow_runs();
+    ASSERT_OK(runs);
+    ASSERT_EQ(runs.value().size(), 2u);
+
+    // Records left "running" by a dead process read back as cancelled.
+    WorkflowRunRecord stale;
+    stale.run_id = "wfrun-stale00000000001";
+    stale.workflow_name = "stale";
+    stale.status = WorkflowRunStatus::Running;
+    stale.created_at = 1;
+    ASSERT_OK(save_workflow_run(stale));
+    runs = list_workflow_runs();
+    ASSERT_OK(runs);
+    bool saw_cancelled = false;
+    for (const auto& r : runs.value()) {
+        if (r.run_id == stale.run_id) saw_cancelled = (r.status == WorkflowRunStatus::Cancelled);
+    }
+    ASSERT_TRUE(saw_cancelled);
+
+    // Removal by prefix; re-removing reports no match.
+    auto removed = remove_workflow_schedule(added.value().id.substr(0, 12));
+    ASSERT_OK(removed);
+    ASSERT_TRUE(removed.value());
+    auto removed_again = remove_workflow_schedule(added.value().id);
+    ASSERT_OK(removed_again);
+    ASSERT_FALSE(removed_again.value());
+    listed = list_workflow_schedules();
+    ASSERT_OK(listed);
+    ASSERT_EQ(listed.value().size(), 0u);
 }
 
 TEST(message_error_annotation_roundtrip) {

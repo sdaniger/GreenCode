@@ -8,6 +8,7 @@
 #include <termios.h>
 
 #include "greencode/core/orchestrator.hpp"
+#include "greencode/core/workflow.hpp"
 
 namespace greencode::cli {
 namespace {
@@ -465,35 +466,317 @@ int cmd_thread(const std::vector<std::string>& args, CliOptions opts, const Conf
     return usage_thread();
 }
 
-int cmd_workflow(const std::vector<std::string>& args, const Config& cfg) {
-    if (args.size() < 2 || args[0] != "run") {
-        std::fprintf(stderr, "usage: greencode-cli workflow run <file.json|toml>\n");
-        return 2;
+int usage_workflow() {
+    std::fprintf(stderr,
+                 "usage: greencode-cli workflow run <file.json|toml> | run --due [--json]\n"
+                 "       greencode-cli workflow list [--json] | show <run-id> [--json]\n"
+                 "       greencode-cli workflow schedule add <file> (--every <dur> | --at <HH:MM>) [--name <n>]\n"
+                 "       greencode-cli workflow schedule list [--json] | schedule remove <id>\n"
+                 "durations accept 500ms | 30s | 5m | 2h | 1d (a bare number is seconds).\n"
+                 "schedules fire only when a `workflow run --due` sweep executes them;\n"
+                 "no system scheduler is installed. runs and schedules persist under the\n"
+                 "GreenCode home (workflow-runs/, workflow-schedules/).\n");
+    return 2;
+}
+
+// Drains workflow events to stderr for the lifetime of the enclosing scope.
+class EventDrainer {
+public:
+    explicit EventDrainer(EventQueue& queue)
+        : queue_(queue), thread_([this] {
+              Event ev;
+              while (!stop_.load()) {
+                  if (queue_.wait_pop(ev, 50)) log_event_stderr(ev, true);
+              }
+          }) {}
+    ~EventDrainer() {
+        stop_.store(true);
+        thread_.join();
     }
-    auto wf = load_workflow_file(args[1]);
+    EventDrainer(const EventDrainer&) = delete;
+    EventDrainer& operator=(const EventDrainer&) = delete;
+
+private:
+    EventQueue& queue_;
+    std::atomic<bool> stop_{false};
+    std::thread thread_;
+};
+
+std::string workflow_abs_path(const std::string& file) {
+    std::error_code ec;
+    std::string abs = std::filesystem::absolute(file, ec).lexically_normal().string();
+    if (ec) abs = file;
+    return abs;
+}
+
+int cmd_workflow_run_file(const std::string& file, const Config& cfg) {
+    const auto wf = load_workflow_file(file);
     if (!wf.ok) {
         std::fprintf(stderr, "workflow: %s\n", wf.err.c_str());
         return 1;
     }
     EventQueue queue;
-    std::atomic<bool> stop{false};
-    std::thread drainer([&] {
-        Event ev;
-        while (!stop.load()) {
-            if (queue.wait_pop(ev, 50)) log_event_stderr(ev, true);
-        }
-    });
-    auto results = run_workflow(wf.value(), cfg, &queue, nullptr);
-    stop.store(true);
-    drainer.join();
-    if (!results.ok) {
-        std::fprintf(stderr, "workflow failed: %s\n", results.err.c_str());
+    EventDrainer drainer(queue);
+    const auto rec = execute_workflow_persisted(wf.value(), workflow_abs_path(file), cfg, &queue,
+                                                nullptr, "manual", "");
+    if (!rec.ok) {
+        std::fprintf(stderr, "workflow: %s\n", rec.err.c_str());
         return 1;
     }
-    for (const auto& entry : results.value()) {
+    if (rec.value().status != WorkflowRunStatus::Completed) {
+        std::fprintf(stderr, "workflow failed: %s\n", rec.value().error.c_str());
+        std::fprintf(stderr, "run record %s saved as %s\n", rec.value().run_id.c_str(),
+                     workflow_run_status_to_str(rec.value().status));
+        return 1;
+    }
+    for (const auto& entry : rec.value().step_outputs) {
+        std::printf("== %s ==\n%s\n", entry.first.c_str(), entry.second.c_str());
+    }
+    std::fprintf(stderr, "run record %s saved as completed\n", rec.value().run_id.c_str());
+    return 0;
+}
+
+int cmd_workflow_run_due(const CliOptions& opts, const Config& cfg) {
+    EventQueue queue;
+    EventDrainer drainer(queue);
+    const auto swept = run_due_workflow_schedules(cfg, &queue, unix_time_ms());
+    if (!swept.ok) {
+        std::fprintf(stderr, "workflow run --due: %s\n", swept.err.c_str());
+        return 1;
+    }
+    size_t fired = 0;
+    size_t failed = 0;
+    for (const auto& o : swept.value()) {
+        if (!o.fired) continue;
+        ++fired;
+        if (o.record.status != WorkflowRunStatus::Completed) ++failed;
+    }
+    if (opts.json) {
+        Json arr = Json::array();
+        for (const auto& o : swept.value()) {
+            Json j = Json::object();
+            j["schedule_id"] = o.schedule_id;
+            j["name"] = o.schedule_name;
+            j["fired"] = o.fired;
+            if (o.fired) {
+                j["run_id"] = o.record.run_id;
+                j["status"] = workflow_run_status_to_str(o.record.status);
+                j["error"] = o.record.error;
+            }
+            if (!o.schedule_error.empty()) j["schedule_error"] = o.schedule_error;
+            arr.push_back(std::move(j));
+        }
+        rpc_send(arr);
+    } else {
+        for (const auto& o : swept.value()) {
+            if (!o.fired) continue;
+            const bool ok = o.record.status == WorkflowRunStatus::Completed;
+            std::printf("%s %s (%s): run %s -> %s\n", ok ? "fired" : "failed",
+                        o.schedule_name.c_str(), o.schedule_id.c_str(), o.record.run_id.c_str(),
+                        workflow_run_status_to_str(o.record.status));
+            if (!o.record.error.empty()) {
+                std::printf("  error: %s\n", first_line(o.record.error, 300).c_str());
+            }
+            if (!o.schedule_error.empty()) {
+                std::printf("  schedule update failed: %s\n", o.schedule_error.c_str());
+            }
+        }
+        std::printf("%zu schedule(s), %zu fired, %zu failed\n", swept.value().size(), fired, failed);
+    }
+    return failed == 0 ? 0 : 1;
+}
+
+int cmd_workflow_list(const CliOptions& opts) {
+    const auto runs = list_workflow_runs();
+    if (!runs.ok) {
+        std::fprintf(stderr, "workflow list: %s\n", runs.err.c_str());
+        return 1;
+    }
+    if (opts.json) {
+        Json arr = Json::array();
+        for (const auto& r : runs.value()) arr.push_back(r.to_json());
+        rpc_send(arr);
+        return 0;
+    }
+    if (runs.value().empty()) {
+        std::printf("no workflow runs\n");
+        return 0;
+    }
+    std::printf("%-22s %-10s %-9s %-20s %-24s %s\n", "run", "status", "trigger", "workflow",
+                "schedule", "created");
+    for (const auto& r : runs.value()) {
+        std::printf("%-22s %-10s %-9s %-20s %-24s %s\n", r.run_id.c_str(),
+                    workflow_run_status_to_str(r.status), r.trigger.c_str(),
+                    truncate_text(r.workflow_name, 20).c_str(),
+                    r.schedule_id.empty() ? "-" : r.schedule_id.c_str(),
+                    format_timestamp_ms(r.created_at).c_str());
+    }
+    return 0;
+}
+
+int cmd_workflow_show(const std::string& id_or_prefix, const CliOptions& opts) {
+    const auto rec = load_workflow_run(id_or_prefix);
+    if (!rec.ok) {
+        std::fprintf(stderr, "workflow show: %s\n", rec.err.c_str());
+        return 1;
+    }
+    const WorkflowRunRecord& r = rec.value();
+    if (opts.json) {
+        rpc_send(r.to_json());
+        return 0;
+    }
+    std::printf("run:      %s\n", r.run_id.c_str());
+    std::printf("workflow: %s\n", r.workflow_name.c_str());
+    std::printf("file:     %s\n", r.workflow_file.c_str());
+    std::printf("trigger:  %s\n", r.trigger.c_str());
+    if (!r.schedule_id.empty()) std::printf("schedule: %s\n", r.schedule_id.c_str());
+    std::printf("status:   %s\n", workflow_run_status_to_str(r.status));
+    std::printf("created:  %s\n", format_timestamp_ms(r.created_at).c_str());
+    std::printf("started:  %s\n", format_timestamp_ms(r.started_at).c_str());
+    std::printf("finished: %s\n",
+                r.finished_at != 0 ? format_timestamp_ms(r.finished_at).c_str() : "-");
+    if (!r.error.empty()) std::printf("error:    %s\n", r.error.c_str());
+    for (const auto& entry : r.step_outputs) {
         std::printf("== %s ==\n%s\n", entry.first.c_str(), entry.second.c_str());
     }
     return 0;
+}
+
+int cmd_workflow_schedule(const std::vector<std::string>& args, const CliOptions& opts) {
+    if (args.empty()) return usage_workflow();
+    const std::string& action = args[0];
+
+    if (action == "add") {
+        if (args.size() < 2) return usage_workflow();
+        const std::string& file = args[1];
+        const bool have_every = opts.workflow_every.has_value();
+        const bool have_at = opts.workflow_at.has_value();
+        if (have_every == have_at) {
+            std::fprintf(stderr,
+                         "workflow schedule add: pass exactly one of --every <dur> or --at <HH:MM>\n");
+            return 2;
+        }
+        const auto wf = load_workflow_file(file);
+        if (!wf.ok) {
+            std::fprintf(stderr, "workflow schedule add: %s\n", wf.err.c_str());
+            return 1;
+        }
+        std::string kind;
+        uint64_t interval_ms = 0;
+        std::string daily_hhmm;
+        if (have_every) {
+            const auto parsed = parse_interval_ms(*opts.workflow_every);
+            if (!parsed.ok) {
+                std::fprintf(stderr, "workflow schedule add: %s\n", parsed.err.c_str());
+                return 2;
+            }
+            kind = "interval";
+            interval_ms = parsed.value();
+        } else {
+            const auto parsed = parse_daily_hhmm(*opts.workflow_at);
+            if (!parsed.ok) {
+                std::fprintf(stderr, "workflow schedule add: %s\n", parsed.err.c_str());
+                return 2;
+            }
+            char buf[8];
+            std::snprintf(buf, sizeof buf, "%02d:%02d", parsed.value().first, parsed.value().second);
+            kind = "daily";
+            daily_hhmm = buf;
+        }
+        const std::string name =
+            opts.workflow_name.has_value() ? *opts.workflow_name : wf.value().name;
+        const auto sched =
+            add_workflow_schedule(workflow_abs_path(file), name, kind, interval_ms, daily_hhmm);
+        if (!sched.ok) {
+            std::fprintf(stderr, "workflow schedule add: %s\n", sched.err.c_str());
+            return 1;
+        }
+        std::printf("scheduled %s (%s)\n", sched.value().name.c_str(), sched.value().id.c_str());
+        std::printf("workflow: %s\n", sched.value().workflow_file.c_str());
+        if (sched.value().kind == "daily") {
+            std::printf("daily:    %s local\n", sched.value().daily_hhmm.c_str());
+        } else {
+            std::printf("every:    %s\n", format_interval_ms(sched.value().interval_ms).c_str());
+        }
+        std::printf("next due: %s\n", format_timestamp_ms(sched.value().next_due_at).c_str());
+        std::printf("fires on: greencode-cli workflow run --due\n");
+        return 0;
+    }
+
+    if (action == "list") {
+        const auto scheds = list_workflow_schedules();
+        if (!scheds.ok) {
+            std::fprintf(stderr, "workflow schedule list: %s\n", scheds.err.c_str());
+            return 1;
+        }
+        if (opts.json) {
+            Json arr = Json::array();
+            for (const auto& s : scheds.value()) arr.push_back(s.to_json());
+            rpc_send(arr);
+            return 0;
+        }
+        if (scheds.value().empty()) {
+            std::printf("no workflow schedules\n");
+            return 0;
+        }
+        std::printf("%-24s %-20s %-14s %-16s %5s %s\n", "id", "name", "when", "next due", "runs",
+                    "last");
+        for (const auto& s : scheds.value()) {
+            const std::string when = s.kind == "daily" ? "daily " + s.daily_hhmm
+                                                       : "every " + format_interval_ms(s.interval_ms);
+            std::printf("%-24s %-20s %-14s %-16s %5llu %s\n", s.id.c_str(),
+                        truncate_text(s.name, 20).c_str(), truncate_text(when, 14).c_str(),
+                        format_timestamp_ms(s.next_due_at).c_str(),
+                        static_cast<unsigned long long>(s.run_count),
+                        s.last_status.empty() ? "-" : s.last_status.c_str());
+        }
+        return 0;
+    }
+
+    if (action == "remove") {
+        if (args.size() < 2) return usage_workflow();
+        const auto found = load_workflow_schedule(args[1]);
+        if (!found.ok) {
+            std::fprintf(stderr, "workflow schedule remove: %s (match by id, see 'workflow schedule list')\n",
+                         found.err.c_str());
+            return 1;
+        }
+        const auto removed = remove_workflow_schedule(found.value().id);
+        if (!removed.ok) {
+            std::fprintf(stderr, "workflow schedule remove: %s\n", removed.err.c_str());
+            return 1;
+        }
+        std::printf("removed %s (%s)\n", found.value().name.c_str(), found.value().id.c_str());
+        return 0;
+    }
+
+    return usage_workflow();
+}
+
+int cmd_workflow(const std::vector<std::string>& args, const CliOptions& opts, const Config& cfg) {
+    if (args.empty()) return usage_workflow();
+    const std::string& action = args[0];
+    if (action == "run") {
+        if (opts.due) {
+            if (args.size() >= 2) {
+                std::fprintf(stderr, "workflow run --due takes no workflow file argument\n");
+                return 2;
+            }
+            return cmd_workflow_run_due(opts, cfg);
+        }
+        if (args.size() < 2) return usage_workflow();
+        return cmd_workflow_run_file(args[1], cfg);
+    }
+    if (action == "list") return cmd_workflow_list(opts);
+    if (action == "show") {
+        if (args.size() < 2) return usage_workflow();
+        return cmd_workflow_show(args[1], opts);
+    }
+    if (action == "schedule") {
+        const std::vector<std::string> rest(args.begin() + 1, args.end());
+        return cmd_workflow_schedule(rest, opts);
+    }
+    return usage_workflow();
 }
 
 int usage_orchestrate() {
@@ -645,7 +928,7 @@ int run_subcommand(const CliOptions& opts, const Config& cfg) {
     if (opts.subcommand == "config") return cmd_config(opts.sub_args);
     if (opts.subcommand == "guest-link") return cmd_guest_link(opts.sub_args, opts);
     if (opts.subcommand == "triage") return cmd_triage(opts.sub_args, opts, cfg);
-    if (opts.subcommand == "workflow") return cmd_workflow(opts.sub_args, cfg);
+    if (opts.subcommand == "workflow") return cmd_workflow(opts.sub_args, opts, cfg);
     if (opts.subcommand == "orchestrate") return cmd_orchestrate(opts.sub_args, cfg);
     if (opts.subcommand == "update") return cmd_update(cfg);
     std::fprintf(stderr, "greencode-cli: unknown subcommand '%s'\n", opts.subcommand.c_str());

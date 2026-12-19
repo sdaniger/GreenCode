@@ -20,7 +20,9 @@ void print_usage() {
         "  serve [--port N] [--rotate]  token-authenticated JSON API on 127.0.0.1\n"
         "  service install [--dry-run] | status | restart | uninstall   (launchd/systemd user)\n"
         "  guest-link create <thread-id> [hours] | list | revoke <token>   (read-only links for serve)\n"
-        "  workflow run <file.json|toml>\n"
+        "  workflow run <file.json|toml> | run --due | list | show <run-id>\n"
+        "          schedule add <file> (--every <dur> | --at <HH:MM>) [--name <n>]\n"
+        "          schedule list | schedule remove <id>   (durable runs + schedules)\n"
         "  orchestrate pipeline|fanout <goal...> | list | show <run-id>   (multi-agent runs)\n"
         "  acp                       run the ACP JSON-RPC stdio server\n"
         "  mcp                       run the MCP JSON-RPC stdio server\n"
@@ -101,6 +103,20 @@ int main(int argc, char** argv) {
                 opts.serve_rotate = true;
             } else if (a == "--dry-run") {
                 opts.dry_run = true;
+            } else if (a == "--due") {
+                opts.due = true;
+            } else if (a == "--every") {
+                auto v = need_value("--every");
+                if (!v.has_value()) return 2;
+                opts.workflow_every = *v;
+            } else if (a == "--at") {
+                auto v = need_value("--at");
+                if (!v.has_value()) return 2;
+                opts.workflow_at = *v;
+            } else if (a == "--name") {
+                auto v = need_value("--name");
+                if (!v.has_value()) return 2;
+                opts.workflow_name = *v;
             } else if (a == "--model") {
                 auto v = need_value("--model");
                 if (!v.has_value()) return 2;

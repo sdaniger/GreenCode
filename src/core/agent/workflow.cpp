@@ -1,10 +1,17 @@
 #include "greencode/core/agent.hpp"
 
 #include "greencode/core/toml.hpp"
+#include "greencode/core/workflow.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <ctime>
 #include <fstream>
 #include <future>
+#include <iomanip>
+#include <random>
 #include <set>
 #include <sstream>
 #include <thread>
@@ -95,9 +102,13 @@ struct StepOutcome {
     std::string error;
 };
 
-void forward_event(EventQueue* events, Event event, const std::string& step_id, bool& had_error) {
+void forward_event(EventQueue* events, Event event, const std::string& step_id, bool& had_error,
+                   std::string& first_error) {
     if (event.kind == Event::Kind::Done) return;
-    if (event.kind == Event::Kind::Error) had_error = true;
+    if (event.kind == Event::Kind::Error) {
+        had_error = true;
+        if (first_error.empty()) first_error = event.text;
+    }
     if (event.id.empty()) event.id = step_id;
     if (events != nullptr) {
         events->push(std::move(event));
@@ -133,19 +144,23 @@ StepOutcome execute_step(
     }
 
     bool had_error = false;
+    std::string first_error;
     while (agent.is_running()) {
-        for (Event& event : agent.events().drain()) forward_event(events, std::move(event), step.id, had_error);
+        for (Event& event : agent.events().drain())
+            forward_event(events, std::move(event), step.id, had_error, first_error);
         if (cancelled(cancel_flag)) agent.cancel();
         std::this_thread::sleep_for(std::chrono::milliseconds(3));
     }
     agent.wait_idle();
-    for (Event& event : agent.events().drain()) forward_event(events, std::move(event), step.id, had_error);
+    for (Event& event : agent.events().drain())
+        forward_event(events, std::move(event), step.id, had_error, first_error);
     if (cancelled(cancel_flag)) {
         outcome.error = "Workflow cancelled";
         return outcome;
     }
     if (had_error) {
         outcome.error = "Agent step '" + step.id + "' reported an error";
+        if (!first_error.empty()) outcome.error += ": " + first_error;
         return outcome;
     }
 
@@ -293,6 +308,542 @@ Result<std::map<std::string, std::string>> run_workflow(
         for (const WorkflowStep* step : ready) pending.erase(step->id);
     }
     return Result<std::map<std::string, std::string>>::success(std::move(results));
+}
+
+// ---------------------------------------------------------------------------
+// Durable workflow run records + run schedules (see workflow.hpp).
+// ---------------------------------------------------------------------------
+
+namespace {
+
+namespace fsx = std::filesystem;
+
+// Time + per-process random tag + sequence: unique across processes without
+// coordinating, and fixed-width so ids sort and display consistently.
+std::string make_workflow_id(const char* prefix) {
+    static std::atomic<uint64_t> seq{1};
+    static const uint64_t tag = [] {
+        std::random_device rd;
+        return (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+    }();
+    const uint64_t n = seq.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t mixed = unix_time_ms() ^ (tag << 1) ^ (n * 0x9E3779B97F4A7C15ull);
+    std::ostringstream oss;
+    oss << prefix << '-' << std::hex << std::setw(16) << std::setfill('0') << mixed;
+    return oss.str();
+}
+
+std::string strip_copy(const std::string& s) {
+    size_t begin = 0;
+    while (begin < s.size() && (s[begin] == ' ' || s[begin] == '\t' || s[begin] == '\n' || s[begin] == '\r')) ++begin;
+    size_t end = s.size();
+    while (end > begin && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\n' || s[end - 1] == '\r')) --end;
+    return s.substr(begin, end - begin);
+}
+
+std::string lower_copy(std::string s) {
+    for (char& c : s) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return s;
+}
+
+bool parse_uint_digits(const std::string& s, uint64_t& out) {
+    if (s.empty()) return false;
+    uint64_t v = 0;
+    for (const char c : s) {
+        if (c < '0' || c > '9') return false;
+        const uint64_t d = static_cast<uint64_t>(c - '0');
+        if (v > (UINT64_MAX - d) / 10) return false;
+        v = v * 10 + d;
+    }
+    out = v;
+    return true;
+}
+
+Result<void> write_json_atomic(const fsx::path& path, const Json& j) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec) {
+        return Result<void>::failure("cannot create directory " + path.parent_path().string() + ": " + ec.message());
+    }
+    const fsx::path tmp = fsx::path(path.string() + ".tmp");
+    {
+        std::ofstream out(tmp, std::ios::trunc);
+        if (!out) return Result<void>::failure("cannot write " + tmp.string());
+        out << j.dump(2);
+        out.flush();
+        if (!out.good()) {
+            std::filesystem::remove(tmp, ec);
+            return Result<void>::failure("cannot write " + tmp.string());
+        }
+    }
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+        return Result<void>::failure("cannot rename " + tmp.string() + " to " + path.string() + ": " + ec.message());
+    }
+    return Result<void>::success();
+}
+
+std::optional<Json> read_json_file(const fsx::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return std::nullopt;
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return Json::parse(ss.str());
+}
+
+// Exact match wins; otherwise a unique prefix. success(nullopt) = no match,
+// failure = ambiguous prefix.
+Result<std::optional<std::string>> match_id_prefix(const std::string& id_or_prefix,
+                                                   const std::vector<std::string>& ids) {
+    for (const auto& id : ids) {
+        if (id == id_or_prefix) return Result<std::optional<std::string>>::success(id);
+    }
+    std::optional<std::string> match;
+    for (const auto& id : ids) {
+        if (id.rfind(id_or_prefix, 0) != 0) continue;
+        if (match.has_value()) {
+            return Result<std::optional<std::string>>::failure("ambiguous id prefix '" + id_or_prefix + "'");
+        }
+        match = id;
+    }
+    return Result<std::optional<std::string>>::success(std::move(match));
+}
+
+}  // namespace
+
+const char* workflow_run_status_to_str(WorkflowRunStatus s) {
+    switch (s) {
+        case WorkflowRunStatus::Running: return "running";
+        case WorkflowRunStatus::Completed: return "completed";
+        case WorkflowRunStatus::Failed: return "failed";
+        case WorkflowRunStatus::Cancelled: return "cancelled";
+    }
+    return "running";
+}
+
+WorkflowRunStatus workflow_run_status_from_str(std::string_view s) {
+    if (s == "completed") return WorkflowRunStatus::Completed;
+    if (s == "failed") return WorkflowRunStatus::Failed;
+    if (s == "cancelled") return WorkflowRunStatus::Cancelled;
+    return WorkflowRunStatus::Running;
+}
+
+Json WorkflowRunRecord::to_json() const {
+    Json j = Json::object();
+    j["run_id"] = run_id;
+    j["workflow_name"] = workflow_name;
+    j["workflow_file"] = workflow_file;
+    j["schedule_id"] = schedule_id;
+    j["trigger"] = trigger;
+    j["status"] = workflow_run_status_to_str(status);
+    j["created_at"] = static_cast<int64_t>(created_at);
+    j["started_at"] = static_cast<int64_t>(started_at);
+    j["finished_at"] = static_cast<int64_t>(finished_at);
+    j["error"] = error;
+    Json steps = Json::object();
+    for (const auto& entry : step_outputs) steps[entry.first] = entry.second;
+    j["step_outputs"] = std::move(steps);
+    return j;
+}
+
+WorkflowRunRecord WorkflowRunRecord::from_json(const Json& j) {
+    WorkflowRunRecord r;
+    r.run_id = j.get_str("run_id");
+    r.workflow_name = j.get_str("workflow_name");
+    r.workflow_file = j.get_str("workflow_file");
+    r.schedule_id = j.get_str("schedule_id");
+    r.trigger = j.get_str("trigger", "manual");
+    r.status = workflow_run_status_from_str(j.get_str("status", "running"));
+    r.created_at = static_cast<uint64_t>(j.get_int("created_at", 0));
+    r.started_at = static_cast<uint64_t>(j.get_int("started_at", 0));
+    r.finished_at = static_cast<uint64_t>(j.get_int("finished_at", 0));
+    r.error = j.get_str("error");
+    if (j.contains("step_outputs") && j["step_outputs"].is_object()) {
+        for (const auto& entry : j["step_outputs"].as_object()) {
+            if (entry.second.is_string()) r.step_outputs[entry.first] = entry.second.as_string();
+        }
+    }
+    return r;
+}
+
+Json WorkflowSchedule::to_json() const {
+    Json j = Json::object();
+    j["id"] = id;
+    j["name"] = name;
+    j["workflow_file"] = workflow_file;
+    j["kind"] = kind;
+    j["interval_ms"] = static_cast<int64_t>(interval_ms);
+    j["daily_hhmm"] = daily_hhmm;
+    j["created_at"] = static_cast<int64_t>(created_at);
+    j["next_due_at"] = static_cast<int64_t>(next_due_at);
+    j["last_run_at"] = static_cast<int64_t>(last_run_at);
+    j["last_run_id"] = last_run_id;
+    j["last_status"] = last_status;
+    j["last_error"] = last_error;
+    j["run_count"] = static_cast<int64_t>(run_count);
+    return j;
+}
+
+WorkflowSchedule WorkflowSchedule::from_json(const Json& j) {
+    WorkflowSchedule s;
+    s.id = j.get_str("id");
+    s.name = j.get_str("name");
+    s.workflow_file = j.get_str("workflow_file");
+    s.kind = j.get_str("kind", "interval");
+    s.interval_ms = static_cast<uint64_t>(j.get_int("interval_ms", 0));
+    s.daily_hhmm = j.get_str("daily_hhmm");
+    s.created_at = static_cast<uint64_t>(j.get_int("created_at", 0));
+    s.next_due_at = static_cast<uint64_t>(j.get_int("next_due_at", 0));
+    s.last_run_at = static_cast<uint64_t>(j.get_int("last_run_at", 0));
+    s.last_run_id = j.get_str("last_run_id");
+    s.last_status = j.get_str("last_status");
+    s.last_error = j.get_str("last_error");
+    s.run_count = static_cast<uint64_t>(j.get_int("run_count", 0));
+    return s;
+}
+
+std::filesystem::path workflow_runs_dir() {
+    return home_dir() / "workflow-runs";
+}
+
+std::filesystem::path workflow_schedules_dir() {
+    return home_dir() / "workflow-schedules";
+}
+
+Result<uint64_t> parse_interval_ms(const std::string& text) {
+    const std::string s = strip_copy(text);
+    size_t i = 0;
+    while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+    uint64_t value = 0;
+    if (!parse_uint_digits(s.substr(0, i), value) || value == 0) {
+        return Result<uint64_t>::failure("invalid interval '" + text +
+                                         "' (expected a positive duration like 500ms, 30s, 5m, 2h, 1d)");
+    }
+    const std::string unit = lower_copy(strip_copy(s.substr(i)));
+    uint64_t mult = 0;
+    if (unit.empty() || unit == "s" || unit == "sec" || unit == "secs" || unit == "second" || unit == "seconds") {
+        mult = 1000;
+    } else if (unit == "ms" || unit == "msec" || unit == "millisecond" || unit == "milliseconds") {
+        mult = 1;
+    } else if (unit == "m" || unit == "min" || unit == "mins" || unit == "minute" || unit == "minutes") {
+        mult = 60ull * 1000ull;
+    } else if (unit == "h" || unit == "hr" || unit == "hrs" || unit == "hour" || unit == "hours") {
+        mult = 3600ull * 1000ull;
+    } else if (unit == "d" || unit == "day" || unit == "days") {
+        mult = 86400ull * 1000ull;
+    } else {
+        return Result<uint64_t>::failure("unknown interval unit in '" + text + "' (use ms, s, m, h or d)");
+    }
+    if (value > UINT64_MAX / mult) return Result<uint64_t>::failure("interval too large: '" + text + "'");
+    return Result<uint64_t>::success(value * mult);
+}
+
+Result<std::pair<int, int>> parse_daily_hhmm(const std::string& text) {
+    const std::string s = strip_copy(text);
+    const size_t colon = s.find(':');
+    uint64_t hour = 0;
+    uint64_t minute = 0;
+    if (colon == std::string::npos || s.find(':', colon + 1) != std::string::npos ||
+        !parse_uint_digits(s.substr(0, colon), hour) ||
+        !parse_uint_digits(s.substr(colon + 1), minute) || hour > 23 || minute > 59) {
+        return Result<std::pair<int, int>>::failure("invalid daily time '" + text +
+                                                    "' (expected HH:MM 24h local, e.g. 09:30)");
+    }
+    return Result<std::pair<int, int>>::success({static_cast<int>(hour), static_cast<int>(minute)});
+}
+
+uint64_t next_daily_occurrence_ms(int hour, int minute, uint64_t now_ms) {
+    const std::time_t now_sec = static_cast<std::time_t>(now_ms / 1000);
+    std::tm base {};
+    localtime_r(&now_sec, &base);
+    auto at_local = [&](int day_offset) -> uint64_t {
+        std::tm cand = base;
+        cand.tm_hour = hour;
+        cand.tm_min = minute;
+        cand.tm_sec = 0;
+        cand.tm_mday += day_offset;
+        cand.tm_isdst = -1;  // let mktime resolve DST for the target day
+        const std::time_t t = std::mktime(&cand);
+        if (t == static_cast<std::time_t>(-1)) return 0;
+        return static_cast<uint64_t>(t) * 1000;
+    };
+    const uint64_t today = at_local(0);
+    if (today != 0 && today > now_ms) return today;
+    const uint64_t tomorrow = at_local(1);
+    if (tomorrow != 0) return tomorrow;
+    return now_ms + 86400ull * 1000ull;  // mktime failure fallback: retry in 24h
+}
+
+uint64_t schedule_next_due_after(const WorkflowSchedule& sched, uint64_t now_ms) {
+    if (sched.kind == "daily") {
+        const auto hm = parse_daily_hhmm(sched.daily_hhmm);
+        if (hm.ok) return next_daily_occurrence_ms(hm.value().first, hm.value().second, now_ms);
+        return now_ms + 86400ull * 1000ull;  // corrupt record: retry tomorrow
+    }
+    const uint64_t interval = sched.interval_ms;
+    if (interval == 0) return now_ms + 60000;  // corrupt record: retry in a minute
+    if (sched.next_due_at == 0 || sched.next_due_at > now_ms) return now_ms + interval;
+    // Keep the original phase; skip occurrences missed while no sweep ran.
+    const uint64_t missed = (now_ms - sched.next_due_at) / interval;
+    const uint64_t steps = missed + 1;
+    if (steps > (UINT64_MAX - sched.next_due_at) / interval) return now_ms + interval;
+    return sched.next_due_at + steps * interval;
+}
+
+Result<void> save_workflow_run(const WorkflowRunRecord& rec) {
+    if (rec.run_id.empty()) return Result<void>::failure("cannot save a workflow run with an empty run_id");
+    return write_json_atomic(workflow_runs_dir() / (rec.run_id + ".json"), rec.to_json());
+}
+
+Result<std::vector<WorkflowRunRecord>> list_workflow_runs() {
+    std::vector<WorkflowRunRecord> out;
+    std::error_code ec;
+    const fsx::path dir = workflow_runs_dir();
+    if (!std::filesystem::exists(dir, ec)) {
+        return Result<std::vector<WorkflowRunRecord>>::success(std::move(out));
+    }
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (ec) break;
+        if (entry.path().extension() != ".json") continue;
+        const auto parsed = read_json_file(entry.path());
+        if (!parsed.has_value()) continue;
+        WorkflowRunRecord rec = WorkflowRunRecord::from_json(*parsed);
+        if (rec.run_id.empty()) continue;
+        // A record still "running" belongs to a process that no longer exists.
+        if (rec.status == WorkflowRunStatus::Running) {
+            rec.status = WorkflowRunStatus::Cancelled;
+            if (rec.error.empty()) rec.error = "process exited mid-run";
+            if (rec.finished_at == 0) rec.finished_at = rec.started_at;
+        }
+        out.push_back(std::move(rec));
+    }
+    std::sort(out.begin(), out.end(), [](const WorkflowRunRecord& a, const WorkflowRunRecord& b) {
+        if (a.created_at != b.created_at) return a.created_at > b.created_at;
+        return a.run_id > b.run_id;
+    });
+    return Result<std::vector<WorkflowRunRecord>>::success(std::move(out));
+}
+
+Result<WorkflowRunRecord> load_workflow_run(const std::string& id_or_prefix) {
+    const auto all = list_workflow_runs();
+    if (!all.ok) return Result<WorkflowRunRecord>::failure(all.err);
+    std::vector<std::string> ids;
+    ids.reserve(all.value().size());
+    for (const auto& r : all.value()) ids.push_back(r.run_id);
+    const auto matched = match_id_prefix(id_or_prefix, ids);
+    if (!matched.ok) return Result<WorkflowRunRecord>::failure(matched.err);
+    if (!matched.value().has_value()) {
+        return Result<WorkflowRunRecord>::failure("no workflow run matches '" + id_or_prefix + "'");
+    }
+    for (const auto& r : all.value()) {
+        if (r.run_id == *matched.value()) return Result<WorkflowRunRecord>::success(r);
+    }
+    return Result<WorkflowRunRecord>::failure("no workflow run matches '" + id_or_prefix + "'");
+}
+
+Result<void> save_workflow_schedule(const WorkflowSchedule& sched) {
+    if (sched.id.empty()) return Result<void>::failure("cannot save a schedule with an empty id");
+    return write_json_atomic(workflow_schedules_dir() / (sched.id + ".json"), sched.to_json());
+}
+
+Result<std::vector<WorkflowSchedule>> list_workflow_schedules() {
+    std::vector<WorkflowSchedule> out;
+    std::error_code ec;
+    const fsx::path dir = workflow_schedules_dir();
+    if (!std::filesystem::exists(dir, ec)) {
+        return Result<std::vector<WorkflowSchedule>>::success(std::move(out));
+    }
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (ec) break;
+        if (entry.path().extension() != ".json") continue;
+        const auto parsed = read_json_file(entry.path());
+        if (!parsed.has_value()) continue;
+        WorkflowSchedule sched = WorkflowSchedule::from_json(*parsed);
+        if (sched.id.empty()) continue;
+        out.push_back(std::move(sched));
+    }
+    std::sort(out.begin(), out.end(), [](const WorkflowSchedule& a, const WorkflowSchedule& b) {
+        if (a.next_due_at != b.next_due_at) return a.next_due_at < b.next_due_at;
+        return a.id < b.id;
+    });
+    return Result<std::vector<WorkflowSchedule>>::success(std::move(out));
+}
+
+Result<WorkflowSchedule> load_workflow_schedule(const std::string& id_or_prefix) {
+    const auto all = list_workflow_schedules();
+    if (!all.ok) return Result<WorkflowSchedule>::failure(all.err);
+    std::vector<std::string> ids;
+    ids.reserve(all.value().size());
+    for (const auto& s : all.value()) ids.push_back(s.id);
+    const auto matched = match_id_prefix(id_or_prefix, ids);
+    if (!matched.ok) return Result<WorkflowSchedule>::failure(matched.err);
+    if (!matched.value().has_value()) {
+        return Result<WorkflowSchedule>::failure("no schedule matches '" + id_or_prefix + "'");
+    }
+    for (const auto& s : all.value()) {
+        if (s.id == *matched.value()) return Result<WorkflowSchedule>::success(s);
+    }
+    return Result<WorkflowSchedule>::failure("no schedule matches '" + id_or_prefix + "'");
+}
+
+Result<bool> remove_workflow_schedule(const std::string& id_or_prefix) {
+    const auto all = list_workflow_schedules();
+    if (!all.ok) return Result<bool>::failure(all.err);
+    std::vector<std::string> ids;
+    ids.reserve(all.value().size());
+    for (const auto& s : all.value()) ids.push_back(s.id);
+    const auto matched = match_id_prefix(id_or_prefix, ids);
+    if (!matched.ok) return Result<bool>::failure(matched.err);
+    if (!matched.value().has_value()) return Result<bool>::success(false);
+    std::error_code ec;
+    std::filesystem::remove(workflow_schedules_dir() / (*matched.value() + ".json"), ec);
+    if (ec) return Result<bool>::failure("cannot remove schedule " + *matched.value() + ": " + ec.message());
+    return Result<bool>::success(true);
+}
+
+Result<WorkflowSchedule> add_workflow_schedule(const std::string& workflow_file_abs,
+                                               const std::string& name,
+                                               const std::string& kind,
+                                               uint64_t interval_ms,
+                                               const std::string& daily_hhmm) {
+    WorkflowSchedule s;
+    s.id = make_workflow_id("wfsched");
+    s.name = name;
+    s.workflow_file = workflow_file_abs;
+    s.kind = kind;
+    s.created_at = unix_time_ms();
+    const uint64_t now = s.created_at;
+    if (kind == "interval") {
+        if (interval_ms == 0) {
+            return Result<WorkflowSchedule>::failure("an interval schedule requires a positive interval");
+        }
+        s.interval_ms = interval_ms;
+        s.next_due_at = now + interval_ms;
+    } else if (kind == "daily") {
+        const auto hm = parse_daily_hhmm(daily_hhmm);
+        if (!hm.ok) return Result<WorkflowSchedule>::failure(hm.err);
+        char buf[8];
+        std::snprintf(buf, sizeof buf, "%02d:%02d", hm.value().first, hm.value().second);
+        s.daily_hhmm = buf;
+        s.next_due_at = next_daily_occurrence_ms(hm.value().first, hm.value().second, now);
+    } else {
+        return Result<WorkflowSchedule>::failure("unknown schedule kind '" + kind +
+                                                 "' (expected interval or daily)");
+    }
+    const auto saved = save_workflow_schedule(s);
+    if (!saved.ok) return Result<WorkflowSchedule>::failure(saved.err);
+    return Result<WorkflowSchedule>::success(std::move(s));
+}
+
+Result<WorkflowRunRecord> execute_workflow_persisted(const WorkflowDef& wf,
+                                                     const std::string& workflow_file,
+                                                     const Config& cfg,
+                                                     EventQueue* events,
+                                                     const std::atomic<bool>* cancel_flag,
+                                                     const std::string& trigger,
+                                                     const std::string& schedule_id) {
+    WorkflowRunRecord rec;
+    rec.run_id = make_workflow_id("wfrun");
+    rec.workflow_name = wf.name;
+    rec.workflow_file = workflow_file;
+    rec.schedule_id = schedule_id;
+    rec.trigger = trigger.empty() ? "manual" : trigger;
+    rec.status = WorkflowRunStatus::Running;
+    rec.created_at = unix_time_ms();
+    rec.started_at = rec.created_at;
+    const auto begun = save_workflow_run(rec);
+    if (!begun.ok) {
+        return Result<WorkflowRunRecord>::failure("cannot persist workflow run record: " + begun.err);
+    }
+
+    auto results = run_workflow(wf, cfg, events, cancel_flag);
+
+    rec.finished_at = unix_time_ms();
+    if (results.ok) {
+        rec.status = WorkflowRunStatus::Completed;
+        rec.step_outputs = std::move(results.value());
+    } else if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire)) {
+        rec.status = WorkflowRunStatus::Cancelled;
+        rec.error = results.err;
+    } else {
+        rec.status = WorkflowRunStatus::Failed;
+        rec.error = results.err;
+    }
+    const auto saved = save_workflow_run(rec);
+    if (!saved.ok) {
+        return Result<WorkflowRunRecord>::failure("cannot persist workflow run record: " + saved.err);
+    }
+    return Result<WorkflowRunRecord>::success(std::move(rec));
+}
+
+Result<std::vector<ScheduleSweepOutcome>> run_due_workflow_schedules(const Config& cfg,
+                                                                     EventQueue* events,
+                                                                     uint64_t now_ms) {
+    const auto scheds = list_workflow_schedules();
+    if (!scheds.ok) return Result<std::vector<ScheduleSweepOutcome>>::failure(scheds.err);
+    std::vector<ScheduleSweepOutcome> outcomes;
+    for (const WorkflowSchedule& sched : scheds.value()) {
+        ScheduleSweepOutcome outcome;
+        outcome.schedule_id = sched.id;
+        outcome.schedule_name = sched.name;
+        if (sched.next_due_at == 0 || sched.next_due_at > now_ms) {
+            outcomes.push_back(std::move(outcome));  // not due
+            continue;
+        }
+        outcome.fired = true;
+
+        WorkflowSchedule updated = sched;
+        updated.run_count = sched.run_count + 1;
+        updated.next_due_at = schedule_next_due_after(sched, now_ms);
+
+        const auto wf = load_workflow_file(sched.workflow_file);
+        if (!wf.ok) {
+            // Persist a failed run record so the transition stays visible even
+            // when the workflow file itself is broken or missing.
+            WorkflowRunRecord rec;
+            rec.run_id = make_workflow_id("wfrun");
+            rec.workflow_name = sched.name;
+            rec.workflow_file = sched.workflow_file;
+            rec.schedule_id = sched.id;
+            rec.trigger = "schedule";
+            rec.status = WorkflowRunStatus::Failed;
+            rec.created_at = now_ms;
+            rec.started_at = now_ms;
+            rec.finished_at = unix_time_ms();
+            rec.error = "cannot load workflow file: " + wf.err;
+            const auto saved = save_workflow_run(rec);
+            if (!saved.ok) rec.error += " (additionally could not persist run record: " + saved.err + ")";
+            outcome.record = std::move(rec);
+        } else {
+            auto rec = execute_workflow_persisted(wf.value(), sched.workflow_file, cfg, events,
+                                                  nullptr, "schedule", sched.id);
+            if (rec.ok) {
+                outcome.record = std::move(rec.value());
+            } else {
+                WorkflowRunRecord failed;
+                failed.workflow_name = sched.name;
+                failed.workflow_file = sched.workflow_file;
+                failed.schedule_id = sched.id;
+                failed.trigger = "schedule";
+                failed.status = WorkflowRunStatus::Failed;
+                failed.created_at = now_ms;
+                failed.finished_at = unix_time_ms();
+                failed.error = rec.err;
+                outcome.record = std::move(failed);
+            }
+        }
+        updated.last_run_at = outcome.record.created_at != 0 ? outcome.record.created_at : now_ms;
+        updated.last_run_id = outcome.record.run_id;
+        updated.last_status = workflow_run_status_to_str(outcome.record.status);
+        updated.last_error = outcome.record.error;
+        const auto saved_sched = save_workflow_schedule(updated);
+        if (!saved_sched.ok) outcome.schedule_error = saved_sched.err;
+        outcomes.push_back(std::move(outcome));
+    }
+    return Result<std::vector<ScheduleSweepOutcome>>::success(std::move(outcomes));
 }
 
 }  // namespace greencode

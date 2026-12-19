@@ -39,6 +39,22 @@ std::string format_timestamp_ms(uint64_t ms) {
     return buf;
 }
 
+// Renders a millisecond interval with the largest exact unit: 500ms, 30s, 5m, 2h, 1d.
+std::string format_interval_ms(uint64_t ms) {
+    if (ms == 0) return "0s";
+    struct Unit {
+        uint64_t ms;
+        const char* suffix;
+    };
+    static const Unit kUnits[] = {
+        {86400000ULL, "d"}, {3600000ULL, "h"}, {60000ULL, "m"}, {1000ULL, "s"},
+    };
+    for (const auto& u : kUnits) {
+        if (ms % u.ms == 0) return std::to_string(ms / u.ms) + u.suffix;
+    }
+    return std::to_string(ms) + "ms";
+}
+
 std::optional<PermissionMode> parse_mode_strict(std::string_view s) {
     if (s == "ask") return PermissionMode::Ask;
     if (s == "full" || s == "full-access" || s == "auto-approve" || s == "yolo") return PermissionMode::Full;

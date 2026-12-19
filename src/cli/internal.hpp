@@ -53,6 +53,10 @@ struct CliOptions {
     uint16_t serve_port = 47831;             // --port <n> (serve/service)
     bool serve_rotate = false;                // --rotate (serve): regenerate the API token
     bool dry_run = false;                     // --dry-run (service install): print without writing
+    bool due = false;                         // --due (workflow run): sweep all due workflow schedules
+    std::optional<std::string> workflow_every;  // --every <dur> (workflow schedule add): interval
+    std::optional<std::string> workflow_at;     // --at <HH:MM> (workflow schedule add): daily local time
+    std::optional<std::string> workflow_name;   // --name <n> (workflow schedule add): friendly name
     std::optional<std::string> model;      // --model <spec>
     std::optional<std::string> backend;    // --backend <name>
     std::optional<PermissionMode> mode;    // --mode <ask|full|plan|readonly>
@@ -78,6 +82,7 @@ bool stdout_is_tty();
 std::string read_all_stdin();
 std::string short_id(const std::string& id);
 std::string format_timestamp_ms(uint64_t ms);
+std::string format_interval_ms(uint64_t ms);
 std::optional<PermissionMode> parse_mode_strict(std::string_view s);
 Result<SessionMeta> resolve_session_meta(const CliOptions& opts, const Config& cfg, SessionStore& store);
 void log_event_stderr(const Event& ev, bool include_text_deltas = false);
