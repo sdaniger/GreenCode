@@ -15,6 +15,7 @@
 
 #include "greencode/core/crypto.hpp"
 #include "greencode/core/orchestrator.hpp"
+#include "greencode/core/workflow.hpp"
 
 #include "web_ui.hpp"
 
@@ -981,6 +982,69 @@ void handle_connection(int fd, const Config& cfg, const std::string& token) {
         } else {
             send_json(fd, 200, run->to_json().dump());
         }
+    } else if (req.method == "GET" && req.path == "/api/workflows/runs") {
+        // List persisted workflow run records, newest first (master only).
+        if (guest.has_value()) {
+            forbid_guest();
+            return;
+        }
+        auto runs = list_workflow_runs();
+        if (!runs.ok) {
+            send_json(fd, 500, "{\"error\":" + json_string(runs.err) + "}");
+        } else {
+            Json arr = Json::array();
+            size_t n = 0;
+            for (const auto& r : runs.value()) {
+                if (n++ >= 50) break;
+                arr.push_back(r.to_json());
+            }
+            Json root = Json::object();
+            root["runs"] = std::move(arr);
+            send_json(fd, 200, root.dump());
+        }
+    } else if (req.method == "GET" && req.path.rfind("/api/workflows/runs/", 0) == 0) {
+        // One run record by id or unambiguous prefix (master only).
+        if (guest.has_value()) {
+            forbid_guest();
+            return;
+        }
+        const std::string id_arg = req.path.substr(std::string("/api/workflows/runs/").size());
+        auto rec = load_workflow_run(id_arg);
+        if (!rec.ok) {
+            send_json(fd, 404, "{\"error\":" + json_string(rec.err) + "}");
+        } else {
+            send_json(fd, 200, rec.value().to_json().dump());
+        }
+    } else if (req.method == "POST" && req.path == "/api/workflows/run") {
+        // Trigger a workflow run over HTTP: {"file": "<absolute path>"}.
+        // Executes synchronously (like POST .../prompt without async=1) and
+        // persists the run record with trigger "api"; the response carries the
+        // record, whose status field is "completed" | "failed" | "cancelled".
+        // Master token only; the file path is taken as given (local API).
+        if (guest.has_value()) {
+            forbid_guest();
+            return;
+        }
+        std::string error;
+        const auto body = Json::parse(req.body, &error);
+        const std::string file = body.has_value() ? body->get_str("file") : "";
+        if (file.empty()) {
+            send_json(fd, 400, "{\"error\":\"missing 'file' (absolute path to a workflow JSON/TOML)\"}");
+            ::close(fd);
+            return;
+        }
+        const auto wf = load_workflow_file(file);
+        if (!wf.ok) {
+            send_json(fd, 400, "{\"error\":" + json_string(wf.err) + "}");
+            ::close(fd);
+            return;
+        }
+        auto rec = execute_workflow_persisted(wf.value(), file, cfg, nullptr, nullptr, "api", "");
+        if (!rec.ok) {
+            send_json(fd, 500, "{\"error\":" + json_string(rec.err) + "}");
+        } else {
+            send_json(fd, 200, rec.value().to_json().dump());
+        }
     } else if (req.path.rfind("/api/", 0) == 0) {
         send_json(fd, 405, "{\"error\":\"method or route not allowed\"}");
     } else {
@@ -1037,6 +1101,8 @@ int run_serve(const CliOptions& opts, const Config& cfg) {
     std::printf("Queue: GET /api/threads/<id>/queue | POST /api/threads/<id>/queue {\"text\"} | "
                 "DELETE /api/threads/<id>/queue | PATCH|DELETE /api/threads/<id>/queue/<n> | "
                 "POST /api/threads/<id>/queue/steer {\"text\"|\"index\"}\n");
+    std::printf("Workflows: POST /api/workflows/run {\"file\":\"<abs path>\"} | "
+                "GET /api/workflows/runs | GET /api/workflows/runs/<id>\n");
     std::fflush(stdout);
 
     for (;;) {
