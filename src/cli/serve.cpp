@@ -348,6 +348,66 @@ void async_turn_main(Config cfg, SessionMeta meta, std::string thread_id, std::s
     rec.finished_ms = now_ms();
 }
 
+// ---------------------------------------------------------------------------
+// Queued follow-up management over HTTP — the counterpart of the MCP queue_*
+// tools (b8c4fa3). Mutations travel through the <id>.queue command file while
+// a turn runs (the owning app applies them at its next round boundary or
+// queue access); when the thread is idle they are applied to the saved meta
+// immediately (applier of last resort) so edits materialize with no app open.
+// ---------------------------------------------------------------------------
+
+// Effective queue for listing/validation: the persisted queue with pending
+// command-file ops applied in file order (read-only preview).
+std::vector<std::string> queue_effective_view(SessionStore& store, const std::string& id, bool& running,
+                                              size_t& pending_count) {
+    auto meta = store.load_meta(id);
+    std::vector<std::string> queue = meta.ok ? meta.value().queue : std::vector<std::string>{};
+    running = session_turn_active(id);
+    const std::vector<QueueCommand> pending = peek_queue_commands(id);
+    pending_count = pending.size();
+    if (!pending.empty()) (void)apply_queue_commands(queue, pending, running);
+    return queue;
+}
+
+// Posts one command; when no turn is running, consumes everything pending and
+// applies it to the saved meta now. Fills `out`; returns "" on success or an
+// error message.
+std::string queue_post_or_apply(SessionStore& store, const std::string& id, const QueueCommand& cmd,
+                                const std::string& confirm, Json& out) {
+    if (!post_queue_command(id, cmd))
+        return "could not write the queue command file for thread " + id.substr(0, 8);
+    out["ok"] = true;
+    if (session_turn_active(id)) {
+        out["mode"] = "posted";
+        out["detail"] = confirm +
+                        " (turn running: the owning app applies pending queue commands at its next round boundary or queue access)";
+        return "";
+    }
+    auto meta = store.load_meta(id);
+    if (!meta.ok) return meta.err;
+    const std::vector<QueueCommand> commands = consume_queue_commands(id);
+    std::vector<std::string> queue = meta.value().queue;
+    QueueApplyResult applied = apply_queue_commands(queue, commands, /*turn_running=*/false);
+    if (applied.changed) {
+        meta.value().queue = std::move(queue);
+        meta.value().updated = now_ms();
+        auto saved = store.save_meta(meta.value());
+        if (!saved.ok) return saved.err;
+    }
+    out["mode"] = "applied";
+    out["detail"] = confirm + " (no turn running; applied to the saved thread now)";
+    Json outcomes = Json::array();
+    for (const auto& o : applied.outcomes) {
+        Json oj = Json::object();
+        oj["op"] = o.op;
+        oj["ok"] = o.ok;
+        oj["detail"] = o.detail;
+        outcomes.push_back(std::move(oj));
+    }
+    out["outcomes"] = std::move(outcomes);
+    return "";
+}
+
 void handle_connection(int fd, const Config& cfg, const std::string& token) {
     Request req;
     if (!read_request(fd, req)) {
@@ -427,6 +487,159 @@ void handle_connection(int fd, const Config& cfg, const std::string& token) {
             root["started_ms"] = static_cast<int64_t>(rec.started_ms);
             root["finished_ms"] = static_cast<int64_t>(rec.finished_ms);
             send_json(fd, 200, root.dump());
+        }
+    } else if (req.path.rfind("/api/threads/", 0) == 0 &&
+               req.path.find("/queue", std::string("/api/threads/").size()) != std::string::npos) {
+        // Queued follow-up management (master token only) — HTTP counterpart
+        // of the MCP queue_* tools. Routes:
+        //   GET    /api/threads/<id>/queue              list (persisted + pending preview)
+        //   POST   /api/threads/<id>/queue {"text"}     add a follow-up
+        //   DELETE /api/threads/<id>/queue              clear
+        //   PATCH  /api/threads/<id>/queue/<n> {"text"} edit item n (1-based)
+        //   DELETE /api/threads/<id>/queue/<n>          remove item n (1-based)
+        //   POST   /api/threads/<id>/queue/steer {"text"}|{"index":n}  steer / promote
+        if (guest.has_value()) {
+            forbid_guest();
+            return;
+        }
+        const std::string rest = req.path.substr(std::string("/api/threads/").size());
+        const size_t qpos = rest.find("/queue");
+        const std::string id_arg = rest.substr(0, qpos);
+        const std::string sub = rest.substr(qpos + std::string("/queue").size());
+        auto resolved = store.resolve_id(id_arg);
+        if (!resolved.ok) {
+            send_json(fd, 404, "{\"error\":" + json_string(resolved.err) + "}");
+            ::close(fd);
+            return;
+        }
+        const std::string id = resolved.value();
+        bool running = false;
+        size_t pending_count = 0;
+        const std::vector<std::string> effective = queue_effective_view(store, id, running, pending_count);
+        const auto method_not_allowed = [&]() {
+            send_json(fd, 405, "{\"error\":\"method or route not allowed\"}");
+            ::close(fd);
+        };
+        const auto bad_request = [&](const std::string& msg) {
+            send_json(fd, 400, "{\"error\":" + json_string(msg) + "}");
+            ::close(fd);
+        };
+        if (sub.empty() && req.method == "GET") {
+            Json root = Json::object();
+            root["thread"] = id;
+            root["running"] = running;
+            root["pending_commands"] = static_cast<int64_t>(pending_count);
+            Json arr = Json::array();
+            for (const auto& text : effective) arr.push_back(Json(text));
+            root["queue"] = std::move(arr);
+            send_json(fd, 200, root.dump());
+        } else if (sub.empty() && req.method == "POST") {
+            std::string error;
+            const auto body = Json::parse(req.body, &error);
+            const std::string text = body.has_value() ? body->get_str("text") : "";
+            if (text.empty()) {
+                bad_request("missing 'text'");
+                return;
+            }
+            Json out = Json::object();
+            const std::string err = queue_post_or_apply(store, id, QueueCommand{"add", 0, text},
+                                                        "queued follow-up added to thread " + id.substr(0, 8), out);
+            if (!err.empty()) {
+                send_json(fd, 500, "{\"error\":" + json_string(err) + "}");
+            } else {
+                send_json(fd, 200, out.dump());
+            }
+        } else if (sub.empty() && req.method == "DELETE") {
+            Json out = Json::object();
+            const std::string err = queue_post_or_apply(store, id, QueueCommand{"clear", 0, ""},
+                                                        "queue cleared on thread " + id.substr(0, 8), out);
+            if (!err.empty()) {
+                send_json(fd, 500, "{\"error\":" + json_string(err) + "}");
+            } else {
+                send_json(fd, 200, out.dump());
+            }
+        } else if (sub == "/steer" && req.method == "POST") {
+            std::string error;
+            const auto body = Json::parse(req.body, &error);
+            const std::string text = body.has_value() ? body->get_str("text") : "";
+            const int64_t n = body.has_value() ? body->get_int("index", 0) : 0;
+            if (!text.empty() && n != 0) {
+                bad_request("pass either 'text' or 'index', not both");
+                return;
+            }
+            if (text.empty() && n == 0) {
+                bad_request("missing 'text' (inject a new instruction) or 'index' (promote a queued item, 1-based)");
+                return;
+            }
+            Json out = Json::object();
+            std::string err;
+            if (!text.empty()) {
+                err = queue_post_or_apply(store, id, QueueCommand{"steer", 0, text},
+                                          "steer posted for thread " + id.substr(0, 8), out);
+            } else {
+                if (n < 1 || static_cast<size_t>(n) > effective.size()) {
+                    bad_request("item " + std::to_string(n) + " out of range (queue has " +
+                                std::to_string(effective.size()) + " item(s))");
+                    return;
+                }
+                err = queue_post_or_apply(store, id, QueueCommand{"steer_at", static_cast<size_t>(n - 1), ""},
+                                          "queued item " + std::to_string(n) + " promoted to steer on thread " +
+                                              id.substr(0, 8),
+                                          out);
+            }
+            if (!err.empty()) {
+                send_json(fd, 500, "{\"error\":" + json_string(err) + "}");
+            } else {
+                send_json(fd, 200, out.dump());
+            }
+        } else if (sub.size() > 1 && sub.size() <= 12 && sub[0] == '/' &&
+                   sub.find_first_not_of("0123456789", 1) == std::string::npos) {
+            // /<n> — item index, 1-based as listed by GET .../queue.
+            const int64_t n = std::stoll(sub.substr(1));
+            if (n < 1 || static_cast<size_t>(n) > effective.size()) {
+                bad_request("item " + std::to_string(n) + " out of range (queue has " +
+                            std::to_string(effective.size()) + " item(s))");
+                return;
+            }
+            if (req.method == "DELETE") {
+                Json out = Json::object();
+                const std::string err = queue_post_or_apply(store, id,
+                                                            QueueCommand{"remove", static_cast<size_t>(n - 1), ""},
+                                                            "queue item " + std::to_string(n) + " removed from thread " +
+                                                                id.substr(0, 8),
+                                                            out);
+                if (!err.empty()) {
+                    send_json(fd, 500, "{\"error\":" + json_string(err) + "}");
+                } else {
+                    send_json(fd, 200, out.dump());
+                }
+            } else if (req.method == "PATCH") {
+                std::string error;
+                const auto body = Json::parse(req.body, &error);
+                const std::string text = body.has_value() ? body->get_str("text") : "";
+                if (text.empty()) {
+                    bad_request("missing 'text'");
+                    return;
+                }
+                Json out = Json::object();
+                const std::string err = queue_post_or_apply(store, id,
+                                                            QueueCommand{"edit", static_cast<size_t>(n - 1), text},
+                                                            "queue item " + std::to_string(n) + " updated on thread " +
+                                                                id.substr(0, 8),
+                                                            out);
+                if (!err.empty()) {
+                    send_json(fd, 500, "{\"error\":" + json_string(err) + "}");
+                } else {
+                    send_json(fd, 200, out.dump());
+                }
+            } else {
+                method_not_allowed();
+            }
+        } else if (!sub.empty()) {
+            send_json(fd, 404, "{\"error\":\"unknown queue route\"}");
+            ::close(fd);
+        } else {
+            method_not_allowed();
         }
     } else if (req.method == "GET" && req.path.rfind("/api/threads/", 0) == 0) {
         const std::string id_arg = req.path.substr(std::string("/api/threads/").size());
@@ -821,6 +1034,9 @@ int run_serve(const CliOptions& opts, const Config& cfg) {
     std::printf("Orchestrations: POST /api/orchestrations {\"type\":\"pipeline\"|\"fanout\",\"goal\":\"...\"} | "
                 "GET /api/orchestrations | GET /api/orchestrations/<run_id> | "
                 "POST /api/orchestrations/<run_id>/cancel\n");
+    std::printf("Queue: GET /api/threads/<id>/queue | POST /api/threads/<id>/queue {\"text\"} | "
+                "DELETE /api/threads/<id>/queue | PATCH|DELETE /api/threads/<id>/queue/<n> | "
+                "POST /api/threads/<id>/queue/steer {\"text\"|\"index\"}\n");
     std::fflush(stdout);
 
     for (;;) {
