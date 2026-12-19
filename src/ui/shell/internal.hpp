@@ -569,6 +569,24 @@ struct QuotaCache {
 }  // namespace shell
 
 // ---------------------------------------------------------------------------
+// Queued follow-up strip actions (defined in app_state.cpp)
+//
+// Free functions on the active thread's runtime, modeled on
+// AppState::recall_last_queued: each removes the queue item, drops its
+// optimistic transcript bubble (when present) and unwinds the commit
+// bookkeeping. Declared here because the AppState header is frozen; the chat
+// TUs see matching declarations via chat/internal.hpp.
+//   steer_queued  — promote item `index` into the running turn now; shows a
+//                   toast and returns false when no turn is running.
+//   edit_queued   — remove item `index` and return its text for the composer
+//                   draft (nullopt when there is no such item).
+//   delete_queued — remove item `index`.
+// ---------------------------------------------------------------------------
+bool steer_queued(AppState& st, size_t index);
+std::optional<std::string> edit_queued(AppState& st, size_t index);
+bool delete_queued(AppState& st, size_t index);
+
+// ---------------------------------------------------------------------------
 // ShellView::Impl — shared state; section methods are defined across the
 // shell/*.cpp translation units (top_strip, rail, sidebar, palette, toasts,
 // shortcuts_modal). ShellView's own methods live in top_strip.cpp.

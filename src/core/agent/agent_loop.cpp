@@ -32,9 +32,10 @@ class TurnFinalizer {
 public:
     TurnFinalizer(std::atomic<bool>& running, EventQueue& events, const std::atomic<bool>& cancel,
                   std::shared_ptr<SessionStore> store, const std::string& session_id,
-                  const std::string& turn_error)
+                  const std::string& turn_error, std::function<void()> on_running_false = {})
         : running_(running), events_(events), cancel_(cancel), store_(std::move(store)),
-          session_id_(session_id), turn_error_(turn_error) {}
+          session_id_(session_id), turn_error_(turn_error),
+          on_running_false_(std::move(on_running_false)) {}
     ~TurnFinalizer() {
         // Best-effort transcript annotation for a failed turn: an assistant-role
         // message with empty content carrying the error text, so a dangling user
@@ -50,6 +51,16 @@ public:
             (void)store_->append_message(session_id_, annotation);
         }
         running_.store(false, std::memory_order_release);
+        // Runs after running_ is cleared and before Done is pushed: sweeps any
+        // steers that missed the turn's last drain point into durable queued
+        // follow-ups (see run_turn_worker), so no steer is ever left dangling in
+        // the memory-only steer queue.
+        if (on_running_false_) {
+            try {
+                on_running_false_();
+            } catch (...) {
+            }
+        }
         Event done;
         done.kind = Event::Kind::Done;
         if (cancel_.load(std::memory_order_acquire)) done.text = "cancelled";
@@ -65,6 +76,7 @@ private:
     const std::string& session_id_;
     // References AgentSession::turn_error_ (worker thread only).
     const std::string& turn_error_;
+    std::function<void()> on_running_false_;
 };
 
 // The thread so far as plain text, for an external agent that starts without it. Keeps the tail.
@@ -323,8 +335,122 @@ Result<void> AgentSession::send_prompt(std::string text, std::vector<ImageAttach
     return Result<void>::success();
 }
 
+// Re-adopts the persisted queue when another process rewrote the meta file
+// (the MCP queue tools apply directly to the saved meta while no turn is
+// running, and this process may have the session open but idle). Gated on
+// mtime so render-driven queued_turns() calls only stat the file; a failed or
+// partial read never clobbers the in-memory queue.
+void AgentSession::resync_queue_from_disk() const {
+    std::string id;
+    std::shared_ptr<SessionStore> store;
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        id = meta_.id;
+        store = store_;
+    }
+    if (id.empty() || !store) return;
+    std::error_code ec;
+    const auto stamp = std::filesystem::last_write_time(session_meta_path(id), ec);
+    if (ec) return;
+    std::lock_guard<std::mutex> lock(state_mu_);
+    if (queue_sync_stamp_.has_value() && *queue_sync_stamp_ == stamp) return;
+    auto disk = store->load_meta(id);
+    if (disk.ok) meta_.queue = disk.value().queue;
+    queue_sync_stamp_ = stamp;
+}
+
+// Applies pending cross-process queue commands (<id>.queue) and re-adopts the
+// persisted queue when another process rewrote the meta file. Runs before every
+// queue accessor is served and at turn-round boundaries, so external edits made
+// through the MCP queue_* tools show up in every frontend with zero frontend
+// changes. Steer commands are routed to external_steer_queue_ while a turn is
+// running (drained at round boundaries like in-process steers); with no running
+// turn apply_queue_commands converts them into queued follow-ups (persisted,
+// visible in /queue) instead of dropping them.
+void AgentSession::apply_pending_queue_commands() const {
+    resync_queue_from_disk();
+
+    std::string id;
+    std::shared_ptr<SessionStore> store;
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        id = meta_.id;
+        store = store_;
+    }
+    if (id.empty() || !store) return;
+
+    // Consume and apply pending command-file operations.
+    const std::vector<QueueCommand> commands = consume_queue_commands(id);
+    if (commands.empty()) return;
+    const bool turn_running = running_.load(std::memory_order_acquire);
+    std::vector<std::string> steers;
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        QueueApplyResult applied = apply_queue_commands(meta_.queue, commands, turn_running);
+        changed = applied.changed;
+        steers = std::move(applied.steers);
+        if (changed) meta_.updated = unix_time_ms();
+    }
+    if (!steers.empty()) {
+        // Mirror steer(): an active external backend receives steers directly;
+        // otherwise they wait in external_steer_queue_ for the native turn loop.
+        std::shared_ptr<IBackend> backend;
+        {
+            std::lock_guard<std::mutex> lock(active_backends_mutex);
+            const auto it = active_backends.find(this);
+            if (it != active_backends.end()) backend = it->second;
+        }
+        if (backend) {
+            for (std::string& text : steers) backend->steer(text);
+        } else {
+            // Re-check running_ under steer_mu_: the turn may have ended between
+            // the apply above and now (e.g. this accessor ran on the UI thread
+            // after the worker's final drain point). An external steer that
+            // missed the turn must not dangle in a memory-only queue — convert
+            // it to a durable queued follow-up instead. The turn-end sweep in
+            // run_turn_worker pairs with this check (it clears running_ before
+            // swapping external_steer_queue_ under the same mutex), so no
+            // interleaving can lose an external steer. In-process steers keep
+            // their existing semantics (late ones ride the next turn).
+            bool pushed = false;
+            {
+                std::lock_guard<std::mutex> lock(steer_mu_);
+                if (running_.load(std::memory_order_acquire)) {
+                    for (std::string& text : steers) external_steer_queue_.push_back(std::move(text));
+                    pushed = true;
+                }
+            }
+            if (!pushed) {
+                std::lock_guard<std::mutex> lock(state_mu_);
+                for (std::string& text : steers) meta_.queue.push_back(std::move(text));
+                meta_.updated = unix_time_ms();
+                changed = true;
+            }
+        }
+    }
+    if (changed) {
+        SessionMeta snapshot;
+        {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            snapshot = meta_;
+        }
+        (void)store->save_meta(snapshot);
+        // Record the mtime our own save just produced so the next call does not
+        // re-read what we wrote (best effort; a failed save leaves it stale and
+        // the next call simply re-reads).
+        std::error_code sec;
+        const auto saved_stamp = std::filesystem::last_write_time(session_meta_path(id), sec);
+        if (!sec) {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            queue_sync_stamp_ = saved_stamp;
+        }
+    }
+}
+
 void AgentSession::enqueue_turn(std::string text) {
     if (text.empty()) return;
+    apply_pending_queue_commands();
     SessionMeta snapshot;
     std::shared_ptr<SessionStore> store;
     {
@@ -338,11 +464,13 @@ void AgentSession::enqueue_turn(std::string text) {
 }
 
 std::vector<std::string> AgentSession::queued_turns() const {
+    apply_pending_queue_commands();
     std::lock_guard<std::mutex> lock(state_mu_);
     return meta_.queue;
 }
 
 bool AgentSession::remove_queued_turn(size_t index) {
+    apply_pending_queue_commands();
     SessionMeta snapshot;
     std::shared_ptr<SessionStore> store;
     {
@@ -359,6 +487,7 @@ bool AgentSession::remove_queued_turn(size_t index) {
 
 bool AgentSession::set_queued_turn(size_t index, std::string text) {
     if (text.empty()) return false;
+    apply_pending_queue_commands();
     SessionMeta snapshot;
     std::shared_ptr<SessionStore> store;
     {
@@ -374,6 +503,7 @@ bool AgentSession::set_queued_turn(size_t index, std::string text) {
 }
 
 void AgentSession::clear_queued_turns() {
+    apply_pending_queue_commands();
     SessionMeta snapshot;
     std::shared_ptr<SessionStore> store;
     {
@@ -387,6 +517,7 @@ void AgentSession::clear_queued_turns() {
 }
 
 std::optional<std::string> AgentSession::pop_next_queued_turn() {
+    apply_pending_queue_commands();
     std::optional<std::string> next;
     SessionMeta snapshot;
     std::shared_ptr<SessionStore> store;
@@ -405,6 +536,7 @@ std::optional<std::string> AgentSession::pop_next_queued_turn() {
 
 void AgentSession::steer(std::string text) {
     if (text.empty()) return;
+    apply_pending_queue_commands();
     std::shared_ptr<IBackend> backend;
     {
         std::lock_guard<std::mutex> lock(active_backends_mutex);
@@ -477,6 +609,9 @@ void AgentSession::emit_turn_error(const std::string& text) {
 }
 
 void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachment> images) {
+    // Apply cross-process queue commands before snapshotting, so the turn-start
+    // save persists them and round 1 already sees external steers.
+    apply_pending_queue_commands();
     Config cfg;
     SessionMeta meta;
     std::shared_ptr<SessionStore> store;
@@ -492,10 +627,42 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
     turn_error_.clear();
     // Constructed after the snapshot variables so they outlive it (reverse
     // destruction order); session_id binds to meta.id, which may be created below.
-    TurnFinalizer turn_finalizer(running_, events_, cancel_flag_, store, meta.id, turn_error_);
+    // on_running_false sweeps steers that missed the turn's last drain point into
+    // durable queued follow-ups: it runs after running_ is cleared and before Done
+    // is pushed, so a steer consumed by a concurrent queue accessor in that window
+    // is converted instead of dangling in the memory-only steer queue.
+    TurnFinalizer turn_finalizer(running_, events_, cancel_flag_, store, meta.id, turn_error_,
+        [this, &store]() {
+            // Sweep external steers that missed the turn's last drain point into
+            // durable queued follow-ups. Runs after running_ is cleared and
+            // before Done is pushed, paired with the running_ re-check under
+            // steer_mu_ in apply_pending_queue_commands, so no interleaving can
+            // lose an external steer. In-process steers (steer_queue_) are left
+            // untouched: late ones keep riding the next turn, as before.
+            std::vector<std::string> orphaned;
+            {
+                std::lock_guard<std::mutex> lock(steer_mu_);
+                orphaned.swap(external_steer_queue_);
+            }
+            if (orphaned.empty()) return;
+            std::shared_ptr<SessionStore> st = store;
+            {
+                std::lock_guard<std::mutex> lock(state_mu_);
+                for (std::string& text : orphaned) meta_.queue.push_back(std::move(text));
+                meta_.updated = unix_time_ms();
+                if (st && !meta_.id.empty()) (void)st->save_meta(meta_);
+            }
+        });
 
     ScopeGuard meta_finalizer([this, &meta, &store, &permissions]() {
         meta.updated = unix_time_ms();
+        // The turn marker is already cleared at this point, so MCP queue tools
+        // may have applied edits directly to the saved meta while the turn was
+        // ending; adopt them instead of clobbering with this save. (Command
+        // file ops are deliberately NOT consumed here: running_ is still true,
+        // and a steer applied now would never be drained by this turn — the
+        // next queue accessor applies them with the correct idle semantics.)
+        resync_queue_from_disk();
         std::lock_guard<std::mutex> lock(state_mu_);
         meta_.title = meta.title;
         meta_.total_usage = meta.total_usage;
@@ -510,6 +677,14 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
             meta = SessionMeta::create_new(meta.cwd, meta.model, meta.backend);
             std::lock_guard<std::mutex> lock(state_mu_);
             meta_.id = meta.id;
+        }
+        // The turn-start save must not clobber queue edits that landed in
+        // meta_.queue after this worker's snapshot (in-app enqueues or
+        // cross-process commands applied by another thread): always persist
+        // the freshest queue.
+        {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            meta.queue = meta_.queue;
         }
         auto saved = store->save_meta(meta);
         if (!saved) {
@@ -728,10 +903,19 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
         for (;;) {
             if (cancel_requested()) return;
 
+            // Pick up cross-process queue commands (MCP queue_* tools) before
+            // draining in-process steers, so external steers ride the same path
+            // and external adds/edits/removes land before the next round.
+            apply_pending_queue_commands();
+
             std::vector<std::string> steering;
             {
                 std::lock_guard<std::mutex> lock(steer_mu_);
                 steering.swap(steer_queue_);
+                // External steers (command file) ride the same rounds; drain
+                // them after any in-process steers.
+                for (std::string& text : external_steer_queue_) steering.push_back(std::move(text));
+                external_steer_queue_.clear();
             }
             for (const auto& text : steering) {
                 Message steer_message = Message::user(text);
@@ -873,9 +1057,11 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
                 // deserves its own round; otherwise it would sit in the queue
                 // until some later, unrelated turn. The top of the loop drains
                 // the queue, so this cannot spin: once drained, an empty queue
-                // ends the turn.
+                // ends the turn. External steer commands posted mid-stream are
+                // applied here first so they get their round too.
+                apply_pending_queue_commands();
                 std::lock_guard<std::mutex> lock(steer_mu_);
-                if (steer_queue_.empty()) return;
+                if (steer_queue_.empty() && external_steer_queue_.empty()) return;
                 continue;
             }
 

@@ -83,7 +83,10 @@ public:
 private:
     mutable std::mutex state_mu_;
     Config cfg_;
-    SessionMeta meta_;
+    // mutable: the const queue accessors apply pending cross-process queue
+    // commands to meta_.queue under state_mu_ before serving (see
+    // apply_pending_queue_commands). Always guarded by state_mu_.
+    mutable SessionMeta meta_;
     std::shared_ptr<SessionStore> store_;
     std::shared_ptr<PermissionEngine> perms_;
     std::unique_ptr<ToolRegistry> tools_;
@@ -93,6 +96,15 @@ private:
     std::atomic<bool> cancel_flag_{false};
     mutable std::mutex steer_mu_;
     std::vector<std::string> steer_queue_;
+    // Steers that arrived via the cross-process command file (<id>.queue).
+    // Kept separate from steer_queue_ so in-process steer semantics (late
+    // steers ride the next turn) are untouched; the turn-end sweep converts
+    // only these orphans into durable queued follow-ups. Guarded by steer_mu_.
+    mutable std::vector<std::string> external_steer_queue_;
+    // Meta-file mtime as of the last queue re-sync; gates the cross-process
+    // re-sync in apply_pending_queue_commands so render-driven queued_turns()
+    // calls only stat the file instead of re-reading it. Guarded by state_mu_.
+    mutable std::optional<std::filesystem::file_time_type> queue_sync_stamp_;
     std::thread worker_;
     std::shared_ptr<IBackend> backend_;       // external agent kept across turns; worker thread only
     std::atomic<bool> backend_reset_{false};  // drop backend_ before the next turn
@@ -102,6 +114,19 @@ private:
     std::string turn_error_;
 
     void join_worker();
+    // Re-adopts the persisted queue into meta_.queue when another process
+    // rewrote the meta file since queue_sync_stamp_ (the MCP queue tools apply
+    // directly to the saved meta while no turn is running). Mtime-gated so
+    // render-driven queued_turns() calls only stat the file; a failed or
+    // partial read never clobbers the in-memory queue. Takes state_mu_ itself.
+    void resync_queue_from_disk() const;
+    // Applies pending cross-process queue commands (<id>.queue file, written by
+    // the MCP queue_* tools or any other process) and re-adopts the persisted
+    // queue when another process rewrote the meta file. Called before serving
+    // every queue accessor and at turn-round boundaries, so every frontend picks
+    // up external queue edits with zero frontend changes. Takes state_mu_ and
+    // steer_mu_ itself — call it WITHOUT holding either.
+    void apply_pending_queue_commands() const;
     // Emits an Error event and records the text in turn_error_ (worker thread only).
     // Deliberately not named emit_error: a member with that name would hide the
     // free emit_error that slash_commands.cpp calls inside AgentSession members.

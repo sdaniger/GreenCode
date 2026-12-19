@@ -12,10 +12,12 @@ namespace {
 namespace fs = std::filesystem;
 
 // Workspace-scoped tools exposed over MCP, plus read-only GreenCode state
-// tools (search_threads). Names not present in the core ToolRegistry fall
+// tools (search_threads) and cross-process thread tools (wait_thread,
+// stop_thread, queue_*). Names not present in the core ToolRegistry fall
 // back to the native implementations below.
 const char* kSafeTools[] = {"read", "write", "edit", "glob", "grep", "ls", "git_status", "git_diff",
-                            "search_threads", "wait_thread", "stop_thread"};
+                            "search_threads", "wait_thread", "stop_thread", "queue_list", "queue_add",
+                            "queue_remove", "queue_edit", "queue_clear", "queue_steer"};
 
 struct McpToolEntry {
     ToolDef def;
@@ -394,6 +396,202 @@ ToolOutput native_stop_thread(const Json& args) {
                       false};
 }
 
+// ---------------------------------------------------------------------------
+// Cross-process queue tools (queue_list / queue_add / queue_remove /
+// queue_edit / queue_clear / queue_steer)
+//
+// The MCP server runs in a different process from the app that owns the
+// session, so mutations travel through the <id>.queue command file (see
+// session.hpp). While a turn is running, the owning app applies pending
+// commands at its next round boundary or queue access; when no turn is
+// running, these tools apply them to the persisted meta right away (applier
+// of last resort) so edits materialize even with no app open. Indices are
+// 1-based, matching queue_list output and the TUI's /queue command.
+// ---------------------------------------------------------------------------
+
+std::string queue_short_id(const std::string& id) {
+    return id.size() > 8 ? id.substr(0, 8) : id;
+}
+
+std::optional<std::string> resolve_queue_thread(const Json& args, const std::string& tool, ToolOutput& err) {
+    const std::string id_arg = args.get_str("id");
+    if (id_arg.empty()) {
+        err = ToolOutput{tool + ": missing 'id'", true};
+        return std::nullopt;
+    }
+    SessionStore store;
+    auto resolved = store.resolve_id(id_arg);
+    if (!resolved.ok) {
+        err = ToolOutput{tool + ": " + resolved.err, true};
+        return std::nullopt;
+    }
+    return resolved.value();
+}
+
+struct QueueView {
+    SessionMeta meta;
+    std::vector<std::string> effective;  // persisted queue + pending commands applied in file order
+    std::vector<QueueCommand> pending;
+    QueueApplyResult preview;
+    bool running = false;
+};
+
+bool load_queue_view(const std::string& id, QueueView& view, ToolOutput& err) {
+    SessionStore store;
+    auto meta = store.load_meta(id);
+    if (!meta.ok) {
+        err = ToolOutput{"queue: " + meta.err, true};
+        return false;
+    }
+    view.meta = std::move(meta.value());
+    view.running = session_turn_active(id);
+    view.effective = view.meta.queue;
+    view.pending = peek_queue_commands(id);
+    if (!view.pending.empty())
+        view.preview = apply_queue_commands(view.effective, view.pending, view.running);
+    return true;
+}
+
+// Posts one command; when no turn is running, applies everything pending to
+// the saved meta immediately so the edit materializes even with no app open.
+ToolOutput post_or_apply_queue_command(const std::string& tool, const std::string& id,
+                                       const QueueCommand& cmd, const std::string& confirm) {
+    if (!post_queue_command(id, cmd))
+        return ToolOutput{tool + ": could not write the queue command file for thread " + queue_short_id(id), true};
+    if (session_turn_active(id)) {
+        return ToolOutput{confirm +
+                              " (turn running: the owning app applies pending queue commands at its next "
+                              "round boundary or queue access)",
+                          false};
+    }
+    SessionStore store;
+    auto meta = store.load_meta(id);
+    if (!meta.ok) return ToolOutput{tool + ": " + meta.err, true};
+    const std::vector<QueueCommand> commands = consume_queue_commands(id);
+    std::vector<std::string> queue = meta.value().queue;
+    QueueApplyResult applied = apply_queue_commands(queue, commands, /*turn_running=*/false);
+    if (applied.changed) {
+        meta.value().queue = std::move(queue);
+        meta.value().updated = unix_time_ms();
+        auto saved = store.save_meta(meta.value());
+        if (!saved.ok) return ToolOutput{tool + ": " + saved.err, true};
+    }
+    std::string out = confirm + " (no turn running; applied to the saved thread now)";
+    for (const auto& o : applied.outcomes) out += "\n  - " + o.op + ": " + o.detail;
+    return ToolOutput{out, false};
+}
+
+ToolOutput native_queue_list(const Json& args) {
+    ToolOutput err;
+    const auto id = resolve_queue_thread(args, "queue_list", err);
+    if (!id) return err;
+    QueueView view;
+    if (!load_queue_view(*id, view, err)) return err;
+    std::string out = "thread " + queue_short_id(*id) + (view.running ? " (turn running)" : " (idle)") +
+                      ": " + std::to_string(view.effective.size()) + " queued item(s)";
+    if (!view.pending.empty())
+        out += ", " + std::to_string(view.pending.size()) +
+               " pending command(s) not yet applied by the owning app";
+    out += "\n";
+    if (view.effective.empty()) {
+        out += "(queue is empty)\n";
+    } else {
+        for (size_t i = 0; i < view.effective.size(); ++i)
+            out += std::to_string(i + 1) + ". " + view.effective[i] + "\n";
+    }
+    if (!view.pending.empty()) {
+        out += "pending commands (already reflected in the list above; the owning app applies them in file order):\n";
+        for (const auto& o : view.preview.outcomes) out += "  - " + o.op + ": " + o.detail + "\n";
+    }
+    return ToolOutput{out, false};
+}
+
+ToolOutput native_queue_add(const Json& args) {
+    ToolOutput err;
+    const auto id = resolve_queue_thread(args, "queue_add", err);
+    if (!id) return err;
+    const std::string text = args.get_str("text");
+    if (text.empty()) return ToolOutput{"queue_add: missing 'text'", true};
+    return post_or_apply_queue_command("queue_add", *id, QueueCommand{"add", 0, text},
+                                       "queued follow-up added to thread " + queue_short_id(*id));
+}
+
+ToolOutput native_queue_remove(const Json& args) {
+    ToolOutput err;
+    const auto id = resolve_queue_thread(args, "queue_remove", err);
+    if (!id) return err;
+    const int64_t n = args.get_int("index", 0);
+    if (n < 1)
+        return ToolOutput{"queue_remove: 'index' is 1-based (see queue_list) and must be >= 1", true};
+    QueueView view;
+    if (!load_queue_view(*id, view, err)) return err;
+    if (static_cast<size_t>(n) > view.effective.size())
+        return ToolOutput{"queue_remove: item " + std::to_string(n) + " out of range (queue has " +
+                              std::to_string(view.effective.size()) + " item(s))",
+                          true};
+    return post_or_apply_queue_command("queue_remove", *id,
+                                       QueueCommand{"remove", static_cast<size_t>(n - 1), ""},
+                                       "queue item " + std::to_string(n) + " removed from thread " +
+                                           queue_short_id(*id));
+}
+
+ToolOutput native_queue_edit(const Json& args) {
+    ToolOutput err;
+    const auto id = resolve_queue_thread(args, "queue_edit", err);
+    if (!id) return err;
+    const int64_t n = args.get_int("index", 0);
+    const std::string text = args.get_str("text");
+    if (n < 1)
+        return ToolOutput{"queue_edit: 'index' is 1-based (see queue_list) and must be >= 1", true};
+    if (text.empty()) return ToolOutput{"queue_edit: missing 'text'", true};
+    QueueView view;
+    if (!load_queue_view(*id, view, err)) return err;
+    if (static_cast<size_t>(n) > view.effective.size())
+        return ToolOutput{"queue_edit: item " + std::to_string(n) + " out of range (queue has " +
+                              std::to_string(view.effective.size()) + " item(s))",
+                          true};
+    return post_or_apply_queue_command("queue_edit", *id,
+                                       QueueCommand{"edit", static_cast<size_t>(n - 1), text},
+                                       "queue item " + std::to_string(n) + " updated on thread " +
+                                           queue_short_id(*id));
+}
+
+ToolOutput native_queue_clear(const Json& args) {
+    ToolOutput err;
+    const auto id = resolve_queue_thread(args, "queue_clear", err);
+    if (!id) return err;
+    return post_or_apply_queue_command("queue_clear", *id, QueueCommand{"clear", 0, ""},
+                                       "queue cleared on thread " + queue_short_id(*id));
+}
+
+ToolOutput native_queue_steer(const Json& args) {
+    ToolOutput err;
+    const auto id = resolve_queue_thread(args, "queue_steer", err);
+    if (!id) return err;
+    const std::string text = args.get_str("text");
+    const int64_t n = args.get_int("index", 0);
+    if (!text.empty() && n != 0)
+        return ToolOutput{"queue_steer: pass either 'text' or 'index', not both", true};
+    if (text.empty() && n == 0)
+        return ToolOutput{"queue_steer: missing 'text' (inject a new instruction) or 'index' (promote a "
+                          "queued item, 1-based)",
+                          true};
+    if (!text.empty()) {
+        return post_or_apply_queue_command("queue_steer", *id, QueueCommand{"steer", 0, text},
+                                           "steer posted for thread " + queue_short_id(*id));
+    }
+    QueueView view;
+    if (!load_queue_view(*id, view, err)) return err;
+    if (n < 1 || static_cast<size_t>(n) > view.effective.size())
+        return ToolOutput{"queue_steer: item " + std::to_string(n) + " out of range (queue has " +
+                              std::to_string(view.effective.size()) + " item(s))",
+                          true};
+    return post_or_apply_queue_command("queue_steer", *id,
+                                       QueueCommand{"steer_at", static_cast<size_t>(n - 1), ""},
+                                       "queued item " + std::to_string(n) + " promoted to steer on thread " +
+                                           queue_short_id(*id));
+}
+
 ToolOutput call_native_tool(const std::string& name, const Json& args, const fs::path& cwd) {
     if (name == "read") return native_read(args, cwd);
     if (name == "write") return native_write(args, cwd);
@@ -406,6 +604,12 @@ ToolOutput call_native_tool(const std::string& name, const Json& args, const fs:
     if (name == "search_threads") return native_search_threads(args);
     if (name == "wait_thread") return native_wait_thread(args);
     if (name == "stop_thread") return native_stop_thread(args);
+    if (name == "queue_list") return native_queue_list(args);
+    if (name == "queue_add") return native_queue_add(args);
+    if (name == "queue_remove") return native_queue_remove(args);
+    if (name == "queue_edit") return native_queue_edit(args);
+    if (name == "queue_clear") return native_queue_clear(args);
+    if (name == "queue_steer") return native_queue_steer(args);
     return ToolOutput{"unknown tool: " + name, true};
 }
 
@@ -515,6 +719,66 @@ ToolDef native_definition(const std::string& name) {
             {"type", "object"},
             {"properties", json_obj({
                 {"id", prop_schema("string", "Session id or unambiguous prefix")}
+            })},
+            {"required", json_arr({"id"})}
+        });
+    } else if (name == "queue_list") {
+        d.description = "List a GreenCode thread's queued follow-up turns with 1-based indices, reflecting pending cross-process queue commands the owning app has not applied yet, plus the thread's running state.";
+        d.schema = json_obj({
+            {"type", "object"},
+            {"properties", json_obj({
+                {"id", prop_schema("string", "Session id or unambiguous prefix")}
+            })},
+            {"required", json_arr({"id"})}
+        });
+    } else if (name == "queue_add") {
+        d.description = "Append a follow-up turn to a GreenCode thread's queue. Cross-process: while a turn is running the owning app applies it at its next round boundary or queue access; when the thread is idle it is applied to the saved thread immediately.";
+        d.schema = json_obj({
+            {"type", "object"},
+            {"properties", json_obj({
+                {"id", prop_schema("string", "Session id or unambiguous prefix")},
+                {"text", prop_schema("string", "Follow-up prompt text")}
+            })},
+            {"required", json_arr({"id", "text"})}
+        });
+    } else if (name == "queue_remove") {
+        d.description = "Remove a queued follow-up turn from a GreenCode thread by 1-based index (as shown by queue_list and the TUI's /queue). Cross-process: applied by the owning app, or immediately when the thread is idle.";
+        d.schema = json_obj({
+            {"type", "object"},
+            {"properties", json_obj({
+                {"id", prop_schema("string", "Session id or unambiguous prefix")},
+                {"index", prop_schema("integer", "1-based queue position (see queue_list)")}
+            })},
+            {"required", json_arr({"id", "index"})}
+        });
+    } else if (name == "queue_edit") {
+        d.description = "Replace the text of a queued follow-up turn in a GreenCode thread by 1-based index (as shown by queue_list and the TUI's /queue). Cross-process: applied by the owning app, or immediately when the thread is idle.";
+        d.schema = json_obj({
+            {"type", "object"},
+            {"properties", json_obj({
+                {"id", prop_schema("string", "Session id or unambiguous prefix")},
+                {"index", prop_schema("integer", "1-based queue position (see queue_list)")},
+                {"text", prop_schema("string", "Replacement prompt text")}
+            })},
+            {"required", json_arr({"id", "index", "text"})}
+        });
+    } else if (name == "queue_clear") {
+        d.description = "Remove all queued follow-up turns from a GreenCode thread. Cross-process: applied by the owning app, or immediately when the thread is idle.";
+        d.schema = json_obj({
+            {"type", "object"},
+            {"properties", json_obj({
+                {"id", prop_schema("string", "Session id or unambiguous prefix")}
+            })},
+            {"required", json_arr({"id"})}
+        });
+    } else if (name == "queue_steer") {
+        d.description = "Steer a GreenCode thread's running turn: pass 'text' to inject a new instruction (it gets its own model round inside the current turn), or 'index' (1-based) to promote a queued follow-up into the running turn. With no turn running, 'text' is converted into a queued follow-up and 'index' leaves the item queued — nothing is lost silently.";
+        d.schema = json_obj({
+            {"type", "object"},
+            {"properties", json_obj({
+                {"id", prop_schema("string", "Session id or unambiguous prefix")},
+                {"text", prop_schema("string", "Steering instruction (mutually exclusive with 'index')")},
+                {"index", prop_schema("integer", "1-based queued item to promote to steer (mutually exclusive with 'text')")}
             })},
             {"required", json_arr({"id"})}
         });

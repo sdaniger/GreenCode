@@ -849,6 +849,112 @@ std::optional<std::string> AppState::recall_last_queued() {
     return text;
 }
 
+// ---------------------------------------------------------------------------
+// Queued follow-up strip actions (per-item steer / edit / delete)
+//
+// Free functions rather than AppState members: the AppState header is frozen,
+// so the declarations live in shell/internal.hpp (and are redeclared for the
+// chat TUs in chat/internal.hpp). They mirror recall_last_queued: each removes
+// the item from the agent queue, drops its optimistic transcript bubble (when
+// present) and unwinds the matching commit bookkeeping.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Resolves the active thread runtime and snapshots its queue for the strip
+// actions. Returns nullptr when there is nothing to act on.
+std::shared_ptr<ThreadRuntime> queued_action_runtime(AppState& st,
+                                                     std::vector<std::string>& out_queued) {
+    if (st.route != RouteKind::Thread || st.active_session_id.empty()) return nullptr;
+    auto rt = st.active_runtime();
+    if (!rt || !rt->agent) return nullptr;
+    out_queued = rt->agent->queued_turns();
+    return rt;
+}
+
+void touch_session_updated(AppState& st) {
+    for (auto& m : st.sessions) {
+        if (m.id == st.active_session_id) m.updated = unix_time_ms();
+    }
+}
+
+// Drops the optimistic transcript bubble belonging to queued item `index`
+// (snapshot taken before the queue removal) and unwinds its commit
+// bookkeeping. Queued items append one User turn each, in queue order, but a
+// streaming reply can interleave fresh assistant turns, so match from the
+// tail: walk turns and queue backwards together, pairing User turns whose
+// text equals the queued text. No-op when no bubble exists (e.g. the queue
+// was hydrated from disk after a restart) and stops at the first mismatched
+// User turn so an unrelated bubble is never removed.
+void remove_queued_bubble(AppState& st, ThreadRuntime& rt,
+                          const std::vector<std::string>& queued, size_t index) {
+    if (index >= queued.size()) return;
+    size_t qi = queued.size();
+    for (size_t ti = rt.turns.size(); ti-- > 0;) {
+        if (qi == 0) break;
+        TranscriptTurn& t = rt.turns[ti];
+        if (t.kind != TranscriptTurn::Kind::User) continue;
+        if (t.text != queued[qi - 1]) break;
+        --qi;
+        if (qi == index) {
+            rt.turns.erase(rt.turns.begin() + static_cast<std::ptrdiff_t>(ti));
+            book_note_optimistic_turn(&st, rt.session_id, false);
+            return;
+        }
+    }
+}
+
+}  // namespace
+
+bool steer_queued(AppState& st, size_t index) {
+    std::vector<std::string> queued;
+    auto rt = queued_action_runtime(st, queued);
+    if (!rt || index >= queued.size()) return false;
+    if (!rt->running) {
+        st.push_toast("Steer needs a running turn",
+                      "Start a turn first, or use Edit to move the message into the draft", true);
+        return false;
+    }
+    const std::string text = queued[index];
+    rt->agent->remove_queued_turn(index);
+    remove_queued_bubble(st, *rt, queued, index);
+    // Mirror send_user_prompt's steer path: an optimistic bubble with no
+    // commit bookkeeping (steers emit no UserMessageCommitted; the agent loop
+    // persists the steered message itself).
+    TranscriptTurn user_turn;
+    user_turn.kind = TranscriptTurn::Kind::User;
+    user_turn.text = text;
+    rt->turns.push_back(std::move(user_turn));
+    rt->agent->steer(text);
+    for (auto& tab : st.tabs) {
+        if (tab.session_id == st.active_session_id) tab.unread = false;
+    }
+    touch_session_updated(st);
+    if (st.window) st.window->set_animating(true);
+    return true;
+}
+
+std::optional<std::string> edit_queued(AppState& st, size_t index) {
+    std::vector<std::string> queued;
+    auto rt = queued_action_runtime(st, queued);
+    if (!rt || index >= queued.size()) return std::nullopt;
+    std::string text = queued[index];
+    rt->agent->remove_queued_turn(index);
+    remove_queued_bubble(st, *rt, queued, index);
+    touch_session_updated(st);
+    return text;
+}
+
+bool delete_queued(AppState& st, size_t index) {
+    std::vector<std::string> queued;
+    auto rt = queued_action_runtime(st, queued);
+    if (!rt || index >= queued.size()) return false;
+    rt->agent->remove_queued_turn(index);
+    remove_queued_bubble(st, *rt, queued, index);
+    touch_session_updated(st);
+    return true;
+}
+
 void AppState::cancel_active_turn() {
     auto rt = active_runtime();
     if (!rt || !rt->agent) return;

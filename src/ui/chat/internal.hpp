@@ -22,6 +22,17 @@
 
 #include "greencode/ui/app.hpp"
 
+namespace greencode::ui {
+
+// Queued follow-up strip actions on the active thread (defined in
+// shell/app_state.cpp; canonical declarations live in shell/internal.hpp).
+// Each removes the queue item and drops its optimistic transcript bubble.
+bool steer_queued(AppState& st, size_t index);
+std::optional<std::string> edit_queued(AppState& st, size_t index);
+bool delete_queued(AppState& st, size_t index);
+
+}  // namespace greencode::ui
+
 namespace greencode::ui::chat {
 
 // ---------------------------------------------------------------------------
@@ -239,6 +250,9 @@ enum class HitKind : uint8_t {
     EffortBarClick,    // a = 0..3 bar index (control-bar 4-bar meter, direct set)
     AtSelect,          // payload = relative file path
     SlashSelect,       // payload = command name (no leading '/')
+    QueuedSteer,       // a = queue index, payload = queued text (stale-frame guard)
+    QueuedEdit,        // a = queue index, payload = queued text
+    QueuedDelete,      // a = queue index, payload = queued text
 };
 
 struct HitRegion {
@@ -501,6 +515,13 @@ struct ChatCtx {
     Rect mode_menu_rect;
     float composer_block_top = 0.f;
 
+    // Queued follow-up strip (synara-style per-message Steer/Edit/Delete),
+    // docked above the permission banner / composer tray. The queue is polled
+    // live every frame by layout_composer into queued_preview.
+    Rect queued_strip_rect;
+    std::vector<std::string> queued_preview;
+    int hovered_queue_action = -1;  // row hover: index*3 + {0 steer, 1 edit, 2 delete}
+
     // Expansion state (stable keys)
     std::set<std::string> expanded_outputs;  // WorkLogEntry.id
     std::set<size_t> expanded_thinking;      // turn index
@@ -543,6 +564,10 @@ void composer_add_image(ChatCtx& ctx, ImageAttachment image);
 void composer_attach_file(ChatCtx& ctx, const std::string& path);
 // Click inside the composer: focuses and positions the caret from `pos`.
 void composer_focus_click(ChatCtx& ctx, Point pos);
+// Moves a recalled/edited queued message into the draft: replaces an empty
+// draft, appends on a new line otherwise (synara's edit_queued_turn), and
+// focuses the composer.
+void composer_apply_queued_edit(ChatCtx& ctx, const std::string& text);
 // Popup acceptance (dispatched from hit regions).
 void composer_accept_at(ChatCtx& ctx, const std::string& path);
 void composer_accept_slash(ChatCtx& ctx, size_t match_pos);

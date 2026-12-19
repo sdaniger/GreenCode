@@ -150,6 +150,31 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             if (!ctx.composer.slash_open) return false;
             chat::composer_accept_slash(ctx, hit.a);
             return true;
+        case HitKind::QueuedSteer:
+        case HitKind::QueuedEdit:
+        case HitKind::QueuedDelete: {
+            // Guard against stale frames: the queue may have changed since
+            // these hit regions were recorded (e.g. the running turn drained
+            // it), which would shift the item indices.
+            auto qrt = st.active_runtime();
+            if (!qrt || !qrt->agent) return true;
+            const auto queued = qrt->agent->queued_turns();
+            if (static_cast<size_t>(hit.a) >= queued.size() || queued[hit.a] != hit.payload) {
+                return true;
+            }
+            if (hit.kind == HitKind::QueuedSteer) {
+                steer_queued(st, hit.a);
+            } else if (hit.kind == HitKind::QueuedEdit) {
+                if (auto text = edit_queued(st, hit.a)) {
+                    chat::composer_apply_queued_edit(ctx, *text);
+                    st.push_toast("Recalled queued message", "Edit and press Enter to resend",
+                                  false);
+                }
+            } else {
+                delete_queued(st, hit.a);
+            }
+            return true;
+        }
         case HitKind::None:
             return false;
     }
@@ -180,6 +205,7 @@ void ChatView::render(IRenderer& r, Rect bounds) {
         ctx.expanded_outputs.clear();
         ctx.expanded_thinking.clear();
         ctx.model_picker.scroll = 0.f;
+        ctx.hovered_queue_action = -1;
     }
 
     // Bottom block first: the transcript viewport is whatever remains above it.
@@ -206,12 +232,20 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
             if (ctx.state.window && bounds.contains(ev.pos)) {
                 CursorStyle cur = CursorStyle::Arrow;
                 int hovered_bar = -1;
+                int hovered_q = -1;
                 for (auto it = ctx.hits.rbegin(); it != ctx.hits.rend(); ++it) {
                     if (it->rect.contains(ev.pos)) {
                         cur = (it->kind == chat::HitKind::ComposerArea) ? CursorStyle::IBeam
                                                                        : CursorStyle::PointingHand;
                         if (it->kind == chat::HitKind::EffortBarClick) {
                             hovered_bar = static_cast<int>(it->a);
+                        }
+                        if (it->kind == chat::HitKind::QueuedSteer) {
+                            hovered_q = static_cast<int>(it->a) * 3;
+                        } else if (it->kind == chat::HitKind::QueuedEdit) {
+                            hovered_q = static_cast<int>(it->a) * 3 + 1;
+                        } else if (it->kind == chat::HitKind::QueuedDelete) {
+                            hovered_q = static_cast<int>(it->a) * 3 + 2;
                         }
                         if (it->kind == chat::HitKind::ModelSelect &&
                             ctx.model_picker.active != it->a) {
@@ -223,6 +257,10 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
                 }
                 if (hovered_bar != ctx.hovered_effort_bar) {
                     ctx.hovered_effort_bar = hovered_bar;
+                    if (ctx.state.window) ctx.state.window->request_redraw();
+                }
+                if (hovered_q != ctx.hovered_queue_action) {
+                    ctx.hovered_queue_action = hovered_q;
                     if (ctx.state.window) ctx.state.window->request_redraw();
                 }
                 ctx.state.window->set_cursor(cur);

@@ -5594,6 +5594,110 @@ TEST(shell_desktop_recall_last_queued) {
     ASSERT_EQ(rt->agent->queued_turns().size(), 1u);
 }
 
+TEST(shell_desktop_queue_strip_actions) {
+    TestHomeGuard home("gc_desktop_strip");
+    auto store = std::make_shared<SessionStore>(2);
+    // Unknown provider: turns fail fast without any network.
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_TRUE(store->save_meta(meta).ok);
+
+    ui::AppState state(Config::defaults(), store, nullptr);
+    state.active_cwd = home.dir;
+    state.reload_sessions();
+    state.navigate(ui::RouteKind::Thread, meta.id);
+    auto rt = state.ensure_runtime(meta.id);
+    ASSERT_TRUE(rt != nullptr);
+
+    // Out-of-range actions are no-ops.
+    ASSERT_FALSE(ui::delete_queued(state, 0));
+    ASSERT_FALSE(ui::edit_queued(state, 0).has_value());
+    ASSERT_FALSE(ui::steer_queued(state, 0));
+
+    // Queue two follow-ups while a turn is in flight (optimistic bubbles appear).
+    rt->running = true;
+    state.send_user_prompt("strip first", {});
+    state.send_user_prompt("strip second", {});
+    ASSERT_EQ(rt->agent->queued_turns().size(), 2u);
+    const size_t with_bubbles = rt->turns.size();
+    ASSERT_TRUE(with_bubbles >= 2u);
+
+    // Delete removes the item and its optimistic bubble.
+    ASSERT_TRUE(ui::delete_queued(state, 0));
+    ASSERT_EQ(rt->agent->queued_turns().size(), 1u);
+    ASSERT_EQ(rt->agent->queued_turns().front(), "strip second");
+    ASSERT_EQ(rt->turns.size(), with_bubbles - 1);
+    ASSERT_TRUE(rt->turns.back().kind == ui::TranscriptTurn::Kind::User);
+    ASSERT_EQ(rt->turns.back().text, "strip second");
+
+    // Edit returns the text for the draft and removes item + bubble.
+    auto edited = ui::edit_queued(state, 0);
+    ASSERT_TRUE(edited.has_value());
+    ASSERT_EQ(*edited, "strip second");
+    ASSERT_EQ(rt->agent->queued_turns().size(), 0u);
+    ASSERT_EQ(rt->turns.size(), with_bubbles - 2);
+
+    // Steer with no running turn: refused, queue untouched. A direct enqueue
+    // has no optimistic bubble (the disk-hydrated shape), so no bubble is
+    // removed either.
+    rt->running = false;
+    rt->agent->enqueue_turn("strip steer");
+    ASSERT_EQ(rt->agent->queued_turns().size(), 1u);
+    const size_t turns_before_steer = rt->turns.size();
+    ASSERT_FALSE(ui::steer_queued(state, 0));
+    ASSERT_EQ(rt->agent->queued_turns().size(), 1u);
+    ASSERT_EQ(rt->turns.size(), turns_before_steer);
+
+    // Steer with a running turn promotes the item into the running turn.
+    rt->running = true;
+    ASSERT_TRUE(ui::steer_queued(state, 0));
+    ASSERT_EQ(rt->agent->queued_turns().size(), 0u);
+    ASSERT_EQ(rt->agent->pending_steers().size(), 1u);
+    ASSERT_EQ(rt->agent->pending_steers().front(), "strip steer");
+    // The steered text shows as an optimistic user bubble at the tail.
+    ASSERT_TRUE(rt->turns.back().kind == ui::TranscriptTurn::Kind::User);
+    ASSERT_EQ(rt->turns.back().text, "strip steer");
+
+    // Mismatch-stop: an unrelated user turn at the tail means the text-match
+    // walk removes no bubble (conservative), while the queue item is removed.
+    state.send_user_prompt("strip keep", {});
+    ASSERT_EQ(rt->agent->queued_turns().size(), 1u);
+    const size_t before_unrelated = rt->turns.size();
+    ui::TranscriptTurn unrelated;
+    unrelated.kind = ui::TranscriptTurn::Kind::User;
+    unrelated.text = "UNRELATED tail turn";
+    rt->turns.push_back(unrelated);
+    ASSERT_TRUE(ui::delete_queued(state, 0));
+    ASSERT_EQ(rt->agent->queued_turns().size(), 0u);
+    ASSERT_EQ(rt->turns.size(), before_unrelated + 1);
+
+    // Interleaved assistant turns are skipped by the bubble walk: deleting
+    // item 0 removes the FIRST of the two optimistic bubbles.
+    state.send_user_prompt("strip inter A", {});
+    state.send_user_prompt("strip inter B", {});
+    ASSERT_EQ(rt->agent->queued_turns().size(), 2u);
+    ui::TranscriptTurn interjected;
+    interjected.kind = ui::TranscriptTurn::Kind::Assistant;
+    interjected.text = "interleaved reply";
+    rt->turns.insert(rt->turns.end() - 1, interjected);
+    const size_t with_interjection = rt->turns.size();
+    ASSERT_TRUE(ui::delete_queued(state, 0));
+    ASSERT_EQ(rt->agent->queued_turns().size(), 1u);
+    ASSERT_EQ(rt->agent->queued_turns().front(), "strip inter B");
+    ASSERT_EQ(rt->turns.size(), with_interjection - 1);
+    ASSERT_TRUE(rt->turns.back().kind == ui::TranscriptTurn::Kind::User);
+    ASSERT_EQ(rt->turns.back().text, "strip inter B");
+
+    // Off-thread route: every action is a no-op and the queue is untouched.
+    rt->running = true;
+    state.send_user_prompt("strip offroute", {});
+    ASSERT_EQ(rt->agent->queued_turns().size(), 2u);
+    state.navigate(ui::RouteKind::Settings, "");
+    ASSERT_FALSE(ui::delete_queued(state, 0));
+    ASSERT_FALSE(ui::edit_queued(state, 0).has_value());
+    ASSERT_FALSE(ui::steer_queued(state, 0));
+    ASSERT_EQ(rt->agent->queued_turns().size(), 2u);
+}
+
 TEST(shell_desktop_follow_up_setting_resolution) {
     TestHomeGuard home("gc_desktop_followup");
     auto store = std::make_shared<SessionStore>(2);
@@ -5831,6 +5935,189 @@ TEST(agent_queue_edit_and_remove) {
     ASSERT_EQ(session.queued_turns().size(), 2u);
     ASSERT_EQ(session.queued_turns().front(), "second edited");
     ASSERT_FALSE(session.remove_queued_turn(9));
+}
+
+TEST(queue_command_file_post_peek_consume) {
+    TestHomeGuard home("gc_qcmd_file");
+    const std::string id = "0123456789abcdef";
+    ASSERT_TRUE(post_queue_command(id, QueueCommand{"add", 0, "first"}));
+    ASSERT_TRUE(post_queue_command(id, QueueCommand{"edit", 0, "first edited"}));
+    ASSERT_TRUE(post_queue_command(id, QueueCommand{"steer", 0, "inject"}));
+    // Malformed posters are rejected.
+    ASSERT_FALSE(post_queue_command("", QueueCommand{"add", 0, "x"}));
+    ASSERT_FALSE(post_queue_command(id, QueueCommand{"", 0, "x"}));
+
+    const auto peeked = peek_queue_commands(id);
+    ASSERT_EQ(peeked.size(), 3u);
+    ASSERT_EQ(peeked[0].op, "add");
+    ASSERT_EQ(peeked[0].text, "first");
+    ASSERT_EQ(peeked[1].op, "edit");
+    ASSERT_EQ(peeked[1].index, 0u);
+    ASSERT_EQ(peeked[1].text, "first edited");
+    ASSERT_EQ(peeked[2].op, "steer");
+    // Peek does not consume.
+    ASSERT_EQ(peek_queue_commands(id).size(), 3u);
+
+    const auto consumed = consume_queue_commands(id);
+    ASSERT_EQ(consumed.size(), 3u);
+    ASSERT_EQ(consumed[2].text, "inject");
+    // Consume-on-read: the file is claimed and removed.
+    ASSERT_TRUE(peek_queue_commands(id).empty());
+    ASSERT_TRUE(consume_queue_commands(id).empty());
+    // Commands posted after the claim land in a fresh file for the next consume.
+    ASSERT_TRUE(post_queue_command(id, QueueCommand{"clear", 0, ""}));
+    ASSERT_EQ(consume_queue_commands(id).size(), 1u);
+    ASSERT_TRUE(consume_queue_commands(id).empty());
+}
+
+TEST(apply_queue_commands_op_matrix) {
+    // add / edit / remove apply in file order.
+    std::vector<std::string> queue;
+    auto r = apply_queue_commands(queue,
+                                  {QueueCommand{"add", 0, "a"}, QueueCommand{"add", 0, "b"},
+                                   QueueCommand{"edit", 1, "b edited"}, QueueCommand{"remove", 0, ""}},
+                                  /*turn_running=*/false);
+    ASSERT_TRUE(r.changed);
+    ASSERT_EQ(queue.size(), 1u);
+    ASSERT_EQ(queue[0], "b edited");
+    ASSERT_EQ(r.outcomes.size(), 4u);
+    for (const auto& o : r.outcomes) ASSERT_TRUE(o.ok);
+
+    // Out-of-range, empty-text and unknown ops are skipped, never fatal.
+    r = apply_queue_commands(queue,
+                             {QueueCommand{"remove", 5, ""}, QueueCommand{"edit", 5, "x"},
+                              QueueCommand{"edit", 0, ""}, QueueCommand{"add", 0, ""},
+                              QueueCommand{"bogus", 0, ""}},
+                             false);
+    ASSERT_FALSE(r.changed);
+    ASSERT_EQ(queue.size(), 1u);
+    ASSERT_EQ(r.outcomes.size(), 5u);
+    for (const auto& o : r.outcomes) ASSERT_FALSE(o.ok);
+
+    // clear reports success even when already empty.
+    r = apply_queue_commands(queue, {QueueCommand{"clear", 0, ""}}, false);
+    ASSERT_TRUE(r.changed);
+    ASSERT_TRUE(queue.empty());
+    r = apply_queue_commands(queue, {QueueCommand{"clear", 0, ""}}, false);
+    ASSERT_FALSE(r.changed);
+    ASSERT_TRUE(r.outcomes[0].ok);
+
+    // steer with a running turn routes to steers; the queue is untouched.
+    queue = {"q1"};
+    r = apply_queue_commands(queue, {QueueCommand{"steer", 0, "inject now"}}, true);
+    ASSERT_FALSE(r.changed);
+    ASSERT_EQ(queue.size(), 1u);
+    ASSERT_EQ(r.steers.size(), 1u);
+    ASSERT_EQ(r.steers[0], "inject now");
+    ASSERT_TRUE(r.outcomes[0].ok);
+
+    // steer with no running turn converts to a durable queued follow-up.
+    r = apply_queue_commands(queue, {QueueCommand{"steer", 0, "idle steer"}}, false);
+    ASSERT_TRUE(r.changed);
+    ASSERT_EQ(queue.size(), 2u);
+    ASSERT_EQ(queue[1], "idle steer");
+    ASSERT_TRUE(r.steers.empty());
+    ASSERT_TRUE(r.outcomes[0].ok);
+
+    // steer_at while running promotes: the item leaves the queue and steers.
+    r = apply_queue_commands(queue, {QueueCommand{"steer_at", 0, ""}}, true);
+    ASSERT_TRUE(r.changed);
+    ASSERT_EQ(queue.size(), 1u);
+    ASSERT_EQ(queue[0], "idle steer");
+    ASSERT_EQ(r.steers.size(), 1u);
+    ASSERT_EQ(r.steers[0], "q1");
+
+    // steer_at with no running turn leaves the item queued.
+    r = apply_queue_commands(queue, {QueueCommand{"steer_at", 0, ""}}, false);
+    ASSERT_FALSE(r.changed);
+    ASSERT_EQ(queue.size(), 1u);
+    ASSERT_TRUE(r.steers.empty());
+    ASSERT_TRUE(r.outcomes[0].ok);
+
+    // steer_at out of range is skipped.
+    r = apply_queue_commands(queue, {QueueCommand{"steer_at", 9, ""}}, true);
+    ASSERT_FALSE(r.changed);
+    ASSERT_FALSE(r.outcomes[0].ok);
+}
+
+TEST(agent_applies_external_queue_commands) {
+    TestHomeGuard home("gc_qcmd_agent");
+    auto store = std::make_shared<SessionStore>();
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_OK(store->save_meta(meta));
+    AgentSession session(Config::defaults(), meta, store);
+
+    // A hand-written command file is applied by the next queue accessor, with
+    // zero frontend involvement, and persisted to the session meta.
+    ASSERT_TRUE(post_queue_command(meta.id, QueueCommand{"add", 0, "external follow-up"}));
+    const auto queued = session.queued_turns();
+    ASSERT_EQ(queued.size(), 1u);
+    ASSERT_EQ(queued[0], "external follow-up");
+    ASSERT_TRUE(peek_queue_commands(meta.id).empty());  // consumed
+    auto loaded = store->load_meta(meta.id);
+    ASSERT_OK(loaded);
+    ASSERT_EQ(loaded.value().queue.size(), 1u);
+    ASSERT_EQ(loaded.value().queue[0], "external follow-up");
+
+    // External edit + add ride the same path.
+    ASSERT_TRUE(post_queue_command(meta.id, QueueCommand{"edit", 0, "external edited"}));
+    ASSERT_TRUE(post_queue_command(meta.id, QueueCommand{"add", 0, "second external"}));
+    ASSERT_EQ(session.queued_turns().size(), 2u);
+    ASSERT_EQ(session.queued_turns()[0], "external edited");
+    ASSERT_TRUE(post_queue_command(meta.id, QueueCommand{"remove", 0, ""}));
+    ASSERT_EQ(session.queued_turns().size(), 1u);
+    ASSERT_EQ(session.queued_turns()[0], "second external");
+
+    // An external steer with no running turn converts to a queued follow-up
+    // instead of dangling in the memory-only steer queue.
+    ASSERT_TRUE(post_queue_command(meta.id, QueueCommand{"steer", 0, "idle external steer"}));
+    ASSERT_EQ(session.pending_steers().size(), 0u);
+    const auto after_steer = session.queued_turns();
+    ASSERT_EQ(after_steer.size(), 2u);
+    ASSERT_EQ(after_steer[1], "idle external steer");
+    loaded = store->load_meta(meta.id);
+    ASSERT_OK(loaded);
+    ASSERT_EQ(loaded.value().queue.size(), 2u);
+    ASSERT_EQ(loaded.value().queue[1], "idle external steer");
+}
+
+TEST(agent_resyncs_queue_from_external_meta_write) {
+    // Simulates the MCP idle-applier path: a second process rewrites the
+    // persisted meta directly (no command file) while this process holds the
+    // session open but idle. The next queue accessor must re-adopt the disk
+    // queue instead of clobbering the external edit on its next save.
+    TestHomeGuard home("gc_qcmd_resync");
+    auto store_a = std::make_shared<SessionStore>();
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    meta.queue = {"one", "two", "three"};
+    ASSERT_OK(store_a->save_meta(meta));
+    AgentSession session(Config::defaults(), meta, store_a);
+
+    // First accessor: adopts the disk queue and records the mtime stamp.
+    ASSERT_EQ(session.queued_turns().size(), 3u);
+
+    // A second process (separate store instance) rewrites the meta directly.
+    SessionStore store_b;
+    auto external = store_b.load_meta(meta.id);
+    ASSERT_OK(external);
+    external.value().queue.push_back("fourth external");
+    ASSERT_OK(store_b.save_meta(external.value()));
+
+    // The next accessor must see all four items.
+    const auto after = session.queued_turns();
+    ASSERT_EQ(after.size(), 4u);
+    ASSERT_EQ(after[3], "fourth external");
+
+    // And an in-app mutation afterwards must not clobber the external item:
+    // remove index 0, the external item survives at the tail.
+    ASSERT_TRUE(session.remove_queued_turn(0));
+    const auto final_queue = session.queued_turns();
+    ASSERT_EQ(final_queue.size(), 3u);
+    ASSERT_EQ(final_queue[2], "fourth external");
+    auto loaded = store_a->load_meta(meta.id);
+    ASSERT_OK(loaded);
+    ASSERT_EQ(loaded.value().queue.size(), 3u);
+    ASSERT_EQ(loaded.value().queue[2], "fourth external");
 }
 
 TEST(message_error_annotation_roundtrip) {

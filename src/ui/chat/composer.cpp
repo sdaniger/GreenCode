@@ -25,6 +25,18 @@ constexpr float kImageChipH = 28.f;    // attached-image chip height
 constexpr float kImageChipGap = 8.f;   // gap between text area and chips row
 constexpr size_t kMaxAttachments = 8;
 
+// Queued follow-up strip (synara-style per-message Steer/Edit/Delete), docked
+// above the permission banner / composer tray.
+constexpr float kQueuedPadX = 10.f;      // strip horizontal padding
+constexpr float kQueuedPadY = 7.f;       // strip vertical padding
+constexpr float kQueuedHeaderH = 16.f;   // "Queued (N)" header row height
+constexpr float kQueuedHeaderGap = 6.f;  // header -> first row gap
+constexpr float kQueuedRowH = 28.f;      // one queued message row height
+constexpr float kQueuedRowGap = 4.f;     // gap between queued rows
+constexpr float kQueuedBtnH = 20.f;      // Steer/Edit/Delete button height
+constexpr float kQueuedMoreH = 16.f;     // "+N more" overflow line height
+constexpr size_t kQueuedMaxRows = 4;     // rows shown before the overflow line
+
 // 4-bar effort meter geometry (Synara clickable signal bars).
 constexpr float kEffortBarW = 3.f;
 constexpr float kEffortBarGap = 3.f;
@@ -920,6 +932,132 @@ void layout_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
         ctx.banner_rect = Rect{};
         ctx.composer_block_top = tray_y;
     }
+
+    // Queued follow-up strip: poll the live queue every frame (all queue
+    // mutations happen on the UI thread) and dock the strip above the
+    // permission banner, or directly above the tray when no banner shows.
+    ctx.queued_preview.clear();
+    ctx.queued_strip_rect = Rect{};
+    if (rt && rt->agent && ctx.state.route == RouteKind::Thread) {
+        ctx.queued_preview = rt->agent->queued_turns();
+    }
+    if (!ctx.queued_preview.empty()) {
+        const size_t total = ctx.queued_preview.size();
+        const size_t rows = std::min(total, kQueuedMaxRows);
+        float strip_h = kQueuedPadY + kQueuedHeaderH + kQueuedHeaderGap + kQueuedPadY +
+                        static_cast<float>(rows) * kQueuedRowH;
+        if (rows > 1) strip_h += static_cast<float>(rows - 1) * kQueuedRowGap;
+        if (total > rows) strip_h += kQueuedMoreH;
+        Rect strip{tray_x, ctx.composer_block_top - kGap - strip_h, tray_w, strip_h};
+        ctx.queued_strip_rect = strip;
+        ctx.composer_block_top = strip.y;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Render: queued follow-up strip (per-message Steer/Edit/Delete)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Collapses whitespace runs to single spaces and trims (synara's
+// split_whitespace().join(" ") preview treatment).
+std::string collapse_ws(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    bool pending_space = false;
+    for (const char ch : s) {
+        if (ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t') {
+            pending_space = !out.empty();
+        } else {
+            if (pending_space) out.push_back(' ');
+            pending_space = false;
+            out.push_back(ch);
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
+void render_queued_strip(IRenderer& r, ChatCtx& ctx) {
+    const Rect strip = ctx.queued_strip_rect;
+    if (strip.empty() || ctx.queued_preview.empty()) return;
+    const Theme& tk = r.theme();
+    const ChatTokens ct = ChatTokens::from(tk);
+
+    r.push_quad(strip, ct.composer_tray_bg, metrics::RADIUS_XL, 1.f,
+                ct.composer_tray_border);
+
+    const float x = strip.x + kQueuedPadX;
+    const float w = strip.w - 2.f * kQueuedPadX;
+    float y = strip.y + kQueuedPadY;
+
+    // Header: "Queued (N)".
+    const float header_size = metrics::TEXT_UI_XS;
+    const std::string header =
+        "Queued (" + std::to_string(ctx.queued_preview.size()) + ")";
+    draw_text(r, header, x,
+              y + (kQueuedHeaderH - nat_line_h(r, header_size, FontStyle::UiSemiBold)) * 0.5f,
+              header_size, tk.text_tertiary, FontStyle::UiSemiBold);
+    y += kQueuedHeaderH + kQueuedHeaderGap;
+
+    const size_t total = ctx.queued_preview.size();
+    const size_t rows = std::min(total, kQueuedMaxRows);
+    const float btn_size = metrics::TEXT_UI_XS;
+    const float btn_pad_x = 7.f;
+    const float steer_w = text_width(r, "Steer", btn_size, FontStyle::UiMedium) + 2.f * btn_pad_x;
+    const float edit_w = text_width(r, "Edit", btn_size, FontStyle::UiMedium) + 2.f * btn_pad_x;
+    const float del_w = kQueuedBtnH;  // square icon button
+    const float btn_gap = 4.f;
+    const float row_pad_x = 8.f;
+
+    for (size_t i = 0; i < rows; ++i) {
+        const Rect row{x, y, w, kQueuedRowH};
+        r.push_quad(row, ct.composer_inner_bg, metrics::RADIUS_MD);
+
+        // Buttons, right-aligned: [Steer] [Edit] [x].
+        const float btn_y = row.y + (kQueuedRowH - kQueuedBtnH) * 0.5f;
+        Rect del{row.x + row.w - row_pad_x - del_w, btn_y, del_w, kQueuedBtnH};
+        Rect edit{del.x - btn_gap - edit_w, btn_y, edit_w, kQueuedBtnH};
+        Rect steer{edit.x - btn_gap - steer_w, btn_y, steer_w, kQueuedBtnH};
+
+        // Preview text, ellipsized to fit left of the Steer button.
+        const float text_x = row.x + row_pad_x;
+        const float text_w = steer.x - 6.f - text_x;
+        const std::string preview = truncate_to_width(
+            r, collapse_ws(ctx.queued_preview[i]), metrics::TEXT_UI_SM, FontStyle::Ui, text_w);
+        draw_text(r, preview, text_x,
+                  row.y + (kQueuedRowH - nat_line_h(r, metrics::TEXT_UI_SM, FontStyle::Ui)) * 0.5f,
+                  metrics::TEXT_UI_SM, tk.text_secondary, FontStyle::Ui);
+
+        const int base = static_cast<int>(i) * 3;
+        auto draw_text_btn = [&](Rect rc, const char* label, Color fg, int action,
+                                 HitKind kind) {
+            if (ctx.hovered_queue_action == base + action) {
+                r.push_quad(rc, tk.list_hover, metrics::RADIUS_SM);
+            }
+            const float tw = text_width(r, label, btn_size, FontStyle::UiMedium);
+            draw_text(r, label, rc.x + (rc.w - tw) * 0.5f,
+                      rc.y + (rc.h - nat_line_h(r, btn_size, FontStyle::UiMedium)) * 0.5f,
+                      btn_size, fg, FontStyle::UiMedium);
+            ctx.add_hit(rc, kind, static_cast<uint32_t>(i), ctx.queued_preview[i]);
+        };
+        draw_text_btn(steer, "Steer", tk.blue, 0, HitKind::QueuedSteer);
+        draw_text_btn(edit, "Edit", tk.text_secondary, 1, HitKind::QueuedEdit);
+        const bool del_hovered = ctx.hovered_queue_action == base + 2;
+        if (del_hovered) r.push_quad(del, tk.list_hover, metrics::RADIUS_SM);
+        r.draw_icon(IconId::Close, del.inset(5.f),
+                    del_hovered ? tk.destructive : tk.text_tertiary);
+        ctx.add_hit(del, HitKind::QueuedDelete, static_cast<uint32_t>(i), ctx.queued_preview[i]);
+
+        y += kQueuedRowH + kQueuedRowGap;
+    }
+
+    if (total > rows) {
+        draw_text(r, "+" + std::to_string(total - rows) + " more", x + 2.f, y - kQueuedRowGap,
+                  metrics::TEXT_UI_XS, tk.text_tertiary, FontStyle::Ui);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1090,6 +1228,9 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
         ctx.add_hit(send_btn, HitKind::ComposerSend);
     }
 
+    // --- Queued follow-up strip (docked above the banner / tray) ---
+    render_queued_strip(r, ctx);
+
     // --- Permission banner (docked above the tray) ---
     if (!ctx.banner_rect.empty() && rt && rt->pending_permission.has_value()) {
         render_permission_banner(r, ctx, *rt->pending_permission);
@@ -1126,6 +1267,28 @@ void composer_insert_text(ChatCtx& ctx, std::string_view text) {
         c.cursor += text.size();
     }
     c.hist_pos = std::string::npos;
+    update_popups(ctx);
+}
+
+void composer_apply_queued_edit(ChatCtx& ctx, const std::string& text) {
+    ComposerState& c = ctx.composer;
+    if (trim_copy(c.text).empty()) {
+        c.text = text;
+    } else {
+        // Append on a new line (synara's edit_queued_turn) so an in-progress
+        // draft is never clobbered.
+        std::string base = c.text;
+        while (!base.empty() &&
+               (base.back() == '\n' || base.back() == '\r' || base.back() == ' ' ||
+                base.back() == '\t')) {
+            base.pop_back();
+        }
+        c.text = base + "\n" + text;
+    }
+    c.cursor = c.text.size();
+    c.clear_selection();
+    c.hist_pos = std::string::npos;
+    c.focused = true;
     update_popups(ctx);
 }
 

@@ -8,6 +8,7 @@
 #include <fstream>
 #include <sstream>
 
+#include <fcntl.h>
 #include <unistd.h>
 #include <signal.h>
 
@@ -758,6 +759,188 @@ bool cancel_file_requested(const std::string& session_id) {
     // Consume on read: one request cancels one turn boundary crossing.
     std::filesystem::remove(path, ec);
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Cross-process queue commands (<id>.queue, JSON lines)
+// ---------------------------------------------------------------------------
+
+std::filesystem::path queue_command_path(const std::string& session_id) {
+    return SessionStore::sessions_dir() / (session_id + ".queue");
+}
+
+std::filesystem::path session_meta_path(const std::string& session_id) {
+    return meta_path_for(session_id);
+}
+
+namespace {
+
+std::string queue_command_line(const QueueCommand& cmd) {
+    Json j = Json::object();
+    j["op"] = cmd.op;
+    if (cmd.op == "remove" || cmd.op == "edit" || cmd.op == "steer_at")
+        j["index"] = static_cast<int64_t>(cmd.index);
+    if (!cmd.text.empty()) j["text"] = cmd.text;
+    return j.dump();
+}
+
+std::vector<QueueCommand> parse_queue_command_lines(const std::string& content) {
+    std::vector<QueueCommand> out;
+    size_t start = 0;
+    while (start < content.size()) {
+        const size_t nl = content.find('\n', start);
+        std::string line = content.substr(start, nl == std::string::npos ? std::string::npos : nl - start);
+        start = nl == std::string::npos ? content.size() : nl + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        const auto parsed = Json::parse(line);
+        if (!parsed.has_value() || !parsed->is_object()) continue;  // skip malformed lines
+        QueueCommand cmd;
+        cmd.op = parsed->get_str("op");
+        if (cmd.op.empty()) continue;
+        cmd.index = static_cast<size_t>(std::max<int64_t>(0, parsed->get_int("index", 0)));
+        cmd.text = parsed->get_str("text");
+        out.push_back(std::move(cmd));
+    }
+    return out;
+}
+
+std::string queue_index_range_error(size_t index, size_t size) {
+    return "item " + std::to_string(index + 1) + " out of range (queue has " +
+           std::to_string(size) + " item(s)), skipped";
+}
+
+}  // namespace
+
+bool post_queue_command(const std::string& session_id, const QueueCommand& cmd) {
+    if (session_id.empty() || cmd.op.empty()) return false;
+    const auto path = queue_command_path(session_id);
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    // One O_APPEND write per command: concurrent posters cannot interleave.
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0600);
+    if (fd < 0) return false;
+    const std::string line = queue_command_line(cmd) + "\n";
+    const ssize_t written = ::write(fd, line.data(), line.size());
+    ::close(fd);
+    return written == static_cast<ssize_t>(line.size());
+}
+
+std::vector<QueueCommand> peek_queue_commands(const std::string& session_id) {
+    if (session_id.empty()) return {};
+    std::ifstream in(queue_command_path(session_id), std::ios::binary);
+    if (!in) return {};
+    const std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    return parse_queue_command_lines(content);
+}
+
+std::vector<QueueCommand> consume_queue_commands(const std::string& session_id) {
+    if (session_id.empty()) return {};
+    const auto path = queue_command_path(session_id);
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) || ec) return {};
+    // Claim atomically: exactly one consumer wins the rename; posters that
+    // race in afterwards recreate <id>.queue for the next consume.
+    const auto claimed = path.string() + ".consuming." + std::to_string(static_cast<long long>(::getpid()));
+    std::filesystem::rename(path, claimed, ec);
+    if (ec) return {};
+    std::ifstream in(claimed, std::ios::binary);
+    const std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    std::filesystem::remove(claimed, ec);
+    return parse_queue_command_lines(content);
+}
+
+QueueApplyResult apply_queue_commands(std::vector<std::string>& queue,
+                                      const std::vector<QueueCommand>& commands,
+                                      bool turn_running) {
+    QueueApplyResult result;
+    for (const QueueCommand& cmd : commands) {
+        QueueCommandOutcome outcome;
+        outcome.op = cmd.op;
+        if (cmd.op == "add") {
+            if (cmd.text.empty()) {
+                outcome.detail = "empty text, skipped";
+            } else {
+                queue.push_back(cmd.text);
+                result.changed = true;
+                outcome.ok = true;
+                outcome.detail = "queued as item " + std::to_string(queue.size());
+            }
+        } else if (cmd.op == "remove") {
+            if (cmd.index >= queue.size()) {
+                outcome.detail = queue_index_range_error(cmd.index, queue.size());
+            } else {
+                queue.erase(queue.begin() + static_cast<std::ptrdiff_t>(cmd.index));
+                result.changed = true;
+                outcome.ok = true;
+                outcome.detail = "removed item " + std::to_string(cmd.index + 1);
+            }
+        } else if (cmd.op == "edit") {
+            if (cmd.text.empty()) {
+                outcome.detail = "empty text, skipped";
+            } else if (cmd.index >= queue.size()) {
+                outcome.detail = queue_index_range_error(cmd.index, queue.size());
+            } else {
+                queue[cmd.index] = cmd.text;
+                result.changed = true;
+                outcome.ok = true;
+                outcome.detail = "updated item " + std::to_string(cmd.index + 1);
+            }
+        } else if (cmd.op == "clear") {
+            outcome.ok = true;
+            if (queue.empty()) {
+                outcome.detail = "queue already empty";
+            } else {
+                outcome.detail = "cleared " + std::to_string(queue.size()) + " item(s)";
+                queue.clear();
+                result.changed = true;
+            }
+        } else if (cmd.op == "steer" || cmd.op == "steer_at") {
+            std::string text = cmd.text;
+            if (cmd.op == "steer_at" && cmd.index >= queue.size()) {
+                outcome.detail = queue_index_range_error(cmd.index, queue.size());
+                result.outcomes.push_back(std::move(outcome));
+                continue;
+            }
+            if (cmd.op == "steer_at") {
+                text = queue[cmd.index];
+                if (turn_running) {
+                    // Promote: the item leaves the queue and steers now.
+                    queue.erase(queue.begin() + static_cast<std::ptrdiff_t>(cmd.index));
+                    result.changed = true;
+                }
+            }
+            if (text.empty()) {
+                outcome.detail = "empty text, skipped";
+            } else if (turn_running) {
+                result.steers.push_back(std::move(text));
+                outcome.ok = true;
+                outcome.detail = cmd.op == "steer_at"
+                    ? "promoted item " + std::to_string(cmd.index + 1) + " into the running turn"
+                    : "steering the running turn";
+            } else if (cmd.op == "steer_at") {
+                // No turn to steer into; the item already is a queued follow-up.
+                outcome.ok = true;
+                outcome.detail = "no turn running; item " + std::to_string(cmd.index + 1) +
+                                 " left queued (runs as a follow-up turn)";
+            } else {
+                // No turn to steer into: convert to a durable queued follow-up
+                // instead of the memory-only steer queue, so the text is
+                // persisted, visible in /queue and queue_list, and survives
+                // restarts rather than being lost silently.
+                queue.push_back(std::move(text));
+                result.changed = true;
+                outcome.ok = true;
+                outcome.detail = "no turn running; converted to queued follow-up item " +
+                                 std::to_string(queue.size());
+            }
+        } else {
+            outcome.detail = "unknown op, skipped";
+        }
+        result.outcomes.push_back(std::move(outcome));
+    }
+    return result;
 }
 
 }  // namespace greencode

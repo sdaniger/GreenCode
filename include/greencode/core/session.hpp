@@ -145,6 +145,60 @@ std::filesystem::path cancel_request_path(const std::string& session_id);
 void request_turn_cancel(const std::string& session_id);
 bool cancel_file_requested(const std::string& session_id);
 
+// ---------------------------------------------------------------------------
+// Cross-process turn-queue commands (<id>.queue, JSON lines)
+// ---------------------------------------------------------------------------
+//
+// Processes that do not own a session (e.g. the MCP stdio server) append one
+// JSON object per line to <id>.queue in the sessions directory; the process
+// that owns the session applies them inside AgentSession's queue accessors
+// and turn loop and persists the result via SessionStore::save_meta. Mirrors
+// the <id>.cancel pattern above. Indices are 0-based here and interpreted at
+// apply time against the queue as it stands when each command is applied.
+struct QueueCommand {
+    std::string op;      // "add" | "remove" | "edit" | "clear" | "steer" | "steer_at"
+    size_t index = 0;    // remove/edit/steer_at: position in the queue
+    std::string text;    // add/edit/steer: message text
+};
+
+struct QueueCommandOutcome {
+    std::string op;
+    bool ok = false;
+    std::string detail;  // human-readable result, including why an op was skipped
+};
+
+struct QueueApplyResult {
+    bool changed = false;                      // the queue vector was modified
+    std::vector<std::string> steers;           // texts to inject into the running turn
+    std::vector<QueueCommandOutcome> outcomes; // one per command, in file order
+};
+
+std::filesystem::path queue_command_path(const std::string& session_id);
+// Path of the persisted metadata file, so callers can notice cross-process
+// rewrites cheaply via last_write_time before reloading.
+std::filesystem::path session_meta_path(const std::string& session_id);
+
+// Appends one command as a single O_APPEND write so concurrent posters never
+// interleave lines. Returns false when the line could not be written.
+bool post_queue_command(const std::string& session_id, const QueueCommand& cmd);
+// Reads pending commands without consuming them (queue_list preview).
+std::vector<QueueCommand> peek_queue_commands(const std::string& session_id);
+// Consume-on-read: atomically claims the pending file with rename() so exactly
+// one reader applies each command, then parses and deletes the claimed copy.
+// Commands appended after the claim land in a fresh <id>.queue and are picked
+// up by the next consume.
+std::vector<QueueCommand> consume_queue_commands(const std::string& session_id);
+
+// Applies commands in file order to `queue`. steer/steer_at route their text
+// to result.steers while `turn_running`; with no running turn a plain steer is
+// converted into a queued follow-up appended to `queue` (persisted and visible
+// in /queue, unlike the memory-only steer queue) and steer_at leaves the item
+// queued in place. No command is ever dropped silently: every outcome is
+// reported in result.outcomes.
+QueueApplyResult apply_queue_commands(std::vector<std::string>& queue,
+                                      const std::vector<QueueCommand>& commands,
+                                      bool turn_running);
+
 // Read-only guest links for `serve`: a token grants GET access to one
 // thread until it expires (default 24h). Stored in ~/.greencode/guest-links.json
 // (mode 600); expired entries are pruned on create/list.
