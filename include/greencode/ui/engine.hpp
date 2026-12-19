@@ -39,6 +39,8 @@ struct Rect {
         return p.x >= x && p.x <= x + w && p.y >= y && p.y <= y + h;
     }
 
+    bool operator==(const Rect&) const noexcept = default;
+
     Rect inset(float dx, float dy) const noexcept {
         return {x + dx, y + dy, std::max(0.f, w - 2.f * dx), std::max(0.f, h - 2.f * dy)};
     }
@@ -52,6 +54,35 @@ struct Rect {
         float nb = std::min(bottom(), o.bottom());
         return {nx, ny, std::max(0.f, nr - nx), std::max(0.f, nb - ny)};
     }
+};
+
+// A small, platform-neutral semantic snapshot for custom-rendered UI. Frames
+// use the same logical, top-left-origin coordinates as InputEvent. This is
+// intentionally a landmark tree, not a second immediate-mode layout system.
+enum class AccessibilityRole : uint8_t {
+    Group,
+    TextArea,
+    List,
+    Row,
+    Button,
+    StaticText,
+};
+
+struct AccessibilityNode {
+    AccessibilityRole role = AccessibilityRole::Group;
+    std::string identifier;
+    std::string label;
+    std::string value;
+    std::string placeholder;
+    Rect frame;
+    bool enabled = true;
+    bool selected = false;
+    // Opt-in only for geometry the publisher can prove is current. The
+    // default keeps uncertain custom-rendered landmarks read-only.
+    bool activatable = false;
+    std::vector<AccessibilityNode> children;
+
+    bool operator==(const AccessibilityNode&) const = default;
 };
 
 struct Radii {
@@ -437,6 +468,18 @@ public:
     virtual void set_ime_rect(Rect r) = 0;
     virtual void begin_window_drag() = 0;
     virtual void set_window_title(std::string_view title) = 0;
+
+    // Publish semantic landmarks after a render pass. The default is a no-op
+    // for platforms without a custom accessibility adapter. Implementations
+    // must not use this snapshot to replace their normal input/focus paths.
+    virtual void set_accessibility_nodes(std::vector<AccessibilityNode> nodes) {
+        (void)nodes;
+    }
+
+    // Invalidate cached activation immediately when input may change layout.
+    // The next render may publish a fresh snapshot; until then AX press fails.
+    virtual void invalidate_accessibility_activation() {}
+
     virtual bool system_is_dark() const = 0;
 
     virtual std::string clipboard_get() const = 0;

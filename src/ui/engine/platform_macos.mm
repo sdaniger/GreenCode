@@ -18,6 +18,7 @@
 #include <utility>
 
 @class GCAppDelegate;
+@class GCAccessibilityElement;
 @class GCMetalView;
 @class GCWindow;
 @class GCWindowDelegate;
@@ -615,6 +616,8 @@ public:
     void set_ime_rect(Rect r) override;
     void begin_window_drag() override;
     void set_window_title(std::string_view title) override;
+    void set_accessibility_nodes(std::vector<AccessibilityNode> nodes) override;
+    void invalidate_accessibility_activation() override;
     bool system_is_dark() const override;
     std::string clipboard_get() const override;
     void clipboard_set(std::string_view utf8) override;
@@ -649,6 +652,7 @@ private:
     id<MTLDevice> device_ = nil;
     std::unique_ptr<MacMetalRenderer> metal_renderer_;
     std::unique_ptr<ArenaRenderer> renderer_;
+    std::vector<AccessibilityNode> accessibility_nodes_;
     std::function<void(IRenderer&, Size)> on_render_;
     std::function<bool(const InputEvent&)> on_event_;
     std::function<void()> on_tick_;
@@ -684,6 +688,11 @@ private:
     NSRect _ime_rect;
     NSTrackingArea* _tracking_area;
     BOOL _animating;
+    NSMutableArray<GCAccessibilityElement*>* _accessibility_elements;
+    NSMutableDictionary<NSString*, GCAccessibilityElement*>* _accessibility_elements_by_identifier;
+    NSMutableDictionary<NSString*, NSValue*>* _accessibility_frames_by_identifier;
+    std::atomic<uint64_t> _accessibility_generation;
+    BOOL _accessibility_activation_valid;
 }
 
 @property(nonatomic, assign) void* ownerContext;
@@ -692,6 +701,26 @@ private:
 - (void)setImeRect:(NSRect)rect;
 - (BOOL)systemIsDark;
 - (void)layoutTrafficLights;
+- (void)setAccessibilityNodes:(const std::vector<greencode::ui::AccessibilityNode>&)nodes;
+- (uint64_t)accessibilityGeneration;
+- (void)invalidateAccessibilityActivation;
+- (BOOL)accessibilityTree:(NSArray*)elements containsIdentity:(GCAccessibilityElement*)target;
+- (GCAccessibilityElement*)accessibilityElementForNode:(const greencode::ui::AccessibilityNode&)node
+                                                parent:(id)parent
+                                           parentFrame:(greencode::ui::Rect)parentFrame
+                                                 index:(NSInteger)index;
+- (BOOL)performAccessibilityPress:(GCAccessibilityElement*)element;
+@end
+
+// Virtual elements for the immediate-mode Metal canvas. The view retains the
+// top-level elements; each element retains its children and weakly references
+// its parent, as required for custom NSAccessibilityElement trees.
+@interface GCAccessibilityElement : NSAccessibilityElement
+@property(nonatomic, weak) GCMetalView* containerView;
+// Absolute logical frame in the Metal view's top-left coordinate system.
+@property(nonatomic, assign) NSRect logicalFrame;
+@property(nonatomic, assign) uint64_t generation;
+@property(nonatomic, assign, getter=isActivatable) BOOL activatable;
 @end
 
 @interface GCWindowDelegate : NSObject <NSWindowDelegate>
@@ -833,6 +862,52 @@ KeyCode key_code_for_event(NSEvent* event) {
 }  // namespace
 }  // namespace greencode::ui
 
+@implementation GCAccessibilityElement
+
+- (BOOL)isAccessibilityElement {
+    GCMetalView* view = self.containerView;
+    return view && self.generation == [view accessibilityGeneration];
+}
+
+- (NSRect)accessibilityFrame {
+    GCMetalView* view = self.containerView;
+    if (!view || !view.window || self.generation != [view accessibilityGeneration]) {
+        return NSZeroRect;
+    }
+    const NSRect logical = self.logicalFrame;
+    if (logical.size.width <= 0.0 || logical.size.height <= 0.0) return NSZeroRect;
+    // Metal/InputEvent coordinates are top-left; AppKit accessibility frames
+    // are screen coordinates and NSView coordinates are bottom-left.
+    const NSRect in_view = NSMakeRect(
+        logical.origin.x,
+        view.bounds.size.height - logical.origin.y - logical.size.height,
+        logical.size.width,
+        logical.size.height);
+    return NSAccessibilityFrameInView(view, in_view);
+}
+
+- (NSPoint)accessibilityActivationPoint {
+    const NSRect frame = self.accessibilityFrame;
+    return NSMakePoint(NSMidX(frame), NSMidY(frame));
+}
+
+- (BOOL)accessibilityPerformPress {
+    if (![NSThread isMainThread]) {
+        NSAssert([NSThread isMainThread], @"Accessibility press must be on the main thread");
+        return NO;
+    }
+    if (![self isActivatable]) return NO;
+    const NSAccessibilityRole role = self.accessibilityRole;
+    const BOOL can_press = [role isEqual:NSAccessibilityButtonRole] ||
+                           [role isEqual:NSAccessibilityTextAreaRole] ||
+                           [role isEqual:NSAccessibilityRowRole];
+    if (!can_press) return NO;
+    GCMetalView* view = self.containerView;
+    return view ? [view performAccessibilityPress:self] : NO;
+}
+
+@end
+
 @implementation GCMetalView
 
 - (CALayer*)makeBackingLayer {
@@ -848,6 +923,11 @@ KeyCode key_code_for_event(NSEvent* event) {
         _marked_range = NSMakeRange(NSNotFound, 0);
         _selected_range = NSMakeRange(0, 0);
         _ime_rect = NSZeroRect;
+        _accessibility_elements = [NSMutableArray array];
+        _accessibility_elements_by_identifier = [NSMutableDictionary dictionary];
+        _accessibility_frames_by_identifier = [NSMutableDictionary dictionary];
+        _accessibility_generation.store(0);
+        _accessibility_activation_valid = NO;
         [self updateTrackingAreas];
     }
     return self;
@@ -855,6 +935,228 @@ KeyCode key_code_for_event(NSEvent* event) {
 
 - (void)dealloc {
     [_animation_timer invalidate];
+    [_accessibility_elements removeAllObjects];
+    [_accessibility_elements_by_identifier removeAllObjects];
+    [_accessibility_frames_by_identifier removeAllObjects];
+}
+
+- (BOOL)isAccessibilityElement {
+    // The Metal view is a labeled group containing virtual children. This does
+    // not change acceptsFirstResponder or any keyboard/IME handling below.
+    return YES;
+}
+
+- (NSAccessibilityRole)accessibilityRole {
+    return NSAccessibilityGroupRole;
+}
+
+- (NSString*)accessibilityLabel {
+    NSString* title = self.window.title;
+    return title.length > 0 ? title : @"GreenCode";
+}
+
+- (NSArray*)accessibilityChildren {
+    return _accessibility_elements ?: @[];
+}
+
+- (NSArray*)accessibilityVisibleChildren {
+    return self.accessibilityChildren;
+}
+
+- (NSArray*)accessibilityChildrenInNavigationOrder {
+    return self.accessibilityChildren;
+}
+
+- (GCAccessibilityElement*)accessibilityElementForNode:(const greencode::ui::AccessibilityNode&)node
+                                                parent:(id)parent
+                                           parentFrame:(greencode::ui::Rect)parentFrame
+                                                 index:(NSInteger)index {
+    NSAssert([NSThread isMainThread], @"Accessibility snapshots must be built on the main thread");
+    using greencode::ui::AccessibilityRole;
+    NSAccessibilityRole role = NSAccessibilityGroupRole;
+    switch (node.role) {
+        case AccessibilityRole::Group: role = NSAccessibilityGroupRole; break;
+        case AccessibilityRole::TextArea: role = NSAccessibilityTextAreaRole; break;
+        case AccessibilityRole::List: role = NSAccessibilityListRole; break;
+        case AccessibilityRole::Row: role = NSAccessibilityRowRole; break;
+        case AccessibilityRole::Button: role = NSAccessibilityButtonRole; break;
+        case AccessibilityRole::StaticText: role = NSAccessibilityStaticTextRole; break;
+    }
+
+    GCAccessibilityElement* element = [GCAccessibilityElement new];
+    element.containerView = self;
+    element.logicalFrame = NSMakeRect(node.frame.x, node.frame.y, node.frame.w, node.frame.h);
+    element.generation = _accessibility_generation.load();
+    element.activatable = node.activatable && node.enabled;
+    element.accessibilityRole = role;
+    element.accessibilityLabel = greencode::ui::string_from_view(node.label);
+    NSString* identifier = greencode::ui::string_from_view(node.identifier);
+    element.accessibilityIdentifier = identifier;
+    element.accessibilityEnabled = node.enabled;
+    element.accessibilitySelected = node.selected;
+    element.accessibilityParent = parent;
+    if (!node.value.empty()) {
+        element.accessibilityValue = greencode::ui::string_from_view(node.value);
+    } else if (node.role == AccessibilityRole::StaticText) {
+        element.accessibilityValue = greencode::ui::string_from_view(node.label);
+    }
+    if (!node.placeholder.empty()) {
+        element.accessibilityPlaceholderValue = greencode::ui::string_from_view(node.placeholder);
+    }
+    if (node.role == AccessibilityRole::Row) element.accessibilityIndex = index;
+
+    // Keep a parent-space frame as well as the absolute logical frame. The
+    // former lets AppKit track hierarchy changes; the latter lets our getter
+    // recompute screen coordinates when the window moves.
+    const CGFloat relative_x = node.frame.x - parentFrame.x;
+    const CGFloat relative_y = parentFrame.h - (node.frame.y - parentFrame.y) - node.frame.h;
+    element.accessibilityFrameInParentSpace = NSMakeRect(
+        relative_x, relative_y, node.frame.w, node.frame.h);
+
+    if ([element isActivatable]) {
+        // Only current, uniquely identified, explicitly activatable nodes are
+        // entered in the press validation maps. Duplicates disable activation
+        // for the whole generation rather than risking an ambiguous target.
+        if (identifier.length == 0 || _accessibility_elements_by_identifier[identifier] != nil) {
+            _accessibility_activation_valid = NO;
+        } else {
+            _accessibility_elements_by_identifier[identifier] = element;
+            _accessibility_frames_by_identifier[identifier] =
+                [NSValue valueWithRect:element.logicalFrame];
+        }
+    }
+
+    NSMutableArray* children = [NSMutableArray arrayWithCapacity:node.children.size()];
+    for (size_t i = 0; i < node.children.size(); ++i) {
+        GCAccessibilityElement* child = [self accessibilityElementForNode:node.children[i]
+                                                                   parent:element
+                                                              parentFrame:node.frame
+                                                                    index:(NSInteger)i];
+        if (child) [children addObject:child];
+    }
+    element.accessibilityChildren = children;
+    return element;
+}
+
+- (void)setAccessibilityNodes:(const std::vector<greencode::ui::AccessibilityNode>&)nodes {
+    if (![NSThread isMainThread]) {
+        NSAssert([NSThread isMainThread], @"Accessibility snapshots must be set on the main thread");
+        return;
+    }
+    const uint64_t next_generation = _accessibility_generation.load() + 1;
+    _accessibility_generation.store(next_generation == 0 ? 1 : next_generation);
+    _accessibility_activation_valid = YES;
+    _accessibility_elements_by_identifier = [NSMutableDictionary dictionary];
+    _accessibility_frames_by_identifier = [NSMutableDictionary dictionary];
+
+    NSMutableArray* elements = [NSMutableArray arrayWithCapacity:nodes.size()];
+    const greencode::ui::Rect view_frame{
+        0.f, 0.f,
+        static_cast<float>(self.bounds.size.width),
+        static_cast<float>(self.bounds.size.height)};
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        GCAccessibilityElement* element = [self accessibilityElementForNode:nodes[i]
+                                                                     parent:self
+                                                                parentFrame:view_frame
+                                                                      index:(NSInteger)i];
+        if (element) [elements addObject:element];
+    }
+    _accessibility_elements = elements;
+}
+
+- (uint64_t)accessibilityGeneration {
+    return _accessibility_generation.load();
+}
+
+- (void)invalidateAccessibilityActivation {
+    if (![NSThread isMainThread]) {
+        NSAssert([NSThread isMainThread], @"Accessibility invalidation must be on the main thread");
+        return;
+    }
+    // Keep the read-only elements visible, but make every cached press fail
+    // until a fresh snapshot is published.
+    const uint64_t next_generation = _accessibility_generation.load() + 1;
+    _accessibility_generation.store(next_generation == 0 ? 1 : next_generation);
+    _accessibility_activation_valid = NO;
+    [_accessibility_elements_by_identifier removeAllObjects];
+    [_accessibility_frames_by_identifier removeAllObjects];
+}
+
+- (BOOL)accessibilityTree:(NSArray*)elements containsIdentity:(GCAccessibilityElement*)target {
+    for (GCAccessibilityElement* element in elements) {
+        if (element == target) return YES;
+        if ([self accessibilityTree:element.accessibilityChildren containsIdentity:target]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (BOOL)performAccessibilityPress:(GCAccessibilityElement*)element {
+    if (![NSThread isMainThread]) {
+        NSAssert([NSThread isMainThread], @"Accessibility press must be on the main thread");
+        return NO;
+    }
+    if (!_accessibility_activation_valid || !element || ![element isActivatable] ||
+        ![element isAccessibilityEnabled] || element.containerView != self || !self.window) {
+        return NO;
+    }
+    if (element.generation != _accessibility_generation.load()) return NO;
+
+    NSString* identifier = element.accessibilityIdentifier;
+    if (identifier.length == 0) return NO;
+    GCAccessibilityElement* current = _accessibility_elements_by_identifier[identifier];
+    NSValue* current_frame = _accessibility_frames_by_identifier[identifier];
+    if (current != element || current.generation != _accessibility_generation.load() || !current_frame) {
+        return NO;
+    }
+
+    const NSRect logical = element.logicalFrame;
+    if (logical.size.width <= 0.0 || logical.size.height <= 0.0 ||
+        !NSEqualRects(logical, current_frame.rectValue)) {
+        return NO;
+    }
+    if (![self accessibilityTree:_accessibility_elements containsIdentity:element]) return NO;
+    // A resize without a fresh snapshot must never turn an old logical frame
+    // into a click outside the current canvas.
+    if (logical.origin.x < 0.0 || logical.origin.y < 0.0 ||
+        NSMaxX(logical) > self.bounds.size.width ||
+        NSMaxY(logical) > self.bounds.size.height) {
+        return NO;
+    }
+
+    // Send a normal pair of mouse events through GCWindow/NSView. This keeps
+    // the existing hit-testing, first-responder, mouse and activation paths;
+    // no AX-specific application-state mutation is introduced here.
+    const NSPoint center_in_logical = NSMakePoint(
+        logical.origin.x + logical.size.width * 0.5,
+        logical.origin.y + logical.size.height * 0.5);
+    const NSPoint center_in_view = NSMakePoint(
+        center_in_logical.x, self.bounds.size.height - center_in_logical.y);
+    const NSPoint location = [self convertPoint:center_in_view toView:nil];
+    const NSTimeInterval timestamp = [[NSProcessInfo processInfo] systemUptime];
+    NSEvent* down = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                       location:location
+                                  modifierFlags:0
+                                      timestamp:timestamp
+                                   windowNumber:self.window.windowNumber
+                                        context:nil
+                                    eventNumber:0
+                                     clickCount:1
+                                       pressure:1.0];
+    NSEvent* up = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp
+                                     location:location
+                                modifierFlags:0
+                                    timestamp:timestamp
+                                 windowNumber:self.window.windowNumber
+                                      context:nil
+                                  eventNumber:0
+                                   clickCount:1
+                                     pressure:1.0];
+    if (!down || !up) return NO;
+    [self.window sendEvent:down];
+    [self.window sendEvent:up];
+    return YES;
 }
 
 - (BOOL)acceptsFirstResponder {
@@ -1429,6 +1731,9 @@ MacPlatformWindow::MacPlatformWindow(const WindowConfig& cfg) {
                                            backing:NSBackingStoreBuffered
                                              defer:NO];
     window_.title = string_from_view(cfg.title);
+    NSString* accessibility_title = window_.title.length > 0 ? window_.title : @"GreenCode";
+    window_.accessibilityTitle = accessibility_title;
+    window_.accessibilityLabel = accessibility_title;
     window_.titlebarAppearsTransparent = YES;
     window_.titleVisibility = NSWindowTitleHidden;
     if (@available(macOS 11.0, *)) {
@@ -1497,6 +1802,7 @@ MacPlatformWindow::MacPlatformWindow(const WindowConfig& cfg) {
 }
 
 MacPlatformWindow::~MacPlatformWindow() {
+    NSCAssert([NSThread isMainThread], @"MacPlatformWindow teardown must be on the main thread");
     running_ = false;
     if (tick_timer_) {
         [tick_timer_ invalidate];
@@ -1512,6 +1818,8 @@ MacPlatformWindow::~MacPlatformWindow() {
         app_delegate_.ownerContext = nullptr;
         app_delegate_ = nil;
     }
+    const std::vector<AccessibilityNode> empty_accessibility_nodes;
+    [view_ setAccessibilityNodes:empty_accessibility_nodes];
     [view_ setAnimating:NO];
     view_.ownerContext = nullptr;
     window_delegate_.ownerContext = nullptr;
@@ -1743,7 +2051,33 @@ void MacPlatformWindow::begin_window_drag() {
 }
 
 void MacPlatformWindow::set_window_title(std::string_view title) {
-    window_.title = string_from_view(title);
+    NSString* ns_title = string_from_view(title);
+    window_.title = ns_title;
+    NSString* accessibility_title = ns_title.length > 0 ? ns_title : @"GreenCode";
+    window_.accessibilityTitle = accessibility_title;
+    window_.accessibilityLabel = accessibility_title;
+}
+
+void MacPlatformWindow::set_accessibility_nodes(std::vector<AccessibilityNode> nodes) {
+    if (![NSThread isMainThread]) {
+        NSCAssert([NSThread isMainThread], @"Accessibility snapshots must be set on the main thread");
+        return;
+    }
+    GCMetalView* view = view_;
+    if (!view || accessibility_nodes_ == nodes) return;
+    accessibility_nodes_ = nodes;
+    [view setAccessibilityNodes:accessibility_nodes_];
+}
+
+void MacPlatformWindow::invalidate_accessibility_activation() {
+    if (![NSThread isMainThread]) {
+        NSCAssert([NSThread isMainThread], @"Accessibility invalidation must be on the main thread");
+        return;
+    }
+    // Force the next identical snapshot through the generation check too.
+    accessibility_nodes_.clear();
+    GCMetalView* view = view_;
+    if (view) [view invalidateAccessibilityActivation];
 }
 
 bool MacPlatformWindow::system_is_dark() const {

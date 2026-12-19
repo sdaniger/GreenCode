@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -45,7 +46,303 @@ struct LayoutCache {
     Size viewport;
     Rect main_rect;
     Rect inspector_rect;
+
+    // Conservative AX-only state. The private shell/chat implementations are
+    // intentionally not duplicated here; once geometry cannot be proven, the
+    // corresponding landmark is suppressed or made read-only.
+    bool sidebar_scroll_unknown = false;
+    bool composer_geometry_uncertain = false;
+    bool accessibility_pointer_down = false;
+    bool accessibility_route_initialized = false;
+    RouteKind accessibility_route = RouteKind::Home;
+    std::string accessibility_session_id;
 };
+
+Rect accessibility_sidebar_frame(const AppState& state, Size viewport) {
+    const float width = state.sidebar_open
+        ? std::clamp(state.sidebar_width,
+                     metrics::SIDEBAR_MIN_WIDTH,
+                     metrics::SIDEBAR_MAX_WIDTH)
+        : 0.f;
+    // Match shell::compute_layout exactly. In particular, the real sidebar is
+    // not shrunk to fit a narrow viewport; capping it here would report different
+    // panel geometry and could move New thread onto a different visible target.
+    return Rect{metrics::RAIL_WIDTH, metrics::TOP_BAR_HEIGHT, width,
+                std::max(0.f, viewport.h - metrics::TOP_BAR_HEIGHT - metrics::INSET_GAP)};
+}
+
+bool accessibility_frame_within(Rect outer, Rect inner) {
+    return !inner.empty() && inner.x >= outer.x && inner.y >= outer.y &&
+           inner.right() <= outer.right() && inner.bottom() <= outer.bottom();
+}
+
+void update_accessibility_route_state(const AppState& state, LayoutCache& layout) {
+    if (!layout.accessibility_route_initialized) {
+        layout.accessibility_route_initialized = true;
+        layout.accessibility_route = state.route;
+        layout.accessibility_session_id = state.active_session_id;
+        return;
+    }
+    if (layout.accessibility_route == state.route &&
+        layout.accessibility_session_id == state.active_session_id) {
+        return;
+    }
+    // Session switches can restore a different draft, attachment set, and
+    // scroll geometry even when the initiating click was outside main_rect.
+    layout.composer_geometry_uncertain = true;
+    layout.accessibility_route = state.route;
+    layout.accessibility_session_id = state.active_session_id;
+}
+
+AccessibilityNode make_accessibility_node(
+    AccessibilityRole role,
+    std::string identifier,
+    std::string label,
+    Rect frame) {
+    AccessibilityNode node;
+    node.role = role;
+    node.identifier = std::move(identifier);
+    node.label = std::move(label);
+    node.frame = frame;
+    return node;
+}
+
+void add_accessibility_button(
+    AccessibilityNode& parent,
+    std::string identifier,
+    std::string label,
+    Rect frame,
+    bool activatable = false) {
+    if (!accessibility_frame_within(parent.frame, frame)) return;
+    AccessibilityNode node = make_accessibility_node(
+        AccessibilityRole::Button, std::move(identifier), std::move(label), frame);
+    node.activatable = activatable;
+    parent.children.push_back(std::move(node));
+}
+
+// L11's vertical slice exposes conservative workspace landmarks rather than
+// duplicating private ChatView/ShellView layout. Activation is opt-in per node;
+// uncertain scroll/composer geometry is suppressed or kept read-only.
+std::vector<AccessibilityNode> make_basic_accessibility_nodes(
+    AppState& state,
+    const LayoutCache& layout,
+    IRenderer& renderer) {
+    std::vector<AccessibilityNode> roots;
+    const Size viewport = layout.viewport;
+    if (viewport.w <= 0.f || viewport.h <= 0.f) return roots;
+
+    AccessibilityNode workspace = make_accessibility_node(
+        AccessibilityRole::Group, "workspace", "GreenCode",
+        Rect{0.f, 0.f, viewport.w, viewport.h});
+    // Underlying landmarks remain readable, but modal/popover hit-testing may
+    // deliberately consume a click instead of activating the labeled control.
+    const bool activation_allowed = !state.command_palette_open &&
+                                    !state.shortcuts_modal_open &&
+                                    !state.model_picker_open &&
+                                    !state.access_picker_open;
+
+    const float top_h = metrics::TOP_BAR_HEIGHT;
+    const Rect sidebar = accessibility_sidebar_frame(state, viewport);
+    // Settings reuses the sidebar for settings navigation, not the workspace
+    // thread list. Once any sidebar scroll is observed, its private offset is
+    // unknown here, so suppress both scroll-sensitive landmarks rather than
+    // risking a click on a different row.
+    const bool publish_workspace_sidebar =
+        state.route != RouteKind::Settings && !layout.sidebar_scroll_unknown;
+    if (publish_workspace_sidebar &&
+        accessibility_frame_within(workspace.frame, sidebar)) {
+        AccessibilityNode threads = make_accessibility_node(
+            AccessibilityRole::List, "thread-sidebar", "Threads", sidebar);
+        // The visible count depends on private draft/filter/grouping state.
+        // Omit it rather than exposing a misleading total.
+        workspace.children.push_back(std::move(threads));
+
+        // Sidebar header: 8px top inset + 40px header + 2px gap. This frame is
+        // activatable only while the offset is known to be the initial zero and
+        // the complete real row is inside the clipped sidebar panel.
+        const Rect new_thread_frame{
+            sidebar.x + 10.f, sidebar.y + 50.f,
+            std::max(0.f, sidebar.w - 20.f), 32.f};
+        if (accessibility_frame_within(sidebar, new_thread_frame)) {
+            add_accessibility_button(
+                workspace, "new-thread", "New thread", new_thread_frame,
+                activation_allowed);
+        }
+    }
+
+    // Top-strip buttons use the same stable geometry as the shell's leading
+    // cluster and right-aligned theme/split controls.
+    constexpr float kTopButton = 28.f;
+    constexpr float kTopGap = 2.f;
+    const float top_y = (top_h - kTopButton) * 0.5f;
+    add_accessibility_button(
+        workspace, "toggle-sidebar",
+        state.sidebar_open ? "Hide sidebar" : "Show sidebar",
+        Rect{metrics::TRAFFIC_LIGHT_GUTTER, top_y, kTopButton, kTopButton},
+        activation_allowed);
+
+    const float zone_c_x = state.right_dock_open && !layout.inspector_rect.empty()
+        ? layout.inspector_rect.x
+        : viewport.w;
+    const Rect theme_button{zone_c_x - 8.f - kTopButton, top_y, kTopButton, kTopButton};
+    add_accessibility_button(
+        workspace, "toggle-theme", "Toggle theme", theme_button, activation_allowed);
+    add_accessibility_button(
+        workspace, "toggle-inspector", "Toggle inspector",
+        Rect{theme_button.x - kTopGap - kTopButton, top_y, kTopButton, kTopButton},
+        activation_allowed);
+
+    // The narrow dock floats over main and receives hits first (see the event
+    // guard below), so no composer landmark is safe in that geometry.
+    const bool inspector_overlays_main = state.right_dock_open &&
+        !layout.inspector_rect.empty() &&
+        layout.inspector_rect.x < layout.main_rect.right() - 0.5f;
+    if ((state.route == RouteKind::Home || state.route == RouteKind::Thread) &&
+        !layout.main_rect.empty() && !inspector_overlays_main) {
+        const Rect& main = layout.main_rect;
+        // These are the composer metrics that determine its bottom-anchored
+        // geometry. The full draft layout remains owned by ChatView.
+        constexpr float kMaxTrayW = 760.f;
+        constexpr float kSideMargin = 24.f;
+        constexpr float kBottomMargin = 14.f;
+        constexpr float kTrayPad = 5.f;
+        constexpr float kControlH = 34.f;
+        constexpr float kInnerPadX = 12.f;
+        constexpr float kInnerPadY = 10.f;
+        constexpr float kBottomRowH = 30.f;
+        constexpr float kBottomRowGap = 8.f;
+
+        float tray_w = std::min(kMaxTrayW, main.w - 2.f * kSideMargin);
+        if (tray_w < 240.f) tray_w = std::max(140.f, main.w - 16.f);
+        if (tray_w > 0.f) {
+            const float tray_x = main.x + (main.w - tray_w) * 0.5f;
+            const float tray_right = tray_x + tray_w;
+            const float line_h = std::max(
+                1.f, renderer.line_height(metrics::TEXT_CHAT, FontStyle::Ui) + 4.f);
+
+            // text_bottom = main.bottom - bottom margin - tray/control/
+            // inner-padding/bottom-row heights. Attachment chips add a private
+            // chips_block above this row. Since that state is not exposed to
+            // main.cpp, publish this landmark only while geometry is known;
+            // it is always read-only, never an attachment-deleting click target.
+            if (!layout.composer_geometry_uncertain) {
+                const float text_bottom = main.bottom() - kBottomMargin - kTrayPad -
+                                          kControlH - kInnerPadY - kBottomRowH -
+                                          kBottomRowGap;
+                const Rect composer_frame{
+                    tray_x + kTrayPad + kInnerPadX - 2.f,
+                    text_bottom - line_h,
+                    std::max(0.f, tray_w - 2.f * kTrayPad - 2.f * kInnerPadX + 4.f),
+                    line_h};
+                if (accessibility_frame_within(main, composer_frame)) {
+                    AccessibilityNode composer = make_accessibility_node(
+                        AccessibilityRole::TextArea, "composer-text", "Composer",
+                        composer_frame);
+                    composer.placeholder = "Ask anything, @ to mention files, / for commands";
+                    composer.activatable = false;
+                    workspace.children.push_back(std::move(composer));
+                }
+            }
+
+            // The bottom row is independent of draft height: tray growth moves
+            // its top upward while the row stays at this offset from the bottom.
+            const float row_y = main.bottom() - kBottomMargin - kTrayPad -
+                                kControlH - kInnerPadY - kBottomRowH;
+            const Rect attach_frame{
+                tray_x + kTrayPad + kInnerPadX - 4.f, row_y,
+                kBottomRowH, kBottomRowH};
+            if (accessibility_frame_within(main, attach_frame)) {
+                add_accessibility_button(
+                    workspace, "attach-file", "Attach file", attach_frame,
+                    activation_allowed && !layout.composer_geometry_uncertain);
+            }
+
+            bool running = false;
+            const auto runtime = state.runtimes.find(state.active_session_id);
+            if (runtime != state.runtimes.end() && runtime->second) {
+                running = runtime->second->running;
+            }
+            const Rect send_frame{
+                tray_right - kTrayPad - kInnerPadX - kBottomRowH, row_y,
+                kBottomRowH, kBottomRowH};
+            if (accessibility_frame_within(main, send_frame)) {
+                add_accessibility_button(
+                    workspace, running ? "stop-generating" : "send-message",
+                    running ? "Stop generating" : "Send message", send_frame,
+                    activation_allowed && !layout.composer_geometry_uncertain);
+            }
+        }
+    }
+
+    roots.push_back(std::move(workspace));
+    return roots;
+}
+
+// Track only conservative AX geometry state; this does not alter event
+// dispatch. Returns true when cached AX activation must be rejected before the
+// event is delivered, since the event may change layout or hit targets.
+bool update_accessibility_geometry_state(
+    AppState& state,
+    LayoutCache& layout,
+    const InputEvent& ev) {
+    const bool chat_route = state.route == RouteKind::Home || state.route == RouteKind::Thread;
+    bool invalidate = false;
+    switch (ev.type) {
+        case InputEvent::Type::MouseDown:
+            layout.accessibility_pointer_down = true;
+            invalidate = true;
+            if (chat_route && layout.main_rect.contains(ev.pos)) {
+                // This can be an attachment-chip remove, attach, or another
+                // transient composer hit region; private geometry is unknown.
+                layout.composer_geometry_uncertain = true;
+            }
+            break;
+        case InputEvent::Type::MouseUp:
+            layout.accessibility_pointer_down = false;
+            invalidate = true;
+            if (chat_route && layout.main_rect.contains(ev.pos)) {
+                layout.composer_geometry_uncertain = true;
+            }
+            break;
+        case InputEvent::Type::MouseMove:
+            // A drag can resize the sidebar without a new MouseDown.
+            invalidate = layout.accessibility_pointer_down;
+            break;
+        case InputEvent::Type::Scroll:
+            invalidate = true;
+            if (state.sidebar_open &&
+                accessibility_sidebar_frame(state, layout.viewport).contains(ev.pos)) {
+                layout.sidebar_scroll_unknown = true;
+            }
+            if (chat_route && layout.main_rect.contains(ev.pos)) {
+                layout.composer_geometry_uncertain = true;
+            }
+            break;
+        case InputEvent::Type::KeyDown:
+            invalidate = true;
+            if (chat_route) {
+                // Paste, prompt stash/restore, send, and popovers can all change
+                // composer geometry; plain key handling cannot prove otherwise.
+                layout.composer_geometry_uncertain = true;
+            }
+            break;
+        case InputEvent::Type::TextInput:
+        case InputEvent::Type::ImeMarkedText:
+        case InputEvent::Type::ImeUnmark:
+            invalidate = true;
+            if (chat_route) layout.composer_geometry_uncertain = true;
+            break;
+        case InputEvent::Type::Resize:
+        case InputEvent::Type::AppearanceChanged:
+            invalidate = true;
+            break;
+        case InputEvent::Type::OpenUrl:
+            invalidate = true;
+            layout.composer_geometry_uncertain = true;
+            break;
+    }
+    return invalidate;
+}
 
 }  // namespace
 
@@ -178,6 +475,17 @@ int main(int argc, char* argv[]) {
 
     // --- Layout cache shared between render and event callbacks ---
     auto layout = std::make_shared<LayoutCache>();
+    // An existing session or URL may restore transient composer state that is
+    // private to ChatView. Start with the uncertain landmark suppressed.
+    if (latest.ok && latest.value().has_value()) {
+        layout->composer_geometry_uncertain = true;
+    }
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]).rfind("greencode://", 0) == 0) {
+            layout->composer_geometry_uncertain = true;
+            break;
+        }
+    }
 
     // --- Wire up callbacks ---
 
@@ -242,10 +550,18 @@ int main(int argc, char* argv[]) {
                 media = {};
             }
             window->show_media(media.path, media.rect, media.video);
+            update_accessibility_route_state(state, *layout);
+            window->set_accessibility_nodes(
+                make_basic_accessibility_nodes(state, *layout, r));
         },
 
         // on_event
         [&, layout](const InputEvent& ev) -> bool {
+            if (update_accessibility_geometry_state(state, *layout, ev)) {
+                // Reject cached AX elements before this event can change the
+                // layout or hit targets; the next render publishes fresh ones.
+                window->invalidate_accessibility_activation();
+            }
             bool handled = false;
 
             // 1. Shell overlays first (command palette, shortcuts modal, toasts)
@@ -329,6 +645,7 @@ int main(int argc, char* argv[]) {
             }
 
             if (changed) {
+                window->invalidate_accessibility_activation();
                 window->request_redraw();
             }
         });
