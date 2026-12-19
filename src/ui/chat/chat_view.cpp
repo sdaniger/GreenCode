@@ -175,6 +175,18 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             }
             return true;
         }
+        case HitKind::QueuedResume: {
+            // Strip-header "Resume" (paused queue): send the oldest queued
+            // message now — the same action as the Ctrl+Enter shortcut.
+            // Stale-frame guard: the queue may have drained or changed since
+            // this frame was rendered.
+            auto qrt = st.active_runtime();
+            if (!qrt || !qrt->agent) return true;
+            const auto queued = qrt->agent->queued_turns();
+            if (queued.empty() || queued.front() != hit.payload) return true;
+            send_oldest_queued(st);
+            return true;
+        }
         case HitKind::ErrorBoxHover:
             // Hover probe for the last error annotation's recovery buttons:
             // never consumes clicks, so the error box body keeps its existing
@@ -317,6 +329,8 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
                             hovered_q = static_cast<int>(it->a) * 3 + 1;
                         } else if (it->kind == chat::HitKind::QueuedDelete) {
                             hovered_q = static_cast<int>(it->a) * 3 + 2;
+                        } else if (it->kind == chat::HitKind::QueuedResume) {
+                            hovered_q = chat::kQueueHoverResume;
                         }
                         if (it->kind == chat::HitKind::ModelSelect &&
                             ctx.model_picker.active != it->a) {
@@ -408,6 +422,17 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
                     ctx.state.access_picker_open = false;
                     return true;
                 }
+            }
+            // Ctrl+Enter: "send oldest queued message now" from anywhere in
+            // the chat view, even when the composer is NOT focused (while it
+            // IS focused the same binding lives in composer_handle_key, so
+            // popup/IME handling keeps priority there). Binding choice: t3code's
+            // macOS Cmd+Shift+Enter is already "steer the draft" in GreenCode,
+            // so this uses t3code's primary Ctrl+Enter binding.
+            if (!ctx.composer.focused && ev.key == KeyCode::Enter && ev.mods.ctrl &&
+                !ev.mods.cmd && !ev.mods.alt && !ev.mods.shift) {
+                (void)send_oldest_queued(ctx.state);
+                return true;
             }
             if (!ctx.composer.focused) return false;
             return chat::composer_handle_key(ctx, ev);

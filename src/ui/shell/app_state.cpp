@@ -1413,6 +1413,65 @@ bool delete_queued(AppState& st, size_t index) {
 }
 
 // ---------------------------------------------------------------------------
+// Send-oldest-queued NOW (t3code's thread.steerQueuedMessage)
+//
+// One action behind both the Ctrl+Enter shortcut (chat/composer.cpp +
+// chat/chat_view.cpp) and the strip header's "Resume" button: send the FIRST
+// queued message immediately, even while typing in the composer.
+//   - Running turn: inject the oldest queued message into it now — exactly the
+//     strip's per-row Steer on item 0 (steer_queued). Slash commands are the
+//     exception (t3code: they never steer into a running turn; "send now" only
+//     moves them to the front of the queue, and item 0 already is), so they
+//     stay queued and drain through the usual Done handler.
+//   - Paused queue (stopped turn / app restart, no turn running): start the
+//     oldest queued message as the next turn now; the rest of the queue keeps
+//     draining through the usual Done handler. This is also the "Resume"
+//     affordance t3 offers in an empty composer after a stop/restart.
+// Bookkeeping mirrors the Done-drain exactly: the optimistic bubble + commit
+// note already exist from enqueue time (a disk-hydrated queue has neither, and
+// UserMessageCommitted then appends the bubble when the turn starts). Returns
+// false (a silent no-op) when there is no active thread or the queue is empty.
+// ---------------------------------------------------------------------------
+bool send_oldest_queued(AppState& st) {
+    std::vector<std::string> queued;
+    auto rt = queued_action_runtime(st, queued);
+    if (!rt || queued.empty()) return false;
+    if (rt->running) {
+        // t3code: slash commands wait for the current turn to finish rather
+        // than steering into it; "send now" merely moves them to the front,
+        // which item 0 already is. Leave the queue untouched.
+        if (AgentSession::is_slash_command(queued.front())) {
+            st.push_toast("Command stays queued",
+                          "Slash commands run when the current turn finishes", false);
+            return false;
+        }
+        return steer_queued(st, 0);
+    }
+
+    const std::string sid = st.active_session_id;
+    auto next = rt->agent->pop_next_queued_turn();
+    if (!next) return false;
+    rt->running = true;
+    book_set_turn_start(&st, sid, unix_time_ms());
+    auto res = rt->agent->send_prompt(*next);
+    if (!res.ok) {
+        rt->running = false;
+        (void)book_take_turn_start(&st, sid);
+        st.push_toast("Unable to send message", res.err, true);
+        return false;
+    }
+    for (auto& tab : st.tabs) {
+        if (tab.session_id == sid) {
+            tab.running = true;
+            tab.unread = false;
+        }
+    }
+    touch_session_updated(st);
+    if (st.window) st.window->set_animating(true);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // Failed-turn TRUE RETRY (rewind + resend)
 //
 // Free function rather than an AppState member: the AppState header is

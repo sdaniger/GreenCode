@@ -683,10 +683,17 @@ struct QuotaCache {
 //   edit_queued   — remove item `index` and return its text for the composer
 //                   draft (nullopt when there is no such item).
 //   delete_queued — remove item `index`.
+//   send_oldest_queued — t3code's "send oldest queued message now"
+//                   (thread.steerQueuedMessage): steers item 0 into a running
+//                   turn, or — when the queue is paused (stopped turn /
+//                   restart, nothing running) — starts item 0 as the next turn
+//                   now (the strip header's "Resume" button). Silent no-op
+//                   (false) when there is no active thread or an empty queue.
 // ---------------------------------------------------------------------------
 bool steer_queued(AppState& st, size_t index);
 std::optional<std::string> edit_queued(AppState& st, size_t index);
 bool delete_queued(AppState& st, size_t index);
+bool send_oldest_queued(AppState& st);
 
 // ---------------------------------------------------------------------------
 // Failed-turn TRUE RETRY (defined in app_state.cpp)

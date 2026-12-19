@@ -30,6 +30,11 @@ namespace greencode::ui {
 bool steer_queued(AppState& st, size_t index);
 std::optional<std::string> edit_queued(AppState& st, size_t index);
 bool delete_queued(AppState& st, size_t index);
+// "Send oldest queued message now" (t3code's thread.steerQueuedMessage):
+// steers item 0 into a running turn, or starts it as the next turn when the
+// queue is paused. Behind the Ctrl+Enter shortcut and the strip's Resume
+// button. Silent no-op (false) when the queue is empty / no active thread.
+bool send_oldest_queued(AppState& st);
 
 // Model-picker fan-out launch (defined in shell/app_state.cpp; canonical
 // declaration in shell/internal.hpp). Launches an orchestration fan-out run
@@ -274,6 +279,7 @@ enum class HitKind : uint8_t {
     QueuedSteer,       // a = queue index, payload = queued text (stale-frame guard)
     QueuedEdit,        // a = queue index, payload = queued text
     QueuedDelete,      // a = queue index, payload = queued text
+    QueuedResume,      // strip-header "Resume" (paused queue): send oldest now
     // Failed-turn recovery affordances (last error annotation only):
     ErrorBoxHover,     // probe over the whole error box; hover-reveal only, never consumes clicks
     ErrorRecall,       // "Edit & resend": a = error turn index, payload = failed prompt (stale guard)
@@ -507,6 +513,10 @@ inline bool turn_any_running(const TranscriptTurn& t) {
 // Shared chat context
 // ---------------------------------------------------------------------------
 
+// Sentinel ChatCtx::hovered_queue_action value for the queued strip header's
+// "Resume" button (paused queue only); -1 stays "nothing hovered".
+constexpr int kQueueHoverResume = -2;
+
 struct ChatCtx {
     explicit ChatCtx(AppState& s) : state(s) {}
 
@@ -550,7 +560,8 @@ struct ChatCtx {
     // live every frame by layout_composer into queued_preview.
     Rect queued_strip_rect;
     std::vector<std::string> queued_preview;
-    int hovered_queue_action = -1;  // row hover: index*3 + {0 steer, 1 edit, 2 delete}
+    int hovered_queue_action = -1;  // row hover: index*3 + {0 steer, 1 edit, 2 delete};
+                                    // kQueueHoverResume = header Resume button
 
     // Last-error-annotation recovery buttons (hover-revealed): the turn index
     // whose error box the pointer is over (-1 = none) and the hot button

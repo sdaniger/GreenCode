@@ -1020,6 +1020,30 @@ void render_queued_strip(IRenderer& r, ChatCtx& ctx) {
     draw_text(r, header, x,
               y + (kQueuedHeaderH - nat_line_h(r, header_size, FontStyle::UiSemiBold)) * 0.5f,
               header_size, tk.text_tertiary, FontStyle::UiSemiBold);
+
+    // Paused queue (stopped turn / app restart, nothing running): t3code's
+    // "Resume" affordance — a header button that starts the oldest queued
+    // message now, the same action as the Ctrl+Enter shortcut. While a turn
+    // is running, the per-row Steer on item 0 plus the shortcut cover
+    // "send now", so the button only appears when the queue is paused.
+    bool queue_paused = false;
+    if (auto art = ctx.state.active_runtime()) queue_paused = art->agent && !art->running;
+    if (queue_paused) {
+        const float resume_pad_x = 7.f;
+        const float resume_w =
+            text_width(r, "Resume", header_size, FontStyle::UiMedium) + 2.f * resume_pad_x;
+        const Rect resume{x + w - resume_w, y + (kQueuedHeaderH - kQueuedBtnH) * 0.5f,
+                          resume_w, kQueuedBtnH};
+        if (ctx.hovered_queue_action == kQueueHoverResume) {
+            r.push_quad(resume, tk.list_hover, metrics::RADIUS_SM);
+        }
+        const float resume_tw = text_width(r, "Resume", header_size, FontStyle::UiMedium);
+        draw_text(r, "Resume", resume.x + (resume.w - resume_tw) * 0.5f,
+                  resume.y + (resume.h - nat_line_h(r, header_size, FontStyle::UiMedium)) * 0.5f,
+                  header_size, tk.blue, FontStyle::UiMedium);
+        // a = 0 (oldest item), payload = its text (stale-frame guard).
+        ctx.add_hit(resume, HitKind::QueuedResume, 0, ctx.queued_preview.front());
+    }
     y += kQueuedHeaderH + kQueuedHeaderGap;
 
     const size_t total = ctx.queued_preview.size();
@@ -1516,6 +1540,21 @@ bool composer_handle_key(ChatCtx& ctx, const InputEvent& ev) {
             default:
                 return false;
         }
+    }
+    // Ctrl+Enter: "send oldest queued message now" (t3code's
+    // thread.steerQueuedMessage) — fires while typing without disturbing the
+    // draft. Binding choice: t3code's macOS "from anywhere" binding is
+    // Cmd+Shift+Enter, but GreenCode already uses that to steer the DRAFT, so
+    // this takes t3code's primary Ctrl+Enter binding instead (unused everywhere
+    // else in the app). Sits after the popup/IME/Cmd blocks so those keep their
+    // existing priority (Cmd+Ctrl+Enter still sends the draft; a slash/at popup
+    // still accepts on Ctrl+Enter; an active IME still owns the key), and
+    // before the generic "ctrl falls through to the shell" line.
+    if (m.ctrl && !m.cmd && !m.alt && !m.shift && ev.key == KeyCode::Enter) {
+        // Consumed even when the queue is empty: a silent no-op matches
+        // t3code, and the key must not leak to other handlers.
+        (void)send_oldest_queued(ctx.state);
+        return true;
     }
     if (m.ctrl) return false;
 
