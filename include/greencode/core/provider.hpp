@@ -116,6 +116,35 @@ public:
 // Starts an ACP agent session just to read the models it advertises; caches and returns them.
 std::vector<std::string> probe_acp_models(const BackendCfg& cfg, const std::filesystem::path& cwd);
 
+// Optional detail about the strategy actually used by ContextCompactor::compact.
+// In particular, summary compaction historically falls back to snap; callers
+// that must not hide that fallback can inspect this report.
+struct CompactionReport {
+    bool summary_used = false;
+    bool snap_used = false;
+    bool snap_fallback = false;
+    bool content_truncated = false;
+    bool cancelled = false;
+    std::string summary_error;
+    // Output-message index -> input-message index. Summary/ack entries point
+    // into the summarized range; recent and snap entries point to their source.
+    std::vector<size_t> message_sources;
+};
+
+struct ContextTransferReport {
+    std::vector<Message> messages;
+    uint64_t token_budget = 0;
+    uint64_t before_tokens = 0;
+    uint64_t after_tokens = 0;
+    size_t before_messages = 0;
+    size_t after_messages = 0;
+    std::string method = "none";  // none | summary | snap | summary+snap
+    bool truncated = false;       // snap truncation or image omission, always reported
+    bool cancelled = false;
+    std::vector<std::string> warnings;
+    std::vector<size_t> message_sources;
+};
+
 class ContextCompactor {
 public:
     static uint64_t estimate_tokens(const std::string& system, const std::vector<Message>& messages);
@@ -123,7 +152,26 @@ public:
         IProvider* provider,
         std::string_view model,
         const std::vector<Message>& messages,
-        std::string_view method = "summary");
+        std::string_view method = "summary",
+        CompactionReport* report = nullptr,
+        const std::atomic<bool>* cancel_flag = nullptr);
+
+    // Transfers a conversation into an explicit total token budget (system +
+    // messages). Existing summary/snap compaction is reused. If the best
+    // compaction still exceeds the budget, this fails rather than cutting the
+    // context silently. Any snap truncation or image omission is reported.
+    static Result<ContextTransferReport> transfer(
+        IProvider* provider,
+        std::string_view model,
+        const std::string& system,
+        const std::vector<Message>& messages,
+        uint64_t token_budget,
+        std::string_view method = "summary",
+        const std::atomic<bool>* cancel_flag = nullptr,
+        ContextTransferReport* failure_report = nullptr);
+    // `failure_report`, when supplied, receives the best-effort method, token
+    // counts, cancellation state, and warnings even when the returned Result
+    // is a failure. This lets frontends report the actual failed transfer.
 };
 
 }  // namespace greencode

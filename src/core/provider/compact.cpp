@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -156,13 +157,32 @@ std::string build_summary_prompt(const std::vector<Message>& messages) {
     return prompt;
 }
 
+std::vector<size_t> identity_message_sources(size_t count) {
+    std::vector<size_t> sources;
+    sources.reserve(count);
+    for (size_t i = 0; i < count; ++i) sources.push_back(i);
+    return sources;
+}
+
+bool cancellation_requested(const std::atomic<bool>* cancel_flag) {
+    return cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire);
+}
+
 }  // namespace
 
 Result<std::vector<Message>> ContextCompactor::compact(
     IProvider* provider,
     std::string_view model,
     const std::vector<Message>& messages,
-    std::string_view method) {
+    std::string_view method,
+    CompactionReport* report,
+    const std::atomic<bool>* cancel_flag) {
+    if (report) *report = CompactionReport{};
+    auto cancellation = [&]() -> Result<std::vector<Message>> {
+        if (report) report->cancelled = true;
+        return Result<std::vector<Message>>::failure("cancelled");
+    };
+    if (cancellation_requested(cancel_flag)) return cancellation();
     if (messages.empty()) {
         return Result<std::vector<Message>>::success(messages);
     }
@@ -197,6 +217,8 @@ Result<std::vector<Message>> ContextCompactor::compact(
 
         if (cut_at == 0) {
             // Nothing to compact
+            if (cancellation_requested(cancel_flag)) return cancellation();
+            if (report) report->message_sources = identity_message_sources(messages.size());
             return Result<std::vector<Message>>::success(messages);
         }
 
@@ -215,14 +237,24 @@ Result<std::vector<Message>> ContextCompactor::compact(
         req.messages.push_back(Message::user(summary_prompt));
         req.max_tokens = 4096;
 
+        if (cancellation_requested(cancel_flag)) return cancellation();
         auto result = provider->complete(
             req,
             [](std::string_view) {},  // on_text: ignore streaming
             [](std::string_view) {},  // on_thinking: ignore streaming
-            nullptr);                  // no cancel flag
+            cancel_flag);
 
+        if (cancellation_requested(cancel_flag) ||
+            (!result.ok && result.err.find("cancelled") != std::string::npos)) {
+            return cancellation();
+        }
         if (!result.ok) {
-            // Fall back to snap truncation on summarization failure
+            // Preserve the legacy snap fallback, but make it visible to
+            // budgeted callers through CompactionReport.
+            if (report) {
+                report->snap_fallback = true;
+                report->summary_error = result.err;
+            }
             method = "snap";
         } else {
             // Extract the summary text
@@ -235,10 +267,15 @@ Result<std::vector<Message>> ContextCompactor::compact(
             }
 
             if (summary_text.empty()) {
+                if (report) {
+                    report->snap_fallback = true;
+                    report->summary_error = "provider returned an empty summary";
+                }
                 method = "snap";
             } else {
-                // Build compacted message list
+                // Build compacted message list and its source mapping.
                 std::vector<Message> compacted;
+                std::vector<size_t> sources;
 
                 // Add summary as a user message
                 Message summary_msg;
@@ -248,6 +285,7 @@ Result<std::vector<Message>> ContextCompactor::compact(
                 summary_content += summary_text;
                 summary_msg.content.push_back(Block::make_text(std::move(summary_content)));
                 compacted.push_back(std::move(summary_msg));
+                sources.push_back(0);  // summarizes old_messages [0, cut_at)
 
                 // Add a small acknowledgment assistant message
                 Message ack_msg;
@@ -256,6 +294,7 @@ Result<std::vector<Message>> ContextCompactor::compact(
                 ack_msg.content.push_back(
                     Block::make_text("I have the context from our previous conversation."));
                 compacted.push_back(std::move(ack_msg));
+                sources.push_back(cut_at - 1);  // end of the summarized range
 
                 // Append recent messages verbatim, but drop old screenshots
                 // beyond the most recent 3 to save context.
@@ -271,6 +310,7 @@ Result<std::vector<Message>> ContextCompactor::compact(
                         }
                         if (msg_images == 0) continue;
                         if (images_seen + msg_images > kMaxRecentImages) {
+                            if (report) report->content_truncated = true;
                             for (auto& blk : m.content) {
                                 if (blk.kind == Block::Kind::Image && !blk.data_base64.empty()) {
                                     blk.data_base64.clear();
@@ -289,10 +329,16 @@ Result<std::vector<Message>> ContextCompactor::compact(
                         }
                     }
                 }
-                for (auto& m : recent_messages) {
-                    compacted.push_back(std::move(m));
+                for (size_t i = 0; i < recent_messages.size(); ++i) {
+                    compacted.push_back(std::move(recent_messages[i]));
+                    sources.push_back(cut_at + i);
                 }
 
+                if (cancellation_requested(cancel_flag)) return cancellation();
+                if (report) {
+                    report->summary_used = true;
+                    report->message_sources = std::move(sources);
+                }
                 return Result<std::vector<Message>>::success(std::move(compacted));
             }
         }
@@ -300,6 +346,7 @@ Result<std::vector<Message>> ContextCompactor::compact(
 
     // Snap compaction: truncate old tool outputs, preserve recent turns
     if (method == "snap" || method.empty()) {
+        if (report) report->snap_used = true;
         constexpr size_t kRecentTurnsToKeep = 6;
         constexpr size_t kMaxToolOutputChars = 500;
         constexpr size_t kMaxRecentImages = 3;
@@ -327,9 +374,12 @@ Result<std::vector<Message>> ContextCompactor::compact(
         }
 
         std::vector<Message> compacted;
+        std::vector<size_t> sources;
         compacted.reserve(messages.size());
+        sources.reserve(messages.size());
 
         for (size_t i = 0; i < messages.size(); ++i) {
+            if (cancellation_requested(cancel_flag)) return cancellation();
             Message msg = messages[i];
 
             if (i < keep_from) {
@@ -338,16 +388,19 @@ Result<std::vector<Message>> ContextCompactor::compact(
                     if (blk.kind == Block::Kind::ToolResult &&
                         blk.text.size() > kMaxToolOutputChars) {
                         blk.text = truncate_tool_output(blk.text, kMaxToolOutputChars);
+                        if (report) report->content_truncated = true;
                     }
                     // Also truncate very long text blocks in old messages
                     if (blk.kind == Block::Kind::Text && blk.text.size() > 4000) {
                         blk.text = truncate_tool_output(blk.text, 4000);
+                        if (report) report->content_truncated = true;
                     }
                 }
             }
 
             // Drop old screenshots to save context.
             if (drop_image[i]) {
+                if (report) report->content_truncated = true;
                 for (auto& blk : msg.content) {
                     if (blk.kind == Block::Kind::Image && !blk.data_base64.empty()) {
                         blk.data_base64.clear();
@@ -364,13 +417,145 @@ Result<std::vector<Message>> ContextCompactor::compact(
             }
 
             compacted.push_back(std::move(msg));
+            sources.push_back(i);
         }
 
+        if (cancellation_requested(cancel_flag)) return cancellation();
+        if (report) report->message_sources = std::move(sources);
         return Result<std::vector<Message>>::success(std::move(compacted));
     }
 
     // Unknown method: return unchanged
+    if (cancellation_requested(cancel_flag)) return cancellation();
+    if (report) report->message_sources = identity_message_sources(messages.size());
     return Result<std::vector<Message>>::success(messages);
+}
+
+Result<ContextTransferReport> ContextCompactor::transfer(
+    IProvider* provider,
+    std::string_view model,
+    const std::string& system,
+    const std::vector<Message>& messages,
+    uint64_t token_budget,
+    std::string_view method,
+    const std::atomic<bool>* cancel_flag,
+    ContextTransferReport* failure_report) {
+    ContextTransferReport out;
+    out.token_budget = token_budget;
+    out.before_messages = messages.size();
+    out.after_messages = messages.size();
+    out.before_tokens = estimate_tokens(system, messages);
+    out.after_tokens = out.before_tokens;
+    out.message_sources = identity_message_sources(messages.size());
+
+    auto failure = [&](const std::string& message) -> Result<ContextTransferReport> {
+        if (cancellation_requested(cancel_flag)) out.cancelled = true;
+        if (failure_report) *failure_report = out;
+        std::string full = message;
+        for (const auto& warning : out.warnings) full += "\nwarning: " + warning;
+        return Result<ContextTransferReport>::failure(std::move(full));
+    };
+    auto apply_detail = [&](const CompactionReport& detail) {
+        out.cancelled = out.cancelled || detail.cancelled;
+        if (detail.snap_fallback) {
+            std::string warning = "summary compaction failed";
+            if (!detail.summary_error.empty()) warning += ": " + detail.summary_error;
+            warning += "; marked snap fallback was used";
+            out.warnings.push_back(std::move(warning));
+        } else if (!detail.summary_error.empty()) {
+            out.warnings.push_back(detail.summary_error);
+        }
+        if (detail.content_truncated) {
+            out.truncated = true;
+            out.warnings.push_back(
+                "compaction truncated or omitted content; explicit omission markers are used");
+        }
+    };
+
+    if (cancellation_requested(cancel_flag)) return failure("context transfer cancelled");
+    if (token_budget == 0) return failure("context transfer token budget must be greater than zero");
+    if (out.before_tokens <= token_budget) {
+        out.messages = messages;
+        return Result<ContextTransferReport>::success(std::move(out));
+    }
+    if (method != "summary" && method != "snap" && !method.empty()) {
+        return failure("unknown compaction method for context transfer: " + std::string(method));
+    }
+
+    out.method = method.empty() ? "snap" : std::string(method);
+    CompactionReport first_detail;
+    auto first = compact(provider, model, messages, method, &first_detail, cancel_flag);
+    if (!first) {
+        apply_detail(first_detail);
+        return failure("context compaction failed: " + first.err);
+    }
+    if (first_detail.message_sources.size() != first.value().size())
+        return failure("compaction returned an invalid source map");
+
+    std::vector<Message> candidate = std::move(first.value());
+    uint64_t candidate_tokens = estimate_tokens(system, candidate);
+    out.after_tokens = candidate_tokens;
+    out.after_messages = candidate.size();
+    out.message_sources = first_detail.message_sources;
+    out.method = "none";
+    if (first_detail.summary_used) out.method = "summary";
+    else if (first_detail.snap_used) out.method = "snap";
+    apply_detail(first_detail);
+    if (cancellation_requested(cancel_flag)) return failure("context transfer cancelled");
+
+    // A summary keeps recent turns verbatim and can therefore remain over a
+    // small handoff budget. Reuse snap compaction as a second, explicitly
+    // reported pass. If summary compaction was a no-op (or unavailable), snap
+    // starts from the original messages instead.
+    if (candidate_tokens > token_budget && method == "summary" && !first_detail.snap_used) {
+        if (!first_detail.summary_used) {
+            out.warnings.push_back(provider == nullptr
+                ? "summary compaction is unavailable without a provider; attempting marked snap compaction"
+                : "summary compaction made no progress; attempting marked snap compaction");
+        }
+        const std::vector<Message>& snap_input = first_detail.summary_used ? candidate : messages;
+        CompactionReport snap_detail;
+        auto snapped = compact(nullptr, model, snap_input, "snap", &snap_detail, cancel_flag);
+        if (!snapped) {
+            apply_detail(snap_detail);
+            return failure("snap compaction after summary failed: " + snapped.err);
+        }
+        if (snap_detail.message_sources.size() != snapped.value().size())
+            return failure("snap compaction returned an invalid source map");
+        const uint64_t snapped_tokens = estimate_tokens(system, snapped.value());
+        if (snapped_tokens < candidate_tokens) {
+            std::vector<size_t> composed_sources;
+            composed_sources.reserve(snap_detail.message_sources.size());
+            for (const size_t source : snap_detail.message_sources) {
+                if (source >= out.message_sources.size())
+                    return failure("snap compaction returned an out-of-range source map");
+                composed_sources.push_back(out.message_sources[source]);
+            }
+            const bool had_summary = first_detail.summary_used;
+            candidate = std::move(snapped.value());
+            candidate_tokens = snapped_tokens;
+            out.after_tokens = candidate_tokens;
+            out.after_messages = candidate.size();
+            out.message_sources = std::move(composed_sources);
+            out.method = had_summary ? "summary+snap" : "snap";
+            apply_detail(snap_detail);
+        }
+    }
+
+    out.after_tokens = candidate_tokens;
+    out.after_messages = candidate.size();
+    if (cancellation_requested(cancel_flag)) return failure("context transfer cancelled");
+    if (candidate_tokens > token_budget) {
+        return failure(
+            "context transfer remains over budget after " +
+            (out.method == "none" ? std::string("compaction") : out.method) + ": ~" +
+            std::to_string(candidate_tokens) + " tokens > " + std::to_string(token_budget) +
+            " budget (before ~" + std::to_string(out.before_tokens) +
+            " tokens); no context was changed");
+    }
+
+    out.messages = std::move(candidate);
+    return Result<ContextTransferReport>::success(std::move(out));
 }
 
 }  // namespace greencode

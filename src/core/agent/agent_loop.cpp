@@ -2,8 +2,10 @@
 
 #include "../tools/internal.hpp"
 
+#include <charconv>
 #include <chrono>
 #include <map>
+#include <sstream>
 #include <thread>
 
 namespace greencode {
@@ -32,9 +34,10 @@ class TurnFinalizer {
 public:
     TurnFinalizer(std::atomic<bool>& running, EventQueue& events, const std::atomic<bool>& cancel,
                   std::shared_ptr<SessionStore> store, const std::string& session_id,
-                  const std::string& turn_error, std::function<void()> on_running_false = {})
+                  const std::string& turn_error, const bool& handoff_committed,
+                  std::function<void()> on_running_false = {})
         : running_(running), events_(events), cancel_(cancel), store_(std::move(store)),
-          session_id_(session_id), turn_error_(turn_error),
+          session_id_(session_id), turn_error_(turn_error), handoff_committed_(handoff_committed),
           on_running_false_(std::move(on_running_false)) {}
     ~TurnFinalizer() {
         // Best-effort transcript annotation for a failed turn: an assistant-role
@@ -63,7 +66,7 @@ public:
         }
         Event done;
         done.kind = Event::Kind::Done;
-        if (cancel_.load(std::memory_order_acquire)) done.text = "cancelled";
+        if (cancel_.load(std::memory_order_acquire) && !handoff_committed_) done.text = "cancelled";
         events_.push(std::move(done));
     }
 
@@ -76,6 +79,7 @@ private:
     const std::string& session_id_;
     // References AgentSession::turn_error_ (worker thread only).
     const std::string& turn_error_;
+    const bool& handoff_committed_;
     std::function<void()> on_running_false_;
 };
 
@@ -102,6 +106,141 @@ void emit_notify(EventQueue& events, const std::string& text) {
     event.kind = Event::Kind::Notify;
     event.text = text;
     events.push(std::move(event));
+}
+
+constexpr const char* kModelHandoffEvent = "model_handoff";
+
+Json model_handoff_input(std::string_view status, const ModelHandoffReport& report) {
+    Json input = Json::object();
+    input["status"] = std::string(status);
+    input["session_id"] = report.session_id;
+    input["previous_model"] = report.previous_model;
+    input["model"] = report.model;
+    input["token_budget"] = report.token_budget;
+    input["before_tokens"] = report.before_tokens;
+    input["after_tokens"] = report.after_tokens;
+    input["before_messages"] = static_cast<uint64_t>(report.before_messages);
+    input["after_messages"] = static_cast<uint64_t>(report.after_messages);
+    input["before_annotations"] = static_cast<uint64_t>(report.before_annotations);
+    input["after_annotations"] = static_cast<uint64_t>(report.after_annotations);
+    input["method"] = report.method;
+    input["truncated"] = report.truncated;
+    input["rewritten"] = report.rewritten;
+    input["unchanged"] = report.unchanged;
+    input["cancelled"] = report.cancelled;
+    Json warnings = Json::array();
+    for (const auto& warning : report.warnings) warnings.push_back(warning);
+    input["warnings"] = std::move(warnings);
+    return input;
+}
+
+void emit_model_handoff_event(EventQueue& events, Event::Kind kind, std::string_view status,
+                              const std::string& text, const ModelHandoffReport& report) {
+    Event event;
+    event.kind = kind;
+    event.name = kModelHandoffEvent;
+    event.id = report.session_id;
+    event.text = text;
+    event.is_error = kind == Event::Kind::Error;
+    event.input = model_handoff_input(status, report);
+    events.push(std::move(event));
+}
+
+std::string trim_handoff_copy(std::string_view text) {
+    size_t begin = 0;
+    while (begin < text.size() && std::isspace(static_cast<unsigned char>(text[begin]))) ++begin;
+    size_t end = text.size();
+    while (end > begin && std::isspace(static_cast<unsigned char>(text[end - 1]))) --end;
+    return std::string(text.substr(begin, end - begin));
+}
+
+bool parse_handoff_budget(std::string_view text, uint64_t& budget) {
+    if (text.empty()) return false;
+    uint64_t parsed = 0;
+    const char* begin = text.data();
+    const char* end = begin + text.size();
+    const auto result = std::from_chars(begin, end, parsed);
+    if (result.ec != std::errc() || result.ptr != end || parsed == 0) return false;
+    budget = parsed;
+    return true;
+}
+
+uint64_t default_handoff_budget(const Config& cfg, const SessionMeta& session,
+                                const std::string& target_model) {
+    // Handoff runs in the session's existing harness, exactly like the turn
+    // loop. The target provider does not select a different harness; only its
+    // bare model id informs model-specific context defaults. Explicit budgets
+    // bypass this function entirely.
+    const std::string harness = session.backend.empty() ? "native" : session.backend;
+    const std::string target_model_id = ProviderRegistry::split_model_spec(target_model).second;
+    const uint64_t compact_at = cfg.effective_compact_at(harness, target_model_id);
+    if (compact_at > 0) return compact_at;  // same input threshold as the turn loop
+    const uint64_t window = cfg.effective_context_window(harness, target_model_id);
+    const uint64_t output_reserve = cfg.effective_max_tokens(harness);
+    const uint64_t budget = window > output_reserve ? window - output_reserve : window;
+    return budget == 0 ? 1 : budget;
+}
+
+std::string message_list_generation(const std::vector<Message>& messages) {
+    Json array = Json::array();
+    for (const auto& message : messages) array.push_back(message.to_json());
+    return array.dump();
+}
+
+struct AnnotationRestoreResult {
+    std::vector<Message> messages;
+    size_t preserved = 0;
+    std::string error;
+};
+
+AnnotationRestoreResult restore_error_annotations(
+    const std::vector<Message>& original,
+    const std::vector<Message>& compacted,
+    const std::vector<size_t>& sources) {
+    AnnotationRestoreResult result;
+    if (sources.size() != compacted.size()) {
+        result.error = "compaction source map does not match transferred messages";
+        return result;
+    }
+    for (size_t i = 1; i < sources.size(); ++i) {
+        if (sources[i] < sources[i - 1]) {
+            result.error = "compaction source map is not ordered";
+            return result;
+        }
+    }
+
+    // An annotation's anchor is the number of real conversation messages that
+    // preceded it. Snap's identity map restores exact positions. Summary maps
+    // old ranges to summary/ack and recent messages to their original indices,
+    // so recent failed turns keep their original user prompt adjacent for
+    // /retry while annotations inside summarized ranges remain ordered.
+    std::vector<std::pair<size_t, Message>> annotations;
+    size_t conversation_index = 0;
+    for (const auto& message : original) {
+        if (!message.error.empty()) {
+            annotations.emplace_back(conversation_index, message);
+        } else {
+            ++conversation_index;
+        }
+    }
+
+    result.messages.reserve(compacted.size() + annotations.size());
+    size_t next_annotation = 0;
+    for (size_t i = 0; i < compacted.size(); ++i) {
+        while (next_annotation < annotations.size() &&
+               annotations[next_annotation].first <= sources[i]) {
+            result.messages.push_back(annotations[next_annotation].second);
+            ++result.preserved;
+            ++next_annotation;
+        }
+        result.messages.push_back(compacted[i]);
+    }
+    while (next_annotation < annotations.size()) {
+        result.messages.push_back(annotations[next_annotation].second);
+        ++result.preserved;
+        ++next_annotation;
+    }
+    return result;
 }
 
 size_t utf8_cut(std::string_view text, size_t maximum) {
@@ -291,6 +430,364 @@ void AgentSession::set_model(std::string model) {
     cfg_.model = meta_.model;
 }
 
+Result<ModelHandoffReport> AgentSession::handoff_model(std::string model, uint64_t token_budget) {
+    ModelHandoffReport report;
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        report.session_id = meta_.id;
+        report.previous_model = meta_.model;
+    }
+    report.model = model;
+    report.token_budget = token_budget;
+
+    bool expected = false;
+    if (!handoff_active_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        const std::string text = "model handoff failed: another handoff is already active";
+        emit_model_handoff_event(events_, Event::Kind::Error, "error", text, report);
+        return Result<ModelHandoffReport>::failure(text);
+    }
+    ScopeGuard active_guard([this]() { handoff_active_.store(false, std::memory_order_release); });
+
+    auto busy = [&](const std::string& reason) {
+        const std::string text = "model handoff failed: " + reason;
+        emit_model_handoff_event(events_, Event::Kind::Error, "error", text, report);
+        return Result<ModelHandoffReport>::failure(text);
+    };
+    bool turn_running = false;
+    {
+        // Same mutex as send_prompt's running/handoff check: if a turn won the
+        // race just before handoff_active_ was set, its running flag is visible
+        // here before this operation proceeds.
+        std::lock_guard<std::mutex> lock(state_mu_);
+        turn_running = running_.load(std::memory_order_acquire);
+    }
+    if (turn_running) return busy("wait for the active turn to finish");
+    // Reap a completed worker outside state_mu_: its finalizer may still need
+    // that mutex while pushing Done. handoff_active_ blocks new turns while we
+    // perform the synchronous operation.
+    join_worker();
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        turn_running = running_.load(std::memory_order_acquire);
+    }
+    if (turn_running) return busy("wait for the active turn to finish");
+    // A new explicit operation starts with a fresh cooperative cancellation
+    // generation, matching send_prompt. Esc after this point is honored.
+    cancel_flag_.store(false, std::memory_order_release);
+    return handoff_model_impl(model, token_budget);
+}
+
+Result<ModelHandoffReport> AgentSession::handoff_model_impl(
+    const std::string& model, uint64_t token_budget) {
+    Config cfg;
+    SessionMeta meta;
+    std::shared_ptr<SessionStore> store;
+    ModelHandoffReport report;
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        cfg = cfg_;
+        meta = meta_;
+        store = store_;
+        report.session_id = meta.id;
+        report.previous_model = meta.model;
+    }
+    report.model = model;
+    report.token_budget = token_budget;
+
+    auto cancel_requested = [&]() {
+        if (cancel_flag_.load(std::memory_order_acquire)) return true;
+        if (!meta.id.empty() && cancel_file_requested(meta.id)) {
+            cancel_flag_.store(true, std::memory_order_release);
+            return true;
+        }
+        return false;
+    };
+    auto fail = [&](const std::string& reason) -> Result<ModelHandoffReport> {
+        const std::string text = "model handoff failed: " + reason +
+                                 "; model remains " + (meta.model.empty() ? cfg.model : meta.model);
+        emit_model_handoff_event(events_, Event::Kind::Error, "error", text, report);
+        return Result<ModelHandoffReport>::failure(text);
+    };
+    auto cancelled = [&](const std::string& reason) -> Result<ModelHandoffReport> {
+        report.cancelled = true;
+        const std::string text = "model handoff cancelled: " + reason +
+                                 "; model remains " + (meta.model.empty() ? cfg.model : meta.model);
+        emit_model_handoff_event(events_, Event::Kind::Notify, "cancelled", text, report);
+        return Result<ModelHandoffReport>::failure(text);
+    };
+
+    // MCP/serve use this marker to defer whole-file mutations. Hold it for the
+    // entire operation on both the public and worker paths, including summary,
+    // validation, CAS, commit, rollback, and status emission.
+    write_turn_marker(meta.id);
+    ScopeGuard marker_guard([session_id = meta.id]() { clear_turn_marker(session_id); });
+
+    if (cancel_requested()) return cancelled("cancellation requested");
+    if (model.empty() || model.find_first_of(" \t\r\n") != std::string::npos)
+        return fail("usage: /model <provider/model> [token-budget]");
+    const auto parts = ProviderRegistry::split_model_spec(model);
+    if (parts.first.empty() || parts.second.empty())
+        return fail("usage: /model <provider/model> [token-budget]");
+    if (token_budget == 0) return fail("token budget must be greater than zero");
+
+    emit_model_handoff_event(
+        events_, Event::Kind::Notify, "started",
+        "model handoff: " + report.previous_model + " -> " + model + " (budget ~" +
+            std::to_string(token_budget) + " tokens, including system prompt)",
+        report);
+
+    if (meta.backend != "native") return fail("provider/model handoff is only available for native sessions");
+    if (!store) return fail("no session store");
+
+    // Bypass the transcript cache for both the baseline and final CAS so a
+    // different SessionStore/process cannot hide an append behind stale cache.
+    store->evict_from_cache(meta.id);
+    auto loaded = store->load_full(meta.id);
+    if (!loaded) return fail("unable to load session history: " + loaded.err);
+    if (cancel_requested()) return cancelled("cancellation requested while loading history");
+
+    const std::vector<Message> original_messages = loaded.value().messages;
+    const std::string original_meta_generation = loaded.value().meta.to_json().dump();
+    const std::string original_messages_generation = message_list_generation(original_messages);
+    std::vector<Message> history;
+    history.reserve(original_messages.size());
+    for (const auto& message : original_messages) {
+        if (message.error.empty()) history.push_back(message);
+        else ++report.before_annotations;
+    }
+    report.before_messages = original_messages.size();
+    report.after_messages = original_messages.size();
+    report.after_annotations = report.before_annotations;
+
+    const std::string system = build_system_prompt(cfg, meta.cwd);
+    report.before_tokens = ContextCompactor::estimate_tokens(system, history);
+    report.after_tokens = report.before_tokens;
+
+    if (model == meta.model) {
+        if (cancel_requested()) return cancelled("cancellation requested");
+        report.unchanged = true;
+        if (report.before_tokens > token_budget) {
+            report.warnings.push_back(
+                "existing context is over the requested budget; no model switch was requested, so no context was changed");
+        }
+        for (const auto& warning : report.warnings)
+            emit_model_handoff_event(events_, Event::Kind::Notify, "warning", warning, report);
+        const std::string text = "model: " + model + " (unchanged; context ~" +
+                                 std::to_string(report.before_tokens) + "/" +
+                                 std::to_string(token_budget) + " tokens; same session)";
+        emit_model_handoff_event(events_, Event::Kind::CommandResult, "completed", text, report);
+        return Result<ModelHandoffReport>::success(std::move(report));
+    }
+
+    // Validate the destination even when the current context already fits;
+    // an unknown provider must never result in a persisted model switch.
+    auto provider_result = ProviderRegistry::create_provider(cfg, model);
+    if (!provider_result) return fail(provider_result.err);
+    std::unique_ptr<IProvider> provider = std::move(provider_result.value());
+    if (cancel_requested()) return cancelled("cancellation requested before compaction");
+
+    ContextTransferReport failure_details;
+    auto transferred = ContextCompactor::transfer(
+        provider.get(), parts.second, system, history, token_budget, cfg.compaction_method,
+        &cancel_flag_, &failure_details);
+    auto apply_transfer_report = [&](const ContextTransferReport& transfer) {
+        report.before_tokens = transfer.before_tokens;
+        report.after_tokens = transfer.after_tokens;
+        report.method = transfer.method;
+        report.truncated = transfer.truncated;
+        report.cancelled = report.cancelled || transfer.cancelled;
+        report.warnings = transfer.warnings;
+    };
+    if (!transferred) {
+        apply_transfer_report(failure_details);
+        if (report.cancelled || cancel_requested()) return cancelled(transferred.err);
+        return fail(transferred.err);
+    }
+    apply_transfer_report(transferred.value());
+    if (cancel_requested()) return cancelled("cancellation requested after compaction");
+
+    report.rewritten = report.method != "none";
+    const std::vector<size_t> sources = transferred.value().message_sources;
+    std::vector<Message> transferred_messages = std::move(transferred.value().messages);
+    if (report.rewritten) {
+        auto restored = restore_error_annotations(original_messages, transferred_messages, sources);
+        report.after_annotations = restored.preserved;
+        if (!restored.error.empty()) return fail(restored.error);
+        if (restored.preserved != report.before_annotations) {
+            return fail("failed-turn annotation preservation mismatch: expected " +
+                        std::to_string(report.before_annotations) + ", restored " +
+                        std::to_string(restored.preserved));
+        }
+        transferred_messages = std::move(restored.messages);
+        report.after_messages = transferred_messages.size();
+    }
+
+    if (cancel_requested()) return cancelled("cancellation requested before commit");
+
+    // Serialize local model/backend changes and queue accessors with the final
+    // disk CAS and commit. The latest in-memory meta is used only after the
+    // persisted generation is proven unchanged, so local queue/UI fields are
+    // preserved without overwriting a concurrent writer.
+    std::unique_lock<std::mutex> state_lock(state_mu_);
+    if (meta_.id != meta.id || meta_.model != meta.model || meta_.backend != meta.backend) {
+        state_lock.unlock();
+        return fail("session model or backend changed while context was being transferred");
+    }
+
+    // The generation read and both commit writes must share the same mutation
+    // generation. SessionStore serializes this guard with append/rewrite/save
+    // in every store instance and process; holding it only for the comparison
+    // would reopen the stale-read/rename data-loss window.
+    auto mutation = SessionStore::lock_mutation(meta.id);
+    if (!mutation.ok()) {
+        state_lock.unlock();
+        return fail("unable to lock session for compare-and-swap: " + mutation.error());
+    }
+
+    store->evict_from_cache(meta.id);
+    auto latest = store->load_full(meta.id);
+    if (!latest) {
+        state_lock.unlock();
+        return fail("unable to reload session for compare-and-swap: " + latest.err);
+    }
+    if (latest.value().meta.to_json().dump() != original_meta_generation) {
+        state_lock.unlock();
+        return fail("session metadata generation changed during handoff; compare-and-swap rejected");
+    }
+    if (message_list_generation(latest.value().messages) != original_messages_generation) {
+        state_lock.unlock();
+        return fail("session messages changed during handoff; compare-and-swap rejected");
+    }
+    if (cancel_requested()) {
+        state_lock.unlock();
+        return cancelled("cancellation requested before transcript commit");
+    }
+
+    SessionMeta next = meta_;
+    next.model = model;
+    next.updated = unix_time_ms();
+    const std::string transferred_generation = message_list_generation(transferred_messages);
+    auto rollback_transcript = [&](const std::string& expected_generation) -> std::string {
+        // Never erase a newer concurrent append while attempting rollback.
+        store->evict_from_cache(meta.id);
+        auto current = store->load_full(meta.id);
+        if (!current) return "; rollback reload failed: " + current.err;
+        if (message_list_generation(current.value().messages) != expected_generation)
+            return "; concurrent transcript change detected; rollback skipped to avoid data loss";
+        auto restored = store->rewrite_messages(meta.id, original_messages);
+        if (!restored) return "; transcript rollback failed: " + restored.err;
+        return "";
+    };
+
+    if (report.rewritten) {
+        auto rewritten = store->rewrite_messages(meta.id, transferred_messages);
+        if (!rewritten) {
+            state_lock.unlock();
+            return fail("unable to persist transferred context: " + rewritten.err);
+        }
+    }
+
+    // This is the second commit boundary. If cancellation arrives after the
+    // transcript rewrite, restore the original before reporting cancellation.
+    if (cancel_requested()) {
+        std::string rollback;
+        if (report.rewritten) rollback = rollback_transcript(transferred_generation);
+        state_lock.unlock();
+        if (!rollback.empty()) return fail("cancellation rollback failed" + rollback);
+        return cancelled(report.rewritten
+            ? "cancellation requested before metadata commit; original transcript restored"
+            : "cancellation requested before metadata commit");
+    }
+
+    auto saved = store->save_meta(next);
+    if (!saved) {
+        std::string rollback;
+        if (report.rewritten) rollback = rollback_transcript(transferred_generation);
+        state_lock.unlock();
+        return fail("unable to save session metadata: " + saved.err + rollback);
+    }
+    meta_ = std::move(next);
+    cfg_.model = model;
+    state_lock.unlock();
+    mutation.reset();
+
+    for (const auto& warning : report.warnings)
+        emit_model_handoff_event(events_, Event::Kind::Notify, "warning", warning, report);
+
+    std::ostringstream text;
+    text << "model: " << report.previous_model << " -> " << model << "; same session, ";
+    if (report.rewritten) {
+        text << "context transferred via " << report.method << " (~" << report.before_tokens << " -> ~"
+             << report.after_tokens << "/" << report.token_budget << " tokens, "
+             << report.before_messages << " -> " << report.after_messages << " messages)";
+    } else {
+        text << "context already fits (~" << report.after_tokens << "/" << report.token_budget
+             << " tokens); no compaction needed";
+    }
+    if (report.before_annotations > 0) {
+        text << "; annotations " << report.after_annotations << "/" << report.before_annotations
+             << " preserved";
+    }
+    if (report.truncated) text << "; content omission reported above";
+    emit_model_handoff_event(events_, Event::Kind::CommandResult, "completed", text.str(), report);
+    return Result<ModelHandoffReport>::success(std::move(report));
+}
+
+bool AgentSession::try_run_model_handoff(const std::string& text) {
+    if (text.size() < 2 || text[0] != '/') return false;
+    const size_t sp = text.find(' ');
+    const std::string name = text.substr(1, sp == std::string::npos ? std::string::npos : sp - 1);
+    if (name != "model") return false;
+    const std::string arg = sp == std::string::npos ? "" : trim_handoff_copy(text.substr(sp + 1));
+    // Bare /model remains a status query handled by the existing slash command.
+    if (arg.empty()) return false;
+
+    ModelHandoffReport report;
+    Config cfg;
+    SessionMeta session;
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        cfg = cfg_;
+        session = meta_;
+        report.session_id = meta_.id;
+        report.previous_model = meta_.model;
+    }
+    auto usage = [&]() {
+        const std::string message =
+            "usage: /model <provider/model> [token-budget] (or /model <provider/model> --budget <token-budget>)";
+        emit_model_handoff_event(events_, Event::Kind::Error, "error", message, report);
+        return true;
+    };
+
+    std::istringstream stream(arg);
+    std::vector<std::string> tokens;
+    for (std::string token; stream >> token;) tokens.push_back(std::move(token));
+    if (tokens.empty() || tokens.size() > 3) return usage();
+    report.model = tokens[0];
+
+    std::string budget_text;
+    if (tokens.size() == 2) {
+        if (tokens[1] == "--budget") return usage();
+        if (tokens[1].rfind("--budget=", 0) == 0) budget_text = tokens[1].substr(9);
+        else budget_text = tokens[1];
+    } else if (tokens.size() == 3) {
+        if (tokens[1] != "--budget") return usage();
+        budget_text = tokens[2];
+    }
+
+    uint64_t budget = 0;
+    if (!budget_text.empty()) {
+        if (!parse_handoff_budget(budget_text, budget)) return usage();
+    } else {
+        if (tokens.size() > 1) return usage();
+        budget = default_handoff_budget(cfg, session, report.model);
+    }
+
+    auto result = handoff_model_impl(report.model, budget);
+    handoff_committed_ = result.ok && !result.value().unchanged;
+    return true;
+}
+
 void AgentSession::set_backend(std::string backend) {
     std::lock_guard<std::mutex> lock(state_mu_);
     if (backend.empty()) backend = "native";
@@ -320,12 +817,40 @@ void AgentSession::update_config(Config cfg) {
 }
 
 Result<void> AgentSession::send_prompt(std::string text, std::vector<ImageAttachment> images) {
-    std::lock_guard<std::mutex> lock(state_mu_);
+    // Fail fast before taking the lifecycle lock or joining a worker. In
+    // particular, a concurrent submit must not wait for the active turn and
+    // then accidentally run as a second turn.
     if (running_.load(std::memory_order_acquire))
         return Result<void>::failure("Agent session is already running");
-    if (worker_.joinable()) worker_.join();
-    cancel_flag_.store(false, std::memory_order_release);
-    running_.store(true, std::memory_order_release);
+    if (handoff_active_.load(std::memory_order_acquire))
+        return Result<void>::failure("Agent session has a model handoff in progress");
+
+    // Worker lifecycle lock is taken before state_mu_. The first locked check
+    // closes the race between the atomic pre-check and this thread waiting for
+    // worker_mu_; only an idle worker is joined below.
+    std::lock_guard<std::mutex> worker_lock(worker_mu_);
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        if (running_.load(std::memory_order_acquire))
+            return Result<void>::failure("Agent session is already running");
+        if (handoff_active_.load(std::memory_order_acquire))
+            return Result<void>::failure("Agent session has a model handoff in progress");
+    }
+    // Join without state_mu_ held: the finishing worker's finalizer may need
+    // that mutex to push Done. send_prompt callers are serialized by worker_mu_,
+    // so no new turn can start between the check above and this join.
+    if (worker_.joinable() && worker_.get_id() != std::this_thread::get_id()) worker_.join();
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        // A handoff can begin while the old worker is being reaped; recheck
+        // both flags before publishing the new running generation.
+        if (running_.load(std::memory_order_acquire))
+            return Result<void>::failure("Agent session is already running");
+        if (handoff_active_.load(std::memory_order_acquire))
+            return Result<void>::failure("Agent session has a model handoff in progress");
+        cancel_flag_.store(false, std::memory_order_release);
+        running_.store(true, std::memory_order_release);
+    }
     try {
         worker_ = std::thread(&AgentSession::run_turn_worker, this, std::move(text), std::move(images));
     } catch (const std::exception& exception) {
@@ -561,6 +1086,7 @@ void AgentSession::cancel() {
 }
 
 void AgentSession::join_worker() {
+    std::lock_guard<std::mutex> lock(worker_mu_);
     if (worker_.joinable() && worker_.get_id() != std::this_thread::get_id()) worker_.join();
 }
 
@@ -623,8 +1149,11 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
         store = store_;
         permissions = perms_;
     }
-    // Fresh turn: drop the previous turn's recorded error (worker thread only).
+    // Fresh turn: drop the previous turn's recorded error and handoff outcome
+    // (worker thread only).
     turn_error_.clear();
+    handoff_committed_ = false;
+    bool model_handoff = false;
     // Constructed after the snapshot variables so they outlive it (reverse
     // destruction order); session_id binds to meta.id, which may be created below.
     // on_running_false sweeps steers that missed the turn's last drain point into
@@ -632,7 +1161,7 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
     // is pushed, so a steer consumed by a concurrent queue accessor in that window
     // is converted instead of dangling in the memory-only steer queue.
     TurnFinalizer turn_finalizer(running_, events_, cancel_flag_, store, meta.id, turn_error_,
-        [this, &store]() {
+        handoff_committed_, [this, &store]() {
             // Sweep external steers that missed the turn's last drain point into
             // durable queued follow-ups. Runs after running_ is cleared and
             // before Done is pushed, paired with the running_ re-check under
@@ -654,7 +1183,11 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
             }
         });
 
-    ScopeGuard meta_finalizer([this, &meta, &store, &permissions]() {
+    ScopeGuard meta_finalizer([this, &meta, &store, &permissions, &model_handoff]() {
+        // Handoff owns its metadata CAS/commit/rollback. A generic turn-final
+        // save here could overwrite the concurrent generation that CAS just
+        // rejected, so do not save stale worker metadata on this path.
+        if (model_handoff) return;
         meta.updated = unix_time_ms();
         // The turn marker is already cleared at this point, so MCP queue tools
         // may have applied edits directly to the saved meta while the turn was
@@ -689,6 +1222,13 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
         auto saved = store->save_meta(meta);
         if (!saved) {
             emit_turn_error("Unable to save session metadata: " + saved.err);
+            return;
+        }
+
+        // /model with a target is a budgeted same-session handoff. Bare
+        // /model and every other core slash command keep their existing path.
+        if (try_run_model_handoff(prompt)) {
+            model_handoff = true;
             return;
         }
 

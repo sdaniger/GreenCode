@@ -27,6 +27,25 @@ struct SlashCommandInfo {
     std::string description;  // one line shown by /help
 };
 
+struct ModelHandoffReport {
+    std::string session_id;
+    std::string previous_model;
+    std::string model;
+    uint64_t token_budget = 0;
+    uint64_t before_tokens = 0;
+    uint64_t after_tokens = 0;
+    size_t before_messages = 0;  // persisted messages, including UI annotations
+    size_t after_messages = 0;
+    size_t before_annotations = 0;
+    size_t after_annotations = 0;
+    std::string method = "none";
+    bool truncated = false;
+    bool rewritten = false;
+    bool unchanged = false;
+    bool cancelled = false;
+    std::vector<std::string> warnings;
+};
+
 // Manages one live conversation thread (native agent loop or external ACP/CLI backend)
 // on an asynchronous worker thread, emitting UI/CLI events via EventQueue.
 class AgentSession {
@@ -42,12 +61,20 @@ public:
     bool is_running() const noexcept;
 
     void set_model(std::string model);
+    // Synchronously switches native provider/model in the same session, first
+    // transferring context into `token_budget` (system + messages). Emits
+    // structured `model_handoff` Notify/Error/CommandResult events. The caller
+    // must be idle; interactive frontends should run it on their worker (the
+    // core /model command does so) to avoid blocking their UI thread.
+    Result<ModelHandoffReport> handoff_model(std::string model, uint64_t token_budget);
     void set_backend(std::string backend);
     void set_mode(PermissionMode mode);
     void set_effort(std::optional<std::string> effort);
     void update_config(Config cfg);
 
     // Starts a new turn asynchronously; emits Event::Done when finished.
+    // Calls made while a turn or model handoff is active fail immediately;
+    // completed workers are reaped without holding the state mutex during join.
     // `images` are attached to the user message (native providers only;
     // external backends receive the text prompt alone).
     Result<void> send_prompt(std::string text, std::vector<ImageAttachment> images = {});
@@ -93,6 +120,7 @@ private:
     EventQueue events_;
 
     std::atomic<bool> running_{false};
+    std::atomic<bool> handoff_active_{false};
     std::atomic<bool> cancel_flag_{false};
     mutable std::mutex steer_mu_;
     std::vector<std::string> steer_queue_;
@@ -105,6 +133,9 @@ private:
     // re-sync in apply_pending_queue_commands so render-driven queued_turns()
     // calls only stat the file instead of re-reading it. Guarded by state_mu_.
     mutable std::optional<std::filesystem::file_time_type> queue_sync_stamp_;
+    // Serializes worker_ startup/join independently of state_mu_, so joining a
+    // finishing worker never waits on a finalizer that itself needs state_mu_.
+    std::mutex worker_mu_;
     std::thread worker_;
     std::shared_ptr<IBackend> backend_;       // external agent kept across turns; worker thread only
     std::atomic<bool> backend_reset_{false};  // drop backend_ before the next turn
@@ -112,6 +143,9 @@ private:
     // Worker-thread only: error text recorded by emit_turn_error during the active
     // turn; TurnFinalizer persists it as a transcript annotation when the turn fails.
     std::string turn_error_;
+    // Worker-thread only: a committed handoff must not be relabelled as cancelled
+    // if Esc arrives after the commit but before the trailing Done event.
+    bool handoff_committed_ = false;
 
     void join_worker();
     // Re-adopts the persisted queue into meta_.queue when another process
@@ -132,6 +166,10 @@ private:
     // free emit_error that slash_commands.cpp calls inside AgentSession members.
     void emit_turn_error(const std::string& text);
     void run_turn_worker(std::string prompt, std::vector<ImageAttachment> images);
+    Result<ModelHandoffReport> handoff_model_impl(const std::string& model, uint64_t token_budget);
+    // Intercepts /model with a target before the legacy slash handler. Returns
+    // false for a non-model command or a bare /model status query.
+    bool try_run_model_handoff(const std::string& text);
     // Runs a core slash command on the worker thread, emitting Notify/Error events.
     // Returns true when the text was a known command (no turn should run).
     bool try_run_slash_command(const std::string& text, SessionMeta& meta,

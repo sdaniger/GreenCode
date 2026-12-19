@@ -62,6 +62,10 @@ void emit_json_event(const Event& ev, const std::string& decision) {
             break;
         case Event::Kind::Done:
             j = json_obj({{"type", "done"}});
+            if (!ev.text.empty()) {
+                j["text"] = ev.text;
+                j["cancelled"] = ev.text == "cancelled";
+            }
             break;
         case Event::Kind::CommandResult:
             j = json_obj({{"type", "command"}, {"text", ev.text}});
@@ -69,6 +73,13 @@ void emit_json_event(const Event& ev, const std::string& decision) {
         case Event::Kind::SessionSwitch:
             j = json_obj({{"type", "session_switch"}, {"id", ev.id}, {"text", ev.text}});
             break;
+    }
+    if (ev.name == "model_handoff" && j.is_object()) {
+        // Keep the existing event `type` values while exposing machine-readable
+        // handoff status/budget/transfer details to headless callers.
+        j["name"] = ev.name;
+        j["input"] = ev.input;
+        j["status"] = ev.input.get_str("status");
     }
     rpc_send(j);
 }

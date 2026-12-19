@@ -610,7 +610,7 @@ void slash_help(TuiState& st) {
         "/help - show this help",
         "/mode <ask|full|plan|readonly> - set the permission mode",
         "/plan - toggle plan mode",
-        "/model [spec] - show or set the active model",
+        "/model <spec> [token-budget] - switch provider/model in this session with budgeted context transfer",
         "/models - list available models",
         "/thinking <low|medium|high|max|off> - set the reasoning effort",
         "/compact - compact the conversation context into a forked session",
@@ -1121,10 +1121,20 @@ void handle_slash(TuiState& st, const std::string& text) {
             push_line(st, LineKind::Info, "model: " + st.model);
             return;
         }
-        st.model = arg;
-        st.cfg.model = arg;
-        st.session->set_model(arg);
-        push_line(st, LineKind::Info, "model: " + arg);
+        if (st.running) {
+            push_line(st, LineKind::Error, "wait for the turn to finish before handing off the model");
+            return;
+        }
+        // Use the core worker so summarization never blocks the terminal UI.
+        // st.model/st.cfg.model are updated only by the completed handoff event.
+        auto res = st.session->send_prompt(text);
+        if (!res.ok) {
+            push_line(st, LineKind::Error, "model handoff failed to start: " + res.err);
+            return;
+        }
+        st.running = true;
+        st.stream_assistant = false;
+        st.stream_thinking = false;
     } else if (cmd == "models") {
         auto models = st.cfg.all_picker_models();
         if (models.empty()) models = st.cfg.models;
@@ -1407,6 +1417,13 @@ void process_events(TuiState& st) {
                 push_line(st, LineKind::Info, ev.text);
                 break;
             case Event::Kind::CommandResult:
+                if (ev.name == "model_handoff" && ev.input.get_str("status") == "completed") {
+                    const std::string activated = ev.input.get_str("model");
+                    if (!activated.empty()) {
+                        st.model = activated;
+                        st.cfg.model = activated;
+                    }
+                }
                 push_line(st, LineKind::Info, ev.text);
                 break;
             case Event::Kind::SessionSwitch: {
