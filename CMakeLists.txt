@@ -100,6 +100,7 @@ set(GREENCODE_CORE_SOURCES
     src/core/git.cpp
     src/core/pr_watch.cpp
     src/core/workspace_meta.cpp
+    src/core/task_delegation.cpp
     src/core/provider/http.cpp
     src/core/provider/anthropic.cpp
     src/core/provider/openai.cpp

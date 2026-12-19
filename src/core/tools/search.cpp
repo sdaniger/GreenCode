@@ -257,7 +257,8 @@ bool parse_todos(const Json& input, std::vector<TodoItem>& todos, std::string& e
         }
         if (item.id.empty()) item.id = "todo-" + std::to_string(index);
         if (item.status != "pending" && item.status != "in_progress" &&
-            item.status != "completed" && item.status != "cancelled") {
+            item.status != "needs_you" && item.status != "completed" &&
+            item.status != "cancelled") {
             error = "Invalid todo status: " + item.status;
             return false;
         }

@@ -32,6 +32,7 @@
 #include "greencode/core/json.hpp"
 #include "greencode/core/provider.hpp"
 #include "greencode/core/session.hpp"
+#include "greencode/core/task_delegation.hpp"
 #include "greencode/core/tools.hpp"
 #include "greencode/core/toml.hpp"
 #include "greencode/core/types.hpp"
@@ -65,6 +66,9 @@
 // can be exercised with MockUiRenderer.
 #include "../src/ui/routes/settings_logic.hpp"
 #include "../src/ui/routes/settings_view.cpp"
+// Tasks/Workflows routes are also executable-target sources. Include the real
+// implementation so board/list geometry and event handling run in-process.
+#include "../src/ui/routes/secondary_views.cpp"
 
 // CLI service helpers (header-only, side-effect free).
 #include "../src/cli/service_shared.hpp"
@@ -7374,6 +7378,525 @@ TEST(shell_desktop_session_switch_event_navigates) {
     rt->agent->events().push(ev);
     state.poll_agent_events();
     ASSERT_EQ(state.active_session_id, b.id);
+}
+
+// ===========================================================================
+// Tasks delegation / Kanban regression tests
+// ===========================================================================
+
+namespace {
+
+Config tasks_test_config() {
+    Config cfg = Config::defaults();
+    cfg.model = "zzunknownprovider/model-x";
+    cfg.mode = PermissionMode::Full;
+    return cfg;
+}
+
+Json tasks_test_todo_json(std::string_view content, std::string_view status,
+                          std::optional<std::string_view> id = std::nullopt) {
+    Json item = Json::object();
+    if (id) item["id"] = std::string(*id);
+    item["content"] = std::string(content);
+    item["status"] = std::string(status);
+    item["priority"] = "medium";
+    return item;
+}
+
+std::optional<TodoItem> tasks_test_find_todo(WorkspaceDb& db,
+                                              const TaskDelegationRef& ref) {
+    auto loaded = db.load_todos(ref.session_id);
+    if (!loaded) return std::nullopt;
+    for (const auto& todo : loaded.value()) {
+        if (todo.id == ref.todo_id) return todo;
+    }
+    return std::nullopt;
+}
+
+std::optional<TodoItem> tasks_test_find_content(WorkspaceDb& db,
+                                                 std::string_view session_id,
+                                                 std::string_view content) {
+    auto loaded = db.load_todos(session_id);
+    if (!loaded) return std::nullopt;
+    for (const auto& todo : loaded.value()) {
+        if (todo.content == content) return todo;
+    }
+    return std::nullopt;
+}
+
+TaskDelegationRequest tasks_test_request(const TaskDelegationRef& ref,
+                                          const fs::path& cwd) {
+    TaskDelegationRequest request;
+    request.ref = ref;
+    request.todo = TodoItem{ref.todo_id, "Ship the vertical slice", "pending", "high"};
+    request.cwd = cwd;
+    request.model = "zzunknownprovider/model-x";
+    request.backend = "native";
+    request.mode = PermissionMode::Full;
+    request.isolation = IsolationMode::SharedCwd;
+    return request;
+}
+
+size_t tasks_test_run_file_count(const fs::path& home) {
+    size_t count = 0;
+    std::error_code ec;
+    const fs::path dir = home / "orchestrations";
+    if (!fs::exists(dir, ec)) return 0;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        if (ec) break;
+        if (entry.path().extension() == ".json" &&
+            entry.path().filename().string().rfind("task-", 0) == 0) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+void tasks_test_render_route(ui::RoutesView& routes, MockUiRenderer& renderer,
+                             ui::Rect bounds) {
+    renderer.vp = {bounds.w, bounds.h};
+    renderer.clear_frame();
+    routes.render(renderer, bounds);
+}
+
+bool tasks_test_click_rect(ui::RoutesView& routes, ui::Rect bounds, ui::Rect rect) {
+    if (rect.empty()) return false;
+    ui::InputEvent event;
+    event.type = ui::InputEvent::Type::MouseDown;
+    event.button = 0;
+    event.pos = {rect.x + rect.w * 0.5f, rect.y + rect.h * 0.5f};
+    return routes.handle_event(event, bounds);
+}
+
+bool tasks_test_click_label(ui::RoutesView& routes, MockUiRenderer& renderer,
+                            ui::Rect bounds, std::string_view label) {
+    auto rect = renderer.box_of(label);
+    return rect && tasks_test_click_rect(routes, bounds, *rect);
+}
+
+std::optional<ui::Rect> tasks_test_action_near(const MockUiRenderer& renderer,
+                                                std::string_view label,
+                                                ui::Rect title,
+                                                float max_y_distance) {
+    for (const auto& candidate : renderer.boxes) {
+        if (candidate.first == label && candidate.second.x > title.x &&
+            candidate.second.y >= title.y - 12.f &&
+            candidate.second.y <= title.y + max_y_distance) {
+            return candidate.second;
+        }
+    }
+    return std::nullopt;
+}
+
+}  // namespace
+
+TEST(tasks_todo_write_reorder_needs_you_and_cas) {
+    TestHomeGuard home("gc_tasks_todo_write_reorder");
+    WorkspaceDb db(home.dir / "state.db");
+    ASSERT_OK(db.save_todos("source", std::vector<TodoItem>{
+        TodoItem{"todo-1", "Task A", "in_progress", "medium", "threadX"},
+        TodoItem{"todo-2", "Task B", "in_progress", "medium", "threadY"},
+    }));
+
+    Config cfg = tasks_test_config();
+    cfg.tools.clear();  // defaults do not enable todo_write; allow it here
+    auto registry = ToolRegistry::create_default(cfg);
+    ToolContext ctx;
+    ctx.cwd = home.dir;
+    ctx.config = &cfg;
+    ctx.session_id = "source";
+
+    // Legacy id-less input is reordered. Positional identity must not attach
+    // Task A's thread to Task B, while exact unique content preserves each link.
+    Json input = Json::object();
+    Json items = Json::array();
+    items.push_back(tasks_test_todo_json("Task B", "needs_you"));
+    items.push_back(tasks_test_todo_json("Task A", "in_progress"));
+    input["todos"] = items;
+    auto output = registry->invoke("todo_write", input, ctx);
+    ASSERT_FALSE(output.is_error);
+    auto a = tasks_test_find_content(db, "source", "Task A");
+    auto b = tasks_test_find_content(db, "source", "Task B");
+    ASSERT_TRUE(a && a->id == "todo-2" && a->thread_id == "threadX");
+    ASSERT_TRUE(b && b->id == "todo-1" && b->thread_id == "threadY");
+    ASSERT_TRUE(b && b->status == "needs_you");
+
+    // A positional content edit with no identity match must not inherit a link.
+    Json edit = Json::object();
+    Json edit_items = Json::array();
+    edit_items.push_back(tasks_test_todo_json("Brand new task", "pending"));
+    edit["todos"] = edit_items;
+    output = registry->invoke("todo_write", edit, ctx);
+    ASSERT_FALSE(output.is_error);
+    auto edited = tasks_test_find_content(db, "source", "Brand new task");
+    ASSERT_TRUE(edited && edited->thread_id.empty());
+
+    // Different stable IDs never merge solely because their content matches.
+    ASSERT_OK(db.save_todos("source", std::vector<TodoItem>{
+        TodoItem{"stable-a", "Shared content", "in_progress", "medium", "threadS"},
+    }));
+    Json stable = Json::object();
+    Json stable_items = Json::array();
+    stable_items.push_back(tasks_test_todo_json("Shared content", "pending", "stable-b"));
+    stable["todos"] = stable_items;
+    output = registry->invoke("todo_write", stable, ctx);
+    ASSERT_FALSE(output.is_error);
+    auto stable_b = tasks_test_find_todo(db, {"source", "stable-b"});
+    ASSERT_TRUE(stable_b && stable_b->thread_id.empty());
+
+    // The same stable ID survives a legitimate content edit.
+    Json stable_edit = Json::object();
+    Json stable_edit_items = Json::array();
+    stable_edit_items.push_back(
+        tasks_test_todo_json("Shared content edited", "in_progress", "stable-b"));
+    stable_edit["todos"] = stable_edit_items;
+    ASSERT_OK(db.save_todos("source", std::vector<TodoItem>{
+        TodoItem{"stable-b", "Shared content", "in_progress", "medium", "threadS"},
+    }));
+    output = registry->invoke("todo_write", stable_edit, ctx);
+    ASSERT_FALSE(output.is_error);
+    stable_b = tasks_test_find_todo(db, {"source", "stable-b"});
+    ASSERT_TRUE(stable_b && stable_b->thread_id == "threadS");
+
+    // Status updates are compare-and-swap, and the link survives reopening.
+    auto stale = db.update_todo_status("source", "stable-b", "completed",
+                                       std::string_view("pending"));
+    ASSERT_OK(stale);
+    ASSERT_FALSE(stale.value());
+    auto expected = db.update_todo_status("source", "stable-b", "completed",
+                                          std::string_view("in_progress"));
+    ASSERT_OK(expected);
+    ASSERT_TRUE(expected.value());
+    WorkspaceDb reopened(home.dir / "state.db");
+    stable_b = tasks_test_find_todo(reopened, {"source", "stable-b"});
+    ASSERT_TRUE(stable_b && stable_b->status == "completed");
+    ASSERT_TRUE(stable_b && stable_b->thread_id == "threadS");
+
+    // Duplicate positional content is ambiguous and cannot multiply links.
+    ASSERT_OK(db.save_todos("source", std::vector<TodoItem>{
+        TodoItem{"todo-1", "Duplicate", "in_progress", "medium", "threadX"},
+        TodoItem{"todo-2", "Duplicate", "in_progress", "medium", "threadY"},
+        TodoItem{"todo-3", "Other", "pending", "medium", ""},
+    }));
+    Json duplicates = Json::object();
+    Json duplicate_items = Json::array();
+    duplicate_items.push_back(tasks_test_todo_json("Other", "pending"));
+    duplicate_items.push_back(tasks_test_todo_json("Duplicate", "in_progress"));
+    duplicate_items.push_back(tasks_test_todo_json("Duplicate", "in_progress"));
+    duplicates["todos"] = duplicate_items;
+    output = registry->invoke("todo_write", duplicates, ctx);
+    ASSERT_FALSE(output.is_error);
+    auto all = db.load_todos("source");
+    ASSERT_OK(all);
+    size_t duplicate_count = 0;
+    for (const auto& todo : all.value()) {
+        if (todo.content == "Duplicate") {
+            ++duplicate_count;
+            ASSERT_TRUE(todo.thread_id.empty());
+        }
+    }
+    ASSERT_EQ(duplicate_count, 2u);
+
+    Json invalid = Json::object();
+    Json invalid_items = Json::array();
+    invalid_items.push_back(tasks_test_todo_json("Invalid", "blocked"));
+    invalid["todos"] = invalid_items;
+    output = registry->invoke("todo_write", invalid, ctx);
+    ASSERT_TRUE(output.is_error);
+
+}
+
+TEST(tasks_replacement_book_registration_gate) {
+    TestHomeGuard home("gc_tasks_replacement_gate");
+    std::atomic<bool> release{false};
+    std::atomic<int> calls{0};
+    auto orchestrator = std::make_shared<Orchestrator>(
+        tasks_test_config(), std::make_shared<SessionStore>(),
+        [&](const OrchestrationTaskSpec&, const fs::path&, const std::string&,
+            const std::atomic<bool>& cancel) -> Result<std::string> {
+            ++calls;
+            while (!release.load(std::memory_order_acquire) &&
+                   !cancel.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            if (cancel.load(std::memory_order_acquire)) {
+                return Result<std::string>::failure("cancelled");
+            }
+            return Result<std::string>::success("done");
+        });
+
+    bool saw_unregistered_replacement = false;
+    for (int attempt = 0; attempt < 64 && !saw_unregistered_replacement; ++attempt) {
+        const TaskDelegationRef ref{"source", "race-" + std::to_string(attempt)};
+        auto request = tasks_test_request(ref, home.dir);
+        auto first = std::make_unique<TaskDelegationBook>();
+        auto started = first->start(request, orchestrator);
+        ASSERT_OK(started);
+        const bool was_unregistered = !orchestrator->get_run(started.value()).has_value();
+
+        // Replace the UI book in the interval before start_async publishes runs_.
+        first.reset();
+        TaskDelegationBook replacement;
+        auto duplicate = replacement.start(request, orchestrator);
+        ASSERT_FALSE(duplicate.ok);
+        ASSERT_TRUE(duplicate.err.find("in flight") != std::string::npos);
+        if (was_unregistered) {
+            saw_unregistered_replacement = true;
+            ASSERT_TRUE(replacement.in_flight(ref));
+        }
+
+        orchestrator->cancel_run(started.value());
+        bool terminal = false;
+        for (int i = 0; i < 400 && !terminal; ++i) {
+            auto run = orchestrator->get_run(started.value());
+            if (run && !task_delegation_run_in_flight(*run)) {
+                terminal = true;
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        }
+        ASSERT_TRUE(terminal);
+        (void)replacement.poll(orchestrator);
+        ASSERT_FALSE(replacement.in_flight(ref));
+    }
+    ASSERT_TRUE(saw_unregistered_replacement);
+    release.store(true, std::memory_order_release);
+}
+
+TEST(tasks_default_worker_persisted_run_link_and_restart) {
+    TestHomeGuard home("gc_tasks_default_worker");
+    const TaskDelegationRef ref{"source", "delegate-me"};
+    auto request = tasks_test_request(ref, home.dir);
+    auto store = std::make_shared<SessionStore>();
+    SessionMeta source = SessionMeta::create_new(home.dir, request.model, "native");
+    source.id = ref.session_id;
+    source.title = "Source";
+    ASSERT_OK(store->save_meta(source));
+    auto db = std::make_unique<WorkspaceDb>(home.dir / "state.db");
+    ASSERT_OK(db->save_todos(ref.session_id, std::vector<TodoItem>{request.todo}));
+    auto marked = db->update_todo_status(ref.session_id, ref.todo_id, "in_progress",
+                                         std::string_view("pending"));
+    ASSERT_OK(marked);
+    ASSERT_TRUE(marked.value());
+    auto orchestrator = std::make_shared<Orchestrator>(tasks_test_config(), store);
+    orchestrator->load_persisted_runs();
+    TaskDelegationBook book;
+    auto started = book.start(request, orchestrator);
+    ASSERT_OK(started);
+    auto duplicate = book.start(request, orchestrator);
+    ASSERT_FALSE(duplicate.ok);
+
+    std::string linked_thread;
+    bool settled = false;
+    for (int i = 0; i < 600 && !settled; ++i) {
+        (void)book.poll(orchestrator, db.get(), store.get());
+        auto todo = tasks_test_find_todo(*db, ref);
+        if (todo && !todo->thread_id.empty() && todo->status == "needs_you" &&
+            !book.in_flight(ref)) {
+            linked_thread = todo->thread_id;
+            settled = true;
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+    ASSERT_TRUE(settled);
+    ASSERT_FALSE(linked_thread.empty());
+    ASSERT_EQ(tasks_test_run_file_count(home.dir), 1u);
+    const fs::path run_path = home.dir / "orchestrations" / (started.value() + ".json");
+    ASSERT_TRUE(fs::exists(run_path));
+    auto persisted = Json::parse(read_file(run_path));
+    ASSERT_TRUE(persisted.has_value());
+    ASSERT_EQ((*persisted)["tasks"].as_array().size(), 1u);
+    ASSERT_EQ((*persisted)["goal"].as_string(), request.todo.content);
+    auto child = store->load_meta(linked_thread);
+    ASSERT_OK(child);
+    ASSERT_TRUE(child.value().orchestration_run_id.has_value());
+    ASSERT_EQ(*child.value().orchestration_run_id, started.value());
+
+    // A fresh store/orchestrator/db reconstructs the same latest run and link.
+    db.reset();
+    orchestrator.reset();
+    auto fresh_store = std::make_shared<SessionStore>();
+    auto fresh_orchestrator = std::make_shared<Orchestrator>(tasks_test_config(), fresh_store);
+    fresh_orchestrator->load_persisted_runs();
+    auto latest = find_task_delegation_run(*fresh_orchestrator, ref);
+    ASSERT_TRUE(latest.has_value());
+    ASSERT_EQ(latest->run_id, started.value());
+    auto fresh_db = std::make_unique<WorkspaceDb>(home.dir / "state.db");
+    auto reconciled = reconcile_task_delegation_link(
+        *fresh_db, *fresh_store, *fresh_orchestrator, ref);
+    ASSERT_OK(reconciled);
+    ASSERT_TRUE(reconciled.value().has_value());
+    ASSERT_EQ(*reconciled.value(), linked_thread);
+    ASSERT_EQ(tasks_test_run_file_count(home.dir), 1u);
+}
+
+TEST(tasks_open_known_session_and_sticky_board_header) {
+    // A cached session remains Open-able when a later store read fails.
+    {
+        TestHomeGuard home("gc_tasks_open_known");
+        auto store = std::make_shared<SessionStore>();
+        SessionMeta source = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x", "native");
+        source.id = "source";
+        source.title = "Source";
+        SessionMeta child = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x", "native");
+        child.id = "child-known";
+        child.title = "Known child";
+        ASSERT_OK(store->save_meta(source));
+        ASSERT_OK(store->save_meta(child));
+        ui::AppState state(tasks_test_config(), store, nullptr);
+        state.active_cwd = home.dir;
+        state.reload_sessions();
+        ASSERT_OK(state.db->save_todos("source", std::vector<TodoItem>{
+            TodoItem{"linked", "Linked task", "in_progress", "medium", child.id},
+        }));
+        ASSERT_TRUE(fs::remove(session_meta_path(child.id)));
+
+        state.route = ui::RouteKind::Tasks;
+        ui::RoutesView routes(state);
+        MockUiRenderer renderer;
+        ui::Rect bounds{0.f, 0.f, 1000.f, 700.f};
+        tasks_test_render_route(routes, renderer, bounds);
+        auto title = renderer.box_of("Linked task");
+        ASSERT_TRUE(title.has_value());
+        auto open = tasks_test_action_near(renderer, "Open", *title, 40.f);
+        ASSERT_TRUE(open.has_value());
+        ASSERT_TRUE(tasks_test_click_rect(routes, bounds, *open));
+        ASSERT_EQ(state.route, ui::RouteKind::Thread);
+        ASSERT_EQ(state.active_session_id, child.id);
+    }
+
+    // Board headers stay fixed while cards scroll; the sticky band hit-tests
+    // as header, not as a card underneath it.
+    {
+        TestHomeGuard home("gc_tasks_sticky_header");
+        auto store = std::make_shared<SessionStore>();
+        SessionMeta source = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x", "native");
+        source.id = "source";
+        source.title = "Source";
+        ASSERT_OK(store->save_meta(source));
+        ui::AppState state(tasks_test_config(), store, nullptr);
+        state.active_cwd = home.dir;
+        state.reload_sessions();
+        std::vector<TodoItem> todos;
+        for (int i = 0; i < 8; ++i) {
+            todos.push_back(TodoItem{"card-" + std::to_string(i),
+                                     "Card " + std::to_string(i), "pending", "medium"});
+        }
+        ASSERT_OK(state.db->save_todos(source.id, todos));
+        state.route = ui::RouteKind::Tasks;
+        ui::RoutesView routes(state);
+        MockUiRenderer renderer;
+        ui::Rect bounds{0.f, 0.f, 1000.f, 300.f};
+        tasks_test_render_route(routes, renderer, bounds);
+        ASSERT_TRUE(tasks_test_click_label(routes, renderer, bounds, "Board"));
+        tasks_test_render_route(routes, renderer, bounds);
+        auto header_before = renderer.box_of("To do");
+        auto card_before = renderer.box_of("Card 7");
+        ASSERT_TRUE(header_before && card_before);
+
+        ui::InputEvent scroll;
+        scroll.type = ui::InputEvent::Type::Scroll;
+        scroll.pos = {34.f, 90.f};
+        scroll.delta = {0.f, -120.f};
+        ASSERT_TRUE(routes.handle_event(scroll, bounds));
+        tasks_test_render_route(routes, renderer, bounds);
+        auto header_after = renderer.box_of("To do");
+        auto card_after = renderer.box_of("Card 7");
+        ASSERT_TRUE(header_after && card_after);
+        ASSERT_TRUE(std::fabs(header_after->y - header_before->y) < 0.01f);
+        ASSERT_TRUE(card_after->y < card_before->y);
+
+        ui::InputEvent click_event;
+        click_event.type = ui::InputEvent::Type::MouseDown;
+        click_event.button = 0;
+        click_event.pos = {44.f, 67.f};  // content y=52; sticky band is 52..86
+        ASSERT_FALSE(routes.handle_event(click_event, bounds));
+        tasks_test_render_route(routes, renderer, bounds);
+        ASSERT_FALSE(renderer.box_of("Move task").has_value());
+    }
+}
+
+TEST(tasks_route_board_list_geometry_and_status_cas) {
+    TestHomeGuard home("gc_tasks_route_geometry");
+    auto store = std::make_shared<SessionStore>();
+    SessionMeta source = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x", "native");
+    source.id = "source";
+    source.title = "Source";
+    ASSERT_OK(store->save_meta(source));
+    ui::AppState state(tasks_test_config(), store, nullptr);
+    state.active_cwd = home.dir;
+    state.reload_sessions();
+    ASSERT_OK(state.db->save_todos(source.id, std::vector<TodoItem>{
+        TodoItem{"todo", "Write docs", "pending", "high"},
+        TodoItem{"working", "Fix bug", "in_progress", "medium"},
+        TodoItem{"needs", "Review diff", "needs_you", "urgent"},
+        TodoItem{"done", "Shipped", "completed", "low"},
+        TodoItem{"race", "Race task", "pending", "medium"},
+    }));
+    state.route = ui::RouteKind::Tasks;
+    ui::RoutesView routes(state);
+    MockUiRenderer renderer;
+    ui::Rect bounds{0.f, 0.f, 1000.f, 700.f};
+    tasks_test_render_route(routes, renderer, bounds);
+    auto needs = renderer.box_of("Needs you");
+    auto working = renderer.box_of("Working");
+    auto todo = renderer.box_of("To do");
+    auto done = renderer.box_of("Done");
+    ASSERT_TRUE(needs && working && todo && done);
+    ASSERT_TRUE(needs->y < working->y && working->y < todo->y && todo->y < done->y);
+
+    ASSERT_TRUE(tasks_test_click_label(routes, renderer, bounds, "Board"));
+    ASSERT_EQ(state.route, ui::RouteKind::Tasks);
+    tasks_test_render_route(routes, renderer, bounds);
+    needs = renderer.box_of("Needs you");
+    working = renderer.box_of("Working");
+    todo = renderer.box_of("To do");
+    done = renderer.box_of("Done");
+    ASSERT_TRUE(needs && working && todo && done);
+    ASSERT_TRUE(needs->x < working->x && working->x < todo->x && todo->x < done->x);
+    ASSERT_TRUE(std::fabs(needs->y - working->y) < 0.01f);
+
+    ASSERT_TRUE(tasks_test_click_label(routes, renderer, bounds, "List"));
+    tasks_test_render_route(routes, renderer, bounds);
+    auto title = renderer.box_of("Write docs");
+    ASSERT_TRUE(title.has_value());
+    ASSERT_TRUE(tasks_test_click_rect(routes, bounds, *title));
+    tasks_test_render_route(routes, renderer, bounds);
+    ASSERT_TRUE(renderer.box_of("Move task").has_value());
+    ASSERT_TRUE(tasks_test_click_label(routes, renderer, bounds, "Working"));
+    auto stored = tasks_test_find_todo(*state.db, {source.id, "todo"});
+    ASSERT_TRUE(stored && stored->status == "in_progress");
+
+    // A stale expected value loses; the current expected value wins.
+    auto stale = state.db->update_todo_status(source.id, "todo", "completed",
+                                              std::string_view("pending"));
+    ASSERT_OK(stale);
+    ASSERT_FALSE(stale.value());
+    auto current = state.db->update_todo_status(source.id, "todo", "needs_you",
+                                                std::string_view("in_progress"));
+    ASSERT_OK(current);
+    ASSERT_TRUE(current.value());
+    WorkspaceDb fresh_db(home.dir / "state.db");
+    stored = tasks_test_find_todo(fresh_db, {source.id, "todo"});
+    ASSERT_TRUE(stored && stored->status == "needs_you");
+
+    // Open on pending, then let another writer move the row to completed.
+    // The stale menu action must lose its CAS rather than overwrite that edit.
+    tasks_test_render_route(routes, renderer, bounds);
+    auto race_title = renderer.box_of("Race task");
+    ASSERT_TRUE(race_title.has_value());
+    ASSERT_TRUE(tasks_test_click_rect(routes, bounds, *race_title));
+    tasks_test_render_route(routes, renderer, bounds);
+    ASSERT_TRUE(renderer.box_of("Move task").has_value());
+    auto external = state.db->update_todo_status(source.id, "race", "completed",
+                                                  std::string_view("pending"));
+    ASSERT_OK(external);
+    ASSERT_TRUE(external.value());
+    tasks_test_render_route(routes, renderer, bounds);
+    ASSERT_TRUE(tasks_test_click_label(routes, renderer, bounds, "Working"));
+    auto race = tasks_test_find_todo(*state.db, {source.id, "race"});
+    ASSERT_TRUE(race && race->status == "completed");
 }
 
 // ===========================================================================

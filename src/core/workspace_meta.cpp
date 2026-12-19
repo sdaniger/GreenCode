@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
+#include <map>
 #include <regex>
 #include <sstream>
 #include <string>
@@ -30,6 +31,26 @@ struct WorkspaceDb::Impl {
             return false;
         }
         return true;
+    }
+
+    bool has_column(const char* table, const char* column) const {
+        if (!db) return false;
+        // Both arguments are fixed internal identifiers, never user input.
+        const std::string sql = std::string("PRAGMA table_info(") + table + ")";
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
+            return false;
+        }
+        bool found = false;
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            const char* name = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+            if (name && column == std::string(name)) {
+                found = true;
+                break;
+            }
+        }
+        sqlite3_finalize(stmt);
+        return found;
     }
 };
 
@@ -76,10 +97,18 @@ WorkspaceDb::WorkspaceDb(std::filesystem::path db_path)
             content TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'pending',
             priority TEXT NOT NULL DEFAULT 'medium',
+            thread_id TEXT NOT NULL DEFAULT '',
             position INTEGER NOT NULL DEFAULT 0,
             UNIQUE(session_id, item_id)
         )
     )SQL");
+
+    // CREATE TABLE IF NOT EXISTS does not evolve a database created by an
+    // older GreenCode. Add the link column in place, preserving every existing
+    // row and making opening the same database again idempotent.
+    if (!impl_->has_column("todos", "thread_id")) {
+        impl_->exec("ALTER TABLE todos ADD COLUMN thread_id TEXT NOT NULL DEFAULT ''");
+    }
 
     impl_->exec(R"SQL(
         CREATE TABLE IF NOT EXISTS memories (
@@ -94,6 +123,7 @@ WorkspaceDb::WorkspaceDb(std::filesystem::path db_path)
     impl_->exec("CREATE INDEX IF NOT EXISTS idx_usage_session ON usage_history(session_id)");
     impl_->exec("CREATE INDEX IF NOT EXISTS idx_usage_timestamp ON usage_history(timestamp)");
     impl_->exec("CREATE INDEX IF NOT EXISTS idx_todos_session ON todos(session_id)");
+    impl_->exec("CREATE INDEX IF NOT EXISTS idx_todos_thread ON todos(thread_id)");
     impl_->exec("CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(scope)");
 }
 
@@ -165,24 +195,114 @@ Result<UsageSummary> WorkspaceDb::summarize_usage(uint64_t since_unix_s) const {
     return Result<UsageSummary>::success(std::move(summary));
 }
 
+namespace {
+
+struct ExistingTodoLink {
+    std::string id;
+    std::string content;
+    std::string thread_id;
+};
+
+// todo_write's legacy id-less form assigns todo-1, todo-2, ... by position.
+// Those IDs are not stable identity and must never preserve a link through a
+// content mismatch. Other explicit IDs are treated as stable across edits.
+bool positional_todo_id(std::string_view id) {
+    if (id.empty()) return true;
+    constexpr std::string_view prefix = "todo-";
+    if (id.substr(0, prefix.size()) != prefix) return false;
+    if (id.size() == prefix.size()) return true;
+    return std::all_of(id.begin() + static_cast<std::ptrdiff_t>(prefix.size()), id.end(),
+                       [](char c) { return c >= '0' && c <= '9'; });
+}
+
+}  // namespace
+
 Result<void> WorkspaceDb::save_todos(std::string_view session_id, const std::vector<TodoItem>& items) {
     if (!impl_->db) return Result<void>::failure("database not open");
 
-    // Delete existing todos for this session
+    // Read identity + content + link before the legacy delete/reinsert. Link
+    // preservation is deliberately conservative: a stable non-positional ID
+    // may survive an edit, while positional/id-less rewrites need an exact and
+    // unambiguous content match. Ambiguous duplicate content is never guessed.
+    std::vector<ExistingTodoLink> existing;
+    std::map<std::string, std::vector<size_t>> existing_by_id;
+    std::map<std::string, std::vector<size_t>> existing_by_content;
+    {
+        const char* link_sql = "SELECT item_id, content, thread_id FROM todos WHERE session_id = ?1";
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(impl_->db, link_sql, -1, &stmt, nullptr) != SQLITE_OK) {
+            return Result<void>::failure("failed to read existing todo links");
+        }
+        sqlite3_bind_text(stmt, 1, session_id.data(), static_cast<int>(session_id.size()), SQLITE_TRANSIENT);
+        int rc = SQLITE_OK;
+        while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+            const char* id = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+            const char* content = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+            const char* thread = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
+            ExistingTodoLink link{id ? id : "", content ? content : "", thread ? thread : ""};
+            existing_by_id[link.id].push_back(existing.size());
+            existing_by_content[link.content].push_back(existing.size());
+            existing.push_back(std::move(link));
+        }
+        sqlite3_finalize(stmt);
+        if (rc != SQLITE_DONE) return Result<void>::failure("failed to read existing todo links");
+    }
+
+    std::map<std::string, size_t> incoming_content_counts;
+    for (const auto& item : items) ++incoming_content_counts[item.content];
+
+    auto preserved_thread_id = [&](const TodoItem& item) -> std::string {
+        if (!item.thread_id.empty()) return item.thread_id;  // explicit new value
+
+        auto id_matches = existing_by_id.find(item.id);
+        if (id_matches != existing_by_id.end() && id_matches->second.size() == 1) {
+            const auto& candidate = existing[id_matches->second.front()];
+            if (!positional_todo_id(item.id)) return candidate.thread_id;
+            if (candidate.content == item.content) {
+                if (incoming_content_counts[item.content] == 1) {
+                    auto content_matches = existing_by_content.find(item.content);
+                    if (content_matches != existing_by_content.end() &&
+                        content_matches->second.size() == 1) {
+                        return candidate.thread_id;
+                    }
+                }
+                return "";  // duplicate content is ambiguous even at the same ID
+            }
+            // A positional content mismatch may still be a reorder; try the
+            // unique content key below rather than preserving by position.
+        }
+
+        // Reordered id-less/positional rewrites can change every row ID. Use
+        // content only when it identifies exactly one old and one new row.
+        if (incoming_content_counts[item.content] != 1) return "";
+        auto content_matches = existing_by_content.find(item.content);
+        if (content_matches == existing_by_content.end() || content_matches->second.size() != 1) {
+            return "";
+        }
+        const auto& candidate = existing[content_matches->second.front()];
+        if (candidate.id == item.id) return "";  // handled (or rejected) above
+        if (!positional_todo_id(item.id) && !positional_todo_id(candidate.id)) {
+            return "";  // two different stable IDs: content alone must not merge them
+        }
+        return candidate.thread_id;
+    };
+
+    // Delete existing todos for this session.
     {
         const char* del_sql = "DELETE FROM todos WHERE session_id = ?1";
         sqlite3_stmt* stmt = nullptr;
-        if (sqlite3_prepare_v2(impl_->db, del_sql, -1, &stmt, nullptr) == SQLITE_OK) {
-            sqlite3_bind_text(stmt, 1, session_id.data(), static_cast<int>(session_id.size()), SQLITE_TRANSIENT);
-            sqlite3_step(stmt);
-            sqlite3_finalize(stmt);
+        if (sqlite3_prepare_v2(impl_->db, del_sql, -1, &stmt, nullptr) != SQLITE_OK) {
+            return Result<void>::failure("failed to prepare todo replacement");
         }
+        sqlite3_bind_text(stmt, 1, session_id.data(), static_cast<int>(session_id.size()), SQLITE_TRANSIENT);
+        int rc = sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+        if (rc != SQLITE_DONE) return Result<void>::failure("failed to replace todos");
     }
 
-    // Insert new todos
     const char* sql = R"SQL(
-        INSERT INTO todos (session_id, item_id, content, status, priority, position)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        INSERT INTO todos (session_id, item_id, content, status, priority, thread_id, position)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
     )SQL";
 
     for (size_t i = 0; i < items.size(); ++i) {
@@ -191,12 +311,14 @@ Result<void> WorkspaceDb::save_todos(std::string_view session_id, const std::vec
             return Result<void>::failure("failed to prepare statement");
         }
         const auto& item = items[i];
+        const std::string thread_id = preserved_thread_id(item);
         sqlite3_bind_text(stmt, 1, session_id.data(), static_cast<int>(session_id.size()), SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, 2, item.id.data(), static_cast<int>(item.id.size()), SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, 3, item.content.data(), static_cast<int>(item.content.size()), SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, 4, item.status.data(), static_cast<int>(item.status.size()), SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, 5, item.priority.data(), static_cast<int>(item.priority.size()), SQLITE_TRANSIENT);
-        sqlite3_bind_int(stmt, 6, static_cast<int>(i));
+        sqlite3_bind_text(stmt, 6, thread_id.data(), static_cast<int>(thread_id.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_int(stmt, 7, static_cast<int>(i));
 
         int rc = sqlite3_step(stmt);
         sqlite3_finalize(stmt);
@@ -213,7 +335,7 @@ Result<std::vector<TodoItem>> WorkspaceDb::load_todos(std::string_view session_i
     if (!impl_->db) return Result<std::vector<TodoItem>>::failure("database not open");
 
     const char* sql = R"SQL(
-        SELECT item_id, content, status, priority
+        SELECT item_id, content, status, priority, thread_id
         FROM todos
         WHERE session_id = ?1
         ORDER BY position ASC
@@ -226,21 +348,74 @@ Result<std::vector<TodoItem>> WorkspaceDb::load_todos(std::string_view session_i
 
     sqlite3_bind_text(stmt, 1, session_id.data(), static_cast<int>(session_id.size()), SQLITE_TRANSIENT);
 
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
+    int rc = SQLITE_OK;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
         TodoItem item;
         const char* id = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
         const char* content = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
         const char* status = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
         const char* priority = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3));
+        const char* thread = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 4));
         item.id = id ? id : "";
         item.content = content ? content : "";
         item.status = status ? status : "pending";
         item.priority = priority ? priority : "medium";
+        item.thread_id = thread ? thread : "";
         items.push_back(std::move(item));
     }
 
     sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE) {
+        return Result<std::vector<TodoItem>>::failure("failed to read todos");
+    }
     return Result<std::vector<TodoItem>>::success(std::move(items));
+}
+
+namespace {
+
+enum class TodoUpdateField : uint8_t { Status, ThreadId };
+
+Result<bool> update_todo_field(
+    sqlite3* db, std::string_view session_id, std::string_view item_id,
+    std::string_view value, const std::optional<std::string_view>& expected,
+    TodoUpdateField field) {
+    if (!db) return Result<bool>::failure("database not open");
+    const char* column = field == TodoUpdateField::Status ? "status" : "thread_id";
+    std::string sql = std::string("UPDATE todos SET ") + column +
+                      " = ?3 WHERE session_id = ?1 AND item_id = ?2";
+    if (expected) sql += std::string(" AND ") + column + " = ?4";
+
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
+        return Result<bool>::failure("failed to prepare todo update");
+    }
+    sqlite3_bind_text(stmt, 1, session_id.data(), static_cast<int>(session_id.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, item_id.data(), static_cast<int>(item_id.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, value.data(), static_cast<int>(value.size()), SQLITE_TRANSIENT);
+    if (expected) {
+        sqlite3_bind_text(stmt, 4, expected->data(), static_cast<int>(expected->size()), SQLITE_TRANSIENT);
+    }
+    int rc = sqlite3_step(stmt);
+    const int changes = sqlite3_changes(db);
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE) return Result<bool>::failure("failed to update todo");
+    return Result<bool>::success(changes > 0);
+}
+
+}  // namespace
+
+Result<bool> WorkspaceDb::update_todo_status(
+    std::string_view session_id, std::string_view item_id, std::string_view status,
+    std::optional<std::string_view> expected_status) {
+    return update_todo_field(impl_->db, session_id, item_id, status, expected_status,
+                             TodoUpdateField::Status);
+}
+
+Result<bool> WorkspaceDb::update_todo_thread_id(
+    std::string_view session_id, std::string_view item_id, std::string_view thread_id,
+    std::optional<std::string_view> expected_thread_id) {
+    return update_todo_field(impl_->db, session_id, item_id, thread_id, expected_thread_id,
+                             TodoUpdateField::ThreadId);
 }
 
 Result<void> WorkspaceDb::upsert_memory(std::string_view key, std::string_view value, std::string_view scope) {

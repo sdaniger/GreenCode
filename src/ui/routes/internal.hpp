@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 #include "greencode/ui/engine.hpp"
 
@@ -33,6 +34,34 @@ struct BoardHit {
     Kind kind = Kind::LaunchPipeline;
     Rect rect{};
     std::string payload;  // file path or run id, depending on kind
+};
+
+// Tasks stays inside RouteKind::Tasks; these are view/state values local to
+// RoutesView, not new application routes.
+enum class TaskViewMode : uint8_t { List, Board };
+enum class TaskSection : uint8_t { NeedsYou, Working, ToDo, Done };
+
+// Raw TodoItem.status mapping shared by board columns and the list fallback.
+// Aliases make the mapping tolerant of older/external todo writers.
+TaskSection task_section_for_status(std::string_view status);
+const char* task_section_label(TaskSection section);
+const char* task_section_status_value(TaskSection section);
+
+// One immediate-mode hit region on the Tasks route. Rendering registers the
+// regions; handle_event hit-tests the latest frame in reverse (topmost first).
+struct TaskHit {
+    enum class Kind : uint8_t {
+        ToggleView,       // value = "list" | "board"
+        OpenStatusMenu,   // row/card body; session_id + todo_id identify the todo
+        SetStatus,        // status-menu option; value = raw TodoItem.status
+        Delegate,         // per-row/card delegation action
+        OpenThread,       // value = linked SessionMeta::id
+    };
+    Kind kind = Kind::OpenStatusMenu;
+    Rect rect{};
+    std::string session_id;
+    std::string todo_id;
+    std::string value;
 };
 
 }  // namespace greencode::ui
