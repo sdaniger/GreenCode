@@ -473,14 +473,19 @@ int usage_workflow() {
                  "       greencode-cli workflow schedule add <file> (--every <dur> | --at <HH:MM>) [--name <n>]\n"
                  "       greencode-cli workflow schedule list [--json] | schedule remove <id>\n"
                  "       greencode-cli workflow questions [--json]\n"
-                 "       greencode-cli workflow approve <run-id> (--yes | --no) [--reason <text>] [--json]\n"
+                 "       greencode-cli workflow approve <run-id> (--yes | --no | --choice <value>) [--reason <text>] [--json]\n"
                  "       greencode-cli workflow cancel <run-id> [--reason <text>] [--json]\n"
                  "durations accept 500ms | 30s | 5m | 2h | 1d (a bare number is seconds).\n"
                  "schedules fire only when a `workflow run --due` sweep executes them;\n"
                  "no system scheduler is installed. runs and schedules persist under the\n"
                  "GreenCode home (workflow-runs/, workflow-schedules/).\n"
                  "a step with \"approval\": true (or a question string) pauses the run before\n"
-                 "executing that step until `workflow approve` answers it. exit codes:\n"
+                 "executing that step until `workflow approve` answers it. an object form\n"
+                 "\"approval\": {\"question\": \"...\", \"choices\": [{\"value\": \"...\",\n"
+                 "\"description\": \"...\", \"requireReason\": true}], \"timeout\": \"30m\"}\n"
+                 "offers multiple choices (--choice <value>; requireReason refuses an empty\n"
+                 "--reason) and an optional timeout that the --due sweep auto-answers as\n"
+                 "\"<timeout>\", cancelling the run. exit codes:\n"
                  "0 completed, 1 failed/cancelled, 2 usage, 3 waiting_for_approval.\n");
     return 2;
 }
@@ -515,6 +520,20 @@ std::string workflow_abs_path(const std::string& file) {
     return abs;
 }
 
+// Prints an object-form gate's choices and timeout for a waiting run (the
+// binary yes/no case has no choices and no timeout, so this prints nothing).
+void print_pending_gate_extras(const WorkflowRunRecord& r, FILE* out) {
+    for (const auto& c : r.pending_approval_choices) {
+        std::string line = "  choice: " + c.value;
+        if (!c.description.empty()) line += " - " + c.description;
+        if (c.require_reason) line += " (reason required)";
+        std::fprintf(out, "%s\n", line.c_str());
+    }
+    if (r.pending_approval_timeout_ms != 0) {
+        std::fprintf(out, "  timeout: %s\n", format_interval_ms(r.pending_approval_timeout_ms).c_str());
+    }
+}
+
 int cmd_workflow_run_file(const std::string& file, const Config& cfg) {
     const auto wf = load_workflow_file(file);
     if (!wf.ok) {
@@ -535,9 +554,15 @@ int cmd_workflow_run_file(const std::string& file, const Config& cfg) {
         if (!rec.value().pending_approval_question.empty()) {
             std::fprintf(stderr, "question: %s\n", rec.value().pending_approval_question.c_str());
         }
+        print_pending_gate_extras(rec.value(), stderr);
         std::fprintf(stderr, "run record %s saved as waiting_for_approval\n", rec.value().run_id.c_str());
-        std::fprintf(stderr, "answer with: greencode-cli workflow approve %s --yes | --no\n",
-                     rec.value().run_id.c_str());
+        if (rec.value().pending_approval_choices.empty()) {
+            std::fprintf(stderr, "answer with: greencode-cli workflow approve %s --yes | --no\n",
+                         rec.value().run_id.c_str());
+        } else {
+            std::fprintf(stderr, "answer with: greencode-cli workflow approve %s --choice <value> [--reason <text>]\n",
+                         rec.value().run_id.c_str());
+        }
         return 3;
     }
     if (rec.value().status != WorkflowRunStatus::Completed) {
@@ -556,7 +581,15 @@ int cmd_workflow_run_file(const std::string& file, const Config& cfg) {
 int cmd_workflow_run_due(const CliOptions& opts, const Config& cfg) {
     EventQueue queue;
     EventDrainer drainer(queue);
-    const auto swept = run_due_workflow_schedules(cfg, &queue, unix_time_ms());
+    const uint64_t now = unix_time_ms();
+    // Auto-answer waiting runs whose approval timeout has elapsed (reported
+    // here; run_due_workflow_schedules re-sweeps idempotently before firing).
+    const auto timed_out = sweep_timed_out_approvals(now);
+    if (!timed_out.ok) {
+        std::fprintf(stderr, "workflow run --due: %s\n", timed_out.err.c_str());
+        return 1;
+    }
+    const auto swept = run_due_workflow_schedules(cfg, &queue, now);
     if (!swept.ok) {
         std::fprintf(stderr, "workflow run --due: %s\n", swept.err.c_str());
         return 1;
@@ -585,8 +618,25 @@ int cmd_workflow_run_due(const CliOptions& opts, const Config& cfg) {
             if (!o.schedule_error.empty()) j["schedule_error"] = o.schedule_error;
             arr.push_back(std::move(j));
         }
+        // Additive: timed-out approval runs appended as "timed_out" entries.
+        for (const auto& r : timed_out.value()) {
+            Json j = Json::object();
+            j["timed_out"] = true;
+            j["run_id"] = r.run_id;
+            j["workflow"] = r.workflow_name;
+            j["status"] = workflow_run_status_to_str(r.status);
+            j["error"] = r.error;
+            arr.push_back(std::move(j));
+        }
         rpc_send(arr);
     } else {
+        for (const auto& r : timed_out.value()) {
+            std::printf("timed out %s: run %s -> %s\n", r.workflow_name.c_str(), r.run_id.c_str(),
+                        workflow_run_status_to_str(r.status));
+            if (!r.error.empty()) {
+                std::printf("  error: %s\n", first_line(r.error, 300).c_str());
+            }
+        }
         for (const auto& o : swept.value()) {
             if (!o.fired) continue;
             const char* label = "failed";
@@ -602,10 +652,10 @@ int cmd_workflow_run_due(const CliOptions& opts, const Config& cfg) {
                 std::printf("  schedule update failed: %s\n", o.schedule_error.c_str());
             }
         }
-        std::printf("%zu schedule(s), %zu fired, %zu failed, %zu waiting for approval\n",
-                    swept.value().size(), fired, failed, waiting);
+        std::printf("%zu schedule(s), %zu fired, %zu failed, %zu waiting for approval, %zu timed out\n",
+                    swept.value().size(), fired, failed, waiting, timed_out.value().size());
     }
-    return (failed == 0 && waiting == 0) ? 0 : 1;
+    return (failed == 0 && waiting == 0 && timed_out.value().empty()) ? 0 : 1;
 }
 
 int cmd_workflow_list(const CliOptions& opts) {
@@ -666,7 +716,17 @@ int cmd_workflow_show(const std::string& id_or_prefix, const CliOptions& opts) {
         if (r.approval_requested_at != 0) {
             std::printf("since:    %s\n", format_timestamp_ms(r.approval_requested_at).c_str());
         }
-        std::printf("answer:   greencode-cli workflow approve %s --yes | --no\n", r.run_id.c_str());
+        print_pending_gate_extras(r, stdout);
+        if (r.pending_approval_timeout_ms != 0 && r.approval_requested_at != 0) {
+            std::printf("due:      %s\n",
+                        format_timestamp_ms(r.approval_requested_at + r.pending_approval_timeout_ms).c_str());
+        }
+        if (r.pending_approval_choices.empty()) {
+            std::printf("answer:   greencode-cli workflow approve %s --yes | --no\n", r.run_id.c_str());
+        } else {
+            std::printf("answer:   greencode-cli workflow approve %s --choice <value> [--reason <text>]\n",
+                        r.run_id.c_str());
+        }
     }
     for (const auto& entry : r.approvals) {
         std::printf("approval: %s -> %s\n", entry.first.c_str(), entry.second.c_str());
@@ -704,20 +764,28 @@ int cmd_workflow_questions(const CliOptions& opts) {
                     truncate_text(r.pending_approval_step, 16).c_str(),
                     format_timestamp_ms(r.approval_requested_at).c_str(),
                     first_line(r.pending_approval_question, 60).c_str());
+        print_pending_gate_extras(r, stdout);
     }
     return 0;
 }
 
 int cmd_workflow_approve(const std::vector<std::string>& args, const CliOptions& opts, const Config& cfg) {
     if (args.size() < 2) return usage_workflow();
-    if (opts.approve_yes == opts.approve_no) {
-        std::fprintf(stderr, "workflow approve: pass exactly one of --yes or --no\n");
+    const int modes = (opts.approve_yes ? 1 : 0) + (opts.approve_no ? 1 : 0) +
+                      (opts.approve_choice.has_value() ? 1 : 0);
+    if (modes != 1) {
+        std::fprintf(stderr, "workflow approve: pass exactly one of --yes, --no or --choice <value>\n");
         return 2;
     }
     EventQueue queue;
     EventDrainer drainer(queue);
-    const auto rec = answer_workflow_approval(args[1], opts.approve_yes,
-                                              opts.approve_reason.value_or(""), cfg, &queue);
+    const std::string reason = opts.approve_reason.value_or("");
+    Result<WorkflowRunRecord> rec = Result<WorkflowRunRecord>::failure("no answer mode");
+    if (opts.approve_choice.has_value()) {
+        rec = answer_workflow_approval_choice(args[1], *opts.approve_choice, reason, cfg, &queue);
+    } else {
+        rec = answer_workflow_approval(args[1], opts.approve_yes, reason, cfg, &queue);
+    }
     if (!rec.ok) {
         std::fprintf(stderr, "workflow approve: %s\n", rec.err.c_str());
         return 1;
@@ -735,8 +803,14 @@ int cmd_workflow_approve(const std::vector<std::string>& args, const CliOptions&
         if (!r.pending_approval_question.empty()) {
             std::fprintf(stderr, "question: %s\n", r.pending_approval_question.c_str());
         }
-        std::fprintf(stderr, "answer with: greencode-cli workflow approve %s --yes | --no\n",
-                     r.run_id.c_str());
+        print_pending_gate_extras(r, stderr);
+        if (r.pending_approval_choices.empty()) {
+            std::fprintf(stderr, "answer with: greencode-cli workflow approve %s --yes | --no\n",
+                         r.run_id.c_str());
+        } else {
+            std::fprintf(stderr, "answer with: greencode-cli workflow approve %s --choice <value> [--reason <text>]\n",
+                         r.run_id.c_str());
+        }
         return 3;
     }
     if (r.status != WorkflowRunStatus::Completed) {

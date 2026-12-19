@@ -181,11 +181,39 @@ StepOutcome execute_step(
 // Parses a step's optional "approval" gate. Accepted forms:
 //   "approval": true            gate; question = "question"/"title" or the prompt
 //   "approval": "<question>"    gate with an explicit question string
+//   "approval": { "question": "...", "choices": [...], "timeout": "30m" }
+//                               object form (t3code ask() parity); choices are
+//                               strings or {value, description, requireReason}
 //   "approval": false / absent  no gate
-// Anything else is a parse error (strict, like t3code's option checking).
+// A step-level "approval_timeout": "30m" alias adds a timeout to any form (an
+// object-form "timeout" wins). Anything else is a parse error (strict, like
+// t3code's option checking).
 bool parse_approval_gate(const Json& value, const WorkflowStep& step,
                          WorkflowApprovalGate& gate, std::string& error) {
-    if (!value.contains("approval")) return true;
+    const auto trim = [](const std::string& s) {
+        const size_t b = s.find_first_not_of(" \t\n\r");
+        if (b == std::string::npos) return std::string();
+        const size_t e = s.find_last_not_of(" \t\n\r");
+        return s.substr(b, e - b + 1);
+    };
+
+    // Step-level timeout alias (applies to every gate form; object form wins).
+    uint64_t step_timeout_ms = 0;
+    if (value.contains("approval_timeout")) {
+        const Json& t = value["approval_timeout"];
+        if (!t.is_string()) {
+            error = "Workflow step '" + step.id + "' has a non-string 'approval_timeout'";
+            return false;
+        }
+        const auto parsed = parse_interval_ms(t.as_string());
+        if (!parsed.ok) {
+            error = "Workflow step '" + step.id + "' has an invalid 'approval_timeout': " + parsed.err;
+            return false;
+        }
+        step_timeout_ms = parsed.value();
+    }
+
+    if (!value.contains("approval")) return true;  // an alias alone creates no gate
     const Json& approval = value["approval"];
     if (approval.is_null()) return true;
     if (approval.is_bool()) {
@@ -193,6 +221,7 @@ bool parse_approval_gate(const Json& value, const WorkflowStep& step,
         gate.step_id = step.id;
         gate.question = first_text(value, {"question", "title"});
         if (gate.question.empty()) gate.question = step.prompt;
+        gate.timeout_ms = step_timeout_ms;
         return true;
     }
     if (approval.is_string()) {
@@ -205,10 +234,84 @@ bool parse_approval_gate(const Json& value, const WorkflowStep& step,
         const size_t end = text.find_last_not_of(" \t\n\r");
         gate.step_id = step.id;
         gate.question = text.substr(begin, end - begin + 1);
+        gate.timeout_ms = step_timeout_ms;
+        return true;
+    }
+    if (approval.is_object()) {
+        // Strict: refuse keys the object form does not take (t3code parity).
+        for (const auto& entry : approval.as_object()) {
+            if (entry.first != "question" && entry.first != "title" &&
+                entry.first != "choices" && entry.first != "timeout") {
+                error = "Workflow step '" + step.id + "' has an unknown 'approval' key '" +
+                        entry.first + "' (expected question, choices, timeout)";
+                return false;
+            }
+        }
+        gate.step_id = step.id;
+        gate.question = first_text(approval, {"question", "title"});
+        if (gate.question.empty()) gate.question = first_text(value, {"question", "title"});
+        if (gate.question.empty()) gate.question = step.prompt;
+
+        if (approval.contains("choices")) {
+            const Json& ch = approval["choices"];
+            if (!ch.is_array() || ch.as_array().empty()) {
+                error = "Workflow step '" + step.id +
+                        "' has an invalid 'approval.choices' (expected a non-empty array)";
+                return false;
+            }
+            std::set<std::string> seen;
+            for (const auto& item : ch.as_array()) {
+                WorkflowApprovalChoice choice;
+                if (item.is_string()) {
+                    choice.value = trim(item.as_string());
+                } else if (item.is_object()) {
+                    for (const auto& ck : item.as_object()) {
+                        if (ck.first != "value" && ck.first != "description" && ck.first != "requireReason") {
+                            error = "Workflow step '" + step.id + "' has an unknown approval choice key '" +
+                                    ck.first + "' (expected value, description, requireReason)";
+                            return false;
+                        }
+                    }
+                    choice.value = trim(item.get_str("value"));
+                    choice.description = item.get_str("description");
+                    choice.require_reason = item.get_bool("requireReason", false);
+                } else {
+                    error = "Workflow step '" + step.id +
+                            "' has an invalid approval choice (expected a string or an object)";
+                    return false;
+                }
+                if (choice.value.empty()) {
+                    error = "Workflow step '" + step.id + "' has an approval choice with an empty value";
+                    return false;
+                }
+                if (!seen.insert(choice.value).second) {
+                    error = "Workflow step '" + step.id + "' has a duplicate approval choice value '" +
+                            choice.value + "'";
+                    return false;
+                }
+                gate.choices.push_back(std::move(choice));
+            }
+        }
+
+        uint64_t timeout_ms = step_timeout_ms;
+        if (approval.contains("timeout")) {
+            const Json& t = approval["timeout"];
+            if (!t.is_string()) {
+                error = "Workflow step '" + step.id + "' has a non-string 'approval.timeout'";
+                return false;
+            }
+            const auto parsed = parse_interval_ms(t.as_string());
+            if (!parsed.ok) {
+                error = "Workflow step '" + step.id + "' has an invalid 'approval.timeout': " + parsed.err;
+                return false;
+            }
+            timeout_ms = parsed.value();
+        }
+        gate.timeout_ms = timeout_ms;
         return true;
     }
     error = "Workflow step '" + step.id +
-            "' has an invalid 'approval' (expected true, false, or a question string)";
+            "' has an invalid 'approval' (expected true, false, a question string, or an object)";
     return false;
 }
 
@@ -577,6 +680,18 @@ WorkflowRunStatus workflow_run_status_from_str(std::string_view s) {
     return WorkflowRunStatus::Running;  // safe default (incl. "running" and unknown values)
 }
 
+bool workflow_approval_value_proceeds(const std::string& value) {
+    // Rejection values never resume a run; every other value (including "yes"
+    // and any object-form choice value) proceeds. Keep in sync with the values
+    // recorded by answer_workflow_approval*() and sweep_timed_out_approvals().
+    std::string v;
+    v.reserve(value.size());
+    for (const char c : value) {
+        v.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c);
+    }
+    return v != "no" && v != "<timeout>";
+}
+
 Json WorkflowRunRecord::to_json() const {
     Json j = Json::object();
     j["run_id"] = run_id;
@@ -595,6 +710,16 @@ Json WorkflowRunRecord::to_json() const {
     j["pending_approval_step"] = pending_approval_step;
     j["pending_approval_question"] = pending_approval_question;
     j["approval_requested_at"] = static_cast<int64_t>(approval_requested_at);
+    j["pending_approval_timeout_ms"] = static_cast<int64_t>(pending_approval_timeout_ms);
+    Json pchoices = Json::array();
+    for (const auto& c : pending_approval_choices) {
+        Json cj = Json::object();
+        cj["value"] = c.value;
+        cj["description"] = c.description;
+        cj["requireReason"] = c.require_reason;
+        pchoices.push_back(std::move(cj));
+    }
+    j["pending_approval_choices"] = std::move(pchoices);
     Json apps = Json::object();
     for (const auto& entry : approvals) apps[entry.first] = entry.second;
     j["approvals"] = std::move(apps);
@@ -624,6 +749,17 @@ WorkflowRunRecord WorkflowRunRecord::from_json(const Json& j) {
     r.pending_approval_step = j.get_str("pending_approval_step");
     r.pending_approval_question = j.get_str("pending_approval_question");
     r.approval_requested_at = static_cast<uint64_t>(j.get_int("approval_requested_at", 0));
+    r.pending_approval_timeout_ms = static_cast<uint64_t>(j.get_int("pending_approval_timeout_ms", 0));
+    if (j.contains("pending_approval_choices") && j["pending_approval_choices"].is_array()) {
+        for (const auto& c : j["pending_approval_choices"].as_array()) {
+            if (!c.is_object()) continue;
+            WorkflowApprovalChoice choice;
+            choice.value = c.get_str("value");
+            choice.description = c.get_str("description");
+            choice.require_reason = c.get_bool("requireReason", false);
+            if (!choice.value.empty()) r.pending_approval_choices.push_back(std::move(choice));
+        }
+    }
     if (j.contains("approvals") && j["approvals"].is_object()) {
         for (const auto& entry : j["approvals"].as_object()) {
             if (entry.second.is_string()) r.approvals[entry.first] = entry.second.as_string();
@@ -942,6 +1078,8 @@ Result<WorkflowRunRecord> run_persisted(WorkflowRunRecord rec,
     rec.step_outputs = std::move(out.outputs);
     rec.pending_approval_step.clear();
     rec.pending_approval_question.clear();
+    rec.pending_approval_choices.clear();
+    rec.pending_approval_timeout_ms = 0;
     rec.approval_requested_at = 0;
     rec.error.clear();
     if (out.waiting_for_approval) {
@@ -950,6 +1088,8 @@ Result<WorkflowRunRecord> run_persisted(WorkflowRunRecord rec,
         for (const auto& gate : gates) {
             if (gate.step_id == out.pending_gate) {
                 rec.pending_approval_question = gate.question;
+                rec.pending_approval_choices = gate.choices;
+                rec.pending_approval_timeout_ms = gate.timeout_ms;
                 break;
             }
         }
@@ -1029,11 +1169,20 @@ Result<std::vector<WorkflowRunRecord>> list_pending_approvals() {
     return Result<std::vector<WorkflowRunRecord>>::success(std::move(out));
 }
 
-Result<WorkflowRunRecord> answer_workflow_approval(const std::string& run_id_or_prefix,
-                                                   bool approve,
-                                                   const std::string& reason,
-                                                   const Config& cfg,
-                                                   EventQueue* events) {
+namespace {
+
+// Shared implementation behind answer_workflow_approval (binary --yes/--no)
+// and answer_workflow_approval_choice (--choice <value>). `value` is the
+// decision to record; when validate_choice is true it must be one of the
+// gate's declared choices (a binary yes/no gate accepts "yes"/"no"). A
+// declared choice with requireReason refuses an empty reason. Fail-closed
+// throughout: any problem leaves the run waiting_for_approval.
+Result<WorkflowRunRecord> answer_workflow_approval_impl(const std::string& run_id_or_prefix,
+                                                        const std::string& value,
+                                                        const std::string& reason,
+                                                        bool validate_choice,
+                                                        const Config& cfg,
+                                                        EventQueue* events) {
     const auto loaded = load_workflow_run(run_id_or_prefix);
     if (!loaded.ok) return Result<WorkflowRunRecord>::failure(loaded.err);
     WorkflowRunRecord rec = loaded.value();
@@ -1051,14 +1200,14 @@ Result<WorkflowRunRecord> answer_workflow_approval(const std::string& run_id_or_
         return Result<WorkflowRunRecord>::failure("cannot reload workflow file '" + rec.workflow_file +
                                                   "': " + ex.err + " (run stays waiting_for_approval)");
     }
-    bool gate_still_present = false;
-    for (const auto& gate : ex.value().gates) {
-        if (gate.step_id == gate_step) {
-            gate_still_present = true;
+    const WorkflowApprovalGate* gate = nullptr;
+    for (const auto& g : ex.value().gates) {
+        if (g.step_id == gate_step) {
+            gate = &g;
             break;
         }
     }
-    if (!gate_still_present) {
+    if (gate == nullptr) {
         return Result<WorkflowRunRecord>::failure("workflow file no longer gates step '" + gate_step +
                                                   "'; refusing to answer (run stays waiting_for_approval; "
                                                   "cancel it with 'workflow cancel')");
@@ -1077,15 +1226,59 @@ Result<WorkflowRunRecord> answer_workflow_approval(const std::string& run_id_or_
         }
     }
 
-    if (!approve) {
-        rec.approvals[gate_step] = "no";
-        if (!reason.empty()) rec.approval_reasons[gate_step] = reason;
+    // Validate a --choice value against the gate's declared choices.
+    if (validate_choice) {
+        if (gate->choices.empty()) {
+            std::string v;
+            v.reserve(value.size());
+            for (const char c : value) {
+                v.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c);
+            }
+            if (v != "yes" && v != "no") {
+                return Result<WorkflowRunRecord>::failure("workflow run '" + rec.run_id + "' gate '" + gate_step +
+                                                          "' is a binary yes/no gate; answer with --yes or --no");
+            }
+        } else {
+            bool found = false;
+            for (const auto& c : gate->choices) {
+                if (c.value == value) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                std::string allowed;
+                for (const auto& c : gate->choices) {
+                    if (!allowed.empty()) allowed += ", ";
+                    allowed += c.value;
+                }
+                return Result<WorkflowRunRecord>::failure("'" + value + "' is not a choice for gate '" + gate_step +
+                                                          "' (choose one of: " + allowed + ")");
+            }
+        }
+    }
+    // A declared choice with requireReason refuses an empty reason.
+    for (const auto& c : gate->choices) {
+        if (c.value == value && c.require_reason && strip_copy(reason).empty()) {
+            return Result<WorkflowRunRecord>::failure("choice '" + value + "' for gate '" + gate_step +
+                                                      "' requires a reason (pass --reason <text>)");
+        }
+    }
+
+    const bool proceeds = workflow_approval_value_proceeds(value);
+    rec.approvals[gate_step] = value;
+    if (!reason.empty()) rec.approval_reasons[gate_step] = reason;
+
+    if (!proceeds) {
+        // Reject: record the decision and cancel the run.
         rec.status = WorkflowRunStatus::Cancelled;
         rec.error = "approval rejected for step '" + gate_step + "'";
         if (!reason.empty()) rec.error += ": " + reason;
         rec.finished_at = unix_time_ms();
         rec.pending_approval_step.clear();
         rec.pending_approval_question.clear();
+        rec.pending_approval_choices.clear();
+        rec.pending_approval_timeout_ms = 0;
         rec.approval_requested_at = 0;
         const auto saved = save_workflow_run(rec);
         if (!saved.ok) {
@@ -1094,15 +1287,15 @@ Result<WorkflowRunRecord> answer_workflow_approval(const std::string& run_id_or_
         return Result<WorkflowRunRecord>::success(std::move(rec));
     }
 
-    // Approve: persist the decision and the running transition first, then
+    // Proceed: persist the decision and the running transition first, then
     // resume from the gated step with the completed steps skipped.
-    rec.approvals[gate_step] = "yes";
-    if (!reason.empty()) rec.approval_reasons[gate_step] = reason;
     rec.status = WorkflowRunStatus::Running;
     rec.error.clear();
     rec.finished_at = 0;
     rec.pending_approval_step.clear();
     rec.pending_approval_question.clear();
+    rec.pending_approval_choices.clear();
+    rec.pending_approval_timeout_ms = 0;
     rec.approval_requested_at = 0;
     const auto decision_saved = save_workflow_run(rec);
     if (!decision_saved.ok) {
@@ -1110,10 +1303,30 @@ Result<WorkflowRunRecord> answer_workflow_approval(const std::string& run_id_or_
     }
     std::set<std::string> approved;
     for (const auto& entry : rec.approvals) {
-        if (entry.second == "yes") approved.insert(entry.first);
+        if (workflow_approval_value_proceeds(entry.second)) approved.insert(entry.first);
     }
     const std::map<std::string, std::string> seeds = rec.step_outputs;
     return run_persisted(std::move(rec), ex.value().def, ex.value().gates, seeds, approved, cfg, events, nullptr);
+}
+
+}  // namespace
+
+Result<WorkflowRunRecord> answer_workflow_approval(const std::string& run_id_or_prefix,
+                                                   bool approve,
+                                                   const std::string& reason,
+                                                   const Config& cfg,
+                                                   EventQueue* events) {
+    return answer_workflow_approval_impl(run_id_or_prefix, approve ? "yes" : "no", reason,
+                                         /*validate_choice=*/false, cfg, events);
+}
+
+Result<WorkflowRunRecord> answer_workflow_approval_choice(const std::string& run_id_or_prefix,
+                                                          const std::string& choice,
+                                                          const std::string& reason,
+                                                          const Config& cfg,
+                                                          EventQueue* events) {
+    return answer_workflow_approval_impl(run_id_or_prefix, choice, reason,
+                                         /*validate_choice=*/true, cfg, events);
 }
 
 Result<WorkflowRunRecord> cancel_workflow_run(const std::string& run_id_or_prefix,
@@ -1133,6 +1346,8 @@ Result<WorkflowRunRecord> cancel_workflow_run(const std::string& run_id_or_prefi
     rec.finished_at = unix_time_ms();
     rec.pending_approval_step.clear();
     rec.pending_approval_question.clear();
+    rec.pending_approval_choices.clear();
+    rec.pending_approval_timeout_ms = 0;
     rec.approval_requested_at = 0;
     const auto saved = save_workflow_run(rec);
     if (!saved.ok) {
@@ -1141,9 +1356,51 @@ Result<WorkflowRunRecord> cancel_workflow_run(const std::string& run_id_or_prefi
     return Result<WorkflowRunRecord>::success(std::move(rec));
 }
 
+Result<std::vector<WorkflowRunRecord>> sweep_timed_out_approvals(uint64_t now_ms) {
+    const auto all = list_workflow_runs();
+    if (!all.ok) return Result<std::vector<WorkflowRunRecord>>::failure(all.err);
+    std::vector<WorkflowRunRecord> timed_out;
+    for (WorkflowRunRecord rec : all.value()) {
+        if (rec.status != WorkflowRunStatus::WaitingForApproval) continue;
+        if (rec.pending_approval_timeout_ms == 0) continue;  // no timeout: never auto-answer
+        if (rec.approval_requested_at == 0) continue;        // corrupt record: leave waiting
+        if (rec.approval_requested_at > now_ms) continue;    // clock skew: not due
+        // Overflow-safe elapsed check: due when now - requested >= timeout.
+        if (now_ms - rec.approval_requested_at < rec.pending_approval_timeout_ms) continue;
+
+        // Auto-answer as a timeout: record the decision and cancel the run.
+        // (t3code returns None here; GreenCode's binary flow cancels — see
+        // workflow.hpp for the documented deviation.)
+        const std::string gate_step = rec.pending_approval_step;
+        rec.approvals[gate_step] = "<timeout>";
+        rec.status = WorkflowRunStatus::Cancelled;
+        rec.error = "timed out waiting for approval of step '" + gate_step + "'";
+        rec.finished_at = now_ms;
+        rec.pending_approval_step.clear();
+        rec.pending_approval_question.clear();
+        rec.pending_approval_choices.clear();
+        rec.pending_approval_timeout_ms = 0;
+        rec.approval_requested_at = 0;
+        const auto saved = save_workflow_run(rec);
+        if (!saved.ok) {
+            return Result<std::vector<WorkflowRunRecord>>::failure(
+                "cannot persist workflow run record: " + saved.err);
+        }
+        timed_out.push_back(std::move(rec));
+    }
+    return Result<std::vector<WorkflowRunRecord>>::success(std::move(timed_out));
+}
+
 Result<std::vector<ScheduleSweepOutcome>> run_due_workflow_schedules(const Config& cfg,
                                                                      EventQueue* events,
                                                                      uint64_t now_ms) {
+    // Auto-answer waiting runs whose approval timeout has elapsed before
+    // firing schedules (fail closed on persistence errors). The timed-out
+    // records are persisted as cancelled; they are not part of the returned
+    // per-schedule vector — callers report them via sweep_timed_out_approvals.
+    const auto timed_out = sweep_timed_out_approvals(now_ms);
+    if (!timed_out.ok) return Result<std::vector<ScheduleSweepOutcome>>::failure(timed_out.err);
+
     const auto scheds = list_workflow_schedules();
     if (!scheds.ok) return Result<std::vector<ScheduleSweepOutcome>>::failure(scheds.err);
     std::vector<ScheduleSweepOutcome> outcomes;

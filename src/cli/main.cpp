@@ -24,7 +24,8 @@ void print_usage() {
         "          schedule add <file> (--every <dur> | --at <HH:MM>) [--name <n>]\n"
         "          schedule list | schedule remove <id>   (durable runs + schedules)\n"
         "          questions [--json]                     (runs waiting for human approval)\n"
-        "          approve <run-id> (--yes | --no) [--reason <text>]   (answer an approval gate)\n"
+        "          approve <run-id> (--yes | --no | --choice <value>) [--reason <text>]\n"
+        "                                                       (answer an approval gate)\n"
         "          cancel <run-id> [--reason <text>]      (withdraw a waiting run)\n"
         "  orchestrate pipeline|fanout <goal...> | list | show <run-id>   (multi-agent runs)\n"
         "  acp                       run the ACP JSON-RPC stdio server\n"
@@ -124,6 +125,10 @@ int main(int argc, char** argv) {
                 opts.approve_yes = true;
             } else if (a == "--no") {
                 opts.approve_no = true;
+            } else if (a == "--choice") {
+                auto v = need_value("--choice");
+                if (!v.has_value()) return 2;
+                opts.approve_choice = *v;
             } else if (a == "--reason") {
                 auto v = need_value("--reason");
                 if (!v.has_value()) return 2;

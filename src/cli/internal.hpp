@@ -59,6 +59,7 @@ struct CliOptions {
     std::optional<std::string> workflow_name;   // --name <n> (workflow schedule add): friendly name
     bool approve_yes = false;                   // --yes (workflow approve): resume the gated step
     bool approve_no = false;                    // --no (workflow approve): reject and cancel the run
+    std::optional<std::string> approve_choice;  // --choice <value> (workflow approve): answer a choice gate
     std::optional<std::string> approve_reason;  // --reason <text> (workflow approve/cancel)
     std::optional<std::string> model;      // --model <spec>
     std::optional<std::string> backend;    // --backend <name>

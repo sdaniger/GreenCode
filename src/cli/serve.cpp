@@ -1066,6 +1066,8 @@ void handle_connection(int fd, const Config& cfg, const std::string& token) {
                                         req.path.compare(req.path.size() - 7, 7, "/cancel") == 0))) {
         // Answer or withdraw a waiting approval (master only):
         //   POST /api/workflows/runs/<id>/approve {"approve": true|false, "reason": "..."}
+        //   POST /api/workflows/runs/<id>/approve {"choice": "<value>", "reason": "..."}
+        //       (object-form gates; exactly one of approve/choice is required)
         //   POST /api/workflows/runs/<id>/cancel  {"reason": "..."}
         if (guest.has_value()) {
             forbid_guest();
@@ -1084,10 +1086,24 @@ void handle_connection(int fd, const Config& cfg, const std::string& token) {
         std::string error;
         const auto body = Json::parse(req.body, &error);
         const std::string reason = body.has_value() ? body->get_str("reason") : "";
-        Result<WorkflowRunRecord> result = is_approve
-            ? answer_workflow_approval(id_arg, body.has_value() && body->get_bool("approve", false),
-                                       reason, cfg, nullptr)
-            : cancel_workflow_run(id_arg, reason);
+        Result<WorkflowRunRecord> result;
+        if (is_approve) {
+            const bool has_approve = body.has_value() && body->contains("approve");
+            const bool has_choice = body.has_value() && body->contains("choice");
+            if (has_approve == has_choice) {
+                // Exactly one answer mode is required — never default a missing
+                // flag to a rejection (fail closed, like the MCP tool).
+                send_json(fd, 400,
+                          "{\"error\":\"provide exactly one of 'approve' (bool) or 'choice' (string)\"}");
+                ::close(fd);
+                return;
+            }
+            result = has_choice
+                ? answer_workflow_approval_choice(id_arg, body->get_str("choice"), reason, cfg, nullptr)
+                : answer_workflow_approval(id_arg, body->get_bool("approve", false), reason, cfg, nullptr);
+        } else {
+            result = cancel_workflow_run(id_arg, reason);
+        }
         if (!result.ok) {
             // State errors (not waiting, incompatible file edit) are conflicts.
             send_json(fd, 409, "{\"error\":" + json_string(result.err) + "}");

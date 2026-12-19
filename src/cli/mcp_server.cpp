@@ -648,11 +648,15 @@ ToolOutput native_workflow_questions(const Json& args) {
 ToolOutput native_workflow_approve(const Json& args, const Config& cfg) {
     const std::string id = args.get_str("id");
     if (id.empty()) return ToolOutput{"workflow_approve: missing 'id' (run id or prefix)", true};
-    if (!args.contains("approve"))
-        return ToolOutput{"workflow_approve: missing 'approve' (true to resume, false to reject) — never defaults", true};
-    const bool approve = args.get_bool("approve", false);
+    const bool has_approve = args.contains("approve");
+    const bool has_choice = args.contains("choice");
+    if (has_approve == has_choice)
+        return ToolOutput{"workflow_approve: provide exactly one of 'approve' (bool) or 'choice' (string) — never defaults",
+                          true};
     const std::string reason = args.get_str("reason");
-    auto rec = answer_workflow_approval(id, approve, reason, cfg, nullptr);
+    Result<WorkflowRunRecord> rec = has_choice
+        ? answer_workflow_approval_choice(id, args.get_str("choice"), reason, cfg, nullptr)
+        : answer_workflow_approval(id, args.get_bool("approve", false), reason, cfg, nullptr);
     if (!rec.ok) return ToolOutput{"workflow_approve: " + rec.err, true};
     std::string out = "run " + rec.value().run_id + " -> " +
                       workflow_run_status_to_str(rec.value().status);
@@ -884,15 +888,16 @@ ToolDef native_definition(const std::string& name) {
             {"required", json_arr({})}
         });
     } else if (name == "workflow_approve") {
-        d.description = "Answer a GreenCode workflow run's pending human-approval question. approve=true resumes the run from the gated step (completed steps are not re-executed; a later chained gate may pause again); approve=false rejects and cancels the run. 'approve' is REQUIRED — it never defaults. Fails closed if the workflow file changed incompatibly while waiting.";
+        d.description = "Answer a GreenCode workflow run's pending human-approval question. Provide exactly one of 'approve' (bool: true resumes the run from the gated step — completed steps are not re-executed, a later chained gate may pause again; false rejects and cancels) or 'choice' (string: answers an object-form gate with one of its declared choice values; a requireReason choice refuses an empty 'reason'). Neither defaults. Fails closed if the workflow file changed incompatibly while waiting.";
         d.schema = json_obj({
             {"type", "object"},
             {"properties", json_obj({
                 {"id", prop_schema("string", "Run id or unambiguous prefix (from workflow_questions)")},
-                {"approve", prop_schema("boolean", "true to resume, false to reject and cancel (required)")},
-                {"reason", prop_schema("string", "Optional reason recorded with the decision")}
+                {"approve", prop_schema("boolean", "true to resume, false to reject and cancel (exactly one of approve/choice required)")},
+                {"choice", prop_schema("string", "Choice value for an object-form gate (exactly one of approve/choice required)")},
+                {"reason", prop_schema("string", "Optional reason recorded with the decision (required for requireReason choices)")}
             })},
-            {"required", json_arr({"id", "approve"})}
+            {"required", json_arr({"id"})}
         });
     } else if (name == "workflow_cancel") {
         d.description = "Withdraw a GreenCode workflow run that is waiting for human approval (mirrors t3code withdraw+cancel). Refuses runs in any other status.";

@@ -6499,6 +6499,170 @@ TEST(workflow_approval_gates_pause_answer_cancel) {
     ASSERT_TRUE(resumed.value().status == WorkflowRunStatus::Failed);  // provider fail after resume
 }
 
+TEST(workflow_approval_choices_and_timeouts) {
+    TestHomeGuard home("gc_wf_choices");
+    Config cfg = Config::defaults();
+    cfg.model = "zzunknownprovider/model-x";
+
+    // Object-form gate: object + string choice forms, requireReason, timeout.
+    const fs::path wf = home.dir / "choices.json";
+    const std::string wf_json =
+        "{\"name\":\"c\",\"steps\":["
+        "{\"id\":\"s1\",\"prompt\":\"p1\",\"model\":\"zzunknownprovider/model-x\","
+        "\"approval\":{\"question\":\"Ship it?\",\"choices\":["
+        "{\"value\":\"ship\",\"description\":\"Ship now\"},"
+        "{\"value\":\"hold\",\"description\":\"Hold for review\",\"requireReason\":true},"
+        "\"later\"],\"timeout\":\"30m\"}},"
+        "{\"id\":\"s2\",\"prompt\":\"p2\",\"model\":\"zzunknownprovider/model-x\",\"depends_on\":[\"s1\"]}]}";
+    {
+        std::ofstream out(wf);
+        out << wf_json;
+    }
+    auto ex = load_workflow_file_ex(wf);
+    ASSERT_OK(ex);
+    ASSERT_EQ(ex.value().gates.size(), 1u);
+    const auto& gate = ex.value().gates[0];
+    ASSERT_EQ(gate.question, "Ship it?");
+    ASSERT_EQ(gate.choices.size(), 3u);
+    ASSERT_EQ(gate.choices[0].value, "ship");
+    ASSERT_EQ(gate.choices[0].description, "Ship now");
+    ASSERT_FALSE(gate.choices[0].require_reason);
+    ASSERT_EQ(gate.choices[1].value, "hold");
+    ASSERT_TRUE(gate.choices[1].require_reason);
+    ASSERT_EQ(gate.choices[2].value, "later");  // string form
+    ASSERT_EQ(gate.timeout_ms, 30ull * 60 * 1000);
+
+    // Strict parse errors: unknown key, duplicate values, empty value, bad timeout.
+    {
+        std::ofstream out(home.dir / "bad1.json");
+        out << "{\"steps\":[{\"id\":\"a\",\"prompt\":\"p\",\"approval\":{\"question\":\"q\",\"bogus\":1}}]}";
+    }
+    ASSERT_FALSE(load_workflow_file_ex(home.dir / "bad1.json").ok);
+    {
+        std::ofstream out(home.dir / "bad2.json");
+        out << "{\"steps\":[{\"id\":\"a\",\"prompt\":\"p\",\"approval\":{\"choices\":[\"ship\",\"ship\"]}}]}";
+    }
+    ASSERT_FALSE(load_workflow_file_ex(home.dir / "bad2.json").ok);
+    {
+        std::ofstream out(home.dir / "bad3.json");
+        out << "{\"steps\":[{\"id\":\"a\",\"prompt\":\"p\",\"approval\":{\"choices\":[{\"value\":\"\"}]}}]}";
+    }
+    ASSERT_FALSE(load_workflow_file_ex(home.dir / "bad3.json").ok);
+    {
+        std::ofstream out(home.dir / "bad4.json");
+        out << "{\"steps\":[{\"id\":\"a\",\"prompt\":\"p\",\"approval\":{\"timeout\":\"abc\"}}]}";
+    }
+    ASSERT_FALSE(load_workflow_file_ex(home.dir / "bad4.json").ok);
+
+    // Step-level approval_timeout alias covers the true/string forms.
+    {
+        std::ofstream out(home.dir / "alias.json");
+        out << "{\"steps\":[{\"id\":\"a\",\"prompt\":\"p\",\"approval\":true,\"approval_timeout\":\"5m\"}]}";
+    }
+    auto alias = load_workflow_file_ex(home.dir / "alias.json");
+    ASSERT_OK(alias);
+    ASSERT_EQ(alias.value().gates.size(), 1u);
+    ASSERT_EQ(alias.value().gates[0].timeout_ms, 5ull * 60 * 1000);
+    ASSERT_TRUE(alias.value().gates[0].choices.empty());
+
+    // Decision-value semantics shared by answer-time and resume-time.
+    ASSERT_TRUE(workflow_approval_value_proceeds("yes"));
+    ASSERT_TRUE(workflow_approval_value_proceeds("ship"));
+    ASSERT_FALSE(workflow_approval_value_proceeds("no"));
+    ASSERT_FALSE(workflow_approval_value_proceeds("NO"));
+    ASSERT_FALSE(workflow_approval_value_proceeds("<timeout>"));
+
+    // Executing pauses with the choices + timeout captured on the record.
+    auto rec = execute_workflow_persisted(ex.value().def, wf.string(), cfg, nullptr, nullptr, "manual", "");
+    ASSERT_OK(rec);
+    ASSERT_TRUE(rec.value().status == WorkflowRunStatus::WaitingForApproval);
+    ASSERT_EQ(rec.value().pending_approval_choices.size(), 3u);
+    ASSERT_EQ(rec.value().pending_approval_timeout_ms, 30ull * 60 * 1000);
+    ASSERT_EQ(rec.value().pending_approval_question, "Ship it?");
+    const std::string run_id = rec.value().run_id;
+    auto loaded = load_workflow_run(run_id);  // round-trip through JSON
+    ASSERT_OK(loaded);
+    ASSERT_EQ(loaded.value().pending_approval_choices.size(), 3u);
+    ASSERT_EQ(loaded.value().pending_approval_choices[1].value, "hold");
+    ASSERT_TRUE(loaded.value().pending_approval_choices[1].require_reason);
+    ASSERT_EQ(loaded.value().pending_approval_timeout_ms, 30ull * 60 * 1000);
+
+    // Choice answering: unknown value refuses and the run stays waiting.
+    ASSERT_FALSE(answer_workflow_approval_choice(run_id, "nope", "", cfg, nullptr).ok);
+    auto still = load_workflow_run(run_id);
+    ASSERT_OK(still);
+    ASSERT_TRUE(still.value().status == WorkflowRunStatus::WaitingForApproval);
+    // requireReason choice with an empty reason refuses; with a reason it
+    // proceeds (resumes -> the gated step fails fast on the unknown provider).
+    ASSERT_FALSE(answer_workflow_approval_choice(run_id, "hold", "   ", cfg, nullptr).ok);
+    auto answered = answer_workflow_approval_choice(run_id, "hold", "need review", cfg, nullptr);
+    ASSERT_OK(answered);
+    ASSERT_TRUE(answered.value().status == WorkflowRunStatus::Failed);
+    ASSERT_EQ(answered.value().approvals.at("s1"), "hold");
+    ASSERT_EQ(answered.value().approval_reasons.at("s1"), "need review");
+
+    // Binary gates accept only yes/no as choices.
+    const fs::path bin = home.dir / "binary.json";
+    {
+        std::ofstream out(bin);
+        out << "{\"steps\":[{\"id\":\"b1\",\"prompt\":\"p\",\"model\":\"zzunknownprovider/model-x\",\"approval\":true}]}";
+    }
+    auto binex = load_workflow_file_ex(bin);
+    ASSERT_OK(binex);
+    auto brec = execute_workflow_persisted(binex.value().def, bin.string(), cfg, nullptr, nullptr, "manual", "");
+    ASSERT_OK(brec);
+    const std::string bin_id = brec.value().run_id;
+    ASSERT_FALSE(answer_workflow_approval_choice(bin_id, "maybe", "", cfg, nullptr).ok);
+    auto byes = answer_workflow_approval_choice(bin_id, "yes", "", cfg, nullptr);
+    ASSERT_OK(byes);
+    ASSERT_TRUE(byes.value().status == WorkflowRunStatus::Failed);  // resumed, provider fail-fast
+    ASSERT_EQ(byes.value().approvals.at("b1"), "yes");
+    auto brec2 = execute_workflow_persisted(binex.value().def, bin.string(), cfg, nullptr, nullptr, "manual", "");
+    ASSERT_OK(brec2);
+    auto bno = answer_workflow_approval_choice(brec2.value().run_id, "no", "", cfg, nullptr);
+    ASSERT_OK(bno);
+    ASSERT_TRUE(bno.value().status == WorkflowRunStatus::Cancelled);
+
+    // Timeout sweep: due runs are auto-answered "<timeout>" and cancelled;
+    // not-due and no-timeout runs are untouched; the sweep is idempotent.
+    auto trec = execute_workflow_persisted(ex.value().def, wf.string(), cfg, nullptr, nullptr, "manual", "");
+    ASSERT_OK(trec);
+    const std::string timeout_id = trec.value().run_id;
+    auto no_timeout = execute_workflow_persisted(binex.value().def, bin.string(), cfg, nullptr, nullptr, "manual", "");
+    ASSERT_OK(no_timeout);
+    const std::string no_timeout_id = no_timeout.value().run_id;
+    const uint64_t now = unix_time_ms();
+    {
+        auto r = load_workflow_run(timeout_id);
+        ASSERT_OK(r);
+        r.value().approval_requested_at = now - 31ull * 60 * 1000;  // rewind past the 30m timeout
+        ASSERT_OK(save_workflow_run(r.value()));
+    }
+    auto swept = sweep_timed_out_approvals(now);
+    ASSERT_OK(swept);
+    ASSERT_EQ(swept.value().size(), 1u);
+    ASSERT_EQ(swept.value()[0].run_id, timeout_id);
+    ASSERT_TRUE(swept.value()[0].status == WorkflowRunStatus::Cancelled);
+    ASSERT_EQ(swept.value()[0].approvals.at("s1"), "<timeout>");
+    ASSERT_TRUE(swept.value()[0].error.find("timed out") != std::string::npos);
+    auto after = load_workflow_run(no_timeout_id);
+    ASSERT_OK(after);
+    ASSERT_TRUE(after.value().status == WorkflowRunStatus::WaitingForApproval);  // no timeout: untouched
+    auto again = sweep_timed_out_approvals(now);
+    ASSERT_OK(again);
+    ASSERT_EQ(again.value().size(), 0u);  // idempotent
+
+    // A waiting run whose timeout has not elapsed yet is left alone.
+    auto nrec = execute_workflow_persisted(ex.value().def, wf.string(), cfg, nullptr, nullptr, "manual", "");
+    ASSERT_OK(nrec);
+    auto not_due = sweep_timed_out_approvals(unix_time_ms());
+    ASSERT_OK(not_due);
+    ASSERT_EQ(not_due.value().size(), 0u);
+    auto nstill = load_workflow_run(nrec.value().run_id);
+    ASSERT_OK(nstill);
+    ASSERT_TRUE(nstill.value().status == WorkflowRunStatus::WaitingForApproval);
+}
+
 TEST(shell_desktop_snooze_helpers) {
     TestHomeGuard home("gc_snooze");
     const uint64_t now = unix_time_ms();

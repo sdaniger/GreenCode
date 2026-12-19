@@ -17,15 +17,41 @@
 // entry may call.
 //
 // Human approval (bounded design, mirrors t3code's ask/signal/withdraw):
-// a workflow step may declare "approval": true (or a question string) in the
-// workflow JSON/TOML. The run pauses BEFORE executing that step once its
-// dependencies are done; the record persists as "waiting_for_approval" with
-// the completed step outputs and the pending question. `workflow approve
-// <run-id> --yes` resumes by re-running the engine with the completed steps
-// skipped (resume-by-replay); `--no` rejects and cancels the run;
+// a workflow step may declare "approval" in the workflow JSON/TOML in three
+// forms:
+//   "approval": true                      binary gate; question = "question"/"title" or the prompt
+//   "approval": "<question>"              binary gate with an explicit question string
+//   "approval": { "question": "...",      object form (t3code ask() parity):
+//                 "choices": [ {"value": "yes", "description": "...",
+//                               "requireReason": true}, ... ],
+//                 "timeout": "30m" }
+// The run pauses BEFORE executing that step once its dependencies are done;
+// the record persists as "waiting_for_approval" with the completed step
+// outputs and the pending question (plus the gate's choices and timeout for
+// object-form gates). `workflow approve <run-id> --yes` resumes by re-running
+// the engine with the completed steps skipped (resume-by-replay); `--no`
+// rejects and cancels the run; `--choice <value>` answers an object-form gate
+// with a specific choice (a requireReason choice refuses an empty --reason).
 // `workflow cancel <run-id>` withdraws a waiting run; `workflow questions`
-// lists waiting runs (t3code's "Needs you"). Resume re-reads the workflow
-// file and fails closed if it changed incompatibly.
+// lists waiting runs and their choices (t3code's "Needs you"). Resume re-reads
+// the workflow file and fails closed if it changed incompatibly.
+//
+// Decisions persist per step in `approvals` (step id -> decision value:
+// "yes" | "no" | a choice value | "<timeout>") and `approval_reasons`, so
+// chained gates are not re-asked on resume. workflow_approval_value_proceeds()
+// maps a decision value to proceed-vs-cancel and is used both when answering
+// and when rebuilding the approved-set on resume.
+//
+// Approval timeouts: an object-form gate may declare "timeout" (parsed with
+// parse_interval_ms; a step-level "approval_timeout" alias covers the
+// true/string forms). The `workflow run --due` sweep (run_due_workflow_schedules)
+// also sweeps waiting runs via sweep_timed_out_approvals(): a waiting run whose
+// approval_requested_at + timeout <= now is auto-answered with the decision
+// "<timeout>" and CANCELLED with a 'timed out waiting for approval' error.
+// DEVIATION from t3code: t3code's ask() returns None on timeout and lets the
+// workflow body decide; GreenCode workflows are a static step graph with no
+// body code to branch, so the binary flow cancels the run instead. Runs
+// without a timeout are never auto-answered.
 
 #include <atomic>
 #include <cstdint>
@@ -57,6 +83,15 @@ enum class WorkflowRunStatus : uint8_t {
 const char* workflow_run_status_to_str(WorkflowRunStatus s);
 WorkflowRunStatus workflow_run_status_from_str(std::string_view s);
 
+// One selectable answer on an object-form approval gate (t3code's
+// { value, description, requireReason } choice object). require_reason means
+// the gate refuses an empty --reason when this choice is picked.
+struct WorkflowApprovalChoice {
+    std::string value;
+    std::string description;
+    bool require_reason = false;
+};
+
 // One executed workflow run (manual `workflow run <file>` or schedule-triggered).
 struct WorkflowRunRecord {
     std::string run_id;
@@ -77,7 +112,12 @@ struct WorkflowRunRecord {
     std::string pending_approval_step;      // gated step id (the "question name")
     std::string pending_approval_question;  // display text for `workflow questions`
     uint64_t approval_requested_at = 0;     // when the run paused on this gate
-    std::map<std::string, std::string> approvals;        // step id -> "yes" | "no"
+    // Object-form gate extras, captured at pause time so `workflow questions`
+    // and the timeout sweep never need to re-read the workflow file.
+    std::vector<WorkflowApprovalChoice> pending_approval_choices;  // empty = binary yes/no gate
+    uint64_t pending_approval_timeout_ms = 0;  // gate timeout; 0 = never auto-answered
+    std::map<std::string, std::string> approvals;        // step id -> decision value
+                                                        // ("yes"|"no"|choice value|"<timeout>")
     std::map<std::string, std::string> approval_reasons;  // step id -> --reason text
 
     Json to_json() const;
@@ -107,10 +147,14 @@ struct WorkflowSchedule {
 };
 
 // One human-approval gate parsed from a workflow file: the run pauses before
-// executing step_id until `workflow approve <run-id> --yes|--no` answers.
+// executing step_id until `workflow approve <run-id>` answers it. Binary gates
+// (true/string forms) carry no choices; object-form gates may declare choices
+// and a timeout.
 struct WorkflowApprovalGate {
     std::string step_id;
     std::string question;  // display text (step "question"/"title", else the step prompt)
+    std::vector<WorkflowApprovalChoice> choices;  // empty = binary yes/no gate
+    uint64_t timeout_ms = 0;                       // 0 = no timeout (never auto-answered)
 };
 
 // WorkflowDef plus the approval gates parsed from the same file. agent.hpp's
@@ -123,8 +167,11 @@ struct WorkflowFileEx {
 
 // Same parsing as load_workflow_file, additionally extracting per-step
 // "approval" gates. A step declares a gate with "approval": true (question
-// text defaults to the step prompt, overridable via "question"/"title") or
-// "approval": "<question text>". Any other approval type is a parse error.
+// text defaults to the step prompt, overridable via "question"/"title"),
+// "approval": "<question text>", or the object form "approval": {"question":
+// "...", "choices": [...], "timeout": "30m"}. A step-level "approval_timeout"
+// alias adds a timeout to the true/string forms. Any other approval type, an
+// unknown object key, or an invalid choice/timeout is a parse error.
 Result<WorkflowFileEx> load_workflow_file_ex(const std::filesystem::path& path);
 
 std::filesystem::path workflow_runs_dir();
@@ -183,6 +230,13 @@ Result<WorkflowRunRecord> execute_workflow_persisted(const WorkflowDef& wf,
 // Runs waiting on a human answer, longest-waiting first (t3code "Needs you").
 Result<std::vector<WorkflowRunRecord>> list_pending_approvals();
 
+// True when a recorded decision value means "proceed" (resume past the gate)
+// rather than "reject" (cancel the run). "yes" and any object-form choice
+// value proceed; "no" (case-insensitive) and the auto-answered "<timeout>"
+// marker do not. Used both when answering a gate and when rebuilding the
+// approved-set on resume, so chained gates are never re-asked.
+bool workflow_approval_value_proceeds(const std::string& value);
+
 // Answers the pending approval question of a waiting run (mirrors t3code
 // `workflow signal` / `workflow withdraw`). approve=true records a "yes"
 // decision and resumes the run synchronously from the gated step, skipping
@@ -198,11 +252,36 @@ Result<WorkflowRunRecord> answer_workflow_approval(const std::string& run_id_or_
                                                    const Config& cfg,
                                                    EventQueue* events);
 
+// Answers a waiting run's gate with a specific choice value (mirrors t3code
+// `workflow signal '{"choice": ...}'`). The value must be one of the gate's
+// declared choices (a binary yes/no gate accepts "yes"/"no"); a declared
+// choice with requireReason refuses an empty reason. Records the decision
+// (choice value + reason) in approvals/approval_reasons, then resumes the run
+// when the choice proceeds (workflow_approval_value_proceeds) or cancels it
+// when it is a rejection ("no"). Fails closed, leaving the run waiting, on an
+// unknown choice, a missing required reason, or an incompatible file edit.
+Result<WorkflowRunRecord> answer_workflow_approval_choice(const std::string& run_id_or_prefix,
+                                                          const std::string& choice,
+                                                          const std::string& reason,
+                                                          const Config& cfg,
+                                                          EventQueue* events);
+
 // Cancels a run that is waiting for approval (mirrors t3code
 // `workflow withdraw` + `workflow cancel`). Refuses runs in any other status:
 // a genuinely running run belongs to its live process.
 Result<WorkflowRunRecord> cancel_workflow_run(const std::string& run_id_or_prefix,
                                               const std::string& reason);
+
+// Sweeps waiting runs whose approval timeout has elapsed: each run whose
+// approval_requested_at + pending_approval_timeout_ms <= now_ms is
+// auto-answered with the decision "<timeout>" and cancelled with a 'timed out
+// waiting for approval' error (see the header note for the t3code deviation).
+// Runs without a timeout (pending_approval_timeout_ms == 0) are never
+// auto-answered. Returns the records it timed out (empty when none);
+// idempotent — an already-answered run is no longer waiting. The timeout is
+// read from the persisted record (captured at pause time), so the sweep does
+// not re-read the workflow file.
+Result<std::vector<WorkflowRunRecord>> sweep_timed_out_approvals(uint64_t now_ms);
 
 // Outcome of one schedule during a due sweep.
 struct ScheduleSweepOutcome {
@@ -217,6 +296,12 @@ struct ScheduleSweepOutcome {
 // through run_workflow, a run record is persisted, and the schedule state
 // (next_due_at, last_run_*, run_count) is updated. Returns one outcome per
 // schedule, ordered by next_due_at.
+//
+// The sweep ALSO auto-answers waiting runs whose approval timeout has elapsed
+// (via sweep_timed_out_approvals, called first): those runs are persisted as
+// cancelled with a "<timeout>" decision. They do not appear in the returned
+// vector (one outcome per schedule); callers that want to report them call
+// sweep_timed_out_approvals() directly (it is idempotent).
 Result<std::vector<ScheduleSweepOutcome>> run_due_workflow_schedules(const Config& cfg,
                                                                      EventQueue* events,
                                                                      uint64_t now_ms);
