@@ -4463,11 +4463,22 @@ TEST(orchestrator_validation_pipeline_fanout_and_failure_skip) {
 
 namespace {
 
-// Runs one prompt through the session worker and returns every event it emitted.
+// Runs one explicit-generation prompt through the session worker and returns
+// every event it emitted. Pop-derived tests use run_automatic_prompt_events.
 std::vector<Event> run_prompt_events(AgentSession& session, const std::string& text) {
     auto res = session.send_prompt(text);
     if (!res.ok) {
         fail(__FILE__, __LINE__, "send_prompt failed: " + res.err);
+        return {};
+    }
+    session.wait_idle();
+    return session.events().drain();
+}
+
+std::vector<Event> run_automatic_prompt_events(AgentSession& session, const std::string& text) {
+    auto res = session.send_prompt_automatic(text);
+    if (!res.ok) {
+        fail(__FILE__, __LINE__, "send_prompt_automatic failed: " + res.err);
         return {};
     }
     session.wait_idle();
@@ -4489,6 +4500,15 @@ bool events_have_kind(const std::vector<Event>& evs, Event::Kind kind) {
         if (e.kind == kind) return true;
     }
     return false;
+}
+
+bool cancel_file_value_for_test(const std::string& id) {
+    auto result = cancel_file_requested(id);
+    if (!result) {
+        fail(__FILE__, __LINE__, "cancel_file_requested failed: " + result.err);
+        return false;
+    }
+    return result.value();
 }
 
 SessionMeta make_slash_meta(const fs::path& cwd, const std::string& model = "anthropic/claude-sonnet-5-5") {
@@ -5459,24 +5479,455 @@ TEST(turn_marker_lifecycle_staleness_and_turn_cleanup) {
     ASSERT_FALSE(fs::exists(turn_marker_path(meta.id)));
 }
 
-TEST(cancel_request_file_consume_on_read_and_reset_on_turn_start) {
+TEST(cancel_request_file_consume_on_read_and_honored_at_marker) {
     TestHomeGuard home("gc_cancel_file");
     const std::string id = "bbbbbbbb-0000-4000-8000-0000000000ct";
 
-    ASSERT_FALSE(cancel_file_requested(id));
-    request_turn_cancel(id);
+    ASSERT_FALSE(cancel_file_value_for_test(id));
+    ASSERT_OK(request_turn_cancel(id));
     ASSERT_TRUE(fs::exists(cancel_request_path(id)));
-    // Consume-on-read: the first check sees it, the second does not.
-    ASSERT_TRUE(cancel_file_requested(id));
-    ASSERT_FALSE(cancel_file_requested(id));
+    ASSERT_TRUE(cancel_file_value_for_test(id));
+    ASSERT_FALSE(cancel_file_value_for_test(id));
     ASSERT_FALSE(fs::exists(cancel_request_path(id)));
 
-    // A leftover request is cleared when a new turn starts.
-    request_turn_cancel(id);
+    // Marker creation must not erase a request that no worker observed.
+    ASSERT_OK(request_turn_cancel(id));
     ASSERT_TRUE(fs::exists(cancel_request_path(id)));
     write_turn_marker(id);
+    ASSERT_TRUE(fs::exists(cancel_request_path(id)));
+    ASSERT_TRUE(cancel_file_value_for_test(id));
     ASSERT_FALSE(fs::exists(cancel_request_path(id)));
     clear_turn_marker(id);
+}
+
+TEST(agent_cancel_explicit_send_discards_stale_file) {
+    TestHomeGuard home("gc_cancel_explicit_stale_file");
+    auto store = std::make_shared<SessionStore>();
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_OK(store->save_meta(meta));
+    AgentSession session(Config::defaults(), meta, store);
+
+    // This request predates the explicit user action and belongs to the old
+    // generation. It is intentionally acknowledged, not allowed to cancel the
+    // fresh user turn. The post-Done automatic case is tested separately.
+    ASSERT_OK(request_turn_cancel(meta.id));
+    ASSERT_TRUE(fs::exists(cancel_request_path(meta.id)));
+    const auto evs = run_prompt_events(session, "explicit user with stale cancel");
+    ASSERT_TRUE(events_have_kind(evs, Event::Kind::UserMessageCommitted));
+    ASSERT_TRUE(events_text_of(evs, Event::Kind::Error).find("unknown provider") !=
+                std::string::npos);
+    ASSERT_NE(events_text_of(evs, Event::Kind::Done), std::string("cancelled"));
+    ASSERT_FALSE(fs::exists(cancel_request_path(meta.id)));
+}
+
+TEST(agent_cancel_file_before_automatic_turn_start_is_honored) {
+    TestHomeGuard home("gc_cancel_before_turn");
+    auto store = std::make_shared<SessionStore>();
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_OK(store->save_meta(meta));
+    AgentSession session(Config::defaults(), meta, store);
+
+    // Model a queued automatic pop followed by a cross-process request before
+    // its send. This is distinct from the explicit stale-file control above.
+    session.enqueue_turn("automatic turn must not reach a provider");
+    auto prompt = session.pop_next_queued_turn();
+    ASSERT_TRUE(prompt.has_value());
+    ASSERT_OK(request_turn_cancel(meta.id));
+    ASSERT_TRUE(fs::exists(cancel_request_path(meta.id)));
+    const auto evs = run_automatic_prompt_events(session, *prompt);
+    ASSERT_EQ(events_text_of(evs, Event::Kind::Done), std::string("cancelled"));
+    ASSERT_FALSE(events_have_kind(evs, Event::Kind::Error));
+    ASSERT_FALSE(events_have_kind(evs, Event::Kind::UserMessageCommitted));
+    ASSERT_FALSE(fs::exists(cancel_request_path(meta.id)));
+    const auto full = store->load_full(meta.id);
+    ASSERT_OK(full);
+    ASSERT_EQ(full.value().messages.size(), 0u);
+}
+
+TEST(agent_cancel_file_before_automatic_goal_turn_start_is_honored) {
+    TestHomeGuard home("gc_cancel_before_goal_turn");
+    auto store = std::make_shared<SessionStore>();
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_OK(store->save_meta(meta));
+    AgentSession session(Config::defaults(), meta, store);
+
+    const auto armed = run_prompt_events(session, "/goal cancel before synthetic turn");
+    ASSERT_FALSE(events_have_kind(armed, Event::Kind::Error));
+    ASSERT_TRUE(session.goal_armed());
+    auto prompt = session.pop_next_goal_continuation();
+    ASSERT_TRUE(prompt.has_value());
+    (void)session.events().drain();
+    ASSERT_OK(request_turn_cancel(meta.id));
+
+    const auto evs = run_automatic_prompt_events(session, *prompt);
+    ASSERT_EQ(events_text_of(evs, Event::Kind::Done), std::string("cancelled"));
+    ASSERT_FALSE(events_have_kind(evs, Event::Kind::Error));
+    ASSERT_FALSE(events_have_kind(evs, Event::Kind::UserMessageCommitted));
+    ASSERT_FALSE(session.goal_armed());
+    const auto persisted = store->load_meta(meta.id);
+    ASSERT_OK(persisted);
+    ASSERT_TRUE(persisted.value().goal.has_value());
+    ASSERT_TRUE(persisted.value().goal->paused);
+    const auto full = store->load_full(meta.id);
+    ASSERT_OK(full);
+    ASSERT_EQ(full.value().messages.size(), 0u);
+}
+
+TEST(agent_cancel_post_commit_blocks_queue_and_goal_pops) {
+    TestHomeGuard home("gc_cancel_post_commit_pop");
+    auto store = std::make_shared<SessionStore>();
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_OK(store->save_meta(meta));
+    AgentSession session(Config::defaults(), meta, store);
+
+    const auto armed = run_prompt_events(session, "/goal post-commit cancel");
+    ASSERT_EQ(events_text_of(armed, Event::Kind::Done), std::string(""));
+    ASSERT_TRUE(session.goal_armed());
+    session.enqueue_turn("user work must remain queued");
+    session.cancel();
+
+    ASSERT_EQ(session.pop_next_queued_turn(), std::nullopt);
+    ASSERT_EQ(session.queued_turns(),
+              std::vector<std::string>{"user work must remain queued"});
+    ASSERT_EQ(session.pop_next_goal_continuation(), std::nullopt);
+    const auto persisted = store->load_meta(meta.id);
+    ASSERT_OK(persisted);
+    ASSERT_TRUE(persisted.value().goal.has_value());
+    ASSERT_TRUE(persisted.value().goal->paused);
+
+    // Explicit user input is a fresh generation, unlike automatic pop->send.
+    const auto shown = run_prompt_events(session, "/goal show");
+    ASSERT_FALSE(events_have_kind(shown, Event::Kind::Error));
+    ASSERT_EQ(session.pop_next_queued_turn(),
+              std::optional<std::string>("user work must remain queued"));
+}
+
+TEST(agent_cancel_file_post_commit_blocks_queue_and_goal_pops) {
+    TestHomeGuard home("gc_cancel_file_post_commit_pop");
+    auto store = std::make_shared<SessionStore>();
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_OK(store->save_meta(meta));
+    AgentSession session(Config::defaults(), meta, store);
+
+    const auto armed = run_prompt_events(session, "/goal file post-commit cancel");
+    ASSERT_TRUE(session.goal_armed());
+    session.enqueue_turn("file-cancel user work");
+    ASSERT_OK(request_turn_cancel(meta.id));
+    ASSERT_EQ(session.pop_next_queued_turn(), std::nullopt);
+    ASSERT_FALSE(fs::exists(cancel_request_path(meta.id)));
+    ASSERT_EQ(session.queued_turns(),
+              std::vector<std::string>{"file-cancel user work"});
+    ASSERT_EQ(session.pop_next_goal_continuation(), std::nullopt);
+    const auto persisted = store->load_meta(meta.id);
+    ASSERT_OK(persisted);
+    ASSERT_TRUE(persisted.value().goal.has_value());
+    ASSERT_TRUE(persisted.value().goal->paused);
+}
+
+TEST(agent_cancel_pop_to_send_race_is_fail_closed) {
+    TestHomeGuard home("gc_cancel_pop_send_race");
+    auto store = std::make_shared<SessionStore>();
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_OK(store->save_meta(meta));
+    AgentSession session(Config::defaults(), meta, store);
+
+    const auto armed = run_prompt_events(session, "/goal pop send race");
+    ASSERT_TRUE(session.goal_armed());
+    auto prompt = session.pop_next_goal_continuation();
+    ASSERT_TRUE(prompt.has_value());
+    (void)session.events().drain();
+    session.cancel();
+
+    // The automatic path preserves the post-pop cancellation generation;
+    // the explicit fresh-generation control below intentionally differs.
+    const auto evs = run_automatic_prompt_events(session, *prompt);
+    ASSERT_EQ(events_text_of(evs, Event::Kind::Done), std::string("cancelled"));
+    ASSERT_FALSE(events_have_kind(evs, Event::Kind::Error));
+    ASSERT_FALSE(events_have_kind(evs, Event::Kind::UserMessageCommitted));
+    const auto persisted = store->load_meta(meta.id);
+    ASSERT_OK(persisted);
+    ASSERT_TRUE(persisted.value().goal.has_value());
+    ASSERT_TRUE(persisted.value().goal->paused);
+    const auto full = store->load_full(meta.id);
+    ASSERT_OK(full);
+    ASSERT_EQ(full.value().messages.size(), 0u);
+}
+
+TEST(agent_cancel_explicit_send_starts_fresh_generation) {
+    TestHomeGuard home("gc_cancel_explicit_fresh");
+    auto store = std::make_shared<SessionStore>();
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_OK(store->save_meta(meta));
+    AgentSession session(Config::defaults(), meta, store);
+
+    const auto armed = run_prompt_events(session, "/goal explicit fresh control");
+    ASSERT_EQ(events_text_of(armed, Event::Kind::Done), std::string(""));
+    session.cancel();
+    const auto evs = run_prompt_events(session, "explicit user after cancel");
+    ASSERT_TRUE(events_have_kind(evs, Event::Kind::UserMessageCommitted));
+    ASSERT_TRUE(events_text_of(evs, Event::Kind::Error).find("unknown provider") !=
+                std::string::npos);
+    ASSERT_NE(events_text_of(evs, Event::Kind::Done), std::string("cancelled"));
+}
+
+TEST(agent_cancel_explicit_resume_starts_fresh_generation) {
+    TestHomeGuard home("gc_cancel_explicit_resume");
+    auto store = std::make_shared<SessionStore>();
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_OK(store->save_meta(meta));
+    AgentSession session(Config::defaults(), meta, store);
+    const auto initial = run_prompt_events(session, "/help");
+    ASSERT_EQ(events_text_of(initial, Event::Kind::Done), std::string(""));
+    session.enqueue_turn("resume this queued user prompt");
+    session.cancel();
+    ASSERT_OK(request_turn_cancel(meta.id));
+
+    // Explicit Send-oldest-queued NOW/Resume deliberately bypasses only the
+    // automatic pop gate. It does not consume the file; fresh send_prompt does
+    // that acknowledgement under the mutation guard and clears the old flag.
+    auto prompt = session.pop_next_queued_turn_explicit();
+    ASSERT_EQ(prompt, std::optional<std::string>("resume this queued user prompt"));
+    ASSERT_TRUE(fs::exists(cancel_request_path(meta.id)));
+    const auto evs = run_prompt_events(session, *prompt);
+    ASSERT_TRUE(events_have_kind(evs, Event::Kind::UserMessageCommitted));
+    ASSERT_TRUE(events_text_of(evs, Event::Kind::Error).find("unknown provider") !=
+                std::string::npos);
+    ASSERT_NE(events_text_of(evs, Event::Kind::Done), std::string("cancelled"));
+    ASSERT_FALSE(fs::exists(cancel_request_path(meta.id)));
+    ASSERT_TRUE(session.queued_turns().empty());
+}
+
+TEST(agent_cancel_automatic_drain_preserves_queue_control) {
+    TestHomeGuard home("gc_cancel_automatic_queue_control");
+    auto store = std::make_shared<SessionStore>();
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_OK(store->save_meta(meta));
+    AgentSession session(Config::defaults(), meta, store);
+    const auto initial = run_prompt_events(session, "/help");
+    ASSERT_EQ(events_text_of(initial, Event::Kind::Done), std::string(""));
+    session.enqueue_turn("automatic drain must retain this prompt");
+    ASSERT_OK(request_turn_cancel(meta.id));
+
+    ASSERT_EQ(session.pop_next_queued_turn(), std::nullopt);
+    ASSERT_EQ(session.queued_turns(),
+              std::vector<std::string>{"automatic drain must retain this prompt"});
+    ASSERT_FALSE(fs::exists(cancel_request_path(meta.id)));
+    ASSERT_EQ(session.pop_next_goal_continuation(), std::nullopt);
+}
+
+TEST(agent_cancel_lock_fault_does_not_lose_delivery) {
+    TestHomeGuard home("gc_cancel_lock_fault");
+    const std::string id = "cccccccc-0000-4000-8000-0000000000lf";
+    fs::create_directories(SessionStore::sessions_dir());
+    // open(O_RDWR) on a directory fails the mutation guard while the sessions
+    // directory itself remains writable for atomic cancel-file fallback.
+    fs::create_directory(SessionStore::sessions_dir() / (id + ".mutation.lock"));
+
+    ASSERT_OK(request_turn_cancel(id));
+    ASSERT_TRUE(fs::exists(cancel_request_path(id)));
+    auto observed = cancel_file_requested(id);
+    ASSERT_OK(observed);
+    ASSERT_TRUE(observed.value());
+    ASSERT_FALSE(fs::exists(cancel_request_path(id)));
+    auto empty = cancel_file_requested(id);
+    ASSERT_FALSE(empty.ok);
+    ASSERT_TRUE(empty.err.find("cannot observe cancel request") != std::string::npos);
+}
+
+TEST(agent_cancel_observation_lock_fault_is_sticky) {
+    TestHomeGuard home("gc_cancel_observation_sticky");
+    auto store = std::make_shared<SessionStore>();
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_OK(store->save_meta(meta));
+    AgentSession session(Config::defaults(), meta, store);
+    const auto armed = run_prompt_events(session, "/goal sticky observation error");
+    ASSERT_FALSE(events_have_kind(armed, Event::Kind::Error));
+    ASSERT_TRUE(session.goal_armed());
+
+    const auto lock_path = SessionStore::sessions_dir() / (meta.id + ".mutation.lock");
+    std::error_code ec;
+    fs::remove_all(lock_path, ec);
+    fs::create_directory(lock_path);
+    ASSERT_TRUE(session.cancel_observed());
+    const auto observed_events = session.events().drain();
+    ASSERT_TRUE(events_text_of(observed_events, Event::Kind::Error)
+                    .find("Unable to observe cancellation") != std::string::npos);
+    ASSERT_FALSE(session.goal_armed());
+    ASSERT_EQ(session.pop_next_queued_turn(), std::nullopt);
+    ASSERT_EQ(session.pop_next_goal_continuation(), std::nullopt);
+
+    // The failed observation/pause must not be reported as a durable pause.
+    // Removing the fault does not clear the sticky runtime latch.
+    fs::remove_all(lock_path, ec);
+    const auto persisted = store->load_meta(meta.id);
+    ASSERT_OK(persisted);
+    ASSERT_TRUE(persisted.value().goal.has_value());
+    ASSERT_FALSE(persisted.value().goal->paused);
+    ASSERT_TRUE(session.cancel_observed());
+
+    // Only the explicit user entry point acknowledges the boundary and starts
+    // a fresh generation; it reaches the fail-fast provider as a control.
+    const auto evs = run_prompt_events(session, "explicit after sticky observation");
+    ASSERT_TRUE(events_have_kind(evs, Event::Kind::UserMessageCommitted));
+    ASSERT_TRUE(events_text_of(evs, Event::Kind::Error).find("unknown provider") !=
+                std::string::npos);
+    ASSERT_NE(events_text_of(evs, Event::Kind::Done), std::string("cancelled"));
+}
+
+TEST(agent_cancel_handoff_stale_file_is_acknowledged) {
+    TestHomeGuard home("gc_handoff_stale_cancel");
+    auto store = std::make_shared<SessionStore>();
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_OK(store->save_meta(meta));
+    AgentSession session(Config::defaults(), meta, store);
+    ASSERT_OK(request_turn_cancel(meta.id));
+
+    // Same-model handoff needs no provider and gives a deterministic successful
+    // oracle. The pre-existing request belongs to the old explicit generation.
+    auto result = session.handoff_model(meta.model, 100000);
+    ASSERT_OK(result);
+    ASSERT_TRUE(result.value().unchanged);
+    ASSERT_FALSE(result.value().cancelled);
+    ASSERT_FALSE(fs::exists(cancel_request_path(meta.id)));
+    const auto events = session.events().drain();
+    ASSERT_FALSE(events_have_kind(events, Event::Kind::Error));
+    const auto persisted = store->load_meta(meta.id);
+    ASSERT_OK(persisted);
+    ASSERT_EQ(persisted.value().model, meta.model);
+}
+
+TEST(agent_cancel_handoff_new_request_is_honored) {
+    TestHomeGuard home("gc_handoff_new_cancel");
+    auto store = std::make_shared<SessionStore>();
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_OK(store->save_meta(meta));
+    AgentSession session(Config::defaults(), meta, store);
+    std::vector<Event> events;
+    bool injected = false;
+    session.events().set_notify_callback([&]() {
+        if (injected) return;
+        for (auto& event : session.events().drain()) {
+            const bool started = event.name == "model_handoff" &&
+                                 event.input.get_str("status") == "started";
+            events.push_back(std::move(event));
+            if (started) {
+                injected = true;
+                auto delivery = request_turn_cancel(meta.id);
+                if (!delivery) fail(__FILE__, __LINE__, delivery.err);
+            }
+        }
+    });
+    auto result = session.handoff_model(meta.model, 100000);
+    session.events().set_notify_callback(nullptr);
+    for (auto& event : session.events().drain()) events.push_back(std::move(event));
+
+    ASSERT_TRUE(injected);
+    ASSERT_FALSE(result.ok);
+    ASSERT_TRUE(result.err.find("cancelled") != std::string::npos);
+    bool cancelled_event = false;
+    for (const auto& event : events) {
+        if (event.name == "model_handoff" && event.input.get_str("status") == "cancelled")
+            cancelled_event = true;
+    }
+    ASSERT_TRUE(cancelled_event);
+    ASSERT_FALSE(fs::exists(cancel_request_path(meta.id)));
+    const auto persisted = store->load_meta(meta.id);
+    ASSERT_OK(persisted);
+    ASSERT_EQ(persisted.value().model, meta.model);
+}
+
+TEST(agent_cancel_handoff_lock_fault_fails_closed) {
+    TestHomeGuard home("gc_handoff_lock_fault");
+    auto store = std::make_shared<SessionStore>();
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_OK(store->save_meta(meta));
+    AgentSession session(Config::defaults(), meta, store);
+    const auto lock_path = SessionStore::sessions_dir() / (meta.id + ".mutation.lock");
+    std::error_code ec;
+    fs::remove_all(lock_path, ec);
+    fs::create_directory(lock_path);
+
+    auto result = session.handoff_model(meta.model, 100000);
+    ASSERT_FALSE(result.ok);
+    ASSERT_TRUE(result.err.find("unable to observe cancellation") != std::string::npos);
+    ASSERT_TRUE(session.cancel_observed());
+    const auto events = session.events().drain();
+    ASSERT_TRUE(events_text_of(events, Event::Kind::Error)
+                    .find("unable to observe cancellation") != std::string::npos);
+    ASSERT_FALSE(fs::exists(turn_marker_path(meta.id)));
+    fs::remove_all(lock_path, ec);
+    const auto persisted = store->load_meta(meta.id);
+    ASSERT_OK(persisted);
+    ASSERT_EQ(persisted.value().model, meta.model);
+}
+
+TEST(agent_cancel_handoff_cancel_file_fault_fails_closed) {
+    TestHomeGuard home("gc_handoff_cancel_file_fault");
+    auto store = std::make_shared<SessionStore>();
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_OK(store->save_meta(meta));
+    AgentSession session(Config::defaults(), meta, store);
+    fs::create_directory(cancel_request_path(meta.id));
+
+    auto result = session.handoff_model(meta.model, 100000);
+    ASSERT_FALSE(result.ok);
+    ASSERT_TRUE(result.err.find("unable to observe cancellation") != std::string::npos);
+    ASSERT_TRUE(session.cancel_observed());
+    ASSERT_FALSE(fs::exists(turn_marker_path(meta.id)));
+    std::error_code ec;
+    fs::remove_all(cancel_request_path(meta.id), ec);
+    const auto persisted = store->load_meta(meta.id);
+    ASSERT_OK(persisted);
+    ASSERT_EQ(persisted.value().model, meta.model);
+}
+
+TEST(agent_goal_same_generation_observer_remains_single_consumer) {
+    TestHomeGuard home("gc_goal_same_generation_consumer");
+    auto store = std::make_shared<SessionStore>();
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    meta.goal = GoalState{"shared generation", true, 1};
+    ASSERT_OK(store->save_meta(meta));
+    AgentSession owner(Config::defaults(), meta, store);
+
+    const auto resumed = run_prompt_events(owner, "/goal resume");
+    ASSERT_FALSE(events_have_kind(resumed, Event::Kind::Error));
+    ASSERT_TRUE(owner.goal_armed());
+    const auto generation = owner.meta().goal->updated;
+    ASSERT_NE(generation, 1u);
+    const auto loaded = store->load_meta(meta.id);
+    ASSERT_OK(loaded);
+    AgentSession observer(Config::defaults(), loaded.value(), store);
+    ASSERT_EQ(observer.meta().goal->updated, generation);
+    ASSERT_FALSE(observer.goal_armed());
+    auto prompt = owner.pop_next_goal_continuation();
+    ASSERT_TRUE(prompt.has_value());
+    ASSERT_EQ(observer.pop_next_goal_continuation(), std::nullopt);
+    ASSERT_EQ(owner.pop_next_goal_continuation(), std::nullopt);
+    ASSERT_FALSE(observer.goal_armed());
+    ASSERT_TRUE(observer.events().drain().empty());
+}
+
+TEST(agent_goal_queue_priority_preserved) {
+    TestHomeGuard home("gc_goal_queue_priority");
+    auto store = std::make_shared<SessionStore>();
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_OK(store->save_meta(meta));
+    AgentSession session(Config::defaults(), meta, store);
+
+    const auto armed = run_prompt_events(session, "/goal user queue priority");
+    ASSERT_FALSE(events_have_kind(armed, Event::Kind::Error));
+    ASSERT_TRUE(session.goal_armed());
+    session.enqueue_turn("user first");
+    session.enqueue_turn("user second");
+    ASSERT_EQ(session.pop_next_queued_turn(), std::optional<std::string>("user first"));
+    ASSERT_EQ(session.pop_next_goal_continuation(), std::nullopt);
+    ASSERT_TRUE(session.goal_armed());
+    ASSERT_EQ(session.pop_next_queued_turn(), std::optional<std::string>("user second"));
+    auto goal = session.pop_next_goal_continuation();
+    ASSERT_TRUE(goal.has_value());
+    ASSERT_TRUE(goal->find("Goal criteria:\nuser queue priority\n") != std::string::npos);
+    ASSERT_EQ(session.pop_next_queued_turn(), std::nullopt);
+    ASSERT_EQ(session.pop_next_goal_continuation(), std::nullopt);
 }
 
 TEST(service_plist_and_unit_content) {
@@ -7427,6 +7878,26 @@ TEST(serve_cancel_route_semantics) {
         const std::string res = serve_roundtrip(cfg, token, raw);
         ASSERT_TRUE(res.find("401 Unauthorized") != std::string::npos);
     }
+}
+
+TEST(serve_cancel_delivery_failure_is_truthful) {
+    TestHomeGuard home("gc_serve_cancel_delivery_fault");
+    SessionStore store;
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_OK(store.save_meta(meta));
+    write_turn_marker(meta.id);
+    // A directory at the publication path makes both direct writes and atomic
+    // rename replacement fail while the running marker remains observable.
+    fs::create_directory(cancel_request_path(meta.id));
+
+    Config cfg = Config::defaults();
+    const std::string token = "testtoken123";
+    const std::string raw = serve_post_request("/api/threads/" + meta.id + "/cancel", "{}", token);
+    const std::string res = serve_roundtrip(cfg, token, raw);
+    ASSERT_TRUE(res.find("503") != std::string::npos);
+    ASSERT_TRUE(res.find("\"cancel_requested\":false") != std::string::npos);
+    ASSERT_TRUE(res.find("\"error\"") != std::string::npos);
+    clear_turn_marker(meta.id);
 }
 
 TEST(shell_desktop_session_switch_event_navigates) {

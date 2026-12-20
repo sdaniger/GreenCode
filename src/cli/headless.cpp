@@ -219,8 +219,13 @@ int run_turn(AgentSession& session, const std::string& prompt, const CliOptions&
              TurnStats& st) {
     std::string current = prompt;
     bool current_is_goal = false;
+    // The initial CLI prompt is an explicit user generation. Only iterations
+    // reached through the queue/goal pops below use the preserving automatic
+    // path; a new run_turn invocation starts fresh again.
+    bool current_is_automatic = false;
     for (;;) {
-        auto res = session.send_prompt(current);
+        auto res = current_is_automatic ? session.send_prompt_automatic(current)
+                                        : session.send_prompt(current);
         if (!res.ok) {
             if (current_is_goal) {
                 session.cancel();  // never retry a failed autonomous send
@@ -282,6 +287,7 @@ int run_turn(AgentSession& session, const std::string& prompt, const CliOptions&
         if (goal_next) emit_goal_prompt(*next, opts);
         current = std::move(*next);
         current_is_goal = goal_next;
+        current_is_automatic = true;
     }
 }
 

@@ -1257,9 +1257,10 @@ void write_turn_marker(const std::string& session_id) {
     file << static_cast<long long>(::getpid()) << " "
          << static_cast<long long>(unix_time_ms()) << "\n";
     file.close();
-    // A new turn starts clean: drop any cancel request left over from a
-    // previous turn that ended before consuming it.
-    std::filesystem::remove(cancel_request_path(session_id), ec);
+    // Marker publication is not cancel acknowledgement. In particular, never
+    // erase <id>.cancel here: a request present at this boundary must remain
+    // visible to the worker's checked observation. Explicit user sends acknowledge
+    // stale requests separately; automatic continuations must not do so.
 }
 
 void clear_turn_marker(const std::string& session_id) {
@@ -1300,25 +1301,123 @@ std::filesystem::path cancel_request_path(const std::string& session_id) {
     return SessionStore::sessions_dir() / (session_id + ".cancel");
 }
 
-void request_turn_cancel(const std::string& session_id) {
-    if (session_id.empty()) return;
-    const auto path = cancel_request_path(session_id);
-    std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
-    std::ofstream file(path, std::ios::binary | std::ios::trunc);
-    if (!file) return;
-    file << static_cast<long long>(::getpid()) << " "
-         << static_cast<long long>(unix_time_ms()) << "\n";
+namespace {
+
+std::atomic<uint64_t> cancel_sidecar_sequence{0};
+
+std::filesystem::path cancel_sidecar_path(const std::filesystem::path& path,
+                                          std::string_view kind) {
+    const auto sequence = cancel_sidecar_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+    return std::filesystem::path(path.string() + "." + std::string(kind) + "." +
+                                 std::to_string(static_cast<long long>(::getpid())) + "." +
+                                 std::to_string(static_cast<unsigned long long>(sequence)) + "." +
+                                 crypto::random_hex(6));
 }
 
-bool cancel_file_requested(const std::string& session_id) {
-    if (session_id.empty()) return false;
-    const auto path = cancel_request_path(session_id);
+std::string cancel_io_error(const std::string& action,
+                            const std::filesystem::path& path, int code) {
+    return action + " " + path.string() + ": " +
+           std::error_code(code, std::generic_category()).message();
+}
+
+Result<void> publish_cancel_request(const std::filesystem::path& path) {
     std::error_code ec;
-    if (!std::filesystem::exists(path, ec)) return false;
-    // Consume on read: one request cancels one turn boundary crossing.
-    std::filesystem::remove(path, ec);
-    return true;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec) return Result<void>::failure("cannot create cancel request directory: " + ec.message());
+
+    const std::string payload = std::to_string(static_cast<long long>(::getpid())) + " " +
+                                std::to_string(static_cast<long long>(unix_time_ms())) + "\n";
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        const auto temporary = cancel_sidecar_path(path, "publish");
+        const int fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            if (errno == EEXIST) continue;
+            return Result<void>::failure(cancel_io_error("cannot create cancel request", temporary, errno));
+        }
+        size_t written = 0;
+        int write_error = 0;
+        while (written < payload.size()) {
+            const ssize_t n = ::write(fd, payload.data() + written, payload.size() - written);
+            if (n > 0) {
+                written += static_cast<size_t>(n);
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            write_error = n < 0 ? errno : EIO;
+            break;
+        }
+        if (::close(fd) != 0 && write_error == 0) write_error = errno;
+        if (write_error != 0) {
+            std::error_code ignored;
+            std::filesystem::remove(temporary, ignored);
+            return Result<void>::failure(cancel_io_error("cannot write cancel request", temporary,
+                                                          write_error));
+        }
+        if (::rename(temporary.c_str(), path.c_str()) != 0) {
+            const int rename_error = errno;
+            std::error_code ignored;
+            std::filesystem::remove(temporary, ignored);
+            return Result<void>::failure(cancel_io_error("cannot publish cancel request", path,
+                                                          rename_error));
+        }
+        return Result<void>::success();
+    }
+    return Result<void>::failure("cannot allocate a unique cancel request temporary file");
+}
+
+Result<bool> claim_cancel_request(const std::filesystem::path& path, bool guarded,
+                                  const std::string& guard_error) {
+    struct stat info {};
+    if (::lstat(path.c_str(), &info) != 0) {
+        const int error = errno;
+        if (error == ENOENT && guarded) return Result<bool>::success(false);
+        std::string message = cancel_io_error("cannot observe cancel request", path, error);
+        if (!guarded && !guard_error.empty()) message += "; " + guard_error;
+        return Result<bool>::failure(message);
+    }
+    if (!S_ISREG(info.st_mode)) {
+        return Result<bool>::failure("cancel request is not a regular file: " + path.string());
+    }
+
+    // rename() is the consumption linearization point. A publisher either
+    // replaces the canonical path before this claim (and is observed here), or
+    // publishes a fresh canonical path afterwards (and remains for the next
+    // boundary). The unique claim prevents a later unlink from removing that
+    // newer request.
+    const auto observed = cancel_sidecar_path(path, "observed");
+    if (::rename(path.c_str(), observed.c_str()) != 0) {
+        const int error = errno;
+        if (error == ENOENT && guarded) return Result<bool>::success(false);
+        std::string message = cancel_io_error("cannot claim cancel request", path, error);
+        if (!guarded && !guard_error.empty()) message += "; " + guard_error;
+        return Result<bool>::failure(message);
+    }
+    if (::unlink(observed.c_str()) != 0) {
+        return Result<bool>::failure(cancel_io_error("cannot remove observed cancel request", observed,
+                                                      errno));
+    }
+    return Result<bool>::success(true);
+}
+
+}  // namespace
+
+Result<void> request_turn_cancel(const std::string& session_id) {
+    if (session_id.empty()) return Result<void>::failure("cannot request cancellation without a session id");
+    auto mutation = SessionStore::lock_mutation(session_id);
+    auto published = publish_cancel_request(cancel_request_path(session_id));
+    // Atomic publication remains useful when the lock sidecar itself is faulty.
+    // Success means the canonical request was published; observers still fail
+    // closed if they cannot serialize/claim it. If both operations fail, return
+    // both errors so serve/MCP never report a false successful cancellation.
+    if (!published && !mutation.ok() && !mutation.error().empty())
+        published.err = mutation.error() + "; " + published.err;
+    return published;
+}
+
+Result<bool> cancel_file_requested(const std::string& session_id) {
+    if (session_id.empty()) return Result<bool>::failure("cannot observe cancellation without a session id");
+    auto mutation = SessionStore::lock_mutation(session_id);
+    return claim_cancel_request(cancel_request_path(session_id), mutation.ok(), mutation.error());
 }
 
 // ---------------------------------------------------------------------------

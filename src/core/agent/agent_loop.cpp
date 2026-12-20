@@ -122,6 +122,27 @@ void emit_error_event(EventQueue& events, const std::string& text) {
     events.push(std::move(event));
 }
 
+// Read the checked cross-process primitive without taking AgentSession::state_mu_.
+// This is required in worker/finalizer paths that already hold state or mutation
+// locks. Errors return true so every caller fails closed, and the caller latches
+// the atomic plus emits the visible error at its own safe boundary.
+bool read_cancel_file_fail_closed(const std::string& session_id, std::string& error) {
+    error.clear();
+    if (session_id.empty()) return false;
+    auto observed = cancel_file_requested(session_id);
+    if (!observed) {
+        error = observed.err;
+        return true;
+    }
+    return observed.value();
+}
+
+void latch_cancel_observation_error(EventQueue& events, std::atomic<bool>& cancel_flag,
+                                    const std::string& error) {
+    cancel_flag.store(true, std::memory_order_release);
+    emit_error_event(events, "Unable to observe cancellation: " + error);
+}
+
 bool same_goal_state(const std::optional<GoalState>& a, const std::optional<GoalState>& b) {
     if (a.has_value() != b.has_value()) return false;
     if (!a) return true;
@@ -776,7 +797,32 @@ Result<ModelHandoffReport> AgentSession::handoff_model(std::string model, uint64
     // Promotion may have won while this handoff waited for worker_mu_.
     if (is_ephemeral()) return busy("model handoff requires a persisted thread");
     // A new explicit operation starts with a fresh cooperative cancellation
-    // generation, matching send_prompt. Esc after this point is honored.
+    // generation, matching send_prompt. Acknowledge a request that predates
+    // this handoff once under the same mutation guard; marker creation must not
+    // be the acknowledgement mechanism. Later requests remain visible to the
+    // impl's cancel_requested checks. Observation failure is fail-closed and
+    // never enters the handoff or reports a successful model switch.
+    std::string start_observation_error;
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        if (store_ && !meta_.id.empty()) {
+            auto mutation = SessionStore::lock_mutation(meta_.id);
+            if (!mutation.ok()) {
+                start_observation_error = mutation.error();
+            } else {
+                auto stale = cancel_file_requested(meta_.id);
+                if (!stale) start_observation_error = stale.err;
+                // stale.value() is intentionally ignored for this explicit
+                // operation, just as it is for explicit send_prompt.
+            }
+        }
+    }
+    if (!start_observation_error.empty()) {
+        cancel_flag_.store(true, std::memory_order_release);
+        auto failed = busy("unable to observe cancellation: " + start_observation_error);
+        cancel();  // no state/mutation guard remains held; disk errors stay visible
+        return failed;
+    }
     cancel_flag_.store(false, std::memory_order_release);
     auto result = handoff_model_impl(model, token_budget);
     if (handoff_goal_cancel_) cancel();  // impl returned; no CAS guard remains
@@ -805,8 +851,12 @@ Result<ModelHandoffReport> AgentSession::handoff_model_impl(
 
     auto cancel_requested = [&]() {
         if (cancel_flag_.load(std::memory_order_acquire)) return true;
-        if (!meta.id.empty() && cancel_file_requested(meta.id)) {
-            cancel_flag_.store(true, std::memory_order_release);
+        std::string observation_error;
+        if (read_cancel_file_fail_closed(meta.id, observation_error)) {
+            if (!observation_error.empty())
+                latch_cancel_observation_error(events_, cancel_flag_, observation_error);
+            else
+                cancel_flag_.store(true, std::memory_order_release);
             return true;
         }
         return false;
@@ -1099,6 +1149,10 @@ bool AgentSession::try_run_model_handoff(const std::string& text) {
         budget = default_handoff_budget(cfg, session, report.model);
     }
 
+    // This worker route is reached through send_prompt_impl: the explicit send
+    // acknowledged stale state before launch. The worker start gate and this
+    // impl's cancel_requested checks honor later requests around its marker.
+    // Do not add a second acknowledgement here.
     auto result = handoff_model_impl(report.model, budget);
     if (handoff_goal_cancel_) cancel();  // impl returned; no CAS guard remains
     handoff_committed_ = result.ok && !result.value().unchanged;
@@ -1134,6 +1188,15 @@ void AgentSession::update_config(Config cfg) {
 }
 
 Result<void> AgentSession::send_prompt(std::string text, std::vector<ImageAttachment> images) {
+    return send_prompt_impl(std::move(text), std::move(images), false);
+}
+
+Result<void> AgentSession::send_prompt_automatic(std::string text, std::vector<ImageAttachment> images) {
+    return send_prompt_impl(std::move(text), std::move(images), true);
+}
+
+Result<void> AgentSession::send_prompt_impl(std::string text, std::vector<ImageAttachment> images,
+                                            bool automatic) {
     // A real prompt must be promoted by AppState first. Fail before creating a
     // worker, turn marker, lock sidecar, transcript record, or provider request.
     if (is_ephemeral() && !AgentSession::is_slash_command(text))
@@ -1158,20 +1221,58 @@ Result<void> AgentSession::send_prompt(std::string text, std::vector<ImageAttach
             return Result<void>::failure("Agent session has a model handoff in progress");
     }
     // Join without state_mu_ held: the finishing worker's finalizer may need
-    // that mutex to push Done. send_prompt callers are serialized by worker_mu_,
+    // that mutex to push Done. send_prompt_impl callers are serialized by worker_mu_,
     // so no new turn can start between the check above and this join.
     if (worker_.joinable() && worker_.get_id() != std::this_thread::get_id()) worker_.join();
+    std::string start_error;
+    bool cancel_before_start = false;
     {
-        std::lock_guard<std::mutex> lock(state_mu_);
+        std::unique_lock<std::mutex> lock(state_mu_);
         // A handoff can begin while the old worker is being reaped; recheck
         // both flags before publishing the new running generation.
         if (running_.load(std::memory_order_acquire))
             return Result<void>::failure("Agent session is already running");
         if (handoff_active_.load(std::memory_order_acquire))
             return Result<void>::failure("Agent session has a model handoff in progress");
-        cancel_flag_.store(false, std::memory_order_release);
-        turn_committed_.store(false, std::memory_order_release);
-        running_.store(true, std::memory_order_release);
+
+        // Both paths serialize with publishers and pop observers. Explicit
+        // input acknowledges a pre-existing request as stale; automatic input
+        // consumes it as cancellation and preserves the latched generation.
+        if (!is_ephemeral() && store_ && !meta_.id.empty()) {
+            auto mutation = SessionStore::lock_mutation(meta_.id);
+            if (!mutation.ok()) {
+                start_error = mutation.error();
+            } else {
+                auto observed = cancel_file_requested(meta_.id);
+                if (!observed) {
+                    start_error = observed.err;
+                } else if (automatic &&
+                           (observed.value() || cancel_flag_.load(std::memory_order_acquire))) {
+                    cancel_before_start = true;
+                }
+                // For explicit input, observed.value() is intentionally ignored:
+                // this is the user acknowledgement, not an automatic drain.
+            }
+        } else if (automatic && cancel_flag_.load(std::memory_order_acquire)) {
+            cancel_before_start = true;
+        }
+        if (start_error.empty()) {
+            if (!automatic) cancel_flag_.store(false, std::memory_order_release);
+            if (cancel_before_start) cancel_flag_.store(true, std::memory_order_release);
+            turn_committed_.store(false, std::memory_order_release);
+            running_.store(true, std::memory_order_release);
+        }
+    }
+    if (!start_error.empty()) {
+        cancel_flag_.store(true, std::memory_order_release);
+        emit_error_event(events_, "Unable to serialize turn-start cancellation: " + start_error);
+        return Result<void>::failure("Unable to start agent turn: " + start_error);
+    }
+    if (automatic && cancel_before_start) {
+        // Pause/disarm before the worker emits its cancelled Done. No provider
+        // or user-message commit is reachable because the start gate below
+        // observes the preserved flag and returns before dispatch.
+        cancel();  // worker_mu_ is held, but state/mutation guards are not
     }
     try {
         worker_ = std::thread(&AgentSession::run_turn_worker, this, std::move(text), std::move(images));
@@ -1373,17 +1474,57 @@ void AgentSession::clear_queued_turns() {
 }
 
 std::optional<std::string> AgentSession::pop_next_queued_turn() {
+    return pop_next_queued_turn_impl(true);
+}
+
+std::optional<std::string> AgentSession::pop_next_queued_turn_explicit() {
+    return pop_next_queued_turn_impl(false);
+}
+
+std::optional<std::string> AgentSession::pop_next_queued_turn_impl(bool observe_cancellation) {
+    // Automatic Done drains observe before command I/O and again after it,
+    // then close the final observation/pop race with the durable save's guard.
+    // The explicit Resume variant deliberately skips only those observations;
+    // its following fresh send_prompt performs the stale-file acknowledgement.
+    if (observe_cancellation && cancel_observed()) return std::nullopt;
     apply_pending_queue_commands();
+    if (observe_cancellation && cancel_observed()) return std::nullopt;
+
     std::optional<std::string> next;
     std::string persistence_error;
+    std::string observation_error;
+    bool cancelled = false;
     {
         std::unique_lock<std::mutex> lock(state_mu_);
-        if (meta_.queue.empty()) return std::nullopt;
-        next = meta_.queue.front();
-        std::vector<std::string> remaining = meta_.queue;
-        remaining.erase(remaining.begin());
-        auto result = save_queue_locked(remaining);
-        if (!result) persistence_error = result.err;
+        std::optional<SessionStore::MutationGuard> mutation;
+        if (!is_ephemeral() && store_ && !meta_.id.empty()) {
+            mutation.emplace(SessionStore::lock_mutation(meta_.id));
+            if (!mutation->ok()) {
+                if (observe_cancellation) observation_error = mutation->error();
+                else persistence_error = mutation->error();
+            }
+        }
+        if (observe_cancellation && observation_error.empty()) {
+            cancelled = mutation ? cancel_observed_locked(observation_error)
+                                 : cancel_flag_.load(std::memory_order_acquire);
+        }
+        if (observation_error.empty() && persistence_error.empty() && !cancelled &&
+            !meta_.queue.empty()) {
+            next = meta_.queue.front();
+            std::vector<std::string> remaining = meta_.queue;
+            remaining.erase(remaining.begin());
+            auto result = save_queue_locked(remaining);
+            if (!result) persistence_error = result.err;
+        }
+    }
+    if (!observation_error.empty()) {
+        latch_cancel_observation_error(events_, cancel_flag_, observation_error);
+        cancel();
+        return std::nullopt;
+    }
+    if (cancelled) {
+        cancel();  // no state/mutation guard remains held
+        return std::nullopt;
     }
     if (!persistence_error.empty()) {
         emit_error_event(events_, "Unable to pop queued turn: " + persistence_error);
@@ -1396,9 +1537,12 @@ std::optional<std::string> AgentSession::pop_next_goal_continuation() {
     // Drafts have no durable goal or autonomous continuation. Return before
     // queue command processing or load_meta can create lock/metadata sidecars.
     if (is_ephemeral()) return std::nullopt;
+    if (cancel_observed()) return std::nullopt;
     // Queue commands may have arrived since the frontend's Done event. Check
     // them here as well as in the finalizer so user work always has priority.
     apply_pending_queue_commands();
+    if (cancel_observed()) return std::nullopt;
+
     SessionMeta snapshot;
     std::string prompt;
     std::string persistence_error;
@@ -1406,9 +1550,33 @@ std::optional<std::string> AgentSession::pop_next_goal_continuation() {
     bool cap_reached = false;
     {
         std::unique_lock<std::mutex> lock(state_mu_);
+        std::optional<SessionStore::MutationGuard> mutation;
+        std::string observation_error;
+        if (store_ && !meta_.id.empty()) {
+            mutation.emplace(SessionStore::lock_mutation(meta_.id));
+            if (!mutation->ok()) observation_error = mutation->error();
+        }
+        bool cancelled = false;
+        if (observation_error.empty())
+            cancelled = cancel_observed_locked(observation_error);
+        if (!observation_error.empty() || cancelled) {
+            // Fail closed without claiming an unknown disk pause. Release in
+            // state -> mutation reverse order before re-entering cancel().
+            goal_continuation_pending_ = false;
+            goal_turn_active_ = false;
+            mutation.reset();
+            lock.unlock();
+            if (!observation_error.empty())
+                latch_cancel_observation_error(events_, cancel_flag_, observation_error);
+            cancel();
+            return std::nullopt;
+        }
+
         std::string reload_error;
         if (store_ && !meta_.id.empty()) {
-            auto disk = store_->load_meta(meta_.id);  // state -> mutation
+            // Reentrant with the boundary guard: reload, observation and the
+            // prompt/cap decision share one state -> mutation critical section.
+            auto disk = store_->load_meta(meta_.id);
             if (disk) {
                 if (!same_goal_state(meta_.goal, disk.value().goal)) {
                     meta_.goal = disk.value().goal;
@@ -1424,6 +1592,7 @@ std::optional<std::string> AgentSession::pop_next_goal_continuation() {
         if (!reload_error.empty()) {
             goal_continuation_pending_ = false;
             goal_turn_active_ = false;
+            mutation.reset();
             lock.unlock();
             emit_error_event(events_, "Unable to reload goal before continuation: " + reload_error);
             return std::nullopt;
@@ -1579,6 +1748,54 @@ void AgentSession::cancel() {
     }
 }
 
+bool AgentSession::cancel_observed_locked(std::string& error) {
+    error.clear();
+    if (cancel_flag_.load(std::memory_order_acquire)) return true;
+    if (is_ephemeral() || !store_ || meta_.id.empty()) return false;
+    // The caller holds the outer mutation guard; this public primitive is
+    // reentrant on the owning thread and therefore cannot self-deadlock.
+    auto observed = cancel_file_requested(meta_.id);
+    if (!observed) {
+        error = observed.err;
+        return true;
+    }
+    if (observed.value()) {
+        cancel_flag_.store(true, std::memory_order_release);
+        return true;
+    }
+    return cancel_flag_.load(std::memory_order_acquire);
+}
+
+bool AgentSession::cancel_observed() {
+    // Once latched, cancellation is sticky until an explicit fresh send. Do
+    // not repeatedly emit lock errors or consume a newer request on every poll.
+    if (cancel_flag_.load(std::memory_order_acquire)) return true;
+    if (is_ephemeral()) return false;
+    bool observed = false;
+    std::string observation_error;
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        if (!store_ || meta_.id.empty()) return cancel_flag_.load(std::memory_order_acquire);
+        auto mutation = SessionStore::lock_mutation(meta_.id);
+        if (!mutation.ok()) observation_error = mutation.error();
+        else observed = cancel_observed_locked(observation_error);
+    }
+    // cancel() re-enters state_mu_ and the metadata guard, so it must remain
+    // outside the critical section above. On an observation error it disarms
+    // runtime autonomy but cannot truthfully promise a disk pause; its own
+    // Result/Error path reports that separate persistence failure.
+    if (!observation_error.empty()) {
+        latch_cancel_observation_error(events_, cancel_flag_, observation_error);
+        cancel();
+        return true;
+    }
+    if (observed) {
+        cancel();
+        return true;
+    }
+    return cancel_flag_.load(std::memory_order_acquire);
+}
+
 void AgentSession::join_worker() {
     std::lock_guard<std::mutex> lock(worker_mu_);
     if (worker_.joinable() && worker_.get_id() != std::this_thread::get_id()) worker_.join();
@@ -1660,7 +1877,7 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
         permissions = perms_;
     }
     // Capture draft mode for this worker generation. Promotion happens on the
-    // UI thread before send_prompt, never underneath an active worker.
+    // UI thread before either send entry point, never underneath an active worker.
     const bool ephemeral = is_ephemeral();
     // Fresh turn: drop the previous turn's recorded error and handoff outcome
     // (worker thread only).
@@ -1797,9 +2014,19 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
                     latest.queue = meta_.queue;
 
                     cancellation_observed = cancel_flag_.load(std::memory_order_acquire);
-                    if (model_turn && !cancellation_observed && cancel_file_requested(meta.id)) {
-                        cancel_flag_.store(true, std::memory_order_release);
-                        cancellation_observed = true;
+                    if (model_turn && !cancellation_observed) {
+                        std::string observation_error;
+                        const bool file_cancelled = read_cancel_file_fail_closed(meta.id, observation_error);
+                        if (!observation_error.empty()) {
+                            // The metadata guard is reentrant, so this checked
+                            // read cannot deadlock the finalizer. Latch only;
+                            // goal pausing remains in this transaction below.
+                            latch_cancel_observation_error(events_, cancel_flag_, observation_error);
+                            cancellation_observed = true;
+                        } else if (file_cancelled) {
+                            cancel_flag_.store(true, std::memory_order_release);
+                            cancellation_observed = true;
+                        }
                     }
                     if (!model_turn) return Result<void>::success();
                     if (!same_goal_state(goal_turn_generation, latest.goal) ||
@@ -1928,10 +2155,35 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
         }
     });
 
+    // Observe at the worker boundary without holding locks while cancel()
+    // re-enters metadata. The second call below closes the start-save/marker
+    // window before any user message or provider dispatch.
+    auto start_cancelled = [this, ephemeral]() {
+        bool observed = false;
+        std::string observation_error;
+        {
+            std::unique_lock<std::mutex> lock(state_mu_);
+            if (!ephemeral && store_ && !meta_.id.empty()) {
+                auto mutation = SessionStore::lock_mutation(meta_.id);
+                if (!mutation.ok()) observation_error = mutation.error();
+                else observed = cancel_observed_locked(observation_error);
+            } else {
+                observed = cancel_flag_.load(std::memory_order_acquire);
+            }
+        }
+        if (!observation_error.empty())
+            latch_cancel_observation_error(events_, cancel_flag_, observation_error);
+        if (observed || !observation_error.empty()) {
+            cancel();  // state/mutation guards are released
+            return true;
+        }
+        return false;
+    };
+
     try {
         // A non-command prompt may never run while the session is still an
         // unsaved desktop draft. AppState saves and promotes it synchronously
-        // before send_prompt; this fail-safe prevents any other caller from
+        // before the send API; this fail-safe prevents any other caller from
         // accidentally creating records or reaching a provider. Keep it before
         // even the in-memory id creation so the rejected generation is inert.
         if (ephemeral && !AgentSession::is_slash_command(prompt)) {
@@ -1943,6 +2195,7 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
             std::lock_guard<std::mutex> lock(state_mu_);
             meta_.id = meta.id;
         }
+        if (start_cancelled()) return;
         if (!ephemeral) {
             SessionMeta started;
             std::string start_error;
@@ -2032,6 +2285,9 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
         // path, including errors and cancellation.
         write_turn_marker(meta.id);
         ScopeGuard marker_guard([&meta]() { clear_turn_marker(meta.id); });
+        // Marker creation never acknowledges cancellation. Re-check after the
+        // start save and marker publication, before title/user/provider work.
+        if (start_cancelled()) return;
 
         if (meta.title.empty()) {
             meta.title = make_title(prompt.empty() && !images.empty() ? "Image message" : prompt);
@@ -2084,6 +2340,7 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
                 std::erase_if(earlier.value().messages, [](const Message& m) { return !m.error.empty(); });
             }
             const std::string history = earlier ? transcript_text(earlier.value().messages) : std::string();
+            if (start_cancelled()) return;
             auto appended = store->append_message(meta.id, user);
             if (!appended) {
                 emit_turn_error("Unable to persist user message: " + appended.err);
@@ -2197,7 +2454,13 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
             while (!finished.load(std::memory_order_acquire)) {
                 // MCP/serve stop is file-based. Route it through cancel() so an
                 // active goal is paused as well as asking the backend to stop.
-                if (cancel_file_requested(meta.id)) cancel();
+                if (!cancel_flag_.load(std::memory_order_acquire)) {
+                    std::string observation_error;
+                    const bool file_cancelled = read_cancel_file_fail_closed(meta.id, observation_error);
+                    if (!observation_error.empty())
+                        latch_cancel_observation_error(events_, cancel_flag_, observation_error);
+                    if (file_cancelled || !observation_error.empty()) cancel();
+                }
                 for (Event& event : backend_events.drain()) forward(std::move(event));
                 std::this_thread::sleep_for(std::chrono::milliseconds(3));
             }
@@ -2259,9 +2522,15 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
         // sets the atomic so the Done event reports "cancelled".
         auto cancel_requested = [this, &meta]() {
             if (cancel_flag_.load(std::memory_order_acquire)) return true;
-            if (cancel_file_requested(meta.id)) {
+            std::string observation_error;
+            const bool file_cancelled = read_cancel_file_fail_closed(meta.id, observation_error);
+            if (!observation_error.empty())
+                latch_cancel_observation_error(events_, cancel_flag_, observation_error);
+            if (file_cancelled || !observation_error.empty()) {
                 // Unified with Esc/stop: besides setting the atomic consumed by
-                // providers, pause persistent goal autonomy immediately.
+                // providers, pause persistent goal autonomy immediately. An
+                // observation error is sticky and follows this same fail-closed
+                // path rather than masquerading as an empty cancel file.
                 cancel();
                 return true;
             }

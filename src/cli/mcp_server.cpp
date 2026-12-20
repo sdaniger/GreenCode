@@ -393,7 +393,12 @@ ToolOutput native_stop_thread(const Json& args) {
     if (!session_turn_active(id)) {
         return ToolOutput{"thread " + short_id + " is idle (nothing to stop)", false};
     }
-    request_turn_cancel(id);
+    auto delivery = request_turn_cancel(id);
+    if (!delivery) {
+        return ToolOutput{"stop_thread: unable to deliver cancellation for thread " + short_id +
+                              ": " + delivery.err,
+                          true};
+    }
     return ToolOutput{"cancel requested for thread " + short_id +
                           " (takes effect at the next turn boundary)",
                       false};

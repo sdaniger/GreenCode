@@ -1552,7 +1552,7 @@ void process_events(TuiState& st) {
                     // not create user transcript messages. Synthetic goal prompts
                     // are real turns, so show their exact text like any prompt.
                     if (!AgentSession::is_slash_command(*next)) push_line(st, LineKind::User, *next);
-                    auto res = st.session->send_prompt(*next);
+                    auto res = st.session->send_prompt_automatic(*next);
                     if (res.ok) {
                         st.running = true;
                         push_line(st, LineKind::Info,

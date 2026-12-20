@@ -608,9 +608,10 @@ void async_turn_main(Config cfg, SessionMeta meta, std::string thread_id, std::s
                 break;
         }
         // Publish incremental progress so polls see the reply growing. A
-        // cancel request from POST .../cancel is applied here — after
-        // send_prompt reset the flag — so an immediate cancel cannot be
-        // lost in the start-up window.
+        // cancel request from POST .../cancel is applied here after the
+        // initial explicit send_prompt generation, so an immediate cancel
+        // cannot be lost in the start-up window. Any future pop-derived
+        // cascade must use send_prompt_automatic instead.
         {
             std::lock_guard<std::mutex> lock(g_turns_mu);
             auto& rec = g_turns[thread_id];
@@ -1027,12 +1028,24 @@ void handle_connection(Connection& conn, const Config& cfg, const std::string& t
         const bool running = turn_running(resolved.value());
         if (running) {
             // The cancel file covers turns in other processes; the registry
-            // flag lets this process's async pump apply it after send_prompt
-            // (which resets the in-process flag at turn start).
-            request_turn_cancel(resolved.value());
-            std::lock_guard<std::mutex> lock(g_turns_mu);
-            auto it = g_turns.find(resolved.value());
-            if (it != g_turns.end()) it->second.cancel_requested = true;
+            // flag lets this process's async pump apply it after send_prompt.
+            // Set the local fail-closed flag even when publication fails, but
+            // never report that the cross-process request was delivered.
+            auto delivery = request_turn_cancel(resolved.value());
+            {
+                std::lock_guard<std::mutex> lock(g_turns_mu);
+                auto it = g_turns.find(resolved.value());
+                if (it != g_turns.end()) it->second.cancel_requested = true;
+            }
+            if (!delivery) {
+                Json root = Json::object();
+                root["cancel_requested"] = false;
+                root["running"] = running;
+                root["error"] = "unable to deliver cancellation: " + delivery.err;
+                send_json(conn, 503, root.dump());
+                conn.close();
+                return;
+            }
         }
         Json root = Json::object();
         root["cancel_requested"] = running;

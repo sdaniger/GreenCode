@@ -3167,7 +3167,11 @@ bool send_oldest_queued(AppState& st) {
             return false;
         }
     }
-    auto next = rt->agent->pop_next_queued_turn();
+    // Send-oldest-queued NOW/Ctrl+Enter/Resume is an explicit user action,
+    // not a Done drain. Pop without the automatic cancel gate, then use the
+    // fresh-generation send which acknowledges stale cancellation under its
+    // mutation guard. The Done drain below keeps the automatic pop/send pair.
+    auto next = rt->agent->pop_next_queued_turn_explicit();
     if (!next) return false;
     rt->running = true;
     book_set_turn_start(&st, sid, unix_time_ms());
@@ -3885,7 +3889,7 @@ bool AppState::poll_agent_events() {
                             if (next) {
                                 rt->running = true;
                                 book_set_turn_start(this, sid, now);
-                                auto res = rt->agent->send_prompt(*next);
+                                auto res = rt->agent->send_prompt_automatic(*next);
                                 if (!res.ok) {
                                     rt->running = false;
                                     (void)book_take_turn_start(this, sid);

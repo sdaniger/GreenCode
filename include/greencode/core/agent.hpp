@@ -93,12 +93,23 @@ public:
     void set_effort(std::optional<std::string> effort);
     void update_config(Config cfg);
 
-    // Starts a new turn asynchronously; emits Event::Done when finished.
-    // Calls made while a turn or model handoff is active fail immediately;
-    // completed workers are reaped without holding the state mutex during join.
-    // `images` are attached to the user message (native providers only;
-    // external backends receive the text prompt alone).
+    // Starts a new explicit-user turn asynchronously; emits Event::Done when
+    // finished. This is a fresh cancellation generation: a cancel request that
+    // predates this explicit action is acknowledged under the mutation guard,
+    // while a request arriving afterwards is honored before dispatch. Calls
+    // made while a turn or model handoff is active fail immediately; completed
+    // workers are reaped without holding the state mutex during join. `images`
+    // are attached to the user message (native providers only; external
+    // backends receive the text prompt alone). Automatic pop→send callers must
+    // use send_prompt_automatic, not this fresh-generation entry point.
     Result<void> send_prompt(std::string text, std::vector<ImageAttachment> images = {});
+    // Starts a prompt returned by pop_next_queued_turn/pop_next_goal_continuation
+    // without acknowledging its cancellation generation. A cancel observed
+    // after the pop and before this call therefore produces a cancelled Done,
+    // no user/provider dispatch, and goal pause rather than a fresh user turn.
+    // The worker still re-checks cancellation at its start boundary. Frontends
+    // must opt in explicitly; send_prompt remains the explicit-user API.
+    Result<void> send_prompt_automatic(std::string text, std::vector<ImageAttachment> images = {});
     // Turn queue (t3code / Synara style): enqueue follow-up turns while running.
     void enqueue_turn(std::string text);
     std::vector<std::string> queued_turns() const;
@@ -108,7 +119,15 @@ public:
     // is empty.
     bool set_queued_turn(size_t index, std::string text);
     void clear_queued_turns();
+    // Automatic Done-drain pop: observes cancellation and leaves the queue
+    // untouched when a cancel is latched or a cancel file is present.
     std::optional<std::string> pop_next_queued_turn();
+    // Explicit Send-oldest-queued NOW/Resume pop only. This deliberately does
+    // not observe or acknowledge cancellation and does not gate on cancel_flag;
+    // the caller must immediately use fresh-generation send_prompt, which
+    // acknowledges a stale file under the mutation guard. Never use this for
+    // an automatic Done drain: that path must preserve queued work on cancel.
+    std::optional<std::string> pop_next_queued_turn_explicit();
 
     // Atomically reload and modify the durable queue of an already-persisted
     // thread. The callback runs with state_mu_ and the cross-process mutation
@@ -140,6 +159,12 @@ public:
     std::vector<std::string> pending_steers() const;
     // Requests immediate cooperative cancellation of the active turn.
     void cancel();
+    // Returns the latched cancellation state for the current turn boundary and
+    // consumes a pending cross-process request. Observation/lock failures are
+    // fail-closed: they latch cancellation, emit an Error, and block queue/goal
+    // pops until an explicit user send starts a fresh generation. Done text is
+    // intentionally not a substitute for this query after a committed turn.
+    bool cancel_observed();
     // Waits until any active turn worker thread has finished.
     void wait_idle();
 
@@ -212,6 +237,13 @@ private:
     mutable bool goal_turn_active_ = false;
 
     void join_worker();
+    Result<void> send_prompt_impl(std::string text, std::vector<ImageAttachment> images,
+                                  bool automatic);
+    std::optional<std::string> pop_next_queued_turn_impl(bool observe_cancellation);
+    // Requires state_mu_ and the mutation guard for meta_.id to be held.
+    // Returns true for a latched/file cancellation or an observation error;
+    // errors are returned through `error`. Never calls cancel() or emits events.
+    bool cancel_observed_locked(std::string& error);
     bool goal_armed_locked() const noexcept;
     // Requires state_mu_ to be held before entry (state -> mutation lock
     // order). Holds the mutation guard across reload/modify/save and invokes
@@ -239,6 +271,9 @@ private:
     // free emit_error that slash_commands.cpp calls inside AgentSession members.
     void emit_turn_error(const std::string& text);
     void run_turn_worker(std::string prompt, std::vector<ImageAttachment> images);
+    // Caller establishes the explicit fresh-generation/stale-file boundary
+    // before entry (public handoff_model or the protected worker send path).
+    // The impl checks later requests and never uses marker creation as acknowledgement.
     Result<ModelHandoffReport> handoff_model_impl(const std::string& model, uint64_t token_budget);
     // Intercepts /model with a target before the legacy slash handler. Returns
     // false for a non-model command or a bare /model status query.

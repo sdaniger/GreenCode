@@ -190,19 +190,25 @@ Result<void> export_transcript_file(const SessionMeta& meta, const std::vector<M
 // Cross-process turn-activity markers. AgentSession writes a marker file
 // while a turn runs so other processes (e.g. the MCP wait_thread tool) can
 // observe it. Markers naming a dead process or older than a day are stale:
-// session_turn_active reports false and removes them.
+// session_turn_active reports false and removes them. These files are activity
+// hints, not ownership tokens; marker publication never removes cancel requests.
 std::filesystem::path turn_marker_path(const std::string& session_id);
 void write_turn_marker(const std::string& session_id);
 void clear_turn_marker(const std::string& session_id);
 bool session_turn_active(const std::string& session_id);
 
-// Cooperative cross-process cancellation: request_turn_cancel drops a
-// <id>.cancel file that the running worker consumes at its next turn
-// boundary (cancel_file_requested is consume-on-read). Starting a turn
-// clears any leftover request.
+// Cooperative cross-process cancellation. Publication uses a temporary file
+// plus atomic rename; consumption claims the request by renaming it to a unique
+// observed path before unlinking that claim. Thus a reader cannot erase a newer
+// request through a check-then-remove race. The session mutation guard is used
+// when available (and is reentrant), with the same atomic operation as a
+// fail-closed fallback when the guard itself cannot be acquired.
+// request_turn_cancel reports publication failure instead of silently dropping
+// the request. cancel_file_requested reports observation/claim failures; an
+// empty result is not permission to dispatch when the guard failed.
 std::filesystem::path cancel_request_path(const std::string& session_id);
-void request_turn_cancel(const std::string& session_id);
-bool cancel_file_requested(const std::string& session_id);
+Result<void> request_turn_cancel(const std::string& session_id);
+Result<bool> cancel_file_requested(const std::string& session_id);
 
 // ---------------------------------------------------------------------------
 // Cross-process turn-queue commands (<id>.queue, JSON lines)
