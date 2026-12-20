@@ -103,6 +103,9 @@ bool AgentSession::try_run_slash_command(const std::string& text, SessionMeta& m
     // Persist model/mode-owned fields without restoring a stale goal over a
     // concurrent writer. Goal memory itself changes only after a successful save.
     auto persist = [this]() {
+        // Model/mode edits on a draft live only in meta_/cfg_. Most importantly,
+        // do not enter mutate_meta_locked's allow_create path for local commands.
+        if (is_ephemeral()) return;
         std::string persistence_error;
         {
             std::unique_lock<std::mutex> lock(state_mu_);
@@ -171,6 +174,11 @@ bool AgentSession::try_run_slash_command(const std::string& text, SessionMeta& m
             emit_goal(Event::Kind::Error, "error", text, current_meta());
             return true;
         };
+        // A goal is durable autonomy, never ephemeral draft state. Reject every
+        // /goal action before show/reload/mutate/arm logic can touch the store,
+        // create lock or turn files, or schedule a synthetic provider turn.
+        if (is_ephemeral())
+            return goal_error("goal failed: persist the draft before using /goal");
 
         std::string action = arg;
         const bool literal = action.size() >= 2 && action[0] == '-' && action[1] == '-' &&
@@ -438,8 +446,12 @@ bool AgentSession::try_run_slash_command(const std::string& text, SessionMeta& m
             out << " (" << meta.total_usage.cache_read << " cache read, "
                 << meta.total_usage.cache_write << " cache write)";
         }
-        auto loaded = store ? store->load_full(meta.id) : Result<SessionRecord>::failure("no store");
-        if (loaded) out << " across " << loaded.value().messages.size() << " messages";
+        if (!is_ephemeral()) {
+            auto loaded = store ? store->load_full(meta.id) : Result<SessionRecord>::failure("no store");
+            if (loaded) out << " across " << loaded.value().messages.size() << " messages";
+        } else {
+            out << " across 0 messages";
+        }
         emit_command(events_, out.str());
         return true;
     }
@@ -449,10 +461,17 @@ bool AgentSession::try_run_slash_command(const std::string& text, SessionMeta& m
             emit_error(events_, "export failed: no session store");
             return true;
         }
-        auto loaded = store->load_full(meta.id);
-        if (!loaded) {
-            emit_error(events_, "export failed: " + loaded.err);
-            return true;
+        // Export is an explicit file-producing command, but it must not create
+        // a session record or mutation lock for an untouched draft. Its input
+        // transcript is simply empty in that case.
+        std::vector<Message> messages;
+        if (!is_ephemeral()) {
+            auto loaded = store->load_full(meta.id);
+            if (!loaded) {
+                emit_error(events_, "export failed: " + loaded.err);
+                return true;
+            }
+            messages = std::move(loaded.value().messages);
         }
         fs::path path;
         if (arg.empty()) {
@@ -461,12 +480,12 @@ bool AgentSession::try_run_slash_command(const std::string& text, SessionMeta& m
             path = fs::path(arg);
             if (path.is_relative()) path = meta.cwd / path;
         }
-        auto exported = export_transcript_file(meta, loaded.value().messages, path);
+        auto exported = export_transcript_file(meta, messages, path);
         if (!exported) {
             emit_error(events_, "export failed: " + exported.err);
             return true;
         }
-        emit_command(events_, "exported " + std::to_string(loaded.value().messages.size()) +
+        emit_command(events_, "exported " + std::to_string(messages.size()) +
                                  " messages to " + path.string());
         return true;
     }
@@ -478,6 +497,12 @@ bool AgentSession::try_run_slash_command(const std::string& text, SessionMeta& m
         }
         if (!store) {
             emit_error(events_, "compact failed: no session store");
+            return true;
+        }
+        // An untouched draft has no transcript to compact. Most importantly,
+        // do not hydrate it or invoke summary compaction's provider.
+        if (is_ephemeral()) {
+            emit_command(events_, "nothing to compact");
             return true;
         }
         auto loaded = store->load_full(meta.id);
@@ -569,6 +594,12 @@ bool AgentSession::try_run_slash_command(const std::string& text, SessionMeta& m
             emit_error(events_, "clear failed: no session store");
             return true;
         }
+        // Clearing an untouched draft is a local no-op, not a reason to save
+        // it or create the fork that clear creates for persisted transcripts.
+        if (is_ephemeral()) {
+            emit_command(events_, "context is already empty");
+            return true;
+        }
         auto loaded = store->load_full(meta.id);
         if (!loaded) {
             emit_error(events_, "clear failed: " + loaded.err);
@@ -603,6 +634,13 @@ bool AgentSession::try_run_slash_command(const std::string& text, SessionMeta& m
     if (name == "fork") {
         if (!store) {
             emit_error(events_, "fork failed: no session store");
+            return true;
+        }
+        // AppState handles /fork on a desktop draft as an explicit persistent
+        // operation before starting a worker. Direct core callers fail closed
+        // rather than silently creating a source record behind their back.
+        if (is_ephemeral()) {
+            emit_error(events_, "fork failed: persist the draft before forking");
             return true;
         }
         auto forked = store->fork_session(meta.id);
@@ -651,6 +689,13 @@ bool AgentSession::try_run_slash_command(const std::string& text, SessionMeta& m
             }
             out += "\nusage: /resume <id>";
             emit_command(events_, out);
+            return true;
+        }
+        // Resolve the draft itself in memory; resolve_id would take a mutation
+        // lock and leave a sidecar for an ID that has no disk record.
+        if (is_ephemeral() && arg.size() <= meta.id.size() &&
+            meta.id.compare(0, arg.size(), arg) == 0) {
+            emit_command(events_, "already on this session");
             return true;
         }
         auto resolved = store->resolve_id(arg);

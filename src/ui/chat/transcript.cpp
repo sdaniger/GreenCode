@@ -341,7 +341,7 @@ void render_hero(IRenderer& r, ChatCtx& ctx, Rect area) {
     if (dir.empty()) dir = ctx.state.active_cwd.string();
     if (dir.empty()) dir = "workspace";
     const float pill_h = 26.f;
-    const float dir_w = text_width(r, dir, metrics::TEXT_UI_SM, FontStyle::Ui) + 38.f;
+    const float dir_w = text_width(r, dir, metrics::TEXT_UI_SM, FontStyle::Ui) + 50.f;
 
     // Chip rows (greedy wrap, centered).
     struct ChipRow {
@@ -392,6 +392,10 @@ void render_hero(IRenderer& r, ChatCtx& ctx, Rect area) {
                 tk.text_tertiary);
     draw_text(r, dir, pill.x + 28.f, y + (pill_h - nat_line_h(r, metrics::TEXT_UI_SM, FontStyle::Ui)) * 0.5f,
               metrics::TEXT_UI_SM, tk.text_secondary, FontStyle::Ui);
+    r.draw_icon(IconId::ChevronDown,
+                Rect{pill.right() - 18.f, y + (pill_h - 10.f) * 0.5f, 10.f, 10.f},
+                tk.text_tertiary);
+    ctx.add_hit(pill, HitKind::ProjectButton);
     y += pill_h + 26.f;
 
     for (const ChipRow& row : rows) {

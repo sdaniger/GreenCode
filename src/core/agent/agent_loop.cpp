@@ -461,8 +461,10 @@ bool is_retry_anchor_valid(const Message& message) {
     return is_retry_anchor_valid(text);
 }
 
-AgentSession::AgentSession(Config cfg, SessionMeta meta, std::shared_ptr<SessionStore> store)
+AgentSession::AgentSession(Config cfg, SessionMeta meta, std::shared_ptr<SessionStore> store,
+                           bool ephemeral)
     : cfg_(std::move(cfg)), meta_(std::move(meta)), store_(std::move(store)) {
+    ephemeral_.store(ephemeral, std::memory_order_release);
     if (!store_) store_ = std::make_shared<SessionStore>();
     if (meta_.cwd.empty()) {
         std::error_code ec;
@@ -500,7 +502,7 @@ SessionMeta AgentSession::meta() const {
 }
 
 bool AgentSession::goal_armed_locked() const noexcept {
-    return meta_.goal && !meta_.goal->paused &&
+    return !ephemeral_.load(std::memory_order_acquire) && meta_.goal && !meta_.goal->paused &&
            !cancel_flag_.load(std::memory_order_acquire) &&
            (goal_continuation_pending_ || goal_turn_active_);
 }
@@ -515,6 +517,10 @@ Result<SessionMeta> AgentSession::mutate_meta_locked(const MetaUpdate& update,
                                                       bool allow_create) const {
     // Caller holds state_mu_. Never reverse this order: handoff CAS uses the
     // same state -> mutation order, and store methods are reentrant here.
+    // Fail closed before lock_mutation/load_meta: either can create sidecars,
+    // and allow_create must never turn an untouched draft into a saved thread.
+    if (is_ephemeral())
+        return Result<SessionMeta>::failure("operation requires a persisted thread");
     if (!store_ || meta_.id.empty())
         return Result<SessionMeta>::failure("no session store or session id");
     auto mutation = SessionStore::lock_mutation(meta_.id);
@@ -542,6 +548,15 @@ Result<SessionMeta> AgentSession::mutate_meta_locked(const MetaUpdate& update,
 }
 
 Result<SessionMeta> AgentSession::save_queue_locked(const std::vector<std::string>& queue) const {
+    // Caller holds state_mu_. Draft queues are deliberately memory-only.
+    if (is_ephemeral()) {
+        meta_.queue = queue;
+        meta_.updated = unix_time_ms();
+        goal_continuation_pending_ = false;
+        goal_continuation_count_ = 0;
+        goal_turn_active_ = false;
+        return Result<SessionMeta>::success(meta_);
+    }
     const SessionMeta before = meta_;
     return mutate_meta_locked(
         [&](SessionMeta& latest) -> Result<void> {
@@ -563,6 +578,9 @@ Result<SessionMeta> AgentSession::save_queue_locked(const std::vector<std::strin
 }
 
 std::vector<Message> AgentSession::messages() const {
+    // An untouched desktop draft has no persisted transcript. In particular,
+    // do not call load_full here: MutationGuard would create a lock sidecar.
+    if (is_ephemeral()) return {};
     std::shared_ptr<SessionStore> store;
     std::string id;
     {
@@ -579,6 +597,66 @@ bool AgentSession::is_running() const noexcept {
     return running_.load(std::memory_order_acquire);
 }
 
+bool AgentSession::is_ephemeral() const noexcept {
+    return ephemeral_.load(std::memory_order_acquire);
+}
+
+Result<void> AgentSession::promote_ephemeral(const SessionMeta& meta) {
+    // Autonomy is never draft state. Even a crafted caller cannot persist or
+    // arm a goal by promoting an ephemeral session.
+    if (meta.goal)
+        return Result<void>::failure("a goal requires an already persisted thread");
+    // send_prompt and public handoff_model take worker_mu_ for their complete
+    // lifecycle. Holding it here makes "check idle + save + clear ephemeral"
+    // one serialized operation, not a racy sequence of public setters.
+    std::lock_guard<std::mutex> worker_lock(worker_mu_);
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        if (!ephemeral_.load(std::memory_order_acquire))
+            return Result<void>::failure("session is not an ephemeral draft");
+        if (meta.id != meta_.id)
+            return Result<void>::failure("draft promotion must preserve the same session id");
+        if (running_.load(std::memory_order_acquire) ||
+            handoff_active_.load(std::memory_order_acquire)) {
+            return Result<void>::failure("cannot promote a draft while a turn, command, or handoff is active");
+        }
+    }
+
+    // A finished worker may still be inside its finalizer even though running_
+    // is already false. Reap it before touching meta_; send/handoff remain
+    // excluded by worker_mu_ while the join and recheck complete.
+    if (worker_.joinable()) {
+        if (worker_.get_id() == std::this_thread::get_id())
+            return Result<void>::failure("cannot promote a draft from its own worker");
+        worker_.join();
+    }
+
+    std::lock_guard<std::mutex> state_lock(state_mu_);
+    if (!ephemeral_.load(std::memory_order_acquire))
+        return Result<void>::failure("session is not an ephemeral draft");
+    if (meta.id != meta_.id)
+        return Result<void>::failure("draft promotion must preserve the same session id");
+    if (running_.load(std::memory_order_acquire) ||
+        handoff_active_.load(std::memory_order_acquire)) {
+        return Result<void>::failure("cannot promote a draft while a turn, command, or handoff is active");
+    }
+    if (!store_) return Result<void>::failure("no session store");
+    // First promotion is create-only. If another publisher created this ID
+    // while the draft was in memory, fail rather than overwriting its metadata.
+    auto saved = store_->create_meta(meta);
+    if (!saved) return Result<void>::failure(saved.err);
+
+    // No public unchecked update_meta/set_ephemeral path exists: metadata and
+    // draft mode change only after the save succeeds and while lifecycle-
+    // serialized and state-locked.
+    meta_ = meta;
+    cfg_.model = meta_.model;
+    cfg_.mode = meta_.mode;
+    if (perms_) perms_->set_mode(meta_.mode);
+    ephemeral_.store(false, std::memory_order_release);
+    return Result<void>::success();
+}
+
 void AgentSession::set_model(std::string model) {
     std::lock_guard<std::mutex> lock(state_mu_);
     meta_.model = std::move(model);
@@ -586,6 +664,8 @@ void AgentSession::set_model(std::string model) {
 }
 
 Result<ModelHandoffReport> AgentSession::handoff_model(std::string model, uint64_t token_budget) {
+    if (is_ephemeral())
+        return Result<ModelHandoffReport>::failure("model handoff requires a persisted thread");
     ModelHandoffReport report;
     {
         std::lock_guard<std::mutex> lock(state_mu_);
@@ -602,6 +682,9 @@ Result<ModelHandoffReport> AgentSession::handoff_model(std::string model, uint64
         return Result<ModelHandoffReport>::failure(text);
     }
     ScopeGuard active_guard([this]() { handoff_active_.store(false, std::memory_order_release); });
+    // Serialize the complete handoff with send_prompt and promote_ephemeral.
+    // The atomic flag still gives concurrent submitters a fast failure.
+    std::lock_guard<std::mutex> worker_lock(worker_mu_);
 
     auto busy = [&](const std::string& reason) {
         const std::string text = "model handoff failed: " + reason;
@@ -618,14 +701,16 @@ Result<ModelHandoffReport> AgentSession::handoff_model(std::string model, uint64
     }
     if (turn_running) return busy("wait for the active turn to finish");
     // Reap a completed worker outside state_mu_: its finalizer may still need
-    // that mutex while pushing Done. handoff_active_ blocks new turns while we
-    // perform the synchronous operation.
-    join_worker();
+    // that mutex while pushing Done. worker_mu_ is already held, so join
+    // directly rather than recursively taking it through join_worker().
+    if (worker_.joinable() && worker_.get_id() != std::this_thread::get_id()) worker_.join();
     {
         std::lock_guard<std::mutex> lock(state_mu_);
         turn_running = running_.load(std::memory_order_acquire);
     }
     if (turn_running) return busy("wait for the active turn to finish");
+    // Promotion may have won while this handoff waited for worker_mu_.
+    if (is_ephemeral()) return busy("model handoff requires a persisted thread");
     // A new explicit operation starts with a fresh cooperative cancellation
     // generation, matching send_prompt. Esc after this point is honored.
     cancel_flag_.store(false, std::memory_order_release);
@@ -637,6 +722,8 @@ Result<ModelHandoffReport> AgentSession::handoff_model(std::string model, uint64
 Result<ModelHandoffReport> AgentSession::handoff_model_impl(
     const std::string& model, uint64_t token_budget) {
     handoff_goal_cancel_ = false;
+    if (is_ephemeral())
+        return Result<ModelHandoffReport>::failure("model handoff requires a persisted thread");
     Config cfg;
     SessionMeta meta;
     std::shared_ptr<SessionStore> store;
@@ -903,6 +990,9 @@ bool AgentSession::try_run_model_handoff(const std::string& text) {
     const std::string arg = sp == std::string::npos ? "" : trim_handoff_copy(text.substr(sp + 1));
     // Bare /model remains a status query handled by the existing slash command.
     if (arg.empty()) return false;
+    // On an untouched draft, /model is a memory-only metadata edit. Never
+    // start a provider-backed context handoff or create turn/lock files.
+    if (is_ephemeral()) return false;
 
     ModelHandoffReport report;
     Config cfg;
@@ -980,6 +1070,10 @@ void AgentSession::update_config(Config cfg) {
 }
 
 Result<void> AgentSession::send_prompt(std::string text, std::vector<ImageAttachment> images) {
+    // A real prompt must be promoted by AppState first. Fail before creating a
+    // worker, turn marker, lock sidecar, transcript record, or provider request.
+    if (is_ephemeral() && !AgentSession::is_slash_command(text))
+        return Result<void>::failure("the draft has not been persisted");
     // Fail fast before taking the lifecycle lock or joining a worker. In
     // particular, a concurrent submit must not wait for the active turn and
     // then accidentally run as a second turn.
@@ -1030,6 +1124,7 @@ Result<void> AgentSession::send_prompt(std::string text, std::vector<ImageAttach
 // mtime so render-driven queued_turns() calls only stat the file; a failed or
 // partial read never clobbers the in-memory queue.
 void AgentSession::resync_queue_from_disk() const {
+    if (is_ephemeral()) return;
     std::string id;
     std::shared_ptr<SessionStore> store;
     {
@@ -1057,6 +1152,9 @@ void AgentSession::resync_queue_from_disk() const {
 // turn apply_queue_commands converts them into queued follow-ups (persisted,
 // visible in /queue) instead of dropping them.
 void AgentSession::apply_pending_queue_commands() const {
+    // Draft queues are memory-only and must not consume external command files
+    // or create metadata/lock records before the first real prompt.
+    if (is_ephemeral()) return;
     resync_queue_from_disk();
 
     std::string id;
@@ -1231,6 +1329,9 @@ std::optional<std::string> AgentSession::pop_next_queued_turn() {
 }
 
 std::optional<std::string> AgentSession::pop_next_goal_continuation() {
+    // Drafts have no durable goal or autonomous continuation. Return before
+    // queue command processing or load_meta can create lock/metadata sidecars.
+    if (is_ephemeral()) return std::nullopt;
     // Queue commands may have arrived since the frontend's Done event. Check
     // them here as well as in the finalizer so user work always has priority.
     apply_pending_queue_commands();
@@ -1358,6 +1459,9 @@ std::vector<std::string> AgentSession::pending_steers() const {
 
 void AgentSession::cancel() {
     cancel_flag_.store(true, std::memory_order_release);
+    // Cancellation of a draft is memory-only even if a crafted caller somehow
+    // attached goal-like state; it must not create or pause a disk record.
+    if (is_ephemeral()) return;
     {
         std::lock_guard<std::mutex> lock(state_mu_);
         if ((!meta_.goal || meta_.goal->paused) &&
@@ -1421,6 +1525,7 @@ void AgentSession::wait_idle() {
 }
 
 Result<void> AgentSession::rewind_to(size_t message_index) {
+    if (is_ephemeral()) return Result<void>::failure("Cannot rewind an unsaved draft");
     if (is_running()) return Result<void>::failure("Cannot rewind while the agent is running");
     std::shared_ptr<SessionStore> store;
     SessionMeta meta;
@@ -1490,6 +1595,9 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
         store = store_;
         permissions = perms_;
     }
+    // Capture draft mode for this worker generation. Promotion happens on the
+    // UI thread before send_prompt, never underneath an active worker.
+    const bool ephemeral = is_ephemeral();
     // Fresh turn: drop the previous turn's recorded error and handoff outcome
     // (worker thread only).
     turn_error_.clear();
@@ -1509,8 +1617,9 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
     // durable queued follow-ups: it runs after running_ is cleared and before Done
     // is pushed, so a steer consumed by a concurrent queue accessor in that window
     // is converted instead of dangling in the memory-only steer queue.
-    TurnFinalizer turn_finalizer(running_, events_, cancel_flag_, store, meta.id, turn_error_,
-        handoff_committed_, turn_committed_, [this]() {
+    TurnFinalizer turn_finalizer(running_, events_, cancel_flag_,
+        ephemeral ? nullptr : store, meta.id, turn_error_,
+        handoff_committed_, turn_committed_, [this, ephemeral]() {
             // Sweep external steers that missed the turn's last drain point into
             // durable queued follow-ups. Runs after running_ is cleared and
             // before Done is pushed, paired with the running_ re-check under
@@ -1523,6 +1632,12 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
                 orphaned.swap(external_steer_queue_);
             }
             if (orphaned.empty()) return;
+            if (ephemeral) {
+                std::lock_guard<std::mutex> lock(state_mu_);
+                for (const std::string& text : orphaned) meta_.queue.push_back(text);
+                meta_.updated = unix_time_ms();
+                return;
+            }
             std::string persistence_error;
             {
                 std::unique_lock<std::mutex> lock(state_mu_);
@@ -1563,7 +1678,7 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
         });
 
     ScopeGuard meta_finalizer([this, &meta, &permissions, &model_handoff, &model_turn,
-                               &goal_turn_was_armed, &goal_turn_generation]() {
+                               &goal_turn_was_armed, &goal_turn_generation, ephemeral]() {
         // Handoff owns its metadata CAS/commit/rollback. A generic turn-final
         // save here could overwrite the concurrent generation that CAS just
         // rejected, so do not save stale worker metadata on this path.
@@ -1572,6 +1687,25 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
         // Adopt queue edits before taking the outer transaction. Command-file
         // operations are deliberately not consumed while running_ is true.
         resync_queue_from_disk();
+
+        // Local commands on an untouched draft update memory only. In
+        // particular, do not call mutate_meta_locked here: its allow_create
+        // path would persist the draft merely because a local command ended.
+        if (ephemeral) {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            meta_.title = meta.title;
+            meta_.total_usage = meta.total_usage;
+            meta_.updated = meta.updated;
+            meta_.mode = permissions->mode();
+            if (meta_.backend == meta.backend) meta_.backend_session = meta.backend_session;
+            goal_continuation_pending_ = false;
+            goal_continuation_count_ = 0;
+            goal_turn_active_ = false;
+            turn_committed_.store(turn_error_.empty() &&
+                                      !cancel_flag_.load(std::memory_order_acquire),
+                                  std::memory_order_release);
+            return;
+        }
 
         bool emit_goal = false;
         Event::Kind goal_kind = Event::Kind::Notify;
@@ -1731,60 +1865,76 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
     });
 
     try {
+        // A non-command prompt may never run while the session is still an
+        // unsaved desktop draft. AppState saves and promotes it synchronously
+        // before send_prompt; this fail-safe prevents any other caller from
+        // accidentally creating records or reaching a provider. Keep it before
+        // even the in-memory id creation so the rejected generation is inert.
+        if (ephemeral && !AgentSession::is_slash_command(prompt)) {
+            emit_turn_error("Unable to send message: the draft has not been persisted");
+            return;
+        }
         if (meta.id.empty()) {
             meta = SessionMeta::create_new(meta.cwd, meta.model, meta.backend);
             std::lock_guard<std::mutex> lock(state_mu_);
             meta_.id = meta.id;
         }
-        SessionMeta started;
-        std::string start_error;
-        {
-            std::unique_lock<std::mutex> lock(state_mu_);
-            const SessionMeta before = meta_;
-            auto result = mutate_meta_locked(
-                [&](SessionMeta& latest) -> Result<void> {
-                    latest.id = meta.id;
-                    latest.cwd = meta.cwd;
-                    if (latest.created == 0) latest.created = meta.created;
-                    if (latest.title.empty()) latest.title = meta.title;
-                    latest.model = meta.model;
-                    latest.backend = meta.backend;
-                    latest.backend_session = meta.backend_session;
-                    latest.mode = meta.mode;
-                    latest.total_usage = meta.total_usage;
-                    latest.queue = meta_.queue;
-                    latest.updated = unix_time_ms();
-                    // latest.goal is intentionally authoritative: all goal
-                    // mutations commit disk before memory, so never restore a
-                    // stale worker snapshot over a concurrent goal write.
-                    return Result<void>::success();
-                },
-                [&](const SessionMeta& latest) {
-                    if (!same_goal_state(before.goal, latest.goal)) {
-                        goal_continuation_pending_ = false;
-                        goal_continuation_count_ = 0;
-                        goal_turn_active_ = false;
-                    }
-                    meta_.created = latest.created;
-                    meta_.title = latest.title;
-                    meta_.model = latest.model;
-                    meta_.backend = latest.backend;
-                    meta_.backend_session = latest.backend_session;
-                    meta_.mode = latest.mode;
-                    meta_.total_usage = latest.total_usage;
-                    meta_.queue = latest.queue;
-                    meta_.goal = latest.goal;
-                    meta_.updated = latest.updated;
-                },
-                true);
-            if (result) started = std::move(result.value());
-            else start_error = result.err;
+        if (!ephemeral) {
+            SessionMeta started;
+            std::string start_error;
+            {
+                std::unique_lock<std::mutex> lock(state_mu_);
+                const SessionMeta before = meta_;
+                auto result = mutate_meta_locked(
+                    [&](SessionMeta& latest) -> Result<void> {
+                        latest.id = meta.id;
+                        latest.cwd = meta.cwd;
+                        if (latest.created == 0) latest.created = meta.created;
+                        if (latest.title.empty()) latest.title = meta.title;
+                        latest.model = meta.model;
+                        latest.backend = meta.backend;
+                        latest.backend_session = meta.backend_session;
+                        latest.mode = meta.mode;
+                        latest.total_usage = meta.total_usage;
+                        latest.queue = meta_.queue;
+                        latest.updated = unix_time_ms();
+                        // latest.goal is intentionally authoritative: all goal
+                        // mutations commit disk before memory, so never restore a
+                        // stale worker snapshot over a concurrent goal write.
+                        return Result<void>::success();
+                    },
+                    [&](const SessionMeta& latest) {
+                        if (!same_goal_state(before.goal, latest.goal)) {
+                            goal_continuation_pending_ = false;
+                            goal_continuation_count_ = 0;
+                            goal_turn_active_ = false;
+                        }
+                        meta_.created = latest.created;
+                        meta_.title = latest.title;
+                        meta_.model = latest.model;
+                        meta_.backend = latest.backend;
+                        meta_.backend_session = latest.backend_session;
+                        meta_.mode = latest.mode;
+                        meta_.total_usage = latest.total_usage;
+                        meta_.queue = latest.queue;
+                        meta_.goal = latest.goal;
+                        meta_.updated = latest.updated;
+                    },
+                    true);
+                if (result) started = std::move(result.value());
+                else start_error = result.err;
+            }
+            if (!start_error.empty()) {
+                emit_turn_error("Unable to save session metadata: " + start_error);
+                return;
+            }
+            meta = std::move(started);
+        } else {
+            // Local draft commands skip the turn-start save and all marker,
+            // transcript, and provider paths below.
+            std::lock_guard<std::mutex> lock(state_mu_);
+            meta.queue = meta_.queue;
         }
-        if (!start_error.empty()) {
-            emit_turn_error("Unable to save session metadata: " + start_error);
-            return;
-        }
-        meta = std::move(started);
 
         // /model with a target is a budgeted same-session handoff. Bare
         // /model and every other core slash command keep their existing path.
@@ -1797,6 +1947,10 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
         // persisted and the model is never called. Frontends share these
         // through AgentSession::is_slash_command / slash_commands().
         if (try_run_slash_command(prompt, meta, store, cfg, permissions)) return;
+        if (ephemeral) {
+            emit_turn_error("Unable to run command on an unsaved draft");
+            return;
+        }
 
         model_turn = true;
         {

@@ -1,11 +1,11 @@
 // AppState implementation: session/tab/runtime lifecycle, agent event pump,
 // navigation history, toasts, deep links, and theme/model/mode mutators.
 //
-// The AppState header is frozen (include/greencode/ui/app.hpp) and carries no
-// private storage, so the small amount of per-instance bookkeeping the
-// eviction policy needs (runtime LRU order, turn start times, optimistic
-// user-turn commit tracking) lives in the file-local registry below, keyed by
-// AppState instance and torn down in ~AppState.
+// Ephemeral draft metadata is explicitly owned by AppState. The small amount
+// of remaining per-instance bookkeeping needed by the eviction policy (runtime
+// LRU order, turn start times, optimistic user-turn commit tracking) lives in
+// the file-local registry below, keyed by AppState instance and torn down in
+// ~AppState.
 
 #include "internal.hpp"
 
@@ -166,8 +166,34 @@ const SessionMeta* find_session(const AppState& st, const std::string& id) {
     return nullptr;
 }
 
+SessionMeta* find_session_mut(AppState& st, const std::string& id) {
+    for (auto& m : st.sessions) {
+        if (m.id == id) return &m;
+    }
+    return nullptr;
+}
+
+void upsert_session_meta(AppState& st, const SessionMeta& meta) {
+    if (SessionMeta* existing = find_session_mut(st, meta.id)) {
+        *existing = meta;
+        return;
+    }
+    st.sessions.push_back(meta);
+}
+
+void sync_ephemeral_meta(AppState& st, const SessionMeta& meta) {
+    auto draft = st.ephemeral_drafts.find(meta.id);
+    if (draft == st.ephemeral_drafts.end()) return;
+    draft->second = meta;
+    if (SessionMeta* visible = find_session_mut(st, meta.id)) *visible = meta;
+}
+
 SessionMeta load_meta(AppState& st, const std::string& id) {
     if (const SessionMeta* m = find_session(st, id)) return *m;
+    // Even if a caller removed the merged visible entry, a known draft must
+    // never fall through to SessionStore::load_meta (which takes a file lock).
+    if (auto draft = st.ephemeral_drafts.find(id); draft != st.ephemeral_drafts.end())
+        return draft->second;
     if (st.store) {
         auto loaded = st.store->load_meta(id);
         if (loaded) return std::move(loaded).value();
@@ -385,6 +411,12 @@ void apply_location(AppState& st, RouteKind r, const std::string& session_id) {
     }
 }
 
+}  // namespace
+
+// Exposed via shell/internal.hpp so project selection (top_strip.cpp) can
+// reorder st.projects WITHOUT a full reload_sessions() (which reloads metas
+// and must stay free to merge other in-memory state). Keep the logic here,
+// next to reload_sessions, as the single source of truth.
 void rebuild_projects(AppState& st) {
     std::vector<std::filesystem::path> out;
     std::set<std::string> seen;
@@ -399,8 +431,6 @@ void rebuild_projects(AppState& st) {
     for (const auto& m : st.sessions) add(m.cwd);
     st.projects = std::move(out);
 }
-
-}  // namespace
 
 // ---------------------------------------------------------------------------
 // Lifecycle
@@ -444,6 +474,9 @@ AppState::~AppState() {
         if (rt->running && rt->agent) rt->agent->cancel();
     }
     runtimes.clear();
+    // Unsaved drafts die with the AppState. Never call delete_session here:
+    // close/app-exit discards memory only and must not remove old disk records.
+    ephemeral_drafts.clear();
     // In-flight approval workers hold a shared_ptr to their book, so teardown
     // only has to flag it: they must never touch the window or this state
     // afterwards (the book itself dies with the last worker).
@@ -462,6 +495,8 @@ AppState::~AppState() {
         std::lock_guard<std::mutex> lk(g_toast_mu);
         g_toast_books.erase(this);
     }
+    // Project picker registry (top_strip.cpp): UI-thread state keyed by AppState*.
+    project_picker_forget(*this);
 }
 
 // ---------------------------------------------------------------------------
@@ -469,16 +504,58 @@ AppState::~AppState() {
 // ---------------------------------------------------------------------------
 
 void AppState::reload_sessions() {
+    // The vector is a merged view, so preserve any visible draft edits in the
+    // owning map before replacing it with the store's persisted generation.
+    for (const auto& meta : sessions) {
+        auto draft = ephemeral_drafts.find(meta.id);
+        if (draft != ephemeral_drafts.end()) draft->second = meta;
+    }
+
+    bool loaded_persisted = false;
     if (store) {
         auto metas = store->list_metas();
         if (metas) {
             sessions = std::move(metas).value();
-            std::sort(sessions.begin(), sessions.end(),
-                      [](const SessionMeta& a, const SessionMeta& b) {
-                          return a.updated > b.updated;
-                      });
+            loaded_persisted = true;
         }
     }
+
+    if (loaded_persisted) {
+        // A record that appeared externally is a conflict, not permission to
+        // overwrite it with the in-memory draft. Keep the draft marker so the
+        // user can explicitly discard or resolve it; first promotion is
+        // create-only and will fail closed while that record exists. A marker
+        // whose agent already completed promotion is merely stale and drops.
+        for (auto it = ephemeral_drafts.begin(); it != ephemeral_drafts.end();) {
+            if (!find_session(*this, it->first)) {
+                ++it;
+                continue;
+            }
+            auto rit = runtimes.find(it->first);
+            if (rit != runtimes.end() && rit->second && rit->second->agent &&
+                rit->second->agent->is_ephemeral()) {
+                ++it;
+                continue;
+            }
+            it = ephemeral_drafts.erase(it);
+        }
+    }
+
+    // Merge every still-ephemeral draft back after reload. Navigation and
+    // reload therefore cannot make tabs/palette entries disappear or duplicate
+    // them when a persisted meta with the same ID exists.
+    for (const auto& [id, meta] : ephemeral_drafts) {
+        if (SessionMeta* visible = find_session_mut(*this, id)) {
+            *visible = meta;
+        } else {
+            sessions.push_back(meta);
+        }
+    }
+    std::sort(sessions.begin(), sessions.end(),
+              [](const SessionMeta& a, const SessionMeta& b) {
+                  if (a.updated != b.updated) return a.updated > b.updated;
+                  return a.created > b.created;
+              });
     // Wake any thread whose snooze time passed while the list was away.
     (void)sweep_expired_snoozes(*this, unix_time_ms());
     // Refresh the "Needs you" approval list (covers window focus / manual
@@ -490,10 +567,10 @@ void AppState::reload_sessions() {
 void AppState::add_project(const std::filesystem::path& dir) {
     if (dir.empty()) return;
     const std::string key = shell::path_key(dir);
-    for (const auto& p : projects) {
-        if (shell::path_key(p) == key) return;
-    }
-    projects.push_back(dir);
+    // `projects` is a derived union of active_cwd, cfg.projects and session
+    // cwds. Membership there must not suppress an explicit registration: an
+    // unregistered current/old-thread folder is exactly what Open folder needs
+    // to add to cfg. Check the two collections independently.
     bool in_cfg = false;
     for (const auto& p : cfg.projects) {
         if (shell::path_key(p) == key) {
@@ -505,6 +582,92 @@ void AppState::add_project(const std::filesystem::path& dir) {
         cfg.projects.push_back(dir);
         (void)cfg.save();
     }
+    const bool in_projects = std::any_of(projects.begin(), projects.end(), [&](const auto& p) {
+        return shell::path_key(p) == key;
+    });
+    if (!in_projects) projects.push_back(dir);
+}
+
+bool AppState::is_ephemeral_draft(const std::string& session_id) const {
+    return ephemeral_drafts.find(session_id) != ephemeral_drafts.end();
+}
+
+bool AppState::uses_minimal_draft_chrome() const {
+    // Deliberately keyed to promotion state, not transcript emptiness: local
+    // command output must not make an unsaved landing look like a saved thread.
+    return route == RouteKind::Thread && !active_session_id.empty() &&
+           is_ephemeral_draft(active_session_id);
+}
+
+Result<void> AppState::save_session_meta(const SessionMeta& meta) {
+    if (is_ephemeral_draft(meta.id)) {
+        sync_ephemeral_meta(*this, meta);
+        return Result<void>::success();
+    }
+    if (!store) return Result<void>::failure("no session store");
+    return store->save_meta(meta);
+}
+
+Result<void> AppState::persist_ephemeral_draft(const std::string& session_id) {
+    auto draft = ephemeral_drafts.find(session_id);
+    if (draft == ephemeral_drafts.end())
+        return Result<void>::failure("not an ephemeral draft: " + session_id);
+    if (!store) return Result<void>::failure("no session store");
+
+    // Start with the latest visible UI metadata, then adopt live agent fields
+    // changed by model/mode commands while the draft was in memory.
+    SessionMeta meta = draft->second;
+    if (const SessionMeta* visible = find_session(*this, session_id)) meta = *visible;
+    auto rit = runtimes.find(session_id);
+    std::shared_ptr<AgentSession> agent;
+    if (rit != runtimes.end() && rit->second && rit->second->agent) {
+        agent = rit->second->agent;
+        // The core promotion repeats this check under worker_mu_ and also
+        // covers handoff_active_; this UI-level check covers its running mirror.
+        if (rit->second->running || agent->is_running())
+            return Result<void>::failure("cannot promote a draft while a turn or command is active");
+        const SessionMeta live = agent->meta();
+        meta.cwd = live.cwd.empty() ? meta.cwd : live.cwd;
+        meta.model = live.model;
+        meta.backend = live.backend;
+        meta.backend_session = live.backend_session;
+        meta.mode = live.mode;
+        meta.queue = live.queue;
+        meta.total_usage = live.total_usage;
+        // A user-assigned visible title wins over an empty agent title.
+        if (!live.title.empty() || meta.title.empty()) meta.title = live.title;
+    }
+    // Match AgentSession::promote_ephemeral even when no runtime exists:
+    // durable autonomy must never be crafted into an ephemeral generation.
+    if (meta.goal)
+        return Result<void>::failure("a goal requires an already persisted thread");
+    meta.updated = unix_time_ms();
+
+    // With a runtime, the agent serializes this save with send/handoff and
+    // clears ephemeral mode only after success. Without one there is no worker
+    // to race, so the AppState store can perform the same initial save directly.
+    Result<void> saved = [&]() -> Result<void> {
+        if (agent) return agent->promote_ephemeral(meta);
+        return store->create_meta(meta);
+    }();
+    if (!saved) return Result<void>::failure(saved.err);
+
+    ephemeral_drafts.erase(draft);
+    upsert_session_meta(*this, meta);
+    rebuild_projects(*this);
+    return Result<void>::success();
+}
+
+void AppState::discard_ephemeral_draft(const std::string& session_id) {
+    auto draft = ephemeral_drafts.find(session_id);
+    if (draft == ephemeral_drafts.end()) return;
+    ephemeral_drafts.erase(draft);
+    sessions.erase(std::remove_if(sessions.begin(), sessions.end(),
+                                  [&](const SessionMeta& meta) {
+                                      return meta.id == session_id;
+                                  }),
+                   sessions.end());
+    rebuild_projects(*this);
 }
 
 // ---------------------------------------------------------------------------
@@ -567,10 +730,10 @@ std::string AppState::create_new_thread(const std::filesystem::path& cwd) {
     SessionMeta meta = SessionMeta::create_new(dir, cfg.model,
                                                active_backend.empty() ? "native" : active_backend);
     meta.mode = cfg.mode;
-    if (store) {
-        auto saved = store->save_meta(meta);
-        if (!saved) push_toast("Unable to save thread", saved.err, true);
-    }
+    // Creation is memory-only. In particular, do not call save_meta,
+    // add_project (which may save cfg), or load_full here. Repeated New thread
+    // presses retain the existing one-new-tab-per-press semantics.
+    ephemeral_drafts.emplace(meta.id, meta);
     sessions.insert(sessions.begin(), meta);
 
     TabItem tab;
@@ -579,7 +742,7 @@ std::string AppState::create_new_thread(const std::filesystem::path& cwd) {
     tab.provider_hint = shell::provider_of_model(meta.model);
     tabs.push_back(std::move(tab));
 
-    add_project(dir);
+    rebuild_projects(*this);  // in-memory project grouping only; no cfg.save
     (void)ensure_runtime(meta.id);
     navigate(RouteKind::Thread, meta.id);
     return meta.id;
@@ -635,6 +798,16 @@ std::string AppState::fork_active_thread() {
     if (active_session_id.empty() || !store) {
         push_toast("No active thread to fork", "", true);
         return {};
+    }
+    // Fork is an explicit persistent operation. Older versions had already
+    // saved the source on New thread; promote an unsaved source now so fork
+    // semantics stay intact without making ordinary draft creation persistent.
+    if (is_ephemeral_draft(active_session_id)) {
+        auto saved = persist_ephemeral_draft(active_session_id);
+        if (!saved) {
+            push_toast("Fork failed", saved.err, true);
+            return {};
+        }
     }
     auto forked = store->fork_session(active_session_id);
     if (!forked) {
@@ -735,13 +908,6 @@ uint64_t local_wallclock_ms(uint64_t now_ms, int hour, int minute, int day_offse
     return static_cast<uint64_t>(out) * 1000;
 }
 
-SessionMeta* find_session_mut(AppState& st, const std::string& id) {
-    for (auto& m : st.sessions) {
-        if (m.id == id) return &m;
-    }
-    return nullptr;
-}
-
 }  // namespace
 
 uint64_t snooze_preset_until_ms(SnoozePreset preset, uint64_t now_ms) {
@@ -820,7 +986,7 @@ bool snooze_thread(AppState& st, const std::string& id, uint64_t until_ms) {
     SessionMeta* m = find_session_mut(st, id);
     if (!m) return false;
     m->snoozed_until = until_ms;
-    if (st.store) (void)st.store->save_meta(*m);
+    (void)st.save_session_meta(*m);
     const std::string when = format_snooze_until(until_ms, unix_time_ms());
     st.push_toast("Thread snoozed", m->title.empty() ? when : m->title + " · " + when);
     // L15: attach an Undo action to the toast just pushed (push_toast appends,
@@ -837,7 +1003,7 @@ bool unsnooze_thread(AppState& st, const std::string& id) {
     SessionMeta* m = find_session_mut(st, id);
     if (!m || m->snoozed_until == 0) return false;
     m->snoozed_until = 0;
-    if (st.store) (void)st.store->save_meta(*m);
+    (void)st.save_session_meta(*m);
     st.push_toast("Thread awake", m->title);
     return true;
 }
@@ -849,7 +1015,7 @@ size_t sweep_expired_snoozes(AppState& st, uint64_t now_ms) {
         if (m.snoozed_until == 0 || m.snoozed_until > now_ms) continue;
         m.snoozed_until = 0;
         m.unread = true;  // Synara: a snooze return stays "unseen" until visited.
-        if (st.store) (void)st.store->save_meta(m);
+        (void)st.save_session_meta(m);
         if (woken == 0) first_title = m.title;
         ++woken;
     }
@@ -1080,7 +1246,7 @@ void AppState::open_thread(const std::string& session_id) {
     for (auto& m : sessions) {
         if (m.id == session_id && m.unread) {
             m.unread = false;
-            if (store) (void)store->save_meta(m);
+            (void)save_session_meta(m);
         }
     }
     navigate(RouteKind::Thread, session_id);
@@ -1109,6 +1275,9 @@ void AppState::close_tab(const std::string& session_id) {
         }
     }
     tabs.erase(it);
+    // No-op for persisted sessions. For a draft this removes only AppState
+    // memory; there is no disk record to delete and none is created here.
+    discard_ephemeral_draft(session_id);
 
     if (was_active) {
         if (!tabs.empty()) {
@@ -1170,8 +1339,11 @@ std::shared_ptr<ThreadRuntime> AppState::ensure_runtime(const std::string& sessi
     rt->session_id = session_id;
     const SessionMeta meta = load_meta(*this, session_id);
     rt->usage = meta.total_usage;
-    rt->agent = std::make_shared<AgentSession>(cfg, meta, store);
-    if (store) {
+    const bool ephemeral = is_ephemeral_draft(session_id);
+    rt->agent = std::make_shared<AgentSession>(cfg, meta, store, ephemeral);
+    // MutationGuard creates a .mutation.lock even for a failed load. Known
+    // drafts have an empty in-memory transcript and must never touch it.
+    if (store && !ephemeral) {
         auto full = store->load_full(session_id);
         if (full) rt->turns = turns_from_messages(full.value().messages);
     }
@@ -1184,11 +1356,11 @@ std::shared_ptr<ThreadRuntime> AppState::ensure_runtime(const std::string& sessi
 // Prompting & permissions
 // ---------------------------------------------------------------------------
 
-void AppState::send_user_prompt(const std::string& text, std::vector<ImageAttachment> images, FollowUp follow_up) {
+bool AppState::send_user_prompt(const std::string& text, std::vector<ImageAttachment> images, FollowUp follow_up) {
     const bool blank = std::all_of(text.begin(), text.end(), [](unsigned char c) {
         return std::isspace(c) != 0;
     });
-    if ((text.empty() || blank) && images.empty()) return;
+    if ((text.empty() || blank) && images.empty()) return false;
 
     std::string sid;
     if (route == RouteKind::Thread && !active_session_id.empty()) {
@@ -1196,29 +1368,58 @@ void AppState::send_user_prompt(const std::string& text, std::vector<ImageAttach
     } else {
         sid = create_new_thread(active_cwd);
     }
-    if (sid.empty()) return;
+    if (sid.empty()) return false;
 
+    // ensure_runtime skips load_full for a known draft, so this is safe even
+    // when the subsequent initial save fails.
     auto rt = ensure_runtime(sid);
-    if (!rt || !rt->agent) return;
+    if (!rt || !rt->agent) return false;
 
     const bool steering = rt->running;
-    // Explicit choices win; Default follows the `follow_up` config setting.
-    const bool do_steer = steering && (follow_up == FollowUp::Steer ||
-                                       (follow_up == FollowUp::Default && cfg.follow_up == "steer"));
-    if (steering && !images.empty()) {
-        // Steering queue is text-only; keep the draft so nothing is lost.
-        push_toast("Turn in progress", "Wait for the current turn to finish before sending images", true);
-        return;
-    }
-
     // Core slash commands run locally in the agent (no model call, no persisted
     // user message), so they must not create an optimistic user bubble.
     const bool core_command = AgentSession::is_slash_command(text);
+    if (steering && !images.empty()) {
+        // Steering queue is text-only; keep the draft so nothing is lost.
+        push_toast("Turn in progress", "Wait for the current turn to finish before sending images", true);
+        return false;
+    }
     if (steering && core_command) {
         push_toast("Turn in progress", "Wait for the current turn to finish before running a command", true);
-        return;
+        return false;
     }
 
+    const bool ephemeral = is_ephemeral_draft(sid);
+    if (ephemeral && core_command) {
+        const size_t space = text.find(' ');
+        const std::string command = text.substr(1, space == std::string::npos
+                                                        ? std::string::npos
+                                                        : space - 1);
+        // Fork is deliberately different from local commands: it is an
+        // explicit persistent creation path and keeps its pre-existing meaning.
+        if (command == "fork") return !fork_active_thread().empty();
+    }
+
+    if (ephemeral && !core_command) {
+        // A local command may be finishing on the worker. Do not mutate its
+        // metadata or ephemeral flag underneath that worker; the user can
+        // resubmit after Done. No provider turn exists for an untouched draft.
+        if (steering || rt->agent->is_running()) {
+            push_toast("Turn in progress", "Wait for the current command to finish", true);
+            return false;
+        }
+        // Promotion is synchronous and precedes the optimistic bubble, queue
+        // mutation, worker startup, and therefore every provider request.
+        auto saved = persist_ephemeral_draft(sid);
+        if (!saved) {
+            push_toast("Unable to save thread", saved.err, true);
+            return false;
+        }
+    }
+
+    // Explicit choices win; Default follows the `follow_up` config setting.
+    const bool do_steer = steering && (follow_up == FollowUp::Steer ||
+                                       (follow_up == FollowUp::Default && cfg.follow_up == "steer"));
     if (steering && !do_steer) {
         // t3code-style follow-up queue: the text runs as the next turn once
         // the current one finishes. The optimistic bubble shows it in the
@@ -1240,11 +1441,12 @@ void AppState::send_user_prompt(const std::string& text, std::vector<ImageAttach
             if (m.id == sid) m.updated = unix_time_ms();
         }
         if (window) window->set_animating(true);
-        return;
+        return true;
     }
 
     if (!core_command) {
-        // Optimistic user turn so the UI feels instant.
+        // Optimistic user turn so the UI feels instant. For a former draft the
+        // same ID/meta is already durable at this point.
         TranscriptTurn user_turn;
         user_turn.kind = TranscriptTurn::Kind::User;
         user_turn.text = text;
@@ -1252,6 +1454,7 @@ void AppState::send_user_prompt(const std::string& text, std::vector<ImageAttach
         rt->turns.push_back(std::move(user_turn));
     }
 
+    bool accepted = true;
     if (steering) {
         rt->agent->steer(text);
     } else {
@@ -1260,6 +1463,7 @@ void AppState::send_user_prompt(const std::string& text, std::vector<ImageAttach
         if (!core_command) book_note_optimistic_turn(this, sid, true);
         auto res = rt->agent->send_prompt(text, std::move(images));
         if (!res) {
+            accepted = false;
             rt->running = false;
             (void)book_take_turn_start(this, sid);
             if (!core_command) {
@@ -1281,7 +1485,11 @@ void AppState::send_user_prompt(const std::string& text, std::vector<ImageAttach
     for (auto& m : sessions) {
         if (m.id == sid) m.updated = unix_time_ms();
     }
+    if (is_ephemeral_draft(sid)) {
+        if (const SessionMeta* meta = find_session(*this, sid)) sync_ephemeral_meta(*this, *meta);
+    }
     if (window) window->set_animating(true);
+    return accepted;
 }
 
 std::optional<std::string> AppState::recall_last_queued() {
@@ -1457,6 +1665,15 @@ bool send_oldest_queued(AppState& st) {
     }
 
     const std::string sid = st.active_session_id;
+    // A real queued prompt is the first-send boundary too. Save before popping
+    // so an initial-save failure leaves both the draft and its queue intact.
+    if (st.is_ephemeral_draft(sid) && !AgentSession::is_slash_command(queued.front())) {
+        auto saved = st.persist_ephemeral_draft(sid);
+        if (!saved) {
+            st.push_toast("Unable to save thread", saved.err, true);
+            return false;
+        }
+    }
     auto next = rt->agent->pop_next_queued_turn();
     if (!next) return false;
     rt->running = true;
@@ -1523,6 +1740,10 @@ bool retry_failed_turn(AppState& st, const std::string& sid) {
     auto rt = st.active_runtime();
     if (!rt || !rt->agent) {
         st.push_toast("Nothing to retry", "The thread is not loaded", true);
+        return false;
+    }
+    if (st.is_ephemeral_draft(sid) || rt->agent->is_ephemeral()) {
+        st.push_toast("Nothing to retry", "An unsaved draft has no persisted turn", true);
         return false;
     }
     if (rt->running || rt->agent->is_running()) {
@@ -1630,8 +1851,8 @@ bool retry_failed_turn(AppState& st, const std::string& sid) {
     // Resend through the existing send path: it appends the fresh optimistic
     // user bubble, sets the running state + commit bookkeeping and surfaces a
     // synchronous send failure as an error toast itself.
-    st.send_user_prompt(prompt);
-    return rt->running;
+    const bool accepted = st.send_user_prompt(prompt);
+    return accepted && rt->running;
 }
 
 void AppState::cancel_active_turn() {
@@ -1674,7 +1895,7 @@ void AppState::set_active_model(const std::string& model_spec) {
             if (m.id != active_session_id) continue;
             m.backend = backend;
             if (!backend_model.empty()) m.model = backend_model;
-            if (store) (void)store->save_meta(m);
+            (void)save_session_meta(m);
             for (auto& tab : tabs) {
                 if (tab.session_id == m.id) tab.provider_hint = backend;
             }
@@ -1692,7 +1913,7 @@ void AppState::set_active_model(const std::string& model_spec) {
         if (m.id != active_session_id) continue;
         m.backend = "native";
         m.model = model_spec;
-        if (store) (void)store->save_meta(m);
+        (void)save_session_meta(m);
         for (auto& tab : tabs) {
             if (tab.session_id == m.id) tab.provider_hint = shell::provider_of_model(model_spec);
         }
@@ -1706,7 +1927,7 @@ void AppState::set_active_mode(PermissionMode mode) {
     for (auto& m : sessions) {
         if (m.id != active_session_id) continue;
         m.mode = mode;
-        if (store) (void)store->save_meta(m);
+        (void)save_session_meta(m);
         break;
     }
 }
@@ -1829,7 +2050,7 @@ void AppState::open_link(std::string_view url) {
     if (host == "new") {
         const std::string prompt = param("prompt");
         (void)create_new_thread(active_cwd);
-        if (!prompt.empty()) send_user_prompt(prompt);
+        if (!prompt.empty()) (void)send_user_prompt(prompt);
     } else if (host == "thread") {
         const std::string id = shell::url_decode(path);
         if (!id.empty()) open_thread(id);
@@ -1837,13 +2058,10 @@ void AppState::open_link(std::string_view url) {
         std::string p = param("path");
         if (p.empty()) p = shell::url_decode(path);
         if (p.empty()) return;
-        std::error_code ec;
-        const std::filesystem::path dir(p);
-        if (std::filesystem::is_directory(dir, ec)) {
-            add_project(dir);
-            active_cwd = dir;
-            navigate(RouteKind::Home);
-        }
+        // Same selection path as the project picker (validate, explicit
+        // register, switch active_cwd, rebuild projects, Home/new-draft
+        // context) so deep links and the picker never diverge.
+        (void)select_project(*this, std::filesystem::path(p), /*persist_add=*/true);
     }
 }
 
@@ -2063,22 +2281,36 @@ bool AppState::poll_agent_events() {
                             tab.running = false;
                         }
                     }
-                    if (store) {
-                        auto fresh = store->load_meta(sid);
-                        if (fresh) {
-                            const SessionMeta& fm = fresh.value();
-                            for (auto& m : sessions) {
-                                if (m.id != sid) continue;
-                                m.title = fm.title;
-                                m.total_usage = fm.total_usage;
-                                m.updated = fm.updated;
-                                break;
-                            }
-                            for (auto& tab : tabs) {
-                                if (tab.session_id != sid) continue;
-                                if (!fm.title.empty()) tab.title = fm.title;
-                                tab.provider_hint = shell::provider_of_model(fm.model);
-                            }
+                    // Persisted workers refresh from disk as before. An
+                    // ephemeral local-command worker instead returns its live
+                    // meta directly: load_meta would create a lock sidecar.
+                    std::optional<SessionMeta> fresh;
+                    if (rt->agent && rt->agent->is_ephemeral()) {
+                        fresh = rt->agent->meta();
+                    } else if (store) {
+                        auto loaded = store->load_meta(sid);
+                        if (loaded) fresh = std::move(loaded).value();
+                    }
+                    if (fresh) {
+                        for (auto& m : sessions) {
+                            if (m.id != sid) continue;
+                            m.title = fresh->title;
+                            m.model = fresh->model;
+                            m.backend = fresh->backend;
+                            m.mode = fresh->mode;
+                            m.cwd = fresh->cwd;
+                            m.total_usage = fresh->total_usage;
+                            m.updated = fresh->updated;
+                            break;
+                        }
+                        if (is_ephemeral_draft(sid)) {
+                            if (const SessionMeta* visible = find_session(*this, sid))
+                                sync_ephemeral_meta(*this, *visible);
+                        }
+                        for (auto& tab : tabs) {
+                            if (tab.session_id != sid) continue;
+                            if (!fresh->title.empty()) tab.title = fresh->title;
+                            tab.provider_hint = shell::provider_of_model(fresh->model);
                         }
                     }
                     // Follow-up work: a completed (not cancelled) turn drains
@@ -2087,25 +2319,50 @@ bool AppState::poll_agent_events() {
                     // and only the focused thread auto-sends (a background
                     // switch must not fire queued work on its own).
                     if (ev.text != "cancelled" && sid == active_session_id) {
-                        auto next = rt->agent->pop_next_queued_turn();
-                        const bool goal_next = !next.has_value();
-                        if (goal_next) next = rt->agent->pop_next_goal_continuation();
-                        if (next) {
-                            rt->running = true;
-                            book_set_turn_start(this, sid, now);
-                            auto res = rt->agent->send_prompt(*next);
-                            if (!res.ok) {
-                                rt->running = false;
-                                (void)book_take_turn_start(this, sid);
-                                // A popped autonomous prompt must fail closed.
-                                // Mirror TUI/headless: cancel pauses the goal
-                                // instead of leaving goal_turn_active_ wedged.
-                                if (goal_next) rt->agent->cancel();
-                                push_toast(goal_next ? "Unable to continue goal" : "Unable to send message",
-                                           res.err, true);
-                            } else {
-                                for (auto& tab : tabs) {
-                                    if (tab.session_id == sid) tab.running = true;
+                        // A draft can drain local commands in memory, but the
+                        // first real queued prompt must be promoted create-only
+                        // before pop/send. Local slash commands never promote.
+                        const bool draft_turn = is_ephemeral_draft(sid);
+                        bool queue_blocked = false;
+                        if (draft_turn) {
+                            const auto queued = rt->agent->queued_turns();
+                            if (!queued.empty() && !AgentSession::is_slash_command(queued.front())) {
+                                auto saved = persist_ephemeral_draft(sid);
+                                if (!saved) {
+                                    // Leave the queue and draft untouched; no
+                                    // provider request is made without meta.
+                                    push_toast("Unable to save thread", saved.err, true);
+                                    queue_blocked = true;
+                                }
+                            }
+                        }
+                        if (!queue_blocked) {
+                            // Order is intentional: real user work, create-only
+                            // first-send promotion above, then armed Goal work.
+                            auto next = rt->agent->pop_next_queued_turn();
+                            const bool goal_next = !next.has_value();
+                            // Even after a draft was promoted for a queued user
+                            // prompt, this drain must never synthesize Goal work
+                            // from the formerly ephemeral generation.
+                            if (goal_next && !draft_turn)
+                                next = rt->agent->pop_next_goal_continuation();
+                            if (next) {
+                                rt->running = true;
+                                book_set_turn_start(this, sid, now);
+                                auto res = rt->agent->send_prompt(*next);
+                                if (!res.ok) {
+                                    rt->running = false;
+                                    (void)book_take_turn_start(this, sid);
+                                    // A popped autonomous prompt must fail closed.
+                                    // Mirror TUI/headless: cancel pauses the goal
+                                    // instead of leaving goal_turn_active_ wedged.
+                                    if (goal_next) rt->agent->cancel();
+                                    push_toast(goal_next ? "Unable to continue goal" : "Unable to send message",
+                                               res.err, true);
+                                } else {
+                                    for (auto& tab : tabs) {
+                                        if (tab.session_id == sid) tab.running = true;
+                                    }
                                 }
                             }
                         }

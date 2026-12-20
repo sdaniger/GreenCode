@@ -44,6 +44,7 @@ std::vector<shell::PaletteEntry> ShellView::Impl::build_palette_entries() const 
         {shell::PaletteAction::ToggleSidebar, "Toggle sidebar", "⌘B", IconId::SidebarToggle},
         {shell::PaletteAction::ToggleInspector, "Toggle inspector", "⌘J", IconId::Grid},
         {shell::PaletteAction::ToggleTheme, "Toggle theme", "", IconId::Sun},
+        {shell::PaletteAction::SwitchProject, "Switch project...", "", IconId::Folder},
         {shell::PaletteAction::OpenFolder, "Open folder...", "", IconId::Folder},
         {shell::PaletteAction::OpenSettings, "Settings", "⌘,", IconId::Settings},
         {shell::PaletteAction::OpenShortcuts, "Keyboard shortcuts", "⌘/", IconId::Help},
@@ -56,6 +57,25 @@ std::vector<shell::PaletteEntry> ShellView::Impl::build_palette_entries() const 
         e.hint = def.hint;
         e.section = "Actions";
         e.icon = def.icon;
+        out.push_back(std::move(e));
+    }
+
+    // Registered projects use the same normalization/filtering and selection
+    // helper as the anchored picker. Opening ⌘K never persists anything;
+    // choosing an already-registered row is also config-write-free.
+    for (const auto& project : st.projects) {
+        if (project.empty()) continue;
+        const std::string name = shell::path_basename(project);
+        const std::string full_path = project.generic_string();
+        if (!matches(name) && !matches(full_path)) continue;
+        const bool current = shell::path_key(project) == shell::path_key(st.active_cwd);
+        shell::PaletteEntry e;
+        e.action = shell::PaletteAction::SelectProject;
+        e.id = full_path;
+        e.label = name;
+        e.hint = std::string(current ? "Current · " : "") + full_path;
+        e.section = "Projects";
+        e.icon = IconId::Folder;
         out.push_back(std::move(e));
     }
 
@@ -209,10 +229,17 @@ void ShellView::Impl::run_palette_action(const shell::PaletteEntry& entry) {
         case shell::PaletteAction::ToggleTheme:
             st.toggle_theme();
             break;
+        case shell::PaletteAction::SwitchProject:
+            open_project_picker(st);
+            break;
+        case shell::PaletteAction::SelectProject:
+            (void)select_project(st, std::filesystem::path(entry.id), false);
+            break;
         case shell::PaletteAction::OpenFolder:
             if (st.window) {
                 auto dir = st.window->open_folder_dialog();
-                if (dir && !dir->empty()) st.add_project(std::filesystem::path(*dir));
+                if (dir && !dir->empty())
+                    (void)select_project(st, std::filesystem::path(*dir), true);
             }
             break;
         case shell::PaletteAction::OpenSettings:

@@ -838,6 +838,20 @@ Result<void> SessionStore::save_meta(const SessionMeta& meta) {
     return Result<void>::success();
 }
 
+Result<void> SessionStore::create_meta(const SessionMeta& meta) {
+    if (meta.id.empty()) return Result<void>::failure("session id is empty");
+    auto mutation = lock_mutation(meta.id);
+    if (!mutation.ok()) return Result<void>::failure(mutation.error());
+    // load_meta/save_meta reenter this same owning-thread guard. Keep it held
+    // across both operations so the check-and-create is one transaction across
+    // store instances and processes, not a racy existence preflight.
+    auto existing = load_meta(meta.id);
+    if (existing.ok) return Result<void>::failure("session already exists: " + meta.id);
+    if (existing.err.rfind("session not found:", 0) != 0)
+        return Result<void>::failure(existing.err);
+    return save_meta(meta);
+}
+
 void SessionStore::cache_put_locked(const std::string& id, std::vector<Message> msgs) {
     // Remove existing entry if present
     auto it = index_.find(id);

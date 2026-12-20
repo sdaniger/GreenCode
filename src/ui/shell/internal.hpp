@@ -95,6 +95,20 @@ inline constexpr float kPaletteRowHeight = 34.f;
 inline constexpr float kPaletteInputHeight = 36.f;
 inline constexpr float kPaletteListMaxHeight = 340.f;
 
+// Project chip (top strip Zone B leading edge) + anchored project picker
+// (Synara ProjectPicker parity).
+inline constexpr float kProjectChipHeight = 26.f;
+inline constexpr float kProjectChipMinWidth = 46.f;
+inline constexpr float kProjectChipMaxWidth = 200.f;
+inline constexpr float kProjectChipGap = 10.f;
+inline constexpr float kProjectPickerWidth = 320.f;
+inline constexpr float kProjectPickerRowHeight = 30.f;
+inline constexpr float kProjectPickerInputHeight = 32.f;
+inline constexpr float kProjectPickerListMaxHeight = 264.f;
+// Read-only current-branch chip probe refresh throttle (matches the usage-ring
+// cadence; the probe reads .git/HEAD directly and never spawns git).
+inline constexpr uint64_t kBranchChipRefreshMs = 5000;
+
 inline constexpr float kShortcutsWidth = 540.f;
 inline constexpr float kShortcutsMaxHeight = 560.f;
 inline constexpr float kShortcutsRowHeight = 44.f;
@@ -443,6 +457,7 @@ struct ShellHits {
     Rect toolbar_terminal{};
     Rect toolbar_split_pane{}; // toggle right dock
     Rect theme_toggle{};
+    Rect project_chip{};       // current-project chip (Zone B leading edge)
     // Zone C: right dock tabs (only when right_dock_open)
     Rect dock_tab_explorer{};
     Rect dock_tab_diff{};
@@ -523,6 +538,12 @@ struct ShellHits {
     Rect palette_input{};
     std::vector<Rect> palette_rows{};  // aligned with Impl::palette_entries
 
+    // Project picker popover (anchored below the project chip)
+    Rect project_picker_card{};
+    Rect project_picker_input{};
+    std::vector<KeyedHit> project_picker_rows{};  // aligned 1:1 with the filtered rows; key = full path
+    Rect project_picker_open_folder{};
+
     // Shortcuts modal
     Rect shortcuts_card{};
     Rect shortcuts_input{};
@@ -598,6 +619,9 @@ enum class PaletteAction : uint8_t {
     OpenTasks,
     OpenPullRequests,
     OpenPlugins,
+    // Appended after the existing enumerators so their values stay stable.
+    SwitchProject,  // opens the top-strip project picker (keyboard activation)
+    SelectProject,  // id = project path; runs the shared select_project helper
 };
 
 struct PaletteEntry {
@@ -792,16 +816,13 @@ void partition_snoozed_sessions(const AppState& st, uint64_t now_ms,
 // ---------------------------------------------------------------------------
 // Sidebar draft filtering (L14; defined in sidebar.cpp)
 //
-// Clicking "New thread" persists a SessionMeta immediately, so an empty
-// unsaved draft would otherwise appear in the sidebar project list before any
-// message is sent. session_is_empty_draft is the exact predicate the sidebar
-// render applies: true when the session has no title AND no messages (live
-// runtime transcript or on-disk transcript) AND is not the active thread.
-// The sidebar hides such drafts from the Projects / Chats / Snoozed lists;
-// they stay on disk, remain reachable via the command palette and their tab,
-// and reappear once a first message (or a title) exists. Exposed outside the
-// anonymous namespace so the headless harness can exercise the exact filtering
-// the sidebar renders.
+// New-thread creation is memory-only. session_is_empty_draft is the exact
+// predicate the sidebar render applies: true only for an AppState-owned
+// ephemeral ID with no title and no live turns that is not active. Inactive
+// empty drafts are hidden from Projects / Chats / Snoozed but remain reachable
+// via tabs and the palette's merged session list. They have no disk record and
+// are discarded on close/app exit. Already-persisted empty threads never match
+// this predicate: they are not deleted or hidden based on disk emptiness.
 // ---------------------------------------------------------------------------
 bool session_is_empty_draft(const AppState& st, const SessionMeta& meta);
 
@@ -968,6 +989,122 @@ bool poll_pending_approvals(AppState& st);
 Modifiers last_pointer_mods(uint64_t* out_ms = nullptr);
 
 // ---------------------------------------------------------------------------
+// Project chip & picker (Synara ProjectPicker parity; defined in top_strip.cpp)
+//
+// The current-project chip lives at the leading edge of the top strip's
+// Zone B (and as the directory pill on the centered empty-draft hero in the
+// chat view). It opens a searchable picker anchored below the chip listing
+// st.projects with name + full path, a checkmark on the current project,
+// case-insensitive name/path filtering (UTF-8 safe, incl. Japanese),
+// Up/Down/Enter/Escape + mouse behavior, an empty state, and an
+// "Open folder..." action through PlatformWindow::open_folder_dialog.
+//
+// The AppState header is frozen and ShellView::Impl is private to the shell,
+// while the empty-draft pill lives in the chat view — so the picker state
+// lives in a file-local registry keyed by AppState* (the same frozen-header
+// pattern as the runtime/approval/toast books). UI thread only; ~AppState
+// tears the entry down via project_picker_forget.
+// ---------------------------------------------------------------------------
+
+enum class ProjectSelectResult : uint8_t {
+    Selected,    // active_cwd switched, projects rebuilt, navigated to Home
+    Unchanged,   // same project: strict no-op (no navigation, no persistence)
+    Missing,     // directory no longer exists: error toasted, state untouched
+};
+
+struct ProjectPickerState {
+    bool open = false;
+    std::string query;         // committed search text (UTF-8)
+    std::string marked;        // interim IME composition (not filtered until committed)
+    bool ime_active = false;   // IME owns keys until commit/cancel
+    size_t selected = 0;       // filtered-row index; == row count -> "Open folder..."
+    float scroll = 0.f;
+    float content_height = 0.f;
+    float list_height = 0.f;
+    std::string error;         // footer error line (missing project, dialog failure)
+    Rect chip_rect{};          // last-frame top-strip chip geometry (AX landmark)
+    Rect card_rect{};          // last-frame picker card geometry (AX landmark)
+    // Current-frame AX children. Rows are published only for visible hit rects,
+    // so an AX press follows the same normal mouse path without stale geometry.
+    AccessibilityNode ax_input;
+    std::vector<AccessibilityNode> ax_rows;
+    AccessibilityNode ax_open_folder;
+    // Anchor override for non-top-strip triggers (chat heading / composer
+    // tray). Empty -> anchor below the top-strip chip. above=true flips the
+    // card above the anchor (composer tray, Synara side="top"); center=true
+    // centers the card on the anchor (heading trigger, Synara align="center").
+    Rect anchor_rect{};
+    bool anchor_above = false;
+    bool anchor_center = false;
+    // Read-only current-branch chip cache (TTL-refreshed from .git/HEAD).
+    std::string branch;
+    std::string branch_cwd_key;
+    uint64_t branch_fetched_ms = 0;
+};
+
+ProjectPickerState& project_picker_state(AppState& st);
+bool project_picker_is_open(const AppState& st);
+// Opens/closes the picker. Opening resets query/selection/scroll/error, clears
+// any anchor override (default: below the top-strip chip) and pre-selects the
+// current project row. Never persists anything by itself.
+void project_picker_set_open(AppState& st, bool open);
+// Default entry point: opens the picker anchored below the top-strip chip
+// (declared again in chat/internal.hpp for the chat views).
+void open_project_picker(AppState& st);
+// Chat trigger entry point: opens the picker anchored to an arbitrary trigger
+// rect (heading: below+centered; composer tray: above+start-aligned).
+void open_project_picker_at(AppState& st, Rect anchor, bool above, bool center);
+void project_picker_forget(AppState& st);
+
+// Read-only current-branch chip text for active_cwd ("" when not a git repo or
+// unavailable). Reads .git/HEAD directly — git::current_branch spawns a
+// process and is NOT safe per frame — walking up from active_cwd (bounded)
+// and handling worktree .git files. Cached per AppState with
+// kBranchChipRefreshMs TTL; no checkout, no remote behavior. Defined in
+// top_strip.cpp; declared again in chat/internal.hpp.
+std::string current_branch_chip_text(AppState& st);
+
+// Project selection shared by the picker rows, the "Open folder..." action,
+// and the greencode://open deep link (AppState::open_link) so the paths never
+// diverge. persist_add=true is the explicit, intentional config persistence
+// (add_project); merely opening the picker or selecting an already-registered
+// project never writes config. On Selected: active_cwd updates, projects are
+// rebuilt (active first) WITHOUT a session reload, and the state navigates to
+// the Home/new-draft context (active_session_id cleared) — existing tabs,
+// thread cwds, running turns, queues and unsaved drafts are untouched, and
+// the existing main.cpp tick syncs inspector.set_cwd from active_cwd.
+ProjectSelectResult select_project(AppState& st, const std::filesystem::path& dir,
+                                   bool persist_add);
+
+// Stable accessibility landmark for the chip + open picker, computed from the
+// last-frame geometry in the picker registry. main.cpp appends these nodes to
+// the workspace landmark tree (parent-owned integration hook).
+std::vector<AccessibilityNode> project_picker_accessibility(AppState& st);
+
+namespace shell {
+
+// One filtered picker row (name + full path + current-check).
+struct ProjectPickerRow {
+    std::filesystem::path path;
+    std::string name;      // basename
+    bool current = false;  // path == active_cwd
+};
+
+// st.projects filtered by case-insensitive substring on name OR full path
+// (UTF-8 safe: ASCII case folding, byte-substring match works for Japanese).
+// Empty query returns every project in list order.
+std::vector<ProjectPickerRow> project_picker_rows(const AppState& st, const std::string& query);
+
+}  // namespace shell
+
+// Rebuilds st.projects (active_cwd first, then configured projects, then
+// session cwds; deduped by normalized path). Defined in app_state.cpp and
+// exposed here so project selection can reorder the list WITHOUT a full
+// reload_sessions() — which must stay free to merge other in-memory state
+// (e.g. the parallel ephemeral-draft work) without side effects.
+void rebuild_projects(AppState& st);
+
+// ---------------------------------------------------------------------------
 // ShellView::Impl — shared state; section methods are defined across the
 // shell/*.cpp translation units (top_strip, rail, sidebar, palette, toasts,
 // shortcuts_modal). ShellView's own methods live in top_strip.cpp.
@@ -1044,8 +1181,10 @@ struct ShellView::Impl {
     void render_sidebar_workspace(IRenderer& r, float x, float& y, float w);
     void render_sidebar_settings(IRenderer& r, float x, float& y, float w);
 
-    // Overlays (rail.cpp / palette.cpp / toasts.cpp / shortcuts_modal.cpp).
+    // Overlays (rail.cpp / palette.cpp / toasts.cpp / shortcuts_modal.cpp /
+    // top_strip.cpp project picker).
     void render_usage_popover(IRenderer& r);
+    void render_project_picker(IRenderer& r);
     void render_thread_menu(IRenderer& r);
     void render_palette(IRenderer& r);
     void render_toasts(IRenderer& r);
@@ -1056,6 +1195,9 @@ struct ShellView::Impl {
     bool event_top_strip(const InputEvent& ev);
     bool event_rail(const InputEvent& ev);
     bool event_usage_popover(const InputEvent& ev);
+    bool event_project_picker(const InputEvent& ev);
+    void activate_project_picker_row(size_t row);
+    void activate_project_picker_open_folder();
     bool event_thread_menu(const InputEvent& ev);
     void thread_action(const std::string& id, const std::string& action);
     void close_thread_menu();

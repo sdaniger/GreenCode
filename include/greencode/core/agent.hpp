@@ -60,7 +60,8 @@ struct ModelHandoffReport {
 // on an asynchronous worker thread, emitting UI/CLI events via EventQueue.
 class AgentSession {
 public:
-    AgentSession(Config cfg, SessionMeta meta, std::shared_ptr<SessionStore> store);
+    AgentSession(Config cfg, SessionMeta meta, std::shared_ptr<SessionStore> store,
+                 bool ephemeral = false);
     ~AgentSession();
 
     AgentSession(const AgentSession&) = delete;
@@ -69,6 +70,15 @@ public:
     SessionMeta meta() const;
     std::vector<Message> messages() const;
     bool is_running() const noexcept;
+
+    // Desktop-only unsaved draft mode. Local commands avoid draft-ID store
+    // reads/writes and provider turns. /resume may list/read OTHER persisted
+    // sessions, but never hydrates or locks the draft ID itself. Promotion is
+    // the only way to clear the flag: it serializes with send/handoff, refuses
+    // active work, saves meta successfully, then updates meta and clears the
+    // flag. The default is false for CLI/serve/orchestration/worktrees/forks.
+    Result<void> promote_ephemeral(const SessionMeta& meta);
+    bool is_ephemeral() const noexcept;
 
     void set_model(std::string model);
     // Synchronously switches native provider/model in the same session, first
@@ -141,6 +151,7 @@ private:
     mutable EventQueue events_;
 
     std::atomic<bool> running_{false};
+    std::atomic<bool> ephemeral_{false};
     std::atomic<bool> handoff_active_{false};
     std::atomic<bool> cancel_flag_{false};
     // Set at the normal turn's persistence commit so a later Esc cannot

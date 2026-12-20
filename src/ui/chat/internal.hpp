@@ -285,6 +285,7 @@ enum class HitKind : uint8_t {
     ErrorRecall,       // "Edit & resend": a = error turn index, payload = failed prompt (stale guard)
     ErrorCopy,         // "Copy error": a = error turn index, payload = error text (stale guard)
     ErrorRetry,        // "Retry": a = error turn index, payload = failed prompt (stale guard)
+    ProjectButton,     // hero/composer project chip: opens the shared project picker
 };
 
 struct HitRegion {
@@ -569,6 +570,7 @@ struct ChatCtx {
     // Frame geometry (filled by layout_composer / render_transcript)
     Rect transcript_rect;
     Rect tray_rect;          // outer composer tray (wraps inner surface + control bar)
+    Rect project_context_rect;  // minimal-draft computer/project/branch chips above input
     Rect composer_rect;      // inner composer surface (text editor card)
     Rect control_rect;       // integrated control bar (inside tray, below inner surface)
     Rect banner_rect;
@@ -577,6 +579,10 @@ struct ChatCtx {
     Rect model_picker_rect;
     Rect mode_menu_rect;
     float composer_block_top = 0.f;
+    // Updated by layout_composer from AppState::uses_minimal_draft_chrome.
+    // Independent composer trays (including a project picker) can remain
+    // visible/anchored without inferring promotion from transcript contents.
+    bool minimal_draft_chrome = false;
 
     // Queued follow-up strip (synara-style per-message Steer/Edit/Delete),
     // docked above the permission banner / composer tray. The queue is polled

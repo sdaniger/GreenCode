@@ -94,40 +94,24 @@ void partition_snoozed_sessions(const AppState& st, uint64_t now_ms,
               });
 }
 
-// L14: the exact "unsaved draft" predicate the sidebar render applies (see
-// internal.hpp). Exposed outside the anonymous namespace so the headless
-// harness can exercise the same filtering the sidebar renders.
+// L14: the exact empty-draft predicate the sidebar render applies (see
+// internal.hpp). Only AppState-owned ephemeral IDs are eligible; disk
+// emptiness is deliberately NOT a draft signal.
 bool session_is_empty_draft(const AppState& st, const SessionMeta& meta) {
-    // A titled thread is a real thread, never an empty draft.
+    // Old already-persisted empty threads fail visible. They are never deleted
+    // or hidden merely because they have no title/messages, and this predicate
+    // performs no store/filesystem reads that could create a mutation lock.
+    if (!st.is_ephemeral_draft(meta.id)) return false;
+    // A user-assigned title makes the in-memory draft visibly meaningful, but
+    // does not promote it; the first real prompt still owns persistence.
     if (!meta.title.empty()) return false;
-    // The active thread always stays visible: it is where the user is working
-    // and where the first message will be sent.
+    // The active draft stays visible where the first message will be sent.
     if (st.route == RouteKind::Thread && st.active_session_id == meta.id) return false;
 
-    // Live runtime first: ensure_runtime hydrates the transcript from disk and
-    // every optimistic/committed turn lands in rt->turns, so a non-empty
-    // transcript proves messages exist without any disk I/O.
+    // Local command output is real in-memory content even though it is not a
+    // persisted user message. Such a draft remains visible without disk I/O.
     const auto rit = st.runtimes.find(meta.id);
-    if (rit != st.runtimes.end() && rit->second && !rit->second->turns.empty()) {
-        return false;
-    }
-
-    // No live transcript: fall back to the on-disk transcript. Sessions listed
-    // with an empty title come from <id>.meta.json (legacy .jsonl imports
-    // always receive an "Untitled thread" title, so they never reach here);
-    // their messages live in <id>.jsonl, one line per message, created by the
-    // first append_message. A missing or zero-byte jsonl means nothing was
-    // ever persisted.
-    if (!st.store) return false;  // cannot prove emptiness; fail visible
-    const std::filesystem::path dir = SessionStore::sessions_dir();
-    std::error_code ec;
-    const uintmax_t jsonl_size = std::filesystem::file_size(dir / (meta.id + ".jsonl"), ec);
-    if (!ec && jsonl_size > 0) return false;  // persisted messages exist
-    // Conservative legacy fallback: a pre-jsonl <id>.json transcript may still
-    // hold messages; when one is present, treat the thread as non-empty (fail
-    // visible rather than hide a real thread).
-    ec.clear();
-    if (std::filesystem::exists(dir / (meta.id + ".json"), ec) && !ec) return false;
+    if (rit != st.runtimes.end() && rit->second && !rit->second->turns.empty()) return false;
     return true;
 }
 
@@ -616,10 +600,10 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
     std::vector<const SessionMeta*> active_ptrs;
     std::vector<const SessionMeta*> snoozed_ptrs;
     partition_snoozed_sessions(st, now_ms, active_ptrs, snoozed_ptrs);
-    // L14: keep unsaved "New thread" drafts (no title, no messages) out of the
-    // sidebar lists unless one is the active thread. Drafts stay on disk and
-    // remain reachable via the command palette / their tab; they reappear here
-    // once a first message or a title exists.
+    // L14: inactive, explicitly tracked empty drafts stay out of sidebar lists
+    // but remain reachable via their tabs and the command palette (whose model
+    // is the merged AppState::sessions view). They have no disk record. Legacy
+    // persisted empty threads do not match the predicate and stay visible.
     auto hide_empty_drafts = [&](std::vector<const SessionMeta*>& v) {
         v.erase(std::remove_if(v.begin(), v.end(),
                                [&](const SessionMeta* m) {
@@ -1346,7 +1330,7 @@ void ShellView::Impl::thread_action(const std::string& id, const std::string& ac
     SessionMeta* m = find_meta(st, id);
     if (!m) return;
     auto save = [&] {
-        if (st.store) (void)st.store->save_meta(*m);
+        (void)st.save_session_meta(*m);
     };
     if (action == "open") {
         st.open_thread(id);
@@ -1370,17 +1354,27 @@ void ShellView::Impl::thread_action(const std::string& id, const std::string& ac
             st.push_toast("Stop the thread first", "", true);
             return;
         }
-        st.close_tab(id);
+        const bool ephemeral = st.is_ephemeral_draft(id);
+        const std::string title = m->title;
+        st.close_tab(id);  // discards an ephemeral draft and invalidates m
+        if (ephemeral) {
+            // Close semantics for an unsaved draft are memory-only for both
+            // menu actions. Never call delete_session for an ID with no record.
+            st.push_toast("Discarded draft", title);
+            st.reload_sessions();
+            return;
+        }
         if (action == "archive") {
-            m->archived = true;
-            save();
-            st.push_toast("Archived thread", m->title);
+            if (SessionMeta* current = find_meta(st, id)) {
+                current->archived = true;
+                (void)st.save_session_meta(*current);
+            }
+            st.push_toast("Archived thread", title);
         } else {
-            const std::string title = m->title;
             if (st.store) (void)st.store->delete_session(id);
             st.push_toast("Deleted thread", title);
         }
-        st.reload_sessions();  // invalidates m
+        st.reload_sessions();
     }
 }
 
@@ -1393,7 +1387,7 @@ void ShellView::Impl::commit_rename() {
     if (title.empty()) return;
     if (SessionMeta* m = find_meta(state, id)) {
         m->title = title;
-        if (state.store) (void)state.store->save_meta(*m);
+        (void)state.save_session_meta(*m);
         for (auto& tab : state.tabs)
             if (tab.session_id == id) tab.title = title;
     }

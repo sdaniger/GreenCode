@@ -147,8 +147,11 @@ public:
     // Theme
     ThemeVariant theme_variant = ThemeVariant::Dark;
 
-    // Cached Workspace State
+    // Cached Workspace State. `sessions` is the merged visible view: persisted
+    // metas plus the AppState-owned ephemeral drafts below. Drafts never have a
+    // session-store record until persist_ephemeral_draft succeeds.
     std::vector<SessionMeta> sessions;
+    std::map<std::string, SessionMeta> ephemeral_drafts;
     std::vector<std::filesystem::path> projects;
     std::filesystem::path active_cwd;
     std::map<std::string, bool> collapsed_projects;
@@ -166,6 +169,21 @@ public:
 
     void reload_sessions();
     void add_project(const std::filesystem::path& dir);
+    bool is_ephemeral_draft(const std::string& session_id) const;
+    // Synara-style empty-draft landing: thread tabs, sidebar/environment and
+    // right-panel controls plus the centered composer remain, while active
+    // thread-scoped title/handoff/project/git/open-in chrome is suppressed.
+    // Local slash commands do not clear this state; only promotion does.
+    bool uses_minimal_draft_chrome() const;
+    // Saves the same draft ID and meta, then atomically (from the UI thread's
+    // perspective) promotes it to a persisted session. Failure leaves the
+    // draft and its runtime untouched. No project config is written here.
+    Result<void> persist_ephemeral_draft(const std::string& session_id);
+    // Draft-aware metadata write used by all desktop UI mutators. For a draft
+    // it updates only AppState-owned memory; persisted sessions use the store.
+    Result<void> save_session_meta(const SessionMeta& meta);
+    // Memory-only discard; never calls SessionStore::delete_session.
+    void discard_ephemeral_draft(const std::string& session_id);
     void navigate(RouteKind r, const std::string& session_id = "");
     void go_back();
     void go_forward();
@@ -186,7 +204,10 @@ public:
     // While a turn runs, `follow_up` picks the action: Default follows the
     // `follow_up` config setting, Steer injects into the running turn and
     // Queue appends to the follow-up queue (t3code behavior).
-    void send_user_prompt(const std::string& text, std::vector<ImageAttachment> images = {},
+    // Returns true when the prompt/command was accepted for asynchronous
+    // execution or queueing, and false when it was rejected before handoff
+    // (including an ephemeral draft's initial metadata-save failure).
+    bool send_user_prompt(const std::string& text, std::vector<ImageAttachment> images = {},
                           FollowUp follow_up = FollowUp::Default);
     // Pops the last queued follow-up off the active thread (removing its
     // optimistic transcript bubble) and returns the text for the composer
@@ -210,6 +231,16 @@ public:
     bool poll_agent_events();
     bool any_running() const noexcept;
 };
+
+// Synara-style project selector shared by shell chrome, chat landing/composer,
+// command palette and accessibility snapshots. Implemented in shell/top_strip.cpp;
+// declarations live here so main.cpp needs no private ShellView/ChatView access.
+bool project_picker_is_open(const AppState& st);
+void project_picker_set_open(AppState& st, bool open);
+void open_project_picker(AppState& st);
+void open_project_picker_at(AppState& st, Rect anchor, bool above, bool center);
+std::string current_branch_chip_text(AppState& st);
+std::vector<AccessibilityNode> project_picker_accessibility(AppState& st);
 
 // Component interfaces implemented across shell/, chat/, inspector/, routes/
 class ShellView {

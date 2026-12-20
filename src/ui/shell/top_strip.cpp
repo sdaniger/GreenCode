@@ -10,6 +10,7 @@
 #include "internal.hpp"
 
 #include <algorithm>
+#include <fstream>
 #include <mutex>
 #include <vector>
 
@@ -152,6 +153,558 @@ std::vector<TabStripEntry> layout_thread_tabs(const AppState& st, IRenderer& r,
 }  // namespace shell
 
 // ---------------------------------------------------------------------------
+// Project chip & picker model (Synara ProjectPicker parity)
+//
+// State lives in a file-local registry keyed by AppState* because the AppState
+// header is frozen and the centered empty-draft pill in the chat view must be
+// able to open the same picker (the same frozen-header pattern as the
+// runtime/approval/toast books in app_state.cpp). UI thread only; ~AppState
+// tears the entry down via project_picker_forget.
+// ---------------------------------------------------------------------------
+
+namespace {
+std::map<const AppState*, ProjectPickerState> g_picker_states;
+}  // namespace
+
+ProjectPickerState& project_picker_state(AppState& st) {
+    return g_picker_states[&st];
+}
+
+bool project_picker_is_open(const AppState& st) {
+    const auto it = g_picker_states.find(&st);
+    return it != g_picker_states.end() && it->second.open;
+}
+
+void project_picker_set_open(AppState& st, bool open) {
+    ProjectPickerState& ps = project_picker_state(st);
+    if (ps.open == open) return;
+    ps.open = open;
+    ps.marked.clear();
+    ps.ime_active = false;
+    ps.error.clear();
+    // AX nodes are valid only for the frame that produced them. Clear them on
+    // every real open/close transition; the next render publishes fresh geometry.
+    ps.card_rect = Rect{};
+    ps.ax_input = AccessibilityNode{};
+    ps.ax_rows.clear();
+    ps.ax_open_folder = AccessibilityNode{};
+    if (open) {
+        // Fresh search every time (Synara clears the query on close), with the
+        // current project pre-selected so Enter is a safe no-op. Opening the
+        // picker never persists anything by itself. The anchor override is
+        // cleared: the default anchor is below the top-strip chip.
+        ps.query.clear();
+        ps.scroll = 0.f;
+        ps.selected = 0;
+        ps.anchor_rect = Rect{};
+        ps.anchor_above = false;
+        ps.anchor_center = false;
+        const std::string active_key = shell::path_key(st.active_cwd);
+        for (size_t i = 0; i < st.projects.size(); ++i) {
+            if (shell::path_key(st.projects[i]) == active_key) {
+                ps.selected = i;
+                break;
+            }
+        }
+    }
+}
+
+void open_project_picker(AppState& st) {
+    st.command_palette_open = false;
+    st.shortcuts_modal_open = false;
+    st.model_picker_open = false;
+    st.access_picker_open = false;
+    project_picker_set_open(st, true);
+}
+
+void open_project_picker_at(AppState& st, Rect anchor, bool above, bool center) {
+    open_project_picker(st);  // closes competing pickers and resets query/selection
+    ProjectPickerState& ps = project_picker_state(st);
+    ps.anchor_rect = anchor;
+    ps.anchor_above = above;
+    ps.anchor_center = center;
+}
+
+namespace {
+
+// Read-only current-branch probe: reads .git/HEAD directly instead of spawning
+// git (git::current_branch runs a process and is unsafe per frame). Walks up
+// from `start` (bounded) so a subdirectory cwd still finds its repo, and
+// resolves worktree/submodule .git files ("gitdir: <path>"). Returns the
+// branch name, a short SHA for a detached HEAD, or "" when unavailable.
+std::string read_git_head_branch(const std::filesystem::path& start) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path dir = start;
+    for (int depth = 0; depth < 8 && !dir.empty(); ++depth) {
+        const fs::path dotgit = dir / ".git";
+        fs::path head;
+        if (fs::is_directory(dotgit, ec)) {
+            head = dotgit / "HEAD";
+        } else if (fs::is_regular_file(dotgit, ec)) {
+            std::ifstream in(dotgit);
+            std::string line;
+            if (std::getline(in, line) && line.rfind("gitdir:", 0) == 0) {
+                std::string gd = line.substr(7);
+                const size_t b = gd.find_first_not_of(" \t\r\n");
+                const size_t e = gd.find_last_not_of(" \t\r\n");
+                if (b != std::string::npos) {
+                    fs::path gitdir(gd.substr(b, e - b + 1));
+                    if (gitdir.is_relative()) gitdir = dir / gitdir;
+                    head = gitdir / "HEAD";
+                }
+            }
+        }
+        if (!head.empty()) {
+            std::ifstream in(head);
+            if (!in) return "";
+            std::string content((std::istreambuf_iterator<char>(in)),
+                                std::istreambuf_iterator<char>());
+            const size_t b = content.find_first_not_of(" \t\r\n");
+            const size_t e = content.find_last_not_of(" \t\r\n");
+            if (b == std::string::npos) return "";
+            const std::string ref = content.substr(b, e - b + 1);
+            static const std::string kHeads = "ref: refs/heads/";
+            if (ref.rfind(kHeads, 0) == 0) return ref.substr(kHeads.size());
+            if (ref.rfind("ref:", 0) == 0) return "";  // unusual ref: not a branch
+            // Detached HEAD: show a short SHA.
+            return ref.substr(0, std::min<size_t>(ref.size(), 7));
+        }
+        const fs::path parent = dir.parent_path();
+        if (parent == dir) break;
+        dir = parent;
+    }
+    return "";
+}
+
+}  // namespace
+
+std::string current_branch_chip_text(AppState& st) {
+    ProjectPickerState& ps = project_picker_state(st);
+    const uint64_t now = unix_time_ms();
+    const std::string cwd_key = shell::path_key(st.active_cwd);
+    if (ps.branch_cwd_key == cwd_key && now - ps.branch_fetched_ms < shell::kBranchChipRefreshMs) {
+        return ps.branch;
+    }
+    ps.branch_cwd_key = cwd_key;
+    ps.branch_fetched_ms = now;
+    ps.branch = read_git_head_branch(st.active_cwd);
+    return ps.branch;
+}
+
+void project_picker_forget(AppState& st) {
+    g_picker_states.erase(&st);
+}
+
+namespace shell {
+
+std::vector<ProjectPickerRow> project_picker_rows(const AppState& st, const std::string& query) {
+    std::vector<ProjectPickerRow> out;
+    const std::string active_key = path_key(st.active_cwd);
+    for (const auto& p : st.projects) {
+        if (p.empty()) continue;
+        ProjectPickerRow row;
+        row.path = p;
+        row.name = path_basename(p);
+        row.current = path_key(p) == active_key;
+        // Case-insensitive substring on name OR full path. ASCII case folding
+        // only; the byte-substring match is UTF-8 safe, so Japanese (and any
+        // other non-ASCII) names/paths filter correctly.
+        if (!query.empty() && !contains_case_insensitive(row.name, query) &&
+            !contains_case_insensitive(p.generic_string(), query)) {
+            continue;
+        }
+        out.push_back(std::move(row));
+    }
+    return out;
+}
+
+}  // namespace shell
+
+ProjectSelectResult select_project(AppState& st, const std::filesystem::path& dir,
+                                   bool persist_add) {
+    if (dir.empty()) return ProjectSelectResult::Missing;
+    // Validate before the same-project shortcut as well. Otherwise a deep link
+    // or crafted dialog result for a deleted active_cwd could register a missing
+    // path before returning Unchanged.
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec) || ec) {
+        st.push_toast("Project unavailable", dir.string() + " no longer exists", true);
+        return ProjectSelectResult::Missing;
+    }
+    const std::string key = shell::path_key(dir);
+    if (key == shell::path_key(st.active_cwd)) {
+        // Same existing project: selecting it is a strict no-op. An explicit
+        // "Open folder..." still registers the path (intentional persistence).
+        if (persist_add) st.add_project(dir);
+        return ProjectSelectResult::Unchanged;
+    }
+    if (persist_add) st.add_project(dir);  // explicit intent; writes config once when new
+    st.active_cwd = dir;
+    rebuild_projects(st);  // active first; no config write, no session reload
+    // Home / new-draft context: never open an old thread and never migrate the
+    // current thread/draft. Tabs, runtimes, queues and unsaved drafts are
+    // untouched; the existing main.cpp tick syncs inspector.set_cwd from
+    // active_cwd. (Same clear-then-navigate pattern as close_tab.) Compatible
+    // with ephemeral drafts: they are AppState-owned and survive the switch.
+    st.active_session_id.clear();
+    st.navigate(RouteKind::Home);
+    return ProjectSelectResult::Selected;
+}
+
+std::vector<AccessibilityNode> project_picker_accessibility(AppState& st) {
+    std::vector<AccessibilityNode> out;
+    ProjectPickerState& ps = project_picker_state(st);
+    // The top-strip chip and the popover have independent geometry. In
+    // particular, a narrow layout may hide the chip while a chat trigger still
+    // owns a visible, fully operable picker.
+    if (!ps.chip_rect.empty()) {
+        AccessibilityNode chip;
+        chip.role = AccessibilityRole::Button;
+        chip.identifier = "project-chip";
+        chip.label = "Project: " + shell::path_basename(st.active_cwd);
+        chip.value = st.active_cwd.string();
+        chip.frame = ps.chip_rect;
+        chip.activatable = true;  // toggles the picker; always safe to activate
+        out.push_back(std::move(chip));
+    }
+    if (ps.open && !ps.card_rect.empty()) {
+        AccessibilityNode picker;
+        picker.role = AccessibilityRole::Group;
+        picker.identifier = "project-picker";
+        picker.label = "Project picker";
+        picker.value =
+            std::to_string(shell::project_picker_rows(st, ps.query).size()) + " projects";
+        picker.frame = ps.card_rect;
+        picker.activatable = false;
+        // Only current-frame, visible hit geometry is opted into activation.
+        // AX press synthesizes the same mouse event as these exact rects.
+        if (!ps.ax_input.frame.empty()) picker.children.push_back(ps.ax_input);
+        for (const auto& row : ps.ax_rows) picker.children.push_back(row);
+        if (!ps.ax_open_folder.frame.empty())
+            picker.children.push_back(ps.ax_open_folder);
+        out.push_back(std::move(picker));
+    }
+    return out;
+}
+
+void ShellView::Impl::render_project_picker(IRenderer& r) {
+    AppState& st = state;
+    shell::ShellHits& H = hits;
+    H.project_picker_card = Rect{};
+    H.project_picker_input = Rect{};
+    H.project_picker_rows.clear();
+    H.project_picker_open_folder = Rect{};
+    if (!project_picker_is_open(st)) return;
+
+    ProjectPickerState& ps = project_picker_state(st);
+    ps.card_rect = Rect{};
+    ps.ax_input = AccessibilityNode{};
+    ps.ax_rows.clear();
+    ps.ax_open_folder = AccessibilityNode{};
+    const Theme& tk = r.theme();
+    const Size vp = layout.viewport;
+    if (vp.w <= 16.f || vp.h <= 16.f) return;
+    const std::vector<shell::ProjectPickerRow> rows =
+        shell::project_picker_rows(st, ps.query);
+    const size_t total = rows.size() + 1;  // final row is always Open folder...
+    if (ps.selected >= total) ps.selected = total - 1;
+
+    // A light backdrop makes the popover readable without hiding the draft.
+    r.push_quad({0.f, 0.f, vp.w, vp.h}, Color::hex(0x000000, 0.20f));
+
+    const float card_w = std::min(shell::kProjectPickerWidth, vp.w - 16.f);
+    const float content_h = static_cast<float>(rows.size()) * shell::kProjectPickerRowHeight;
+    const float empty_h = 44.f;
+    const float desired_list_h = rows.empty() ? empty_h : content_h;
+    const float viewport_list_cap = std::max(60.f, vp.h - 220.f);
+    const float list_h = std::min(desired_list_h,
+                                  std::min(shell::kProjectPickerListMaxHeight, viewport_list_cap));
+    ps.content_height = content_h;
+    ps.list_height = list_h;
+
+    // Keep the keyboard/mouse selection visible; Open folder is docked below
+    // the scrolling list and therefore never scrolls out of reach.
+    if (ps.selected < rows.size() && list_h > 0.f) {
+        const float top = static_cast<float>(ps.selected) * shell::kProjectPickerRowHeight;
+        const float bottom = top + shell::kProjectPickerRowHeight;
+        if (top < ps.scroll) ps.scroll = top;
+        if (bottom > ps.scroll + list_h) ps.scroll = bottom - list_h;
+    }
+    ps.scroll = std::clamp(ps.scroll, 0.f, std::max(0.f, content_h - list_h));
+
+    const float input_h = shell::kProjectPickerInputHeight;
+    const float open_h = 34.f;
+    const float error_h = ps.error.empty() ? 0.f : 24.f;
+    const float card_h = 8.f + input_h + 8.f + list_h + 6.f + open_h + error_h + 8.f;
+    Rect anchor = ps.anchor_rect;
+    if (anchor.empty()) anchor = ps.chip_rect;
+    if (anchor.empty()) {
+        anchor = Rect{8.f, std::max(8.f, metrics::TOP_BAR_HEIGHT - 8.f), 180.f, 26.f};
+    }
+    float card_x = ps.anchor_center ? anchor.x + (anchor.w - card_w) * 0.5f : anchor.x;
+    float card_y = ps.anchor_above ? anchor.y - card_h - 6.f : anchor.bottom() + 6.f;
+    if (!ps.anchor_above && card_y + card_h > vp.h - 8.f) {
+        card_y = anchor.y - card_h - 6.f;  // flip above when space is tight
+    }
+    card_x = std::clamp(card_x, 8.f, std::max(8.f, vp.w - card_w - 8.f));
+    card_y = std::clamp(card_y, 8.f, std::max(8.f, vp.h - card_h - 8.f));
+    const Rect card{card_x, card_y, card_w, card_h};
+    H.project_picker_card = card;
+    ps.card_rect = card;
+    r.push_quad(card, tk.popover_bg, 12.f, 1.f, tk.popover_border, 24.f);
+
+    const Rect input{card.x + 8.f, card.y + 8.f, card.w - 16.f, input_h};
+    H.project_picker_input = input;
+    r.push_quad(input, tk.editor_bg, metrics::RADIUS_SM, 1.f, tk.border_focus);
+    r.draw_icon(IconId::Search,
+                {input.x + 9.f, input.y + (input.h - 14.f) * 0.5f, 14.f, 14.f},
+                tk.text_tertiary);
+    const std::string display = ps.query + ps.marked;
+    const bool empty = display.empty();
+    const std::string shown = empty ? "Search projects..." : display;
+    r.push_clipped_text(shown, {input.x + 30.f, input.y, input.w - 38.f, input.h},
+                        metrics::TEXT_UI_SM, empty ? tk.text_tertiary : tk.foreground,
+                        FontStyle::Ui, true);
+    if (std::fmod(r.animation_time(), 1.f) < 0.5f) {
+        const float text_w = r.measure_text(display, metrics::TEXT_UI_SM, FontStyle::Ui).w;
+        const float caret_x = std::min(input.x + 30.f + text_w, input.right() - 8.f);
+        r.push_quad({caret_x, input.y + 7.f, 1.5f, input.h - 14.f}, tk.accent);
+    }
+    if (st.window) st.window->set_ime_rect(input);
+    ps.ax_input.role = AccessibilityRole::TextArea;
+    ps.ax_input.identifier = "project-search";
+    ps.ax_input.label = "Project search";
+    ps.ax_input.value = display;
+    ps.ax_input.placeholder = "Search projects...";
+    ps.ax_input.frame = input;
+    ps.ax_input.activatable = true;  // center click is consumed by the modal input/card
+
+    const Rect list{card.x + 6.f, input.bottom() + 8.f, card.w - 12.f, list_h};
+    r.push_clip(list);
+    if (rows.empty()) {
+        r.push_clipped_text("No matching projects",
+                            {list.x + 10.f, list.y + 10.f, list.w - 20.f, 24.f},
+                            metrics::TEXT_UI_SM, tk.text_tertiary, FontStyle::Ui, true);
+    }
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const auto& project = rows[i];
+        const Rect row{list.x, list.y + static_cast<float>(i) * shell::kProjectPickerRowHeight -
+                                      ps.scroll,
+                       list.w, shell::kProjectPickerRowHeight};
+        const Rect visible = row.intersect(list);
+        H.project_picker_rows.push_back({visible, project.path.generic_string()});
+        if (visible.empty()) continue;
+        AccessibilityNode ax_row;
+        ax_row.role = AccessibilityRole::Button;
+        ax_row.identifier = "project-row:" + project.path.generic_string();
+        ax_row.label = project.name;
+        ax_row.value = project.path.generic_string() +
+                       (project.current ? " (current project)" : "");
+        ax_row.frame = visible;  // exactly the hit rect used by event_project_picker
+        ax_row.selected = project.current;
+        ax_row.activatable = true;
+        ps.ax_rows.push_back(std::move(ax_row));
+        if (visible.contains(mouse)) ps.selected = i;
+        const bool selected = ps.selected == i;
+        if (selected || visible.contains(mouse)) {
+            r.push_quad(row, selected ? tk.list_active : tk.list_hover, metrics::RADIUS_SM);
+        }
+        const float cy = row.y + row.h * 0.5f;
+        r.draw_icon(IconId::Folder, {row.x + 7.f, cy - 6.f, 12.f, 12.f},
+                    selected ? tk.foreground : tk.text_tertiary);
+        const float check_w = project.current ? 20.f : 4.f;
+        const float name_w = std::min(116.f, std::max(54.f, row.w * 0.34f));
+        const float name_x = row.x + 25.f;
+        r.push_clipped_text(
+            shell::ellipsize(r, project.name, name_w, metrics::TEXT_UI_SM, FontStyle::UiMedium),
+            {name_x, row.y, name_w, row.h}, metrics::TEXT_UI_SM,
+            selected ? tk.foreground : tk.text_secondary, FontStyle::UiMedium, true);
+        const float path_x = name_x + name_w + 8.f;
+        const float path_w = std::max(0.f, row.right() - 7.f - check_w - path_x);
+        if (path_w > 4.f) {
+            r.push_clipped_text(
+                shell::ellipsize(r, project.path.generic_string(), path_w,
+                                 metrics::TEXT_UI_XS, FontStyle::Ui),
+                {path_x, row.y, path_w, row.h}, metrics::TEXT_UI_XS, tk.text_tertiary,
+                FontStyle::Ui, true);
+        }
+        if (project.current) {
+            r.draw_icon(IconId::Check, {row.right() - 20.f, cy - 6.f, 12.f, 12.f}, tk.accent);
+        }
+        if (visible.contains(mouse)) {
+            tooltip_text = project.path.generic_string();
+            tooltip_anchor = visible;
+        }
+    }
+    r.pop_clip();
+
+    const Rect open_folder{card.x + 6.f, list.bottom() + 6.f, card.w - 12.f, 28.f};
+    H.project_picker_open_folder = open_folder;
+    ps.ax_open_folder.role = AccessibilityRole::Button;
+    ps.ax_open_folder.identifier = "project-open-folder";
+    ps.ax_open_folder.label = "Open folder...";
+    ps.ax_open_folder.frame = open_folder;
+    ps.ax_open_folder.activatable = true;
+    if (open_folder.contains(mouse)) ps.selected = rows.size();
+    const bool open_selected = ps.selected == rows.size();
+    if (open_selected || open_folder.contains(mouse)) {
+        r.push_quad(open_folder,
+                    open_selected ? tk.list_active : tk.list_hover, metrics::RADIUS_SM);
+    }
+    r.draw_icon(IconId::FolderOpen,
+                {open_folder.x + 7.f, open_folder.y + 8.f, 12.f, 12.f},
+                open_selected ? tk.foreground : tk.text_tertiary);
+    r.push_clipped_text("Open folder...",
+                        {open_folder.x + 25.f, open_folder.y, open_folder.w - 33.f, open_folder.h},
+                        metrics::TEXT_UI_SM,
+                        open_selected ? tk.foreground : tk.text_secondary, FontStyle::UiMedium,
+                        true);
+    if (!ps.error.empty() && error_h > 0.f) {
+        r.push_clipped_text(shell::ellipsize(r, ps.error, card.w - 20.f,
+                                             metrics::TEXT_UI_XS, FontStyle::Ui),
+                            {card.x + 10.f, open_folder.bottom() + 3.f, card.w - 20.f, 20.f},
+                            metrics::TEXT_UI_XS, tk.destructive, FontStyle::Ui, true);
+    }
+}
+
+void ShellView::Impl::activate_project_picker_row(size_t row) {
+    AppState& st = state;
+    if (row >= hits.project_picker_rows.size()) return;
+    const std::string key = hits.project_picker_rows[row].key;
+    const ProjectSelectResult result = select_project(st, std::filesystem::path(key), false);
+    if (result == ProjectSelectResult::Missing) {
+        project_picker_state(st).error = "Project is unavailable";
+        return;
+    }
+    project_picker_set_open(st, false);
+}
+
+void ShellView::Impl::activate_project_picker_open_folder() {
+    AppState& st = state;
+    ProjectPickerState& ps = project_picker_state(st);
+    if (!st.window) {
+        ps.error = "Folder picker is unavailable";
+        return;
+    }
+    auto picked = st.window->open_folder_dialog();
+    if (!picked || picked->empty()) return;  // user cancelled: preserve query/selection
+    const ProjectSelectResult result =
+        select_project(st, std::filesystem::path(*picked), true);
+    if (result == ProjectSelectResult::Missing) {
+        ps.error = "Selected folder is unavailable";
+        return;
+    }
+    project_picker_set_open(st, false);
+}
+
+bool ShellView::Impl::event_project_picker(const InputEvent& ev) {
+    AppState& st = state;
+    if (!project_picker_is_open(st)) return false;
+    ProjectPickerState& ps = project_picker_state(st);
+    const std::vector<shell::ProjectPickerRow> rows =
+        shell::project_picker_rows(st, ps.query);
+    const size_t total = rows.size() + 1;
+    if (ps.selected >= total) ps.selected = total - 1;
+
+    switch (ev.type) {
+        case InputEvent::Type::KeyDown:
+            // As in the composer, an active IME owns every key; Escape cancels
+            // only the composition first, not the whole picker.
+            if (ps.ime_active) {
+                if (ev.key == KeyCode::Escape) {
+                    ps.marked.clear();
+                    ps.ime_active = false;
+                }
+                return true;
+            }
+            if (ev.key == KeyCode::Escape) {
+                project_picker_set_open(st, false);
+                return true;
+            }
+            if (shell::is_cmd_key(ev, 'k') || shell::is_cmd_key(ev, 'p')) {
+                project_picker_set_open(st, false);
+                st.command_palette_open = true;
+                return true;
+            }
+            if (ev.mods.cmd || ev.mods.ctrl) return true;
+            if (ev.key == KeyCode::Up) {
+                ps.selected = (ps.selected + total - 1) % total;
+                return true;
+            }
+            if (ev.key == KeyCode::Down) {
+                ps.selected = (ps.selected + 1) % total;
+                return true;
+            }
+            if (ev.key == KeyCode::Enter) {
+                if (ps.selected == rows.size()) {
+                    activate_project_picker_open_folder();
+                } else {
+                    activate_project_picker_row(ps.selected);
+                }
+                return true;
+            }
+            if (ev.key == KeyCode::Backspace) {
+                shell::utf8_pop_back(ps.query);
+                ps.selected = 0;
+                ps.scroll = 0.f;
+                return true;
+            }
+            return true;
+        case InputEvent::Type::TextInput:
+            ps.query += ev.text;
+            ps.marked.clear();
+            ps.ime_active = false;
+            ps.selected = 0;
+            ps.scroll = 0.f;
+            return true;
+        case InputEvent::Type::ImeMarkedText:
+            ps.marked = ev.text;
+            ps.ime_active = true;
+            return true;
+        case InputEvent::Type::ImeUnmark:
+            if (ps.ime_active && !ps.marked.empty()) ps.query += ps.marked;
+            ps.marked.clear();
+            ps.ime_active = false;
+            ps.selected = 0;
+            ps.scroll = 0.f;
+            return true;
+        case InputEvent::Type::MouseMove:
+            for (size_t i = 0; i < hits.project_picker_rows.size(); ++i) {
+                if (hits.project_picker_rows[i].rect.contains(ev.pos)) {
+                    ps.selected = i;
+                    break;
+                }
+            }
+            if (hits.project_picker_open_folder.contains(ev.pos)) ps.selected = rows.size();
+            return true;
+        case InputEvent::Type::MouseDown:
+            if (ev.button != 0) return true;
+            for (size_t i = 0; i < hits.project_picker_rows.size(); ++i) {
+                if (hits.project_picker_rows[i].rect.contains(ev.pos)) {
+                    activate_project_picker_row(i);
+                    return true;
+                }
+            }
+            if (hits.project_picker_open_folder.contains(ev.pos)) {
+                activate_project_picker_open_folder();
+                return true;
+            }
+            if (hits.project_picker_card.contains(ev.pos)) return true;
+            project_picker_set_open(st, false);
+            return true;
+        case InputEvent::Type::Scroll: {
+            const float content_h = static_cast<float>(rows.size()) * shell::kProjectPickerRowHeight;
+            const float max_scroll = std::max(0.f, content_h - ps.list_height);
+            ps.scroll = std::clamp(ps.scroll - ev.delta.y, 0.f, max_scroll);
+            return true;
+        }
+        default:
+            return true;  // modal popover: do not leak input to the draft
+    }
+}
+
+// ---------------------------------------------------------------------------
 // ShellView lifecycle
 // ---------------------------------------------------------------------------
 
@@ -255,6 +808,14 @@ void ShellView::render_overlays(IRenderer& r, Size viewport) {
         impl.hits.usage_popover_card = Rect{};
         impl.hits.usage_popover_settings = Rect{};
         impl.hits.usage_popover_refresh = Rect{};
+    }
+    if (project_picker_is_open(impl.state)) {
+        impl.render_project_picker(r);
+    } else {
+        impl.hits.project_picker_card = Rect{};
+        impl.hits.project_picker_input = Rect{};
+        impl.hits.project_picker_rows.clear();
+        impl.hits.project_picker_open_folder = Rect{};
     }
     if (impl.state.command_palette_open) {
         impl.render_palette(r);
@@ -370,6 +931,13 @@ bool ShellView::handle_event(const InputEvent& ev, Size viewport) {
         return true;
     }
 
+    // Project picker is a modal popover even when its anchor lives in ChatView.
+    if (project_picker_is_open(st)) {
+        (void)impl.event_project_picker(ev);
+        impl.update_cursor();
+        return true;
+    }
+
     // Sidebar thread menu and inline rename capture input while open.
     if (!impl.menu_thread_id.empty() && impl.event_thread_menu(ev)) {
         impl.update_cursor();
@@ -406,6 +974,7 @@ bool ShellView::handle_event(const InputEvent& ev, Size viewport) {
         }
         if (shell::is_cmd_key(ev, 'k') || shell::is_cmd_key(ev, 'p')) {
             impl.open_usage_provider.clear();
+            project_picker_set_open(st, false);
             st.command_palette_open = !st.command_palette_open;
             return true;
         }
@@ -518,6 +1087,7 @@ bool ShellView::handle_event(const InputEvent& ev, Size viewport) {
 bool ShellView::Impl::over_shell_button(Point p) const {
     const shell::ShellHits& H = hits;
     if (H.sidebar_toggle.contains(p) || H.nav_back.contains(p) || H.nav_forward.contains(p) ||
+        H.project_chip.contains(p) || H.project_picker_open_folder.contains(p) ||
         H.new_tab.contains(p) || H.tab_overflow.contains(p) || H.toolbar_git.contains(p) ||
         H.toolbar_diff.contains(p) || H.toolbar_terminal.contains(p) ||
         H.toolbar_split_pane.contains(p) || H.theme_toggle.contains(p) ||
@@ -571,6 +1141,11 @@ bool ShellView::Impl::over_shell_button(Point p) const {
             if (rc.contains(p)) return true;
         }
     }
+    if (project_picker_is_open(state)) {
+        for (const auto& hit : H.project_picker_rows) {
+            if (hit.rect.contains(p)) return true;
+        }
+    }
     return false;
 }
 
@@ -583,6 +1158,7 @@ void ShellView::Impl::update_cursor() {
     } else if (hits.sidebar_seam.contains(mouse) || hits.inspector_seam.contains(mouse)) {
         want = CursorStyle::ResizeLeftRight;
     } else if ((st.command_palette_open && hits.palette_input.contains(mouse)) ||
+               (project_picker_is_open(st) && hits.project_picker_input.contains(mouse)) ||
                (st.shortcuts_modal_open && hits.shortcuts_input.contains(mouse)) ||
                (st.search_focused && hits.sidebar_filter.contains(mouse))) {
         want = CursorStyle::IBeam;
@@ -605,6 +1181,10 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
     const shell::ChromeTokens chrome = shell::ChromeTokens::from(tk);
     shell::ShellHits& H = hits;
     const Rect strip = layout.top_strip;
+    // Synara minimalChrome: tabs and environment/right-panel controls stay,
+    // while active thread/project/git/open-in/handoff chrome is suppressed.
+    // Local slash commands leave this true until the first real-send promotion.
+    const bool minimal_chrome = st.uses_minimal_draft_chrome();
     const float cy = strip.y + (strip.h - shell::kTopButtonSize) * 0.5f;
     const Point m = mouse;
 
@@ -781,8 +1361,22 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
         (void)zw;
     }
 
-    // ── Zone B: thread tabs + trailing toolbar ─────────────────────────────
-    const float tabs_left = zone_b_x + 14.f;
+    // ── Zone B: project chip + thread tabs + trailing toolbar ──────────────
+    // The current-project chip sits at Zone B's leading edge (Synara's project
+    // chip), ahead of the thread tabs. Pass 1 measures the desired width and
+    // sets the provisional tab edge the optional toolbar buttons yield
+    // against; pass 2 (after the toolbar is placed) shrinks or hides the chip
+    // so the tab strip always keeps its minimum zone — the chip is kept only
+    // while it fits without crowding the tabs, and never overlaps them or the
+    // toolbar at narrow widths.
+    const float chip_x = zone_b_x + 14.f;
+    const std::string chip_name = shell::path_basename(st.active_cwd);
+    const float chip_text_w =
+        r.measure_text(chip_name, metrics::TEXT_UI_SM, FontStyle::UiMedium).w;
+    // padding(9) + folder(13) + gap(6) + text + gap(5) + chevron(10) + padding(9)
+    const float chip_desired = std::clamp(9.f + 13.f + 6.f + chip_text_w + 5.f + 10.f + 9.f,
+                                          shell::kProjectChipMinWidth, shell::kProjectChipMaxWidth);
+    float tabs_left = chip_x + chip_desired + shell::kProjectChipGap;
 
     // Trailing toolbar, right-aligned before zone_c_x: Sun/Moon theme +
     // SplitPane (toggle dock) always stay reachable; GitBranch/Diff/Terminal
@@ -831,12 +1425,74 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
         hit = btn;
         rx = btn.x - 2.f;
     };
+    // Terminal/Diff/SplitPane are right-panel controls and remain available.
     place_optional(IconId::Terminal, H.toolbar_terminal,
                    st.right_dock_open && st.right_tab == RightTab::Terminal);
     place_optional(IconId::Diff, H.toolbar_diff,
                    st.right_dock_open && st.right_tab == RightTab::Diff);
-    place_optional(IconId::GitBranch, H.toolbar_git, false);
+    if (!minimal_chrome) {
+        place_optional(IconId::GitBranch, H.toolbar_git, false);
+    } else {
+        // ShellHits is reset each frame; an empty rect also prevents stale
+        // click dispatch from treating the hidden git action as visible.
+        H.toolbar_git = Rect{};
+    }
     const float toolbar_left = rx - 8.f;
+
+    // Pass 2: final chip width — shrink (ellipsis) or hide so the tab strip
+    // keeps its minimum zone; the chip yields before the tabs are crowded.
+    bool chip_visible = !chip_name.empty();
+    float chip_w = chip_desired;
+    if (chip_visible) {
+        const float chip_room = toolbar_left - min_tabs_zone - shell::kProjectChipGap - chip_x;
+        if (chip_room < shell::kProjectChipMinWidth) {
+            chip_visible = false;
+        } else {
+            chip_w = std::min(chip_desired, chip_room);
+        }
+    }
+    tabs_left = chip_visible ? chip_x + chip_w + shell::kProjectChipGap : chip_x;
+
+    // Current-project chip: folder icon + basename + chevron, full-path
+    // tooltip on hover, stable hit region (hover never re-clips the label).
+    if (chip_visible) {
+        const float chip_y = strip.y + (strip.h - shell::kProjectChipHeight) * 0.5f;
+        const Rect chip{chip_x, chip_y, chip_w, shell::kProjectChipHeight};
+        const bool hovered = chip.contains(m);
+        const bool picker_open = project_picker_is_open(st);
+        if (picker_open) {
+            r.push_quad(chip, chrome.tab_active_bg, shell::kProjectChipHeight * 0.5f, 0.5f,
+                        tk.rail_inset_border);
+        } else if (hovered) {
+            r.push_quad(chip, tk.list_hover, shell::kProjectChipHeight * 0.5f);
+        } else {
+            r.push_quad(chip, tk.card_bg, shell::kProjectChipHeight * 0.5f, 0.5f,
+                        tk.rail_inset_border);
+        }
+        const Color fg = (hovered || picker_open) ? tk.foreground : tk.text_secondary;
+        r.draw_icon(IconId::Folder, {chip.x + 9.f, chip.y + (chip.h - 13.f) * 0.5f, 13.f, 13.f},
+                    fg);
+        const float text_x = chip.x + 9.f + 13.f + 6.f;
+        const float text_w = std::max(0.f, chip.right() - 9.f - 10.f - 5.f - text_x);
+        if (text_w > 4.f) {
+            r.push_clipped_text(
+                shell::ellipsize(r, chip_name, text_w, metrics::TEXT_UI_SM, FontStyle::UiMedium),
+                {text_x, chip.y, text_w, chip.h}, metrics::TEXT_UI_SM, fg, FontStyle::UiMedium,
+                true);
+        }
+        r.draw_icon(IconId::ChevronDown,
+                    {chip.right() - 9.f - 10.f, chip.y + (chip.h - 10.f) * 0.5f, 10.f, 10.f},
+                    tk.text_tertiary);
+        H.project_chip = chip;
+        project_picker_state(st).chip_rect = chip;
+        if (hovered && !picker_open) {
+            tooltip_text = st.active_cwd.string();
+            tooltip_anchor = chip;
+        }
+    } else {
+        H.project_chip = Rect{};
+        project_picker_state(st).chip_rect = Rect{};
+    }
 
     // Thread tab pills between tabs_left and toolbar_left. Geometry is
     // factored into shell::layout_thread_tabs (headlessly verifiable):
@@ -872,10 +1528,14 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
         }
 
         // Provider badge (14x14) or spinner while running. Compact pills drop
-        // the badge so the title label always has room.
+        // the badge so the title label always has room. An ephemeral tab uses
+        // a draft glyph instead: even a running local slash command must not
+        // look like a persisted provider turn. Tabs themselves always remain.
         if (!e.compact) {
             const Rect badge_rc{pill.x + 7.f, pill.y + (pill.h - 14.f) * 0.5f, 14.f, 14.f};
-            if (tab.running) {
+            if (st.is_ephemeral_draft(tab.session_id)) {
+                r.draw_icon(IconId::NewThread, badge_rc, tk.text_tertiary);
+            } else if (tab.running) {
                 r.draw_icon(IconId::Spinner, badge_rc, tk.accent, r.animation_time() * 1.6f);
             } else {
                 const Color accent = shell::provider_accent_color(tab.provider_hint, tk);
@@ -964,7 +1624,11 @@ bool ShellView::Impl::event_top_strip(const InputEvent& ev) {
             if (st.can_go_forward()) st.go_forward();
             return true;
         }
-        // Zone B: thread tabs.
+        // Zone B: current-project chip, then thread tabs.
+        if (H.project_chip.contains(p)) {
+            open_project_picker(st);
+            return true;
+        }
         for (const auto& t : H.tabs) {
             if (t.close.contains(p)) {
                 st.close_tab(t.session_id);

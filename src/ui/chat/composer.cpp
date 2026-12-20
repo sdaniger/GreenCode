@@ -12,6 +12,8 @@ constexpr float kMinSideMargin = 24.f;
 constexpr float kBottomMargin = 14.f;
 constexpr float kTrayPad = 5.f;           // outer tray padding all around
 constexpr float kControlH = 34.f;         // integrated control bar height
+constexpr float kProjectContextH = 28.f;  // minimal-draft computer/project/branch row
+constexpr float kProjectContextGap = 6.f;
 constexpr float kControlPadX = 8.f;       // control bar horizontal padding
 constexpr float kInnerPadX = 12.f;        // inner composer surface horizontal padding
 constexpr float kInnerPadY = 10.f;        // inner composer surface vertical padding
@@ -204,7 +206,9 @@ void ensure_prompt_history(ChatCtx& ctx, bool preserve_recall = true) {
     c.history_session = sid;
     c.history.clear();
     c.clear_history_recall();
-    if (sid.empty() || !ctx.state.store) {
+    if (sid.empty() || !ctx.state.store || ctx.state.is_ephemeral_draft(sid)) {
+        // Draft history is memory-only and empty. Most importantly, do not
+        // call load_full: MutationGuard would leave a .mutation.lock sidecar.
         c.history_loaded = true;
         return;
     }
@@ -958,6 +962,12 @@ void run_compact(ChatCtx& ctx) {
         st.push_toast("Wait for the turn to finish", "", true);
         return;
     }
+    if (st.is_ephemeral_draft(rt->session_id) || rt->agent->is_ephemeral()) {
+        // UI-dispatched /compact must honor the same no-hydration/no-provider
+        // rule as the core command path.
+        st.push_toast("Nothing to compact", "Send the first message before compacting", false);
+        return;
+    }
     static std::atomic<bool> s_compacting{false};
     if (s_compacting.exchange(true)) {
         st.push_toast("Compaction already in progress");
@@ -1105,6 +1115,7 @@ std::optional<std::string> current_effort(const ChatCtx& ctx) {
 
 void layout_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     ComposerState& c = ctx.composer;
+    ctx.minimal_draft_chrome = ctx.state.uses_minimal_draft_chrome();
     auto rt = ctx.state.active_runtime();
 
     // Tray width: centered, max 760px, minimum 24px side margins.
@@ -1182,15 +1193,25 @@ void layout_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     // Inner composer surface height: pad + text + chips + gap + bottom row + pad.
     const float inner_h = kInnerPadY + c.view_h + chips_block + kBottomRowGap + kBottomRowH + kInnerPadY;
 
-    // Tray height: pad + inner surface + control bar + pad.
-    const float tray_h = kTrayPad + inner_h + kControlH + kTrayPad;
+    // Minimal drafts gain a Synara computer/project/branch row above the
+    // input. The tray grows upward; the input/control geometry stays exactly
+    // where it was, so existing hit-testing and AX bottom-row math remain valid.
+    const float context_block = ctx.minimal_draft_chrome
+                                    ? kProjectContextH + kProjectContextGap
+                                    : 0.f;
+    const float tray_h = kTrayPad + context_block + inner_h + kControlH + kTrayPad;
 
-    // Position tray at the bottom with the specified margin.
+    // Keep the existing horizontally centered, bottom-anchored tray on the
+    // minimal draft landing too. Local commands and independent picker trays
+    // compose with this geometry; neither is a promotion signal.
     const float tray_y = bounds.y + bounds.h - kBottomMargin - tray_h;
     ctx.tray_rect = Rect{tray_x, tray_y, tray_w, tray_h};
+    ctx.project_context_rect = ctx.minimal_draft_chrome
+                                   ? Rect{inner_x, tray_y + kTrayPad, inner_w, kProjectContextH}
+                                   : Rect{};
 
-    // Inner surface sits at the top of the tray (after tray padding).
-    Rect inner{inner_x, tray_y + kTrayPad, inner_w, inner_h};
+    // Inner surface sits below the optional context row (after tray padding).
+    Rect inner{inner_x, tray_y + kTrayPad + context_block, inner_w, inner_h};
     ctx.composer_rect = inner;
     c.text_x = inner.x + kInnerPadX;
     c.text_y = inner.y + kInnerPadY;
@@ -1365,6 +1386,83 @@ void render_queued_strip(IRenderer& r, ChatCtx& ctx) {
 // Render: permission banner + composer card + control strip
 // ---------------------------------------------------------------------------
 
+void render_project_context(IRenderer& r, ChatCtx& ctx) {
+    const Rect bounds = ctx.project_context_rect;
+    if (bounds.empty() || !ctx.minimal_draft_chrome) return;
+    const Theme& tk = r.theme();
+    const float chip_h = 26.f;
+    const float y = bounds.y + (bounds.h - chip_h) * 0.5f;
+    const float cy = y + chip_h * 0.5f;
+    const float gap = 6.f;
+
+    // The computer label yields first at narrow widths; the project trigger is
+    // always preserved. The branch is read-only and yields before the project.
+    const bool narrow = bounds.w < 430.f;
+    float computer_w = narrow ? 28.f : text_width(r, "This computer", metrics::TEXT_UI_XS,
+                                                  FontStyle::UiMedium) + 34.f;
+    const std::string branch = current_branch_chip_text(ctx.state);
+    float branch_w = branch.empty() ? 0.f
+                                    : std::min(150.f, text_width(r, branch, metrics::TEXT_UI_XS,
+                                                                 FontStyle::Ui) + 32.f);
+    auto project_width = [&]() {
+        return bounds.w - computer_w - branch_w - (branch_w > 0.f ? 2.f * gap : gap);
+    };
+    if (branch_w > 0.f && project_width() < 76.f) branch_w = 0.f;
+    if (project_width() < 76.f) computer_w = 28.f;
+    const float project_w = std::max(40.f, project_width());
+
+    const Rect computer{bounds.x, y, computer_w, chip_h};
+    r.push_quad(computer, tk.card_bg, chip_h * 0.5f, 0.5f, tk.border);
+    r.draw_icon(IconId::Terminal,
+                {computer.x + 8.f, cy - 6.5f, 13.f, 13.f}, tk.text_secondary);
+    if (!narrow && computer_w > 40.f) {
+        r.push_clipped_text("This computer",
+                            {computer.x + 25.f, computer.y, computer.w - 29.f, computer.h},
+                            metrics::TEXT_UI_XS, tk.text_secondary, FontStyle::UiMedium, true);
+    }
+
+    const Rect project{computer.right() + gap, y, project_w, chip_h};
+    const bool open = project_picker_is_open(ctx.state);
+    r.push_quad(project, open ? tk.list_active : tk.card_bg, chip_h * 0.5f, 0.5f,
+                open ? tk.border_focus : tk.border);
+    r.draw_icon(IconId::Folder, {project.x + 8.f, cy - 6.5f, 13.f, 13.f},
+                open ? tk.foreground : tk.text_secondary);
+    std::string name = ctx.state.active_cwd.filename().string();
+    if (name.empty()) name = ctx.state.active_cwd.string();
+    if (name.empty()) name = "workspace";
+    const float text_x = project.x + 25.f;
+    const float text_w = std::max(0.f, project.right() - 22.f - text_x);
+    if (text_w > 4.f) {
+        const std::string shown = truncate_to_width(r, name, metrics::TEXT_UI_XS,
+                                                    FontStyle::UiMedium, text_w);
+        r.push_clipped_text(shown, {text_x, project.y, text_w, project.h},
+                            metrics::TEXT_UI_XS, open ? tk.foreground : tk.text_secondary,
+                            FontStyle::UiMedium, true);
+        // Synara's dotted-underline project heading affordance (segmented so it
+        // remains visibly distinct from a text input underline).
+        const float line_y = project.bottom() - 3.f;
+        for (float x = text_x; x < text_x + text_w - 2.f; x += 5.f) {
+            r.push_line({x, line_y}, {std::min(x + 2.f, text_x + text_w), line_y},
+                        0.7f, tk.text_tertiary.with_alpha(0.65f));
+        }
+    }
+    r.draw_icon(IconId::ChevronDown,
+                {project.right() - 16.f, cy - 5.f, 10.f, 10.f}, tk.text_tertiary);
+    ctx.add_hit(project, HitKind::ProjectButton, 1);
+
+    if (branch_w > 0.f) {
+        const Rect branch_chip{project.right() + gap, y, branch_w, chip_h};
+        r.push_quad(branch_chip, tk.card_bg, chip_h * 0.5f, 0.5f, tk.border);
+        r.draw_icon(IconId::GitBranch,
+                    {branch_chip.x + 8.f, cy - 6.5f, 13.f, 13.f}, tk.text_tertiary);
+        r.push_clipped_text(
+            truncate_to_width(r, branch, metrics::TEXT_UI_XS, FontStyle::Ui,
+                              branch_chip.w - 29.f),
+            {branch_chip.x + 25.f, branch_chip.y, branch_chip.w - 29.f, branch_chip.h},
+            metrics::TEXT_UI_XS, tk.text_secondary, FontStyle::Ui, true);
+    }
+}
+
 void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     ComposerState& c = ctx.composer;
     const Theme& tk = r.theme();
@@ -1394,6 +1492,9 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     // --- Outer tray: wraps inner surface + control bar ---
     r.push_quad(tray, ct.composer_tray_bg, metrics::RADIUS_COMPOSER_TRAY, 1.f,
                 ct.composer_tray_border);
+
+    // --- Minimal-draft computer / project / branch context row ---
+    render_project_context(r, ctx);
 
     // --- Inner composer surface ---
     r.push_quad(card, ct.composer_inner_bg, metrics::RADIUS_COMPOSER, 1.f,
@@ -1994,11 +2095,26 @@ void composer_send(ChatCtx& ctx, FollowUp follow_up) {
             return;
         }
     }
-    // No rejection returns below this point. A reload may drop the active
-    // recall indexes because saved_recall owns the pre-recall draft and the
-    // successful submit path restores it below.
+    AppState& st = ctx.state;
+    if (!ctx.model_picker.pending.empty() && st.route != RouteKind::Thread) {
+        // Model selection must be applied before the first-send promotion.
+        // If that promotion fails, this new draft remains active and the
+        // composer below remains untouched so the user can retry.
+        (void)st.create_new_thread(st.active_cwd);
+        st.set_active_model(ctx.model_picker.pending);
+    }
+    // Pass a copy: c.text, c.images, selection and history-recall state stay
+    // intact unless the submission is actually accepted. In particular an
+    // initial metadata-save failure must not clear attachments or run the
+    // send-and-next history path as though a provider handoff occurred.
+    const bool accepted = st.send_user_prompt(text, c.images, follow_up);
+    if (!accepted) {
+        update_popups(ctx);
+        return;
+    }
+
+    ctx.model_picker.pending.clear();
     ensure_prompt_history(ctx, false);
-    std::vector<ImageAttachment> images = std::move(c.images);
     c.images.clear();
     c.text.clear();
     c.cursor = 0;
@@ -2009,13 +2125,6 @@ void composer_send(ChatCtx& ctx, FollowUp follow_up) {
     c.at_open = false;
     c.slash_open = false;
     ctx.stick_bottom = true;
-    AppState& st = ctx.state;
-    if (!ctx.model_picker.pending.empty() && st.route != RouteKind::Thread) {
-        (void)st.create_new_thread(st.active_cwd);
-        st.set_active_model(ctx.model_picker.pending);
-    }
-    ctx.model_picker.pending.clear();
-    st.send_user_prompt(text, std::move(images), follow_up);
     if (!text.empty() && !AgentSession::is_slash_command(text)) {
         // send_user_prompt() may have created and switched to a fresh thread;
         // hydrate against that destination before appending the new prompt.
@@ -2037,14 +2146,10 @@ void run_slash_command(ChatCtx& ctx, const std::string& cmd) {
         return;
     }
     if (cmd == "fork") {
-        auto rt = st.active_runtime();
-        if (!rt) return;
-        auto forked = st.store->fork_session(rt->session_id);
-        if (forked.ok) {
-            st.open_thread(forked.value().id);
-        } else {
-            st.push_toast("Fork failed", forked.err, true);
-        }
+        // Explicit persistent operation. On a draft this promotes the SAME
+        // source ID through the lifecycle-checked path, then uses the existing
+        // persistent fork implementation; on saved threads it is unchanged.
+        (void)st.fork_active_thread();
         return;
     }
     if (cmd == "plan") {

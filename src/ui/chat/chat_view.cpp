@@ -48,6 +48,10 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             ctx.composer.focused = true;
             chat::composer_insert_text(ctx, hit.payload);
             return true;
+        case HitKind::ProjectButton:
+            // a=0: centered hero pill (below); a=1: composer context chip (above).
+            open_project_picker_at(st, hit.rect, hit.a == 1, hit.a != 1);
+            return true;
         case HitKind::ComposerArea:
             chat::composer_focus_click(ctx, ev.pos);
             return true;

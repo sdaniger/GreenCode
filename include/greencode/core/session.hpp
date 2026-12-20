@@ -135,6 +135,10 @@ public:
 
     Result<SessionMeta> load_meta(std::string_view id) const;
     Result<void> save_meta(const SessionMeta& meta);
+    // Create-only metadata write used for first-promotion of an unsaved draft.
+    // The existence check and write share one reentrant mutation guard, so a
+    // concurrent publisher cannot have its record overwritten by the draft.
+    Result<void> create_meta(const SessionMeta& meta);
 
     // Resolves an exact session id or an unambiguous id prefix to the full id.
     // Fails when nothing matches or when the prefix matches several sessions.

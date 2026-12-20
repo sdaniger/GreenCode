@@ -18,10 +18,12 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 // Public API headers
@@ -1287,6 +1289,49 @@ TEST(session_store_create_append_list_load) {
     ASSERT_EQ(msgs[9].content[0].text, "assistant reply 9");
 
     ASSERT_EQ(store.cached_count(), 1u);
+}
+
+TEST(session_store_create_meta_is_create_only_and_serialized) {
+    TestHomeGuard home("gc_session_create_meta");
+    SessionStore store;
+    SessionMeta meta = SessionMeta::create_new("/tmp/project", "test-model");
+    meta.title = "original";
+    ASSERT_OK(store.create_meta(meta));
+
+    SessionMeta replacement = meta;
+    replacement.title = "replacement";
+    auto duplicate = store.create_meta(replacement);
+    ASSERT_FALSE(duplicate.ok);
+    auto loaded = store.load_meta(meta.id);
+    ASSERT_OK(loaded);
+    ASSERT_EQ(loaded.value().title, "original");
+
+    // The existence check and create share the mutation guard. Concurrent
+    // publishers must produce exactly one winner, never a last-writer overwrite.
+    for (int round = 0; round < 16; ++round) {
+        SessionMeta raced = SessionMeta::create_new("/tmp/project", "test-model");
+        std::atomic<int> successes{0};
+        std::mutex winner_mu;
+        std::string winner;
+        std::vector<std::thread> threads;
+        for (int i = 0; i < 8; ++i) {
+            threads.emplace_back([&, i]() {
+                SessionMeta candidate = raced;
+                candidate.title = "writer-" + std::to_string(i);
+                SessionStore local;
+                if (local.create_meta(candidate).ok) {
+                    successes.fetch_add(1, std::memory_order_acq_rel);
+                    std::lock_guard<std::mutex> lock(winner_mu);
+                    winner = candidate.title;
+                }
+            });
+        }
+        for (auto& thread : threads) thread.join();
+        ASSERT_EQ(successes.load(std::memory_order_acquire), 1);
+        auto win = store.load_meta(raced.id);
+        ASSERT_OK(win);
+        ASSERT_EQ(win.value().title, winner);
+    }
 }
 
 TEST(block_image_json_roundtrip) {
@@ -7378,6 +7423,998 @@ TEST(shell_desktop_session_switch_event_navigates) {
     rt->agent->events().push(ev);
     state.poll_agent_events();
     ASSERT_EQ(state.active_session_id, b.id);
+}
+
+namespace {
+
+void assert_no_session_artifacts(const std::string& id) {
+    const fs::path dir = SessionStore::sessions_dir();
+    ASSERT_FALSE(fs::exists(dir / (id + ".meta.json")));
+    ASSERT_FALSE(fs::exists(dir / (id + ".jsonl")));
+    ASSERT_FALSE(fs::exists(dir / (id + ".json")));
+    ASSERT_FALSE(fs::exists(dir / (id + ".mutation.lock")));
+    ASSERT_FALSE(fs::exists(dir / (id + ".queue")));
+    ASSERT_FALSE(fs::exists(turn_marker_path(id)));
+}
+
+std::vector<std::string> session_artifact_snapshot() {
+    std::vector<std::string> entries;
+    const fs::path root = SessionStore::sessions_dir();
+    std::error_code ec;
+    if (!fs::exists(root, ec)) return entries;
+    for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string relative = fs::relative(it->path(), root, ec).generic_string();
+        if (ec) break;
+        if (fs::is_directory(it->path(), ec)) {
+            entries.push_back(relative + "/");
+        } else if (fs::is_regular_file(it->path(), ec)) {
+            entries.push_back(relative + ":" + read_file(it->path()));
+        } else {
+            entries.push_back(relative + ":other");
+        }
+    }
+    std::sort(entries.begin(), entries.end());
+    return entries;
+}
+
+Config draft_test_config() {
+    Config cfg = Config::defaults();
+    cfg.model = "zzunknownprovider/model-x";  // fail fast; never use network
+    cfg.projects.clear();
+    cfg.compaction_method = "off";
+    return cfg;
+}
+
+}  // namespace
+
+TEST(shell_desktop_new_thread_is_memory_only_until_first_send) {
+    TestHomeGuard home("gc_desktop_ephemeral_draft");
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(draft_test_config(), store, nullptr);
+    state.active_cwd = home.dir;
+    const std::string config_before = read_file(Config::config_path());
+
+    const std::string id = state.create_new_thread(state.active_cwd);
+    ASSERT_FALSE(id.empty());
+    ASSERT_TRUE(state.is_ephemeral_draft(id));
+    ASSERT_TRUE(state.uses_minimal_draft_chrome());
+    auto rt = state.ensure_runtime(id);
+    ASSERT_TRUE(rt != nullptr);
+    ASSERT_TRUE(rt->agent->is_ephemeral());
+    assert_no_session_artifacts(id);
+    ASSERT_EQ(read_file(Config::config_path()), config_before);
+
+    // Navigation and reload retain the same unsaved draft without hydration or
+    // mutation-lock sidecars.
+    state.navigate(ui::RouteKind::Home);
+    state.reload_sessions();
+    ASSERT_TRUE(state.is_ephemeral_draft(id));
+    state.open_thread(id);
+    ASSERT_EQ(state.active_session_id, id);
+    assert_no_session_artifacts(id);
+
+    // Local commands never promote the draft or reach a provider.
+    ASSERT_TRUE(state.send_user_prompt("/models"));
+    rt->agent->wait_idle();
+    state.poll_agent_events();
+    ASSERT_TRUE(state.is_ephemeral_draft(id));
+    ASSERT_TRUE(rt->agent->is_ephemeral());
+    ASSERT_TRUE(state.uses_minimal_draft_chrome());
+    assert_no_session_artifacts(id);
+    ASSERT_EQ(read_file(Config::config_path()), config_before);
+
+    // The first real prompt creates the same ID before starting the worker.
+    ASSERT_TRUE(state.send_user_prompt("first real prompt"));
+    ASSERT_FALSE(state.is_ephemeral_draft(id));
+    ASSERT_FALSE(rt->agent->is_ephemeral());
+    ASSERT_FALSE(state.uses_minimal_draft_chrome());
+    ASSERT_TRUE(fs::exists(SessionStore::sessions_dir() / (id + ".meta.json")));
+    rt->agent->wait_idle();
+    state.poll_agent_events();
+    auto full = store->load_full(id);
+    ASSERT_OK(full);
+    size_t matching_users = 0;
+    for (const auto& message : full.value().messages) {
+        if (message.role != Role::User) continue;
+        for (const auto& block : message.content) {
+            if (block.kind == Block::Kind::Text && block.text == "first real prompt")
+                ++matching_users;
+        }
+    }
+    ASSERT_EQ(matching_users, 1u);
+    ASSERT_EQ(read_file(Config::config_path()), config_before);
+
+    // Closing a different untouched draft discards memory only and preserves
+    // the already-persisted thread above.
+    const std::string second = state.create_new_thread(state.active_cwd);
+    ASSERT_TRUE(state.is_ephemeral_draft(second));
+    state.close_tab(second);
+    state.reload_sessions();
+    ASSERT_FALSE(state.is_ephemeral_draft(second));
+    assert_no_session_artifacts(second);
+    ASSERT_TRUE(fs::exists(SessionStore::sessions_dir() / (id + ".meta.json")));
+}
+
+TEST(shell_desktop_draft_save_failure_starts_no_worker) {
+    TestHomeGuard home("gc_desktop_draft_save_failure");
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(draft_test_config(), store, nullptr);
+    state.active_cwd = home.dir;
+    const std::string id = state.create_new_thread(state.active_cwd);
+    auto rt = state.ensure_runtime(id);
+    ASSERT_TRUE(rt != nullptr);
+
+    const fs::path sessions = SessionStore::sessions_dir();
+    std::error_code ec;
+    fs::remove_all(sessions, ec);
+    ASSERT_FALSE(ec);
+    write_file(sessions, "not a directory");
+    ASSERT_TRUE(fs::is_regular_file(sessions));
+
+    ASSERT_FALSE(state.send_user_prompt("must not reach a provider"));
+    ASSERT_TRUE(state.is_ephemeral_draft(id));
+    ASSERT_TRUE(rt->agent->is_ephemeral());
+    ASSERT_FALSE(rt->running);
+    ASSERT_FALSE(rt->agent->is_running());
+    ASSERT_TRUE(rt->agent->events().drain().empty());
+    ASSERT_FALSE(fs::exists(turn_marker_path(id)));
+    ASSERT_EQ(read_file(sessions), "not a directory");
+}
+
+TEST(shell_desktop_draft_id_conflict_never_overwrites_external_record) {
+    TestHomeGuard home("gc_desktop_draft_id_conflict");
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(draft_test_config(), store, nullptr);
+    state.active_cwd = home.dir;
+    const std::string id = state.create_new_thread(state.active_cwd);
+    for (auto& meta : state.sessions) {
+        if (meta.id == id) {
+            meta.title = "draft title";
+            ASSERT_OK(state.save_session_meta(meta));
+        }
+    }
+
+    SessionMeta external = state.ephemeral_drafts.at(id);
+    external.title = "external title";
+    ASSERT_OK(store->save_meta(external));
+    state.reload_sessions();
+    auto disk = store->load_meta(id);
+    ASSERT_OK(disk);
+    ASSERT_EQ(disk.value().title, "external title");
+    ASSERT_TRUE(state.is_ephemeral_draft(id));
+
+    ASSERT_FALSE(state.send_user_prompt("must not overwrite external"));
+    ASSERT_TRUE(state.is_ephemeral_draft(id));
+    disk = store->load_meta(id);
+    ASSERT_OK(disk);
+    ASSERT_EQ(disk.value().title, "external title");
+
+    state.close_tab(id);
+    state.reload_sessions();
+    ASSERT_FALSE(state.is_ephemeral_draft(id));
+    bool external_visible = false;
+    for (const auto& meta : state.sessions) {
+        if (meta.id == id && meta.title == "external title") external_visible = true;
+    }
+    ASSERT_TRUE(external_visible);
+}
+
+TEST(agent_ephemeral_rejects_real_prompt_and_active_promotion) {
+    TestHomeGuard home("gc_agent_ephemeral_guard");
+    auto store = std::make_shared<SessionStore>(2);
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    AgentSession agent(draft_test_config(), meta, store, true);
+
+    auto rejected = agent.send_prompt("direct real prompt");
+    ASSERT_FALSE(rejected.ok);
+    ASSERT_FALSE(agent.is_running());
+    ASSERT_TRUE(agent.messages().empty());
+    assert_no_session_artifacts(meta.id);
+
+    agent.enqueue_turn("memory only");
+    ASSERT_EQ(agent.queued_turns(), std::vector<std::string>{"memory only"});
+    ASSERT_EQ(agent.pop_next_queued_turn(), std::optional<std::string>("memory only"));
+    assert_no_session_artifacts(meta.id);
+
+    // Hold another session's real mutation lock to keep a local /resume worker
+    // active deterministically. Promotion must refuse rather than join/save
+    // underneath that worker.
+    SessionMeta target = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_OK(store->save_meta(target));
+    auto target_guard = SessionStore::lock_mutation(target.id);
+    ASSERT_TRUE(target_guard.ok());
+    auto started = agent.send_prompt("/resume " + target.id);
+    ASSERT_OK(started);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    ASSERT_TRUE(agent.is_running());
+    auto promoted = agent.promote_ephemeral(meta);
+    ASSERT_FALSE(promoted.ok);
+    ASSERT_TRUE(agent.is_ephemeral());
+    assert_no_session_artifacts(meta.id);
+    target_guard.reset();
+    agent.wait_idle();
+    (void)agent.events().drain();
+    ASSERT_TRUE(agent.is_ephemeral());
+    assert_no_session_artifacts(meta.id);
+
+    ASSERT_OK(agent.promote_ephemeral(meta));
+    ASSERT_FALSE(agent.is_ephemeral());
+    ASSERT_TRUE(fs::exists(SessionStore::sessions_dir() / (meta.id + ".meta.json")));
+}
+
+TEST(agent_ephemeral_goal_rejected_without_disk_provider_or_autonomy) {
+    TestHomeGuard home("gc_agent_ephemeral_goal_guard");
+    auto store = std::make_shared<SessionStore>(2);
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    AgentSession agent(draft_test_config(), meta, store, true);
+    const auto artifacts_before = session_artifact_snapshot();
+    const std::string config_before = read_file(Config::config_path());
+
+    // Every action, including show, is rejected before reload/mutate/arm logic.
+    for (const std::string& command : {
+             "/goal show", "/goal pause", "/goal resume", "/goal clear",
+             "/goal persist only after first send"}) {
+        auto started = agent.send_prompt(command);
+        ASSERT_OK(started);
+        agent.wait_idle();
+        const auto events = agent.events().drain();
+        ASSERT_TRUE(std::any_of(events.begin(), events.end(), [](const Event& event) {
+            return event.kind == Event::Kind::Error && event.name == "goal" &&
+                   event.text.find("persist the draft") != std::string::npos;
+        }));
+        ASSERT_TRUE(std::none_of(events.begin(), events.end(), [](const Event& event) {
+            return event.kind == Event::Kind::TextDelta ||
+                   event.kind == Event::Kind::ToolStart ||
+                   event.kind == Event::Kind::PermissionRequest;
+        }));
+        ASSERT_TRUE(agent.is_ephemeral());
+        ASSERT_FALSE(agent.goal_armed());
+        ASSERT_FALSE(agent.meta().goal.has_value());
+        ASSERT_EQ(agent.pop_next_goal_continuation(), std::nullopt);
+        ASSERT_EQ(session_artifact_snapshot(), artifacts_before);
+        ASSERT_EQ(read_file(Config::config_path()), config_before);
+        assert_no_session_artifacts(meta.id);
+    }
+
+    // Cancellation and a crafted promotion are fail-closed too: neither can
+    // create a record or attach durable autonomy to the draft generation.
+    agent.cancel();
+    ASSERT_EQ(session_artifact_snapshot(), artifacts_before);
+    SessionMeta crafted = meta;
+    crafted.goal = GoalState{"must never be persisted", false, 1};
+    auto promoted = agent.promote_ephemeral(crafted);
+    ASSERT_FALSE(promoted.ok);
+    ASSERT_TRUE(agent.is_ephemeral());
+    ASSERT_FALSE(agent.goal_armed());
+    ASSERT_EQ(session_artifact_snapshot(), artifacts_before);
+    ASSERT_EQ(read_file(Config::config_path()), config_before);
+    assert_no_session_artifacts(meta.id);
+}
+
+TEST(shell_desktop_draft_goal_promotion_rejected_without_runtime) {
+    TestHomeGuard home("gc_desktop_draft_goal_promotion_guard");
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(draft_test_config(), store, nullptr);
+    state.active_cwd = home.dir;
+    const auto artifacts_before = session_artifact_snapshot();
+    const std::string config_before = read_file(Config::config_path());
+    const std::string id = state.create_new_thread(home.dir);
+    ASSERT_TRUE(state.is_ephemeral_draft(id));
+    ASSERT_TRUE(state.runtimes.find(id) != state.runtimes.end());
+    // create_new_thread eagerly ensures a runtime. Erase the idle runtime to
+    // exercise AppState's separate no-agent promotion branch explicitly.
+    state.runtimes.erase(id);
+    ASSERT_TRUE(state.runtimes.find(id) == state.runtimes.end());
+
+    SessionMeta crafted = state.ephemeral_drafts.at(id);
+    crafted.goal = GoalState{"must not leak through AppState", false, 1};
+    state.ephemeral_drafts.at(id) = crafted;
+    for (auto& visible : state.sessions) {
+        if (visible.id == id) visible = crafted;
+    }
+    auto saved = state.persist_ephemeral_draft(id);
+    ASSERT_FALSE(saved.ok);
+    ASSERT_TRUE(state.is_ephemeral_draft(id));
+    ASSERT_EQ(session_artifact_snapshot(), artifacts_before);
+    ASSERT_EQ(read_file(Config::config_path()), config_before);
+    assert_no_session_artifacts(id);
+}
+
+TEST(shell_desktop_draft_done_drain_preserves_command_queue_and_goal_order) {
+    TestHomeGuard home("gc_desktop_draft_done_goal_order");
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(draft_test_config(), store, nullptr);
+    state.active_cwd = home.dir;
+    const auto artifacts_before = session_artifact_snapshot();
+    const std::string config_before = read_file(Config::config_path());
+    const std::string id = state.create_new_thread(home.dir);
+    auto rt = state.ensure_runtime(id);
+    ASSERT_TRUE(rt != nullptr);
+
+    // A queued local command drains in memory and never promotes the draft.
+    rt->agent->enqueue_turn("/models");
+    rt->running = true;
+    Event local_done;
+    local_done.kind = Event::Kind::Done;
+    rt->agent->events().push(local_done);
+    state.poll_agent_events();
+    rt->agent->wait_idle();
+    state.poll_agent_events();
+    ASSERT_TRUE(state.is_ephemeral_draft(id));
+    ASSERT_TRUE(rt->agent->is_ephemeral());
+    ASSERT_TRUE(rt->agent->queued_turns().empty());
+    ASSERT_EQ(session_artifact_snapshot(), artifacts_before);
+    assert_no_session_artifacts(id);
+
+    // Cancelled Done leaves real work queued and creates no record/worker.
+    rt->agent->enqueue_turn("cancelled must stay queued");
+    rt->running = true;
+    Event cancelled;
+    cancelled.kind = Event::Kind::Done;
+    cancelled.text = "cancelled";
+    rt->agent->events().push(cancelled);
+    state.poll_agent_events();
+    ASSERT_TRUE(state.is_ephemeral_draft(id));
+    ASSERT_FALSE(rt->running);
+    ASSERT_EQ(rt->agent->queued_turns(),
+              std::vector<std::string>{"cancelled must stay queued"});
+    ASSERT_EQ(session_artifact_snapshot(), artifacts_before);
+    ASSERT_EQ(rt->agent->pop_next_queued_turn(),
+              std::optional<std::string>("cancelled must stay queued"));
+    ASSERT_EQ(session_artifact_snapshot(), artifacts_before);
+
+    // The first real queued prompt is create-only promoted before pop/send.
+    // No synthetic Goal prompt may be inserted into this draft generation.
+    rt->agent->enqueue_turn("real user before any goal");
+    rt->running = true;
+    Event real_done;
+    real_done.kind = Event::Kind::Done;
+    rt->agent->events().push(real_done);
+    state.poll_agent_events();
+    ASSERT_FALSE(state.is_ephemeral_draft(id));
+    ASSERT_FALSE(rt->agent->is_ephemeral());
+    ASSERT_TRUE(fs::exists(SessionStore::sessions_dir() / (id + ".meta.json")));
+    rt->agent->wait_idle();
+    state.poll_agent_events();
+    auto full = store->load_full(id);
+    ASSERT_OK(full);
+    size_t real_users = 0;
+    size_t synthetic_goals = 0;
+    for (const auto& message : full.value().messages) {
+        if (message.role != Role::User) continue;
+        for (const auto& block : message.content) {
+            if (block.kind != Block::Kind::Text) continue;
+            if (block.text == "real user before any goal") ++real_users;
+            if (block.text.find("Goal criteria:") != std::string::npos) ++synthetic_goals;
+        }
+    }
+    ASSERT_EQ(real_users, 1u);
+    ASSERT_EQ(synthetic_goals, 0u);
+    ASSERT_FALSE(store->load_meta(id).value().goal.has_value());
+    ASSERT_EQ(read_file(Config::config_path()), config_before);
+}
+
+TEST(shell_desktop_persisted_goal_done_drains_positive_continuation) {
+    TestHomeGuard home("gc_desktop_goal_positive_drain");
+    auto store = std::make_shared<SessionStore>(2);
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_OK(store->save_meta(meta));
+    ui::AppState state(draft_test_config(), store, nullptr);
+    state.active_cwd = home.dir;
+    state.reload_sessions();
+    state.open_thread(meta.id);
+    auto rt = state.ensure_runtime(meta.id);
+    ASSERT_TRUE(rt != nullptr);
+
+    // Arm through the real core command/worker path. Its Done must drain the
+    // non-draft Goal branch, not merely prove that drafts refuse autonomy.
+    auto started = rt->agent->send_prompt("/goal positive continuation");
+    ASSERT_OK(started);
+    rt->running = true;
+    rt->agent->wait_idle();
+    ASSERT_TRUE(rt->agent->goal_armed());
+    state.poll_agent_events();
+    ASSERT_TRUE(rt->running);  // synthetic continuation was launched by Done
+    rt->agent->wait_idle();
+    state.poll_agent_events();
+
+    auto full = store->load_full(meta.id);
+    ASSERT_OK(full);
+    std::vector<std::string> users;
+    for (const auto& message : full.value().messages) {
+        if (message.role != Role::User) continue;
+        for (const auto& block : message.content) {
+            if (block.kind == Block::Kind::Text) users.push_back(block.text);
+        }
+    }
+    ASSERT_EQ(users.size(), 1u);  // /goal itself is local; exactly one synthetic user turn
+    ASSERT_TRUE(users.front().find("Goal criteria:\npositive continuation\n") != std::string::npos);
+    ASSERT_TRUE(users.front().find("GOAL_MET on a line by itself") != std::string::npos);
+    auto persisted = store->load_meta(meta.id);
+    ASSERT_OK(persisted);
+    ASSERT_TRUE(persisted.value().goal.has_value());
+    ASSERT_TRUE(persisted.value().goal->paused);  // unknown provider fails closed, no retry loop
+    ASSERT_FALSE(rt->agent->goal_armed());
+    ASSERT_FALSE(rt->running);
+}
+
+TEST(shell_project_picker_mouse_keyboard_ime_and_draft_preservation) {
+    TestHomeGuard home("gc_project_picker");
+    const fs::path alpha = home.dir / "alpha";
+    const fs::path beta = home.dir / "beta";
+    const fs::path japanese = home.dir / "動画";
+    fs::create_directories(alpha);
+    fs::create_directories(beta);
+    fs::create_directories(japanese);
+
+    Config cfg = draft_test_config();
+    cfg.projects = {alpha, beta, japanese};
+    ASSERT_OK(cfg.save());
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(cfg, store, nullptr);
+    state.active_cwd = alpha;
+    state.reload_sessions();
+    const std::string config_before = read_file(Config::config_path());
+
+    // A live draft/runtime must survive project navigation without migration,
+    // promotion, cancellation or config persistence.
+    const std::string draft = state.create_new_thread(alpha);
+    auto draft_rt = state.ensure_runtime(draft);
+    ASSERT_TRUE(draft_rt != nullptr);
+    draft_rt->running = true;  // UI mirror: selection must not cancel it
+    const auto original_agent = draft_rt->agent;
+
+    ui::ShellView shell(state);
+    MockUiRenderer renderer;
+    auto render_pass = [&]() {
+        renderer.clear_frame();
+        ui::Rect main_rc, insp_rc;
+        shell.render_frame(renderer, renderer.vp, main_rc, insp_rc);
+        shell.render_overlays(renderer, renderer.vp);
+    };
+    auto key = [&](ui::KeyCode code) {
+        ui::InputEvent ev;
+        ev.type = ui::InputEvent::Type::KeyDown;
+        ev.key = code;
+        return shell.handle_event(ev, renderer.vp);
+    };
+    auto text = [&](ui::InputEvent::Type type, const std::string& value) {
+        ui::InputEvent ev;
+        ev.type = type;
+        ev.text = value;
+        return shell.handle_event(ev, renderer.vp);
+    };
+    auto click = [&](ui::Point point) {
+        ui::InputEvent ev;
+        ev.type = ui::InputEvent::Type::MouseDown;
+        ev.button = 0;
+        ev.pos = point;
+        return shell.handle_event(ev, renderer.vp);
+    };
+
+    render_pass();
+    auto ax = project_picker_accessibility(state);
+    ASSERT_FALSE(ax.empty());
+    ASSERT_EQ(ax[0].identifier, "project-chip");
+    ASSERT_TRUE(ax[0].activatable);
+    ASSERT_TRUE(click({ax[0].frame.x + ax[0].frame.w * 0.5f,
+                       ax[0].frame.y + ax[0].frame.h * 0.5f}));
+    ASSERT_TRUE(project_picker_is_open(state));
+    render_pass();
+    ASSERT_TRUE(renderer.has_text_containing("Search projects..."));
+    ASSERT_TRUE(renderer.has_text_containing("Open folder..."));
+    ASSERT_TRUE(renderer.has_text_containing("alpha"));
+    ASSERT_TRUE(renderer.has_text_containing("beta"));
+
+    // Mouse row activation uses the full-path key, not the visible basename.
+    auto beta_label = renderer.box_of("beta");
+    ASSERT_TRUE(beta_label.has_value());
+    ASSERT_TRUE(click({beta_label->x + 2.f, beta_label->y + beta_label->h * 0.5f}));
+    ASSERT_FALSE(project_picker_is_open(state));
+    ASSERT_EQ(state.active_cwd, beta);
+    ASSERT_EQ(state.route, ui::RouteKind::Home);
+    ASSERT_TRUE(state.active_session_id.empty());
+    ASSERT_TRUE(state.is_ephemeral_draft(draft));
+    ASSERT_TRUE(draft_rt->running);
+    ASSERT_EQ(draft_rt->agent, original_agent);
+    ASSERT_EQ(read_file(Config::config_path()), config_before);
+    draft_rt->running = false;
+
+    auto rows = greencode::ui::shell::project_picker_rows(state, "");
+    size_t current_count = 0;
+    for (const auto& row : rows) {
+        if (row.current) {
+            ++current_count;
+            ASSERT_EQ(row.path, beta);
+        }
+        ASSERT_FALSE(row.path.generic_string().empty());
+    }
+    ASSERT_EQ(current_count, 1u);
+    ASSERT_EQ(greencode::ui::shell::project_picker_rows(state, "BETA").size(), 1u);
+
+    // IME marked text is not filtered until commit; Escape cancels only the
+    // composition. Committed Japanese text filters and Enter selects the row.
+    renderer.vp = {680.f, 560.f};
+    open_project_picker_at(state, ui::Rect{20.f, 400.f, 100.f, 26.f}, true, false);
+    render_pass();
+    const ui::Rect card = project_picker_state(state).card_rect;
+    ASSERT_FALSE(card.empty());
+    ASSERT_TRUE(card.x >= 0.f && card.y >= 0.f);
+    ASSERT_TRUE(card.right() <= renderer.vp.w && card.bottom() <= renderer.vp.h);
+    ASSERT_TRUE(text(ui::InputEvent::Type::ImeMarkedText, "動画"));
+    ASSERT_TRUE(project_picker_state(state).query.empty());
+    ASSERT_EQ(project_picker_state(state).marked, "動画");
+    ASSERT_TRUE(key(ui::KeyCode::Escape));
+    ASSERT_TRUE(project_picker_is_open(state));
+    ASSERT_TRUE(project_picker_state(state).marked.empty());
+    ASSERT_FALSE(project_picker_state(state).ime_active);
+    ASSERT_TRUE(text(ui::InputEvent::Type::ImeMarkedText, "動画"));
+    ASSERT_TRUE(text(ui::InputEvent::Type::ImeUnmark, ""));
+    ASSERT_EQ(project_picker_state(state).query, "動画");
+    ASSERT_EQ(greencode::ui::shell::project_picker_rows(state, "動画").size(), 1u);
+    render_pass();
+    ASSERT_TRUE(key(ui::KeyCode::Enter));
+    ASSERT_EQ(state.active_cwd, japanese);
+    ASSERT_FALSE(project_picker_is_open(state));
+    ASSERT_EQ(read_file(Config::config_path()), config_before);
+
+    // No matching rows has an honest empty state. Open folder without a window
+    // keeps the popover open with a visible error instead of crashing.
+    open_project_picker(state);
+    ASSERT_TRUE(text(ui::InputEvent::Type::TextInput, "no-such-project"));
+    render_pass();
+    ASSERT_TRUE(renderer.has_text_containing("No matching projects"));
+    project_picker_state(state).selected = greencode::ui::shell::project_picker_rows(
+        state, project_picker_state(state).query).size();
+    ASSERT_TRUE(key(ui::KeyCode::Enter));
+    ASSERT_TRUE(project_picker_is_open(state));
+    ASSERT_FALSE(project_picker_state(state).error.empty());
+    ASSERT_TRUE(key(ui::KeyCode::Escape));
+
+    const fs::path before_missing = state.active_cwd;
+    fs::remove_all(beta);
+    ASSERT_EQ(ui::select_project(state, beta, false), ui::ProjectSelectResult::Missing);
+    ASSERT_EQ(state.active_cwd, before_missing);
+    ASSERT_EQ(read_file(Config::config_path()), config_before);
+    ASSERT_TRUE(state.is_ephemeral_draft(draft));
+}
+
+TEST(shell_project_palette_switch_and_registered_selection) {
+    TestHomeGuard home("gc_project_palette");
+    const fs::path alpha = home.dir / "alpha";
+    const fs::path beta = home.dir / "beta";
+    fs::create_directories(alpha);
+    fs::create_directories(beta);
+    Config cfg = draft_test_config();
+    cfg.projects = {alpha, beta};
+    ASSERT_OK(cfg.save());
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(cfg, store, nullptr);
+    state.active_cwd = alpha;
+    state.reload_sessions();
+    const std::string config_before = read_file(Config::config_path());
+
+    ui::ShellView shell(state);
+    MockUiRenderer renderer;
+    auto render_pass = [&]() {
+        renderer.clear_frame();
+        ui::Rect main_rc, insp_rc;
+        shell.render_frame(renderer, renderer.vp, main_rc, insp_rc);
+        shell.render_overlays(renderer, renderer.vp);
+    };
+    auto key = [&](ui::KeyCode code) {
+        ui::InputEvent ev;
+        ev.type = ui::InputEvent::Type::KeyDown;
+        ev.key = code;
+        return shell.handle_event(ev, renderer.vp);
+    };
+
+    state.command_palette_open = true;
+    render_pass();
+    ASSERT_TRUE(renderer.has_text_containing("Switch project..."));
+    ASSERT_TRUE(renderer.has_text_containing("Projects"));
+    ASSERT_TRUE(renderer.has_text_containing("alpha"));
+    ASSERT_TRUE(renderer.has_text_containing("beta"));
+    ui::InputEvent query;
+    query.type = ui::InputEvent::Type::TextInput;
+    query.text = "beta";
+    ASSERT_TRUE(shell.handle_event(query, renderer.vp));
+    render_pass();
+    ASSERT_TRUE(key(ui::KeyCode::Enter));
+    ASSERT_EQ(state.active_cwd, beta);
+    ASSERT_FALSE(state.command_palette_open);
+    ASSERT_EQ(read_file(Config::config_path()), config_before);
+
+    state.command_palette_open = true;
+    render_pass();
+    query = ui::InputEvent{};
+    query.type = ui::InputEvent::Type::TextInput;
+    query.text = "Switch project";
+    ASSERT_TRUE(shell.handle_event(query, renderer.vp));
+    render_pass();
+    ASSERT_TRUE(key(ui::KeyCode::Enter));
+    ASSERT_FALSE(state.command_palette_open);
+    ASSERT_TRUE(project_picker_is_open(state));
+    ASSERT_EQ(read_file(Config::config_path()), config_before);
+    project_picker_set_open(state, false);
+}
+
+namespace {
+
+const ui::AccessibilityNode* find_accessibility_node(
+    const std::vector<ui::AccessibilityNode>& nodes, std::string_view identifier) {
+    for (const auto& node : nodes) {
+        if (node.identifier == identifier) return &node;
+        if (const auto* nested = find_accessibility_node(node.children, identifier)) return nested;
+    }
+    return nullptr;
+}
+
+class FakeFolderWindow final : public ui::PlatformWindow {
+public:
+    std::optional<std::string> picked;
+    int folder_calls = 0;
+
+    void run(std::function<void(ui::IRenderer&, ui::Size)>,
+             std::function<bool(const ui::InputEvent&)>, std::function<void()>) override {}
+    void request_redraw() override {}
+    void set_animating(bool) override {}
+    void set_cursor(ui::CursorStyle) override {}
+    void set_ime_rect(ui::Rect) override {}
+    void begin_window_drag() override {}
+    void set_window_title(std::string_view) override {}
+    bool system_is_dark() const override { return true; }
+    std::string clipboard_get() const override { return {}; }
+    void clipboard_set(std::string_view) override {}
+    std::optional<greencode::ImageAttachment> clipboard_image_get() override { return std::nullopt; }
+    std::optional<greencode::ImageAttachment> load_image_file(const fs::path&) override {
+        return std::nullopt;
+    }
+    std::optional<std::string> open_folder_dialog() override {
+        ++folder_calls;
+        return picked;
+    }
+    std::optional<std::string> open_file_dialog() override { return std::nullopt; }
+    void open_url_external(std::string_view) override {}
+    void release_unused_memory() override {}
+    void quit() override {}
+};
+
+}  // namespace
+
+TEST(shell_project_picker_accessibility_operable_without_top_strip_chip) {
+    TestHomeGuard home("gc_project_picker_ax_narrow");
+    const fs::path alpha = home.dir / "alpha";
+    const fs::path beta = home.dir / "beta";
+    const fs::path gamma = home.dir / "gamma";
+    fs::create_directories(alpha);
+    fs::create_directories(beta);
+    fs::create_directories(gamma);
+    Config cfg = draft_test_config();
+    cfg.projects = {alpha, beta};
+    ASSERT_OK(cfg.save());
+    FakeFolderWindow window;
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(cfg, store, &window);
+    state.active_cwd = alpha;
+    state.reload_sessions();
+    const std::string config_before = read_file(Config::config_path());
+
+    ui::ShellView shell(state);
+    MockUiRenderer renderer;
+    auto render_pass = [&]() {
+        renderer.clear_frame();
+        ui::Rect main_rc, insp_rc;
+        shell.render_frame(renderer, renderer.vp, main_rc, insp_rc);
+        // Simulate the narrow top-strip layout after its geometry pass. Chat
+        // triggers and the popover remain visible and must retain their own AX.
+        project_picker_state(state).chip_rect = ui::Rect{};
+        shell.render_overlays(renderer, renderer.vp);
+    };
+    auto click_node = [&](const ui::AccessibilityNode& node) {
+        ui::InputEvent ev;
+        ev.type = ui::InputEvent::Type::MouseDown;
+        ev.button = 0;
+        ev.pos = {node.frame.x + node.frame.w * 0.5f,
+                  node.frame.y + node.frame.h * 0.5f};
+        return shell.handle_event(ev, renderer.vp);
+    };
+    const ui::Rect anchor{20.f, 400.f, 100.f, 26.f};
+    open_project_picker_at(state, anchor, true, false);
+    render_pass();
+
+    auto ax = project_picker_accessibility(state);
+    ASSERT_EQ(ax.size(), 1u);  // no chip node; the independent picker remains
+    const auto* picker = find_accessibility_node(ax, "project-picker");
+    ASSERT_TRUE(picker != nullptr);
+    ASSERT_FALSE(picker->activatable);
+    ASSERT_EQ(picker->children.size(), 4u);  // search + two projects + Open folder
+    const auto* search = find_accessibility_node(ax, "project-search");
+    ASSERT_TRUE(search != nullptr);
+    ASSERT_TRUE(search->activatable);
+    ASSERT_EQ(search->role, ui::AccessibilityRole::TextArea);
+    ASSERT_TRUE(click_node(*search));
+    ui::InputEvent query;
+    query.type = ui::InputEvent::Type::TextInput;
+    query.text = "beta";
+    ASSERT_TRUE(shell.handle_event(query, renderer.vp));
+    ASSERT_EQ(project_picker_state(state).query, "beta");
+    render_pass();
+
+    // AX press uses the exact visible row hit rect and the normal selection path.
+    ax = project_picker_accessibility(state);
+    const std::string beta_id = "project-row:" + beta.generic_string();
+    const auto* beta_node = find_accessibility_node(ax, beta_id);
+    ASSERT_TRUE(beta_node != nullptr);
+    ASSERT_TRUE(beta_node->activatable);
+    ASSERT_TRUE(beta_node->value.find(beta.generic_string()) != std::string::npos);
+    ASSERT_TRUE(click_node(*beta_node));
+    ASSERT_EQ(state.active_cwd, beta);
+    ASSERT_FALSE(project_picker_is_open(state));
+    ASSERT_EQ(window.folder_calls, 0);
+    ASSERT_EQ(read_file(Config::config_path()), config_before);
+    ASSERT_TRUE(project_picker_state(state).ax_rows.empty());
+    ASSERT_TRUE(project_picker_state(state).card_rect.empty());
+
+    // The docked Open folder action is also reachable with no top-strip chip.
+    open_project_picker_at(state, anchor, true, false);
+    render_pass();
+    ax = project_picker_accessibility(state);
+    ASSERT_TRUE(find_accessibility_node(ax, "project-picker") != nullptr);
+    const auto* open_folder = find_accessibility_node(ax, "project-open-folder");
+    ASSERT_TRUE(open_folder != nullptr);
+    ASSERT_TRUE(open_folder->activatable);
+    window.picked = gamma.string();
+    ASSERT_TRUE(click_node(*open_folder));
+    ASSERT_EQ(window.folder_calls, 1);
+    ASSERT_EQ(state.active_cwd, gamma);
+    ASSERT_FALSE(project_picker_is_open(state));
+    ASSERT_NE(read_file(Config::config_path()), config_before);
+    auto loaded = Config::load();
+    ASSERT_OK(loaded);
+    ASSERT_EQ(std::count(loaded.value().projects.begin(), loaded.value().projects.end(), gamma), 1);
+}
+
+TEST(shell_project_open_folder_dialog_persists_only_explicit_choice) {
+    TestHomeGuard home("gc_project_folder_dialog");
+    const fs::path alpha = home.dir / "alpha";
+    const fs::path gamma = home.dir / "gamma";
+    fs::create_directories(alpha);
+    fs::create_directories(gamma);
+    Config cfg = draft_test_config();
+    cfg.projects = {alpha};
+    ASSERT_OK(cfg.save());
+
+    FakeFolderWindow window;
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(cfg, store, &window);
+    state.active_cwd = alpha;
+    state.reload_sessions();
+    const std::string draft = state.create_new_thread(alpha);
+    ASSERT_TRUE(state.is_ephemeral_draft(draft));
+    const std::string config_before = read_file(Config::config_path());
+
+    ui::ShellView shell(state);
+    MockUiRenderer renderer;
+    auto render_pass = [&]() {
+        renderer.clear_frame();
+        ui::Rect main_rc, insp_rc;
+        shell.render_frame(renderer, renderer.vp, main_rc, insp_rc);
+        shell.render_overlays(renderer, renderer.vp);
+    };
+    auto click = [&](ui::Rect rect) {
+        ui::InputEvent ev;
+        ev.type = ui::InputEvent::Type::MouseDown;
+        ev.button = 0;
+        ev.pos = {rect.x + rect.w * 0.5f, rect.y + rect.h * 0.5f};
+        return shell.handle_event(ev, renderer.vp);
+    };
+    auto key = [&](ui::KeyCode code) {
+        ui::InputEvent ev;
+        ev.type = ui::InputEvent::Type::KeyDown;
+        ev.key = code;
+        return shell.handle_event(ev, renderer.vp);
+    };
+    auto open_folder_box = [&]() -> ui::Rect {
+        render_pass();
+        auto box = renderer.box_of("Open folder...");
+        ++g_assertions_run;
+        if (!box) {
+            fail(__FILE__, __LINE__, "Open folder... hit box missing");
+            return {};
+        }
+        return *box;
+    };
+
+    // Cancel preserves the popover, project, draft, and every config byte.
+    open_project_picker(state);
+    window.picked = std::nullopt;
+    ASSERT_TRUE(click(open_folder_box()));
+    ASSERT_EQ(window.folder_calls, 1);
+    ASSERT_TRUE(project_picker_is_open(state));
+    ASSERT_EQ(state.active_cwd, alpha);
+    ASSERT_EQ(read_file(Config::config_path()), config_before);
+    ASSERT_TRUE(state.is_ephemeral_draft(draft));
+    assert_no_session_artifacts(draft);
+
+    // Explicit Open folder registers and switches exactly once.
+    window.picked = gamma.string();
+    ASSERT_TRUE(click(open_folder_box()));
+    ASSERT_EQ(window.folder_calls, 2);
+    ASSERT_FALSE(project_picker_is_open(state));
+    ASSERT_EQ(state.active_cwd, gamma);
+    const std::string config_after_open = read_file(Config::config_path());
+    ASSERT_NE(config_after_open, config_before);
+    auto loaded = Config::load();
+    ASSERT_OK(loaded);
+    ASSERT_EQ(std::count(loaded.value().projects.begin(), loaded.value().projects.end(), gamma), 1);
+    ASSERT_EQ(std::count(state.cfg.projects.begin(), state.cfg.projects.end(), gamma), 1);
+    ASSERT_TRUE(state.is_ephemeral_draft(draft));
+    assert_no_session_artifacts(draft);
+    const auto config_mtime = fs::last_write_time(Config::config_path());
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+    // Merely opening or cancelling the picker is not a persistence event.
+    open_project_picker(state);
+    render_pass();
+    ASSERT_EQ(read_file(Config::config_path()), config_after_open);
+    ASSERT_TRUE(key(ui::KeyCode::Escape));
+    ASSERT_FALSE(project_picker_is_open(state));
+    ASSERT_EQ(read_file(Config::config_path()), config_after_open);
+    ASSERT_EQ(fs::last_write_time(Config::config_path()), config_mtime);
+
+    // Registered-row selection switches without adding or rewriting config.
+    open_project_picker(state);
+    render_pass();
+    auto alpha_box = renderer.box_of("alpha");
+    ASSERT_TRUE(alpha_box.has_value());
+    ASSERT_TRUE(click(*alpha_box));
+    ASSERT_EQ(state.active_cwd, alpha);
+    ASSERT_EQ(window.folder_calls, 2);
+    ASSERT_EQ(read_file(Config::config_path()), config_after_open);
+    ASSERT_EQ(fs::last_write_time(Config::config_path()), config_mtime);
+
+    // Re-opening an already registered folder may switch, but cannot duplicate
+    // its entry or rewrite the file. The unsaved draft remains memory-only.
+    open_project_picker(state);
+    window.picked = gamma.string();
+    ASSERT_TRUE(click(open_folder_box()));
+    ASSERT_EQ(window.folder_calls, 3);
+    ASSERT_EQ(state.active_cwd, gamma);
+    ASSERT_EQ(read_file(Config::config_path()), config_after_open);
+    ASSERT_EQ(fs::last_write_time(Config::config_path()), config_mtime);
+    loaded = Config::load();
+    ASSERT_OK(loaded);
+    ASSERT_EQ(std::count(loaded.value().projects.begin(), loaded.value().projects.end(), gamma), 1);
+    ASSERT_TRUE(state.is_ephemeral_draft(draft));
+    assert_no_session_artifacts(draft);
+
+    // Even the same-project explicit path validates first: a deleted active
+    // folder cannot be re-registered by a deep link or crafted dialog result.
+    fs::remove_all(gamma);
+    ASSERT_EQ(ui::select_project(state, gamma, true), ui::ProjectSelectResult::Missing);
+    ASSERT_EQ(read_file(Config::config_path()), config_after_open);
+    ASSERT_EQ(fs::last_write_time(Config::config_path()), config_mtime);
+    ASSERT_TRUE(state.is_ephemeral_draft(draft));
+    assert_no_session_artifacts(draft);
+}
+
+TEST(shell_project_explicit_open_registers_derived_current_and_session_cwd) {
+    TestHomeGuard home("gc_project_derived_registration");
+    const fs::path alpha = home.dir / "alpha";
+    const fs::path old_thread_cwd = home.dir / "old-thread";
+    fs::create_directories(alpha);
+    fs::create_directories(old_thread_cwd);
+    Config cfg = draft_test_config();
+    cfg.projects.clear();
+    ASSERT_OK(cfg.save());
+    auto store = std::make_shared<SessionStore>(2);
+    SessionMeta old = SessionMeta::create_new(old_thread_cwd, "zzunknownprovider/model-x");
+    ASSERT_OK(store->save_meta(old));
+
+    ui::AppState state(cfg, store, nullptr);
+    state.active_cwd = alpha;
+    state.reload_sessions();
+    ASSERT_TRUE(state.cfg.projects.empty());
+    ASSERT_TRUE(std::any_of(state.projects.begin(), state.projects.end(), [&](const fs::path& p) {
+        return p == alpha;
+    }));
+    ASSERT_TRUE(std::any_of(state.projects.begin(), state.projects.end(), [&](const fs::path& p) {
+        return p == old_thread_cwd;
+    }));
+
+    // Derived current-folder membership must not suppress explicit registration.
+    ASSERT_EQ(ui::select_project(state, alpha, true), ui::ProjectSelectResult::Unchanged);
+    auto loaded = Config::load();
+    ASSERT_OK(loaded);
+    ASSERT_EQ(loaded.value().projects.size(), 1u);
+    ASSERT_EQ(loaded.value().projects.front(), alpha);
+    const std::string after_current = read_file(Config::config_path());
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+    // The same rule applies to a folder known only through an old thread.
+    ASSERT_EQ(ui::select_project(state, old_thread_cwd, true), ui::ProjectSelectResult::Selected);
+    ASSERT_EQ(state.active_cwd, old_thread_cwd);
+    loaded = Config::load();
+    ASSERT_OK(loaded);
+    ASSERT_EQ(loaded.value().projects.size(), 2u);
+    ASSERT_EQ(std::count(loaded.value().projects.begin(), loaded.value().projects.end(), alpha), 1);
+    ASSERT_EQ(std::count(loaded.value().projects.begin(), loaded.value().projects.end(), old_thread_cwd), 1);
+    const std::string after_old = read_file(Config::config_path());
+    ASSERT_NE(after_old, after_current);
+    const auto old_mtime = fs::last_write_time(Config::config_path());
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+    // Re-opening and ordinary registered-row selection do not rewrite config.
+    ASSERT_EQ(ui::select_project(state, old_thread_cwd, true), ui::ProjectSelectResult::Unchanged);
+    ASSERT_EQ(read_file(Config::config_path()), after_old);
+    ASSERT_EQ(fs::last_write_time(Config::config_path()), old_mtime);
+    ASSERT_EQ(ui::select_project(state, alpha, false), ui::ProjectSelectResult::Selected);
+    ASSERT_EQ(read_file(Config::config_path()), after_old);
+    ASSERT_EQ(fs::last_write_time(Config::config_path()), old_mtime);
+    loaded = Config::load();
+    ASSERT_OK(loaded);
+    ASSERT_EQ(loaded.value().projects.size(), 2u);
+}
+
+TEST(shell_project_picker_registry_teardown_reused_address) {
+    TestHomeGuard home("gc_project_picker_teardown");
+    Config cfg = draft_test_config();
+    cfg.projects = {home.dir};
+    auto store = std::make_shared<SessionStore>(2);
+    std::optional<ui::AppState> state;
+    state.emplace(cfg, store, nullptr);
+    state->active_cwd = home.dir;
+    open_project_picker(*state);
+    project_picker_state(*state).query = "stale query";
+    ASSERT_TRUE(project_picker_is_open(*state));
+
+    // optional::reset/emplace reuses the same address, proving the destructor
+    // removes the AppState*-keyed registry entry rather than leaking UI state.
+    state.reset();
+    state.emplace(cfg, store, nullptr);
+    ASSERT_FALSE(project_picker_is_open(*state));
+    ASSERT_TRUE(project_picker_state(*state).query.empty());
+    ASSERT_TRUE(project_picker_state(*state).marked.empty());
+    ASSERT_EQ(project_picker_state(*state).selected, 0u);
+    state.reset();
+}
+
+TEST(shell_project_branch_chip_cache_and_gitfile_resolution) {
+    TestHomeGuard home("gc_project_branch_cache");
+    const fs::path alpha = home.dir / "alpha";
+    const fs::path subdir = alpha / "src" / "nested";
+    const fs::path beta = home.dir / "beta";
+    const fs::path actual_git = home.dir / "actual-git";
+    const fs::path plain = home.dir / "plain";
+    fs::create_directories(subdir);
+    fs::create_directories(beta);
+    fs::create_directories(actual_git);
+    fs::create_directories(plain);
+    write_file(alpha / ".git" / "HEAD", "ref: refs/heads/main\n");
+    write_file(beta / ".git", "gitdir: ../actual-git\n");
+    write_file(actual_git / "HEAD", "ref: refs/heads/worktree-topic\n");
+
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(draft_test_config(), store, nullptr);
+    state.active_cwd = subdir;
+    ASSERT_EQ(current_branch_chip_text(state), "main");
+
+    // A checkout is visible only after the TTL; no process is spawned per frame.
+    write_file(alpha / ".git" / "HEAD", "ref: refs/heads/feature/cache\n");
+    ASSERT_EQ(current_branch_chip_text(state), "main");
+    project_picker_state(state).branch_fetched_ms = 0;
+    ASSERT_EQ(current_branch_chip_text(state), "feature/cache");
+
+    // Detached HEAD is short but deterministic, and a relative .git file is
+    // resolved against the worktree directory rather than the process cwd.
+    write_file(alpha / ".git" / "HEAD", "0123456789abcdef\n");
+    project_picker_state(state).branch_fetched_ms = 0;
+    ASSERT_EQ(current_branch_chip_text(state), "0123456");
+    state.active_cwd = beta;
+    ASSERT_EQ(current_branch_chip_text(state), "worktree-topic");
+    state.active_cwd = plain;
+    ASSERT_EQ(current_branch_chip_text(state), "");
 }
 
 // ===========================================================================

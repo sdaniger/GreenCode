@@ -139,7 +139,8 @@ std::vector<AccessibilityNode> make_basic_accessibility_nodes(
     const bool activation_allowed = !state.command_palette_open &&
                                     !state.shortcuts_modal_open &&
                                     !state.model_picker_open &&
-                                    !state.access_picker_open;
+                                    !state.access_picker_open &&
+                                    !project_picker_is_open(state);
 
     const float top_h = metrics::TOP_BAR_HEIGHT;
     const Rect sidebar = accessibility_sidebar_frame(state, viewport);
@@ -272,6 +273,13 @@ std::vector<AccessibilityNode> make_basic_accessibility_nodes(
                     activation_allowed && !layout.composer_geometry_uncertain);
             }
         }
+    }
+
+    // Project chip/popover geometry is owned by the shell, not duplicated here.
+    // The chip remains activatable to toggle the popover; underlying workspace
+    // controls use activation_allowed=false while it is open.
+    for (auto& node : project_picker_accessibility(state)) {
+        workspace.children.push_back(std::move(node));
     }
 
     roots.push_back(std::move(workspace));
@@ -435,8 +443,9 @@ int main(int argc, char* argv[]) {
         cwd = chosen.empty() ? user_home_dir() : chosen;
     }
     state.active_cwd = cwd;
-    state.reload_sessions();  // rebuild projects so the Finder-launch cwd "/" doesn't linger
-    state.add_project(cwd);
+    state.reload_sessions();  // rebuild derived projects so the Finder-launch cwd "/" doesn't linger
+    // Do not call add_project(cwd) here: launching is implicit and must not
+    // persist a new config entry. Explicit Open folder registers on intent.
 
     // Apply theme from config.
     if (state.cfg.theme == "light") {
@@ -546,7 +555,8 @@ int main(int argc, char* argv[]) {
             auto media = state.right_dock_open ? inspector.media_view()
                                                : InspectorDock::MediaView{};
             if (state.command_palette_open || state.shortcuts_modal_open ||
-                state.model_picker_open || state.access_picker_open) {
+                state.model_picker_open || state.access_picker_open ||
+                project_picker_is_open(state)) {
                 media = {};
             }
             window->show_media(media.path, media.rect, media.video);
@@ -566,7 +576,8 @@ int main(int argc, char* argv[]) {
 
             // 1. Shell overlays first (command palette, shortcuts modal, toasts)
             //    — they capture all input when open.
-            if (state.command_palette_open || state.shortcuts_modal_open) {
+            if (state.command_palette_open || state.shortcuts_modal_open ||
+                project_picker_is_open(state)) {
                 handled = shell.handle_event(ev, layout->viewport);
                 if (handled) {
                     window->request_redraw();
