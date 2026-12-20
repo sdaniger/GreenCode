@@ -855,6 +855,109 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
         y += 4.f;
     }
 
+    // ── Durable monitors: real core-backed Working/status rows ────────────
+    // Commands never run in this render pass. The cached rows come from the
+    // real run_due_monitors worker/events; clicking a row is solely an explicit
+    // Mark read + detail action, never an implicit thread/session mutation.
+    const std::vector<MonitorStatusRow> monitor_rows = monitor_status_rows(st);
+    if (!monitor_rows.empty()) {
+        const bool any_working =
+            monitor_sweep_in_flight(st) ||
+            std::any_of(monitor_rows.begin(), monitor_rows.end(),
+                        [](const MonitorStatusRow& row) { return row.running; });
+        const Rect header{x, y, w, shell::kSidebarRowHeight};
+        if (header.contains(mp)) r.push_quad(header, tk.list_hover, metrics::RADIUS_SM);
+        r.draw_icon(any_working ? IconId::Spinner : IconId::Clock,
+                    {header.x + 4.f, header.y + (header.h - 13.f) * 0.5f, 13.f, 13.f},
+                    any_working ? tk.accent : tk.text_tertiary,
+                    any_working ? r.animation_time() * 1.6f : 0.f);
+        r.push_clipped_text(any_working ? "Working" : "Monitors",
+                            {header.x + 22.f, header.y, w - 64.f, header.h},
+                            metrics::TEXT_UI_SM,
+                            any_working ? tk.accent : tk.text_tertiary,
+                            FontStyle::UiSemiBold, true);
+        const std::string count = std::to_string(monitor_rows.size());
+        const float count_w = r.measure_text(count, metrics::TEXT_UI_SM, FontStyle::UiSemiBold).w;
+        r.push_clipped_text(count, {header.right() - 28.f - count_w, header.y, count_w + 2.f,
+                                    header.h},
+                            metrics::TEXT_UI_SM, tk.text_tertiary, FontStyle::UiSemiBold, true);
+        H.sidebar_monitors_header = header;
+        y += header.h;
+
+        size_t shown = 0;
+        for (const auto& monitor : monitor_rows) {
+            if (shown >= shell::kMonitorSidebarPreview) break;
+            if (!st.sidebar_filter.empty() &&
+                !shell::contains_case_insensitive(monitor.name, st.sidebar_filter) &&
+                !shell::contains_case_insensitive(monitor.id, st.sidebar_filter)) {
+                continue;
+            }
+            ++shown;
+            const Rect row_rc{x + 4.f, y, w - 4.f, shell::kSidebarThreadRowHeight};
+            const bool hovered = row_rc.contains(mp);
+            if (hovered) r.push_quad(row_rc, tk.list_hover, metrics::RADIUS_MD);
+
+            const Rect icon_rc{row_rc.x + 6.f, row_rc.y + (row_rc.h - 14.f) * 0.5f,
+                               14.f, 14.f};
+            const bool failed = monitor.status == "failed" || monitor.status == "file error";
+            if (monitor.running) {
+                r.draw_icon(IconId::Spinner, icon_rc, tk.accent, r.animation_time() * 1.6f);
+            } else if (failed) {
+                r.draw_icon(IconId::Close, icon_rc, tk.destructive);
+            } else if (monitor.status == "success") {
+                r.draw_icon(IconId::Check, icon_rc, tk.success);
+            } else {
+                r.draw_icon(IconId::Clock, icon_rc, tk.text_tertiary);
+            }
+
+            std::string status = monitor.running ? "Working…" : monitor.status;
+            if (!monitor.running && !monitor.stop_reason.empty()) {
+                status += " · " + monitor.stop_reason;
+            }
+            if (monitor.unread) status += " · Mark read";
+            const float status_w = std::min(
+                row_rc.w * 0.52f,
+                r.measure_text(status, metrics::TEXT_UI_SM, FontStyle::Ui).w + 4.f);
+            const float unread_reserve = monitor.unread ? 12.f : 0.f;
+            const float text_x = icon_rc.right() + 6.f;
+            const float text_w = std::max(
+                0.f, row_rc.right() - status_w - unread_reserve - 10.f - text_x);
+            r.push_clipped_text(shell::ellipsize(r, monitor.name, text_w, metrics::TEXT_UI,
+                                                 FontStyle::Ui),
+                                {text_x, row_rc.y, text_w, row_rc.h}, metrics::TEXT_UI,
+                                failed ? tk.destructive : tk.text_secondary,
+                                FontStyle::Ui, true);
+            r.push_clipped_text(shell::ellipsize(r, status, status_w, metrics::TEXT_UI_SM,
+                                                 FontStyle::Ui),
+                                {row_rc.right() - status_w - unread_reserve - 4.f, row_rc.y,
+                                 status_w, row_rc.h},
+                                metrics::TEXT_UI_SM,
+                                monitor.running ? tk.accent
+                                                : failed ? tk.destructive : tk.text_tertiary,
+                                FontStyle::Ui, true);
+            if (monitor.unread) {
+                r.push_quad({row_rc.right() - 10.f, row_rc.y + row_rc.h * 0.5f - 3.f, 6.f, 6.f},
+                            tk.accent, 3.f);
+            }
+            if (hovered) {
+                tooltip_text = monitor.unread ? "Mark read" : monitor.name;
+                if (!monitor.detail.empty()) {
+                    tooltip_text += "\n" + monitor.detail;
+                }
+                tooltip_anchor = row_rc;
+            }
+            // Renderer hits are clipped, so register only a complete current
+            // panel rectangle. Partial/scrolled rows have no mouse or AX target.
+            const Rect panel = layout.sidebar;
+            if (!row_rc.empty() && row_rc.x >= panel.x && row_rc.y >= panel.y &&
+                row_rc.right() <= panel.right() && row_rc.bottom() <= panel.bottom()) {
+                H.sidebar_monitors.push_back({row_rc, monitor.id});
+            }
+            y += row_rc.h;
+        }
+        y += 4.f;
+    }
+
     // ── Needs you section: workflow runs waiting on human approval ────────
     // (t3code "Needs you"; listed above Snoozed because an approval question
     // is actionable while a snoozed thread is deliberately parked.)
@@ -1163,6 +1266,15 @@ bool ShellView::Impl::event_sidebar(const InputEvent& ev) {
             for (const auto& h : H.settings_rows) {
                 if (h.rect.contains(p)) {
                     st.settings_tab = h.tab;
+                    return true;
+                }
+            }
+            // Existing actions above retain priority on any stale overlap.
+            // A monitor row never opens a thread: its ordinary hit region is
+            // the explicit Mark read + bounded-detail action.
+            for (const auto& h : H.sidebar_monitors) {
+                if (h.rect.contains(p)) {
+                    (void)mark_monitor_read(st, h.key);
                     return true;
                 }
             }

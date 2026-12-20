@@ -271,6 +271,11 @@ public:
         std::vector<AccessibilityHit> sidebar_thread_pin{};
         std::vector<AccessibilityHit> sidebar_thread_archive{};
         std::vector<AccessibilityHit> sidebar_thread_unsnooze{};
+        Rect sidebar_monitors_header{};
+        std::vector<AccessibilityHit> sidebar_monitors{};
+        // Other current-frame sidebar regions used to fail monitor activation
+        // closed on any overlap; monitor rows themselves are not included.
+        std::vector<Rect> sidebar_blockers{};
     };
 
     struct AccessibilitySnapshot {
@@ -299,6 +304,14 @@ public:
 
     // Returns a read-only copy of the current frame's AX-relevant state.
     AccessibilitySnapshot accessibility_snapshot() const;
+
+    // Builds monitor-row:<id> nodes only from complete, current-frame sidebar
+    // hits. Duplicate ids, stale/scrolled geometry, overlays and any overlap
+    // fail closed; a later valid frame can recover without latched state.
+    static std::vector<AccessibilityNode> monitor_accessibility_nodes(
+        const AccessibilitySnapshot& snapshot,
+        bool activation_allowed,
+        bool publish_sidebar);
 
     // Renders TopStrip, Left Rail, Sidebar, overlays (Palette, Shortcuts, Toasts),
     // and computes inner main_rect + inspector_rect for Chat/Routes and InspectorDock.

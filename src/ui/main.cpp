@@ -446,6 +446,13 @@ std::vector<AccessibilityNode> make_live_accessibility_nodes_from_snapshots(
         }
     }
 
+    // Monitor rows use the same current-frame/overlay decision as the existing
+    // sidebar, then independently fail closed on stale, duplicate or overlapping
+    // monitor geometry. AXPress still sends an ordinary center mouse click.
+    auto monitor_nodes = ShellView::monitor_accessibility_nodes(
+        shell, activation_allowed, publish_workspace_sidebar);
+    for (auto& node : monitor_nodes) workspace.children.push_back(std::move(node));
+
     // Top-strip controls also use the current shell hits rather than a second
     // approximation of responsive/narrow geometry.
     add_live_button("toggle-sidebar",

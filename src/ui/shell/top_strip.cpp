@@ -10,8 +10,10 @@
 #include "internal.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <mutex>
+#include <set>
 #include <vector>
 
 namespace greencode::ui {
@@ -753,6 +755,38 @@ ShellView::AccessibilitySnapshot ShellView::accessibility_snapshot() const {
     snapshot.hits.sidebar_thread_pin = copy_hits(impl.hits.sidebar_thread_pin);
     snapshot.hits.sidebar_thread_archive = copy_hits(impl.hits.sidebar_thread_archive);
     snapshot.hits.sidebar_thread_unsnooze = copy_hits(impl.hits.sidebar_thread_unsnooze);
+    snapshot.hits.sidebar_monitors_header = impl.hits.sidebar_monitors_header;
+    snapshot.hits.sidebar_monitors = copy_hits(impl.hits.sidebar_monitors);
+
+    // Monitor AX activation fails closed on any current-frame overlap. Copy
+    // the other sidebar regions into the value snapshot rather than letting
+    // the publisher peek back into private, potentially newer Impl state.
+    const auto append_blockers = [&](const auto& source) {
+        for (const auto& hit : source) snapshot.hits.sidebar_blockers.push_back(hit.rect);
+    };
+    append_blockers(impl.hits.sidebar_projects);
+    append_blockers(impl.hits.sidebar_threads);
+    append_blockers(impl.hits.sidebar_thread_pin);
+    append_blockers(impl.hits.sidebar_thread_archive);
+    append_blockers(impl.hits.sidebar_thread_unsnooze);
+    append_blockers(impl.hits.sidebar_show_more);
+    append_blockers(impl.hits.sidebar_hubs);
+    append_blockers(impl.hits.sidebar_hub_remove);
+    append_blockers(impl.hits.sidebar_approval_approve);
+    append_blockers(impl.hits.sidebar_approval_reject);
+    append_blockers(impl.hits.sidebar_approval_cancel);
+    for (const auto& hit : impl.hits.sidebar_approval_choices) {
+        snapshot.hits.sidebar_blockers.push_back(hit.rect);
+    }
+    for (const Rect& rect : {impl.hits.sidebar_search, impl.hits.sidebar_add_folder,
+                             impl.hits.sidebar_new_thread, impl.hits.sidebar_filter,
+                             impl.hits.sidebar_header_chevron, impl.hits.sidebar_rename_field,
+                             impl.hits.sidebar_snoozed_header, impl.hits.sidebar_needs_you_header,
+                             impl.hits.sidebar_hubs_header, impl.hits.sidebar_monitors_header,
+                             impl.hits.sidebar_chats_header, impl.hits.sidebar_approval_reason_field,
+                             impl.hits.sidebar_seam}) {
+        if (!rect.empty()) snapshot.hits.sidebar_blockers.push_back(rect);
+    }
     snapshot.sidebar_scroll = impl.sidebar_scroll;
     snapshot.dragging_sidebar = impl.dragging_sidebar;
     snapshot.dragging_inspector = impl.dragging_inspector;
@@ -764,6 +798,109 @@ ShellView::AccessibilitySnapshot ShellView::accessibility_snapshot() const {
     snapshot.project_picker_open = project_picker_is_open(impl.state);
     snapshot.project_picker_nodes = project_picker_accessibility(impl.state);
     return snapshot;
+}
+
+std::vector<AccessibilityNode> ShellView::monitor_accessibility_nodes(
+    const AccessibilitySnapshot& snapshot,
+    bool activation_allowed,
+    bool publish_sidebar) {
+    std::vector<AccessibilityNode> roots;
+    if (!publish_sidebar || !snapshot.state) return roots;
+    const AppState& state = *snapshot.state;
+    const Size viewport_size = snapshot.layout.viewport;
+    const Rect viewport{0.f, 0.f, viewport_size.w, viewport_size.h};
+    const Rect sidebar = snapshot.layout.sidebar;
+    const auto within = [](Rect outer, Rect inner) {
+        return !inner.empty() && inner.x >= outer.x && inner.y >= outer.y &&
+               inner.right() <= outer.right() && inner.bottom() <= outer.bottom();
+    };
+    const auto overlaps = [](Rect a, Rect b) { return !a.intersect(b).empty(); };
+
+    // Repeat the safety-critical current-frame checks at this helper boundary
+    // so direct tests and future callers cannot accidentally publish stale hits.
+    if (state.route == RouteKind::Settings || !state.sidebar_open || sidebar.empty() ||
+        snapshot.hits.sidebar_panel != sidebar || !within(viewport, sidebar) ||
+        !std::isfinite(snapshot.sidebar_scroll) ||
+        std::fabs(snapshot.sidebar_scroll) > 0.01f || snapshot.dragging_sidebar) {
+        return roots;
+    }
+
+    const std::vector<MonitorStatusRow> rows = monitor_status_rows(state);
+    if (rows.empty() || snapshot.hits.sidebar_monitors.empty()) return roots;
+
+    AccessibilityNode list;
+    list.role = AccessibilityRole::List;
+    list.identifier = "monitor-sidebar";
+    list.target_key = "workspace-monitors";
+    list.label = "Monitors";
+    list.frame = sidebar;
+
+    std::set<std::string> row_ids;
+    bool rows_unambiguous = true;
+    bool hits_current = true;
+    for (const auto& hit : snapshot.hits.sidebar_monitors) {
+        if (hit.key.empty() || !within(sidebar, hit.rect) || !within(viewport, hit.rect)) {
+            hits_current = false;
+            continue;
+        }
+        const auto row_it = std::find_if(rows.begin(), rows.end(), [&](const MonitorStatusRow& row) {
+            return row.id == hit.key;
+        });
+        if (row_it == rows.end()) {
+            hits_current = false;  // a hit without current core-backed row data is stale
+            continue;
+        }
+        if (!row_ids.insert(hit.key).second) {
+            rows_unambiguous = false;
+            continue;  // never emit the same monitor-row:<id> identity twice
+        }
+        const MonitorStatusRow& monitor = *row_it;
+        bool blocked = overlaps(hit.rect, snapshot.hits.sidebar_seam) ||
+                       overlaps(hit.rect, snapshot.hits.sidebar_monitors_header);
+        for (const Rect& blocker : snapshot.hits.sidebar_blockers) {
+            if (overlaps(hit.rect, blocker)) {
+                blocked = true;
+                break;
+            }
+        }
+        for (const auto& other : snapshot.hits.sidebar_monitors) {
+            if (&other != &hit && overlaps(hit.rect, other.rect)) {
+                blocked = true;
+                break;
+            }
+        }
+
+        AccessibilityNode row;
+        row.role = AccessibilityRole::Row;
+        row.identifier = "monitor-row:" + hit.key;
+        row.target_key = hit.key;
+        row.label = monitor.name.empty() ? monitor.id : monitor.name;
+        row.frame = hit.rect;
+        row.value = monitor.running ? "Working" : monitor.status;
+        if (!monitor.running && !monitor.stop_reason.empty()) {
+            row.value += " · " + monitor.stop_reason;
+        }
+        if (monitor.unread) {
+            row.value += monitor.running ? " · unread" : " · unread · Mark read";
+        }
+        row.value_valid = !blocked;
+        row.enabled = !blocked;
+        row.activatable = activation_allowed && monitor.unread && !monitor.running && !blocked;
+        list.children.push_back(std::move(row));
+    }
+
+    if (!rows_unambiguous || !hits_current) {
+        for (auto& row : list.children) {
+            row.activatable = false;
+            row.enabled = false;
+            row.value_valid = false;
+        }
+    }
+    if (list.children.empty()) return roots;
+    list.value = std::to_string(list.children.size());
+    list.value_valid = rows_unambiguous && hits_current;
+    roots.push_back(std::move(list));
+    return roots;
 }
 
 // ---------------------------------------------------------------------------
@@ -1183,6 +1320,9 @@ bool ShellView::Impl::over_shell_button(Point p) const {
         if (h.rect.contains(p)) return true;
     }
     for (const auto& h : H.sidebar_threads) {
+        if (h.rect.contains(p)) return true;
+    }
+    for (const auto& h : H.sidebar_monitors) {
         if (h.rect.contains(p)) return true;
     }
     for (const auto& h : H.sidebar_show_more) {

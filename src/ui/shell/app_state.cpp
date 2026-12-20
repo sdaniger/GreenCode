@@ -10,15 +10,23 @@
 #include "internal.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cctype>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <set>
 #include <thread>
 #include <tuple>
 #include <utility>
+
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "greencode/core/workflow.hpp"
 #include "greencode/ui/pr_watch_desktop.hpp"
@@ -460,6 +468,441 @@ std::vector<TranscriptTurn> turns_from_messages(const std::vector<Message>& mess
 }
 
 // ---------------------------------------------------------------------------
+// Durable monitor book (minimal desktop slice)
+//
+// Workers own only a shared_ptr to this book and its EventQueue. They never
+// capture AppState, SessionStore, or PlatformWindow, so ~AppState can erase the
+// registry entry immediately after the PR-watch join without racing a window or
+// store teardown. All visible state transitions are drained on the UI thread.
+// ---------------------------------------------------------------------------
+
+struct MonitorSweepCompletion {
+    bool ok = false;
+    bool skipped = false;  // typed frontend-lock contention, never string inference
+    std::string error;
+    std::vector<MonitorRunOutcome> outcomes;
+};
+
+struct MonitorBook {
+    MonitorBook() : home(home_dir()), events(std::make_shared<EventQueue>()) {}
+
+    std::mutex mu;
+    uint64_t last_sweep_ms = 0;
+    bool sweep_in_flight = false;
+    std::string last_sweep_error;
+    std::vector<MonitorStatusRow> rows;
+    std::vector<MonitorSweepCompletion> completed;
+    std::filesystem::path home;
+    std::shared_ptr<EventQueue> events;
+    std::atomic<bool> destroyed{false};
+};
+
+std::mutex g_monitor_mu;
+std::map<const AppState*, std::shared_ptr<MonitorBook>> g_monitor_books;
+constexpr const char* kMonitorSweepContentionMessage = "monitor sweep already in progress";
+
+std::shared_ptr<MonitorBook> monitor_book(const AppState* st) {
+    std::lock_guard<std::mutex> lk(g_monitor_mu);
+    auto& book = g_monitor_books[st];
+    if (!book) book = std::make_shared<MonitorBook>();
+    return book;
+}
+
+std::shared_ptr<MonitorBook> find_monitor_book(const AppState* st) {
+    std::lock_guard<std::mutex> lk(g_monitor_mu);
+    const auto it = g_monitor_books.find(st);
+    return it != g_monitor_books.end() ? it->second : nullptr;
+}
+
+std::string monitor_bounded_text(std::string text, size_t limit = 2000) {
+    if (text.size() <= limit) return text;
+    shell::utf8_cut_to(text, limit);
+    text += "...";
+    return text;
+}
+
+std::string monitor_display_name(const Monitor& monitor) {
+    return monitor.name.empty() ? monitor.id : monitor.name;
+}
+
+MonitorStatusRow& monitor_row_locked(MonitorBook& book, const std::string& id,
+                                     const std::string& name) {
+    auto it = std::find_if(book.rows.begin(), book.rows.end(), [&](const MonitorStatusRow& row) {
+        return row.id == id;
+    });
+    if (it == book.rows.end()) {
+        book.rows.push_back(MonitorStatusRow{});
+        it = std::prev(book.rows.end());
+        it->id = id;
+        it->name = name.empty() ? id : name;
+        it->status = "scheduled";
+    } else if (!name.empty()) {
+        it->name = name;
+    }
+    return *it;
+}
+
+std::string monitor_status_for(const Monitor& monitor) {
+    if (monitor.last_status == "running") return "Working";
+    if (monitor.last_status == "success") return "success";
+    if (monitor.last_status == "failed") return "failed";
+    if (!monitor.stop_reason.empty()) return "stopped";
+    return monitor.enabled ? "scheduled" : "stopped";
+}
+
+void monitor_apply_locked(MonitorBook& book, const Monitor& monitor) {
+    auto& row = monitor_row_locked(book, monitor.id, monitor_display_name(monitor));
+    row.status = monitor_status_for(monitor);
+    row.running = monitor.last_status == "running";
+    row.stop_reason = monitor.stop_reason;
+    row.file_issue = false;
+    row.detail = monitor_bounded_text(!monitor.last_error.empty() ? monitor.last_error
+                                                                  : monitor.last_output);
+}
+
+bool monitor_handle_event(AppState& st, const Event& event,
+                          const std::shared_ptr<MonitorBook>& book) {
+    if (event.kind != Event::Kind::Notify || event.id.empty() ||
+        (event.name != kMonitorWakeEvent && event.name != kMonitorNotificationEvent)) {
+        return false;
+    }
+
+    const bool wake = event.name == kMonitorWakeEvent;
+    bool error = event.is_error;
+    std::string toast_title;
+    std::string toast_detail;
+    {
+        std::lock_guard<std::mutex> lk(book->mu);
+        if (book->destroyed.load(std::memory_order_acquire)) return false;
+        auto& row = monitor_row_locked(*book, event.id, event.input.get_str("monitor_name"));
+        if (wake) {
+            row.running = true;
+            row.status = "Working";
+            row.detail = monitor_bounded_text(event.text);
+            row.stop_reason.clear();
+            row.file_issue = false;
+            return true;
+        }
+
+        const auto parsed = Monitor::from_json_strict(event.input["monitor"]);
+        if (parsed.ok) {
+            monitor_apply_locked(*book, parsed.value());
+        } else {
+            row.running = false;
+            row.status = event.is_error ? "failed" : "stopped";
+            row.detail = monitor_bounded_text(event.text);
+        }
+        const std::string outcome_error = event.input.get_str("error");
+        const bool file_issue = event.input.get_bool("file_issue", false);
+        if (event.is_error || !outcome_error.empty() || file_issue) error = true;
+        if (!outcome_error.empty()) row.detail = monitor_bounded_text(outcome_error);
+        if (file_issue) {
+            row.status = "file error";
+            row.file_issue = true;
+        } else if (error) {
+            row.status = "failed";
+        }
+        row.running = false;
+        row.unread = true;
+        row.stop_reason = event.input.get_str("stop_reason");
+        if (row.detail.empty()) row.detail = monitor_bounded_text(event.text);
+
+        const bool stopped = event.input.get_bool("stopped", false);
+        const bool fired = event.input.get_bool("fired", false);
+        toast_title = file_issue ? "Monitor file error"
+                      : error   ? "Monitor failed"
+                      : fired   ? "Monitor succeeded"
+                      : stopped ? "Monitor stopped"
+                                : "Monitor notification";
+        toast_detail = monitor_bounded_text(event.text.empty() ? row.detail : event.text);
+    }
+
+    // No native banner and no implicit session/tab unread fallback in this
+    // slice. The monitor row itself carries the unread bit explicitly.
+    st.push_toast(std::move(toast_title), std::move(toast_detail), error);
+    return true;
+}
+
+// Nonblocking desktop companion to the core's blocking monitors/.sweep.lock.
+// Only flock contention sets skipped=true. Open/chmod/fcntl/filesystem errors
+// remain ordinary visible failures rather than being misreported as a skip.
+class MonitorFrontendSweepLock {
+public:
+    ~MonitorFrontendSweepLock() {
+        if (fd_ >= 0) {
+            (void)::flock(fd_, LOCK_UN);
+            (void)::close(fd_);
+        }
+    }
+
+    bool acquire(const std::filesystem::path& home, std::string& error, bool& skipped) {
+        std::error_code ec;
+        std::filesystem::create_directories(home, ec);
+        if (ec) {
+            error = "cannot create monitor sweep lock directory: " + ec.message();
+            return false;
+        }
+        const std::filesystem::path path = home / "monitors-frontend-sweep.lock";
+        int flags = O_RDWR | O_CREAT;
+#ifdef O_NOFOLLOW
+        flags |= O_NOFOLLOW;
+#endif
+        do {
+            fd_ = ::open(path.c_str(), flags, 0600);
+        } while (fd_ < 0 && errno == EINTR);
+        if (fd_ < 0) {
+            error = "cannot open monitor frontend sweep lock: " +
+                    std::string(std::strerror(errno));
+            return false;
+        }
+        if (::fchmod(fd_, 0600) != 0) {
+            error = "cannot chmod monitor frontend sweep lock: " +
+                    std::string(std::strerror(errno));
+            (void)::close(fd_);
+            fd_ = -1;
+            return false;
+        }
+        if (::fcntl(fd_, F_SETFD, FD_CLOEXEC) != 0) {
+            error = "cannot set close-on-exec on monitor frontend sweep lock: " +
+                    std::string(std::strerror(errno));
+            (void)::close(fd_);
+            fd_ = -1;
+            return false;
+        }
+        while (::flock(fd_, LOCK_EX | LOCK_NB) != 0) {
+            if (errno == EINTR) continue;
+            const int lock_errno = errno;
+            if (lock_errno == EWOULDBLOCK || lock_errno == EAGAIN) {
+                error = kMonitorSweepContentionMessage;
+                skipped = true;
+            } else {
+                error = "cannot lock monitor frontend sweep: " +
+                        std::string(std::strerror(lock_errno));
+            }
+            (void)::close(fd_);
+            fd_ = -1;
+            return false;
+        }
+        return true;
+    }
+
+    MonitorFrontendSweepLock(const MonitorFrontendSweepLock&) = delete;
+    MonitorFrontendSweepLock& operator=(const MonitorFrontendSweepLock&) = delete;
+    MonitorFrontendSweepLock() = default;
+
+private:
+    int fd_ = -1;
+};
+
+void monitor_sweep_worker(std::shared_ptr<MonitorBook> book, uint64_t now_ms,
+                          std::shared_ptr<EventQueue> events) {
+    MonitorSweepCompletion completion;
+    if (home_dir() != book->home) {
+        completion.error = "monitor home changed before sweep";
+    } else {
+        MonitorFrontendSweepLock frontend_lock;
+        std::string lock_error;
+        bool lock_skipped = false;
+        if (!frontend_lock.acquire(book->home, lock_error, lock_skipped)) {
+            completion.error = std::move(lock_error);
+            completion.skipped = lock_skipped;
+        } else if (home_dir() != book->home) {
+            completion.error = "monitor home changed before sweep";
+        } else {
+            try {
+                auto swept = run_due_monitors(now_ms, MonitorRunner{}, events.get());
+                completion.ok = swept.ok;
+                completion.error = swept.err;
+                if (swept.ok) {
+                    completion.outcomes = std::move(swept.value());
+                } else if (completion.error.empty()) {
+                    completion.error = "monitor sweep failed";
+                }
+            } catch (const std::exception& error) {
+                completion.error = std::string("monitor sweep threw: ") + error.what();
+            } catch (...) {
+                completion.error = "monitor sweep threw an unknown exception";
+            }
+        }
+    }
+    std::lock_guard<std::mutex> lk(book->mu);
+    if (!book->destroyed.load(std::memory_order_acquire)) {
+        book->completed.push_back(std::move(completion));
+    }
+    book->sweep_in_flight = false;
+}
+
+std::vector<MonitorStatusRow> monitor_status_rows_impl(const AppState& st) {
+    const auto book = find_monitor_book(&st);
+    if (!book) return {};
+    std::lock_guard<std::mutex> lk(book->mu);
+    return book->rows;
+}
+
+bool monitor_sweep_in_flight_impl(const AppState& st) {
+    const auto book = find_monitor_book(&st);
+    if (!book) return false;
+    std::lock_guard<std::mutex> lk(book->mu);
+    return book->sweep_in_flight;
+}
+
+bool mark_monitor_read_impl(AppState& st, const std::string& id) {
+    const auto book = find_monitor_book(&st);
+    if (!book) return false;
+    MonitorStatusRow row;
+    bool was_unread = false;
+    {
+        std::lock_guard<std::mutex> lk(book->mu);
+        auto it = std::find_if(book->rows.begin(), book->rows.end(),
+                               [&](const MonitorStatusRow& candidate) {
+                                   return candidate.id == id;
+                               });
+        if (it == book->rows.end()) return false;
+        was_unread = it->unread;
+        it->unread = false;
+        row = *it;
+    }
+    st.push_toast(row.name, row.detail.empty() ? row.status : row.detail,
+                  row.status == "failed" || row.status == "file error");
+    return was_unread;
+}
+
+bool poll_monitors_impl(AppState& st, uint64_t now_ms) {
+    const auto book = monitor_book(&st);
+    bool changed = false;
+    std::shared_ptr<EventQueue> events;
+    std::vector<MonitorSweepCompletion> completions;
+    {
+        std::lock_guard<std::mutex> lk(book->mu);
+        if (book->destroyed.load(std::memory_order_acquire)) return false;
+        events = book->events;
+        completions.swap(book->completed);
+    }
+
+    // Notifications precede completions so even a fast command presents
+    // Working -> final status in order when both arrive between two UI ticks.
+    for (const auto& event : events->drain()) {
+        if (monitor_handle_event(st, event, book)) changed = true;
+    }
+
+    struct ToastRequest {
+        std::string title;
+        std::string detail;
+        bool error = false;
+    };
+    std::vector<ToastRequest> toast_requests;
+    for (const auto& completion : completions) {
+        if (!completion.ok) {
+            bool new_error = false;
+            {
+                std::lock_guard<std::mutex> lk(book->mu);
+                if (completion.error != book->last_sweep_error) {
+                    book->last_sweep_error = completion.error;
+                    new_error = !completion.error.empty() && !completion.skipped;
+                }
+            }
+            if (new_error) {
+                toast_requests.push_back(
+                    {"Monitor sweep failed", monitor_bounded_text(completion.error), true});
+            }
+            continue;
+        }
+
+        std::set<std::string> seen;
+        for (const auto& outcome : completion.outcomes) {
+            if (outcome.monitor_id.empty()) continue;
+            seen.insert(outcome.monitor_id);
+            bool file_toast = false;
+            bool error_toast = false;
+            std::string file_error;
+            std::string outcome_error_text;
+            {
+                std::lock_guard<std::mutex> lk(book->mu);
+                auto& row = monitor_row_locked(*book, outcome.monitor_id, outcome.monitor_name);
+                const std::string bounded_error = monitor_bounded_text(outcome.error);
+                if (outcome.file_issue) {
+                    file_toast = !row.file_issue || row.detail != bounded_error;
+                    row.file_issue = true;
+                    row.running = false;
+                    row.status = "file error";
+                    row.detail = bounded_error;
+                    row.unread = true;
+                    file_error = row.detail;
+                } else {
+                    const bool already_presented = !bounded_error.empty() &&
+                                                   row.status == "failed" &&
+                                                   row.detail == bounded_error;
+                    monitor_apply_locked(*book, outcome.monitor);
+                    if (!outcome.error.empty()) {
+                        row.status = "failed";
+                        row.detail = bounded_error;
+                        row.unread = true;
+                        error_toast = !already_presented;
+                        outcome_error_text = row.detail;
+                    }
+                }
+            }
+            if (file_toast) {
+                toast_requests.push_back({"Monitor file error", file_error, true});
+            } else if (error_toast) {
+                toast_requests.push_back({"Monitor sweep error", outcome_error_text, true});
+            }
+        }
+        // A successful sweep is a complete snapshot. Never drop the last good
+        // rows after a failed sweep or a typed contention skip.
+        std::lock_guard<std::mutex> lk(book->mu);
+        book->last_sweep_error.clear();
+        book->rows.erase(std::remove_if(book->rows.begin(), book->rows.end(),
+                                        [&](const MonitorStatusRow& row) {
+                                            return seen.find(row.id) == seen.end();
+                                        }),
+                         book->rows.end());
+    }
+    for (auto& request : toast_requests) {
+        st.push_toast(std::move(request.title), std::move(request.detail), request.error);
+    }
+    if (!completions.empty() || !toast_requests.empty()) changed = true;
+
+    bool launch = false;
+    {
+        std::lock_guard<std::mutex> lk(book->mu);
+        const bool due = !book->sweep_in_flight &&
+                         (book->last_sweep_ms == 0 || now_ms < book->last_sweep_ms ||
+                          now_ms - book->last_sweep_ms >= shell::kMonitorSweepIntervalMs);
+        if (due && !book->destroyed.load(std::memory_order_acquire)) {
+            // Metadata-only probe avoids workers in the common no-monitors
+            // case. Any probe error goes through the real core on the worker.
+            std::error_code ec;
+            bool present = home_dir() != book->home;
+            if (!present) present = std::filesystem::exists(monitors_dir(), ec);
+            if (present || ec) {
+                book->sweep_in_flight = true;
+                book->last_sweep_ms = now_ms;
+                launch = true;
+            } else {
+                book->last_sweep_ms = now_ms;
+            }
+        }
+    }
+    if (launch) {
+        changed = true;
+        try {
+            std::thread([book, now_ms, events]() {
+                monitor_sweep_worker(book, now_ms, events);
+            }).detach();
+        } catch (const std::exception& error) {
+            {
+                std::lock_guard<std::mutex> lk(book->mu);
+                book->sweep_in_flight = false;
+                book->last_sweep_error = error.what();
+            }
+            st.push_toast("Monitor sweep failed", error.what(), true);
+        }
+    }
+    return changed;
+}
+
+// ---------------------------------------------------------------------------
 // Navigation helpers
 // ---------------------------------------------------------------------------
 
@@ -490,6 +933,22 @@ void apply_location(AppState& st, RouteKind r, const std::string& session_id) {
 }
 
 }  // namespace
+
+std::vector<MonitorStatusRow> monitor_status_rows(const AppState& st) {
+    return monitor_status_rows_impl(st);
+}
+
+bool monitor_sweep_in_flight(const AppState& st) {
+    return monitor_sweep_in_flight_impl(st);
+}
+
+bool mark_monitor_read(AppState& st, const std::string& id) {
+    return mark_monitor_read_impl(st, id);
+}
+
+bool poll_monitors(AppState& st, uint64_t now_ms) {
+    return poll_monitors_impl(st, now_ms);
+}
 
 namespace pr_watch_detail {
 
@@ -563,6 +1022,16 @@ AppState::~AppState() {
     // Join the PR-watch worker before any runtime/store/window teardown. The
     // worker owns only shared bookkeeping, never this AppState or the window.
     stop_pr_watch_desktop(*this);
+    // Monitor workers likewise retain only their shared book/EventQueue. Flag
+    // and erase immediately after the PR join; every existing cleanup step
+    // below keeps its previous relative order.
+    if (auto book = find_monitor_book(this)) {
+        book->destroyed.store(true, std::memory_order_release);
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_monitor_mu);
+        g_monitor_books.erase(this);
+    }
     // Answer outstanding permission requests and cancel live turns so worker
     // threads never hang; AgentSession destructors then join the workers.
     for (auto& [id, rt] : runtimes) {
@@ -2534,6 +3003,11 @@ bool AppState::poll_agent_events() {
 
     // Hubs: throttled refresh of the cached list (badges, stale state).
     if (poll_hubs(*this)) changed = true;
+
+    // Durable monitors come after PR-watch and hubs. Command execution and
+    // the core timeout stay on the monitor worker; this hook only drains
+    // thread-safe events/completions and applies the existing sweep throttle.
+    if (poll_monitors(*this, now)) changed = true;
 
     std::vector<std::string> evict_after;
     for (auto& [sid, rt] : runtimes) {

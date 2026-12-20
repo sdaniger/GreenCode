@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "greencode/core/hubs.hpp"      // Synara-style project hubs/coordinator core
+#include "greencode/core/monitors.hpp"  // Durable local-command monitors
 #include "greencode/core/workflow.hpp"  // WorkflowApprovalChoice (rich object-form gates)
 #include "greencode/ui/app.hpp"
 
@@ -131,6 +132,11 @@ inline constexpr uint64_t kApprovalRefreshMs = 3000;
 // SessionMetas, and workflow-runs/*.json (for the per-hub pending-approval
 // badges) from disk, far too hot for the 50 ms UI tick.
 inline constexpr uint64_t kHubRefreshMs = 3000;
+
+// Durable-monitor sweep throttle. The worker owns command execution and the
+// core's existing timeout policy; the 50 ms UI tick never waits for either.
+inline constexpr uint64_t kMonitorSweepIntervalMs = 1000;
+inline constexpr size_t kMonitorSidebarPreview = 5;
 
 // ---------------------------------------------------------------------------
 // Synara chrome surface tokens
@@ -514,6 +520,8 @@ struct ShellHits {
     Rect sidebar_hubs_header{};        // collapsible "Hubs" section header
     std::vector<KeyedHit> sidebar_hubs{};        // key = hub id (row click switches to the coordinator)
     std::vector<KeyedHit> sidebar_hub_remove{};  // key = hub id (hover remove button)
+    Rect sidebar_monitors_header{};       // durable-monitor Working/status section
+    std::vector<KeyedHit> sidebar_monitors{};  // key = monitor id; click = explicit Mark read
     std::vector<KeyedHit> sidebar_approval_approve{};  // key = workflow run id
     std::vector<KeyedHit> sidebar_approval_reject{};   // hover actions on "Needs you" rows
     std::vector<KeyedHit> sidebar_approval_cancel{};
@@ -1072,6 +1080,38 @@ bool hub_remove_by_id(AppState& st, const std::string& hub_id);
 bool hub_open_coordinator(AppState& st, const std::string& hub_id);
 IconId hub_icon_for_key(std::string_view key);
 std::optional<uint32_t> hub_color_for_key(std::string_view key);
+
+// ---------------------------------------------------------------------------
+// Durable local-command monitors (minimal desktop vertical slice)
+//
+// The real core owns definitions, locking, execution, timeout and persistence.
+// A file-local per-AppState book caches display rows and in-memory unread bits;
+// detached workers retain only that book and its thread-safe EventQueue, never
+// AppState or PlatformWindow. poll_monitors drains real monitor.wake /
+// monitor.notification events and completions on the UI thread, then launches
+// at most one throttled run_due_monitors sweep. It is called after PR-watch and
+// hubs so every existing poll hook keeps its order.
+//
+// monitor.wake presents Working; monitor.notification presents success/error,
+// a bounded toast and an unread monitor row. No session or tab is inferred
+// from a monitor id. Clicking the row's normal hit region is an explicit Mark
+// read: it clears only that row and shows its bounded detail in a toast.
+// ---------------------------------------------------------------------------
+struct MonitorStatusRow {
+    std::string id;
+    std::string name;
+    std::string status;       // scheduled | Working | success | failed | stopped | file error
+    std::string detail;       // bounded last output/error for the row and Mark read toast
+    std::string stop_reason;  // one-shot | expired | success | failure-threshold
+    bool running = false;
+    bool unread = false;
+    bool file_issue = false;
+};
+
+std::vector<MonitorStatusRow> monitor_status_rows(const AppState& st);
+bool monitor_sweep_in_flight(const AppState& st);
+bool poll_monitors(AppState& st, uint64_t now_ms);
+bool mark_monitor_read(AppState& st, const std::string& id);
 
 // ---------------------------------------------------------------------------
 // Last pointer-event modifiers (defined in top_strip.cpp)

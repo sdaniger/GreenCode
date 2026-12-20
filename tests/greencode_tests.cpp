@@ -24,6 +24,7 @@
 #include <iostream>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -36,6 +37,7 @@
 #include "greencode/core/config.hpp"
 #include "greencode/core/crypto.hpp"
 #include "greencode/core/json.hpp"
+#include "greencode/core/monitors.hpp"
 #include "greencode/core/provider.hpp"
 #include "greencode/core/session.hpp"
 #include "greencode/core/task_delegation.hpp"
@@ -10255,17 +10257,592 @@ TEST(hubs_ui_failure_messaging_refreshes_state) {
 }
 
 // ===========================================================================
+// Durable desktop monitor vertical-slice tests
+// ===========================================================================
+
+namespace {
+
+const ui::MonitorStatusRow* monitor_test_row(
+    const std::vector<ui::MonitorStatusRow>& rows, const std::string& id) {
+    for (const auto& row : rows) {
+        if (row.id == id) return &row;
+    }
+    return nullptr;
+}
+
+std::vector<ui::AccessibilityNode> monitor_test_ax_children(
+    const std::vector<ui::AccessibilityNode>& roots) {
+    for (const auto& root : roots) {
+        if (root.identifier == "monitor-sidebar") return root.children;
+    }
+    return {};
+}
+
+const ui::AccessibilityNode* monitor_test_ax_row(
+    const std::vector<ui::AccessibilityNode>& rows, const std::string& id) {
+    for (const auto& row : rows) {
+        if (row.identifier == "monitor-row:" + id) return &row;
+    }
+    return nullptr;
+}
+
+template <typename BookPtr>
+bool monitor_test_wait_book_idle(const BookPtr& book, int timeout_ms = 5000) {
+    if (!book) return true;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        {
+            std::lock_guard<std::mutex> lk(book->mu);
+            if (!book->sweep_in_flight) return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return false;
+}
+
+// On an assertion return, wait for any detached mock command before AppState
+// and TestHomeGuard are destroyed. This keeps a failed test from leaking a
+// worker into the next test's home override.
+struct MonitorTestWorkerGuard {
+    explicit MonitorTestWorkerGuard(ui::AppState& state_) : state(state_) {}
+    ~MonitorTestWorkerGuard() {
+        auto book = ui::find_monitor_book(&state);
+        (void)monitor_test_wait_book_idle(book);
+    }
+    ui::AppState& state;
+};
+
+bool monitor_test_pump_until(ui::AppState& state,
+                             const std::function<bool()>& predicate,
+                             int timeout_ms = 5000) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        state.poll_agent_events();
+        if (predicate()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return false;
+}
+
+bool monitor_test_pump_idle(ui::AppState& state, int timeout_ms = 5000) {
+    // Callers use this after requesting a sweep. Starting true also handles a
+    // mock that finishes before the first status read; expected rows/errors
+    // are asserted separately so a missing launch cannot pass silently.
+    bool saw_busy = true;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        const bool before = ui::monitor_sweep_in_flight(state);
+        state.poll_agent_events();
+        const bool after = ui::monitor_sweep_in_flight(state);
+        saw_busy = saw_busy || before || after;
+        if (saw_busy && !after) {
+            // The worker can finish after this tick's drain. One more UI tick
+            // collects that completion without waiting on the command thread.
+            state.poll_agent_events();
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return false;
+}
+
+struct MonitorTestFd {
+    explicit MonitorTestFd(int fd_ = -1) : fd(fd_) {}
+    ~MonitorTestFd() {
+        if (fd >= 0) {
+            (void)::flock(fd, LOCK_UN);
+            (void)::close(fd);
+        }
+    }
+    int fd;
+};
+
+Monitor monitor_test_definition(const std::string& id,
+                                const fs::path& script,
+                                const fs::path& count_file) {
+    Monitor monitor;
+    monitor.id = id;
+    monitor.name = "Monitor " + id;
+    monitor.kind = MonitorKind::OneShot;
+    monitor.argv = {script.string(), count_file.string()};
+    monitor.next_due_at = 1;
+    monitor.timeout_ms = 4000;
+    return monitor;
+}
+
+bool monitor_test_write_mock(const fs::path& script, bool slow) {
+    std::string body = "#!/bin/sh\nprintf 'run\\n' >> \"$1\"\n";
+    if (slow) body += "sleep 1\n";
+    body += "printf 'monitor-ok\\n'\n";
+    write_file(script, body);
+    std::error_code ec;
+    fs::permissions(script, fs::perms::owner_all, fs::perm_options::add, ec);
+    return !ec && fs::exists(script);
+}
+
+bool monitor_test_inject_success(ui::AppState& state, const std::string& id) {
+    Monitor monitor;
+    monitor.id = id;
+    monitor.name = "Monitor " + id;
+    monitor.kind = MonitorKind::OneShot;
+    monitor.argv = {"/usr/bin/true"};
+    monitor.enabled = false;
+    monitor.last_status = "success";
+    monitor.last_exit_code = 0;
+    monitor.last_output = "done-" + id;
+    monitor.stop_reason = "one-shot";
+
+    Event event;
+    event.kind = Event::Kind::Notify;
+    event.id = id;
+    event.name = kMonitorNotificationEvent;
+    event.text = "monitor '" + monitor.name + "' succeeded";
+    event.input = Json::object();
+    event.input["monitor_name"] = monitor.name;
+    event.input["fired"] = true;
+    event.input["stopped"] = true;
+    event.input["error"] = "";
+    event.input["file_issue"] = false;
+    event.input["stop_reason"] = monitor.stop_reason;
+    event.input["monitor"] = monitor.to_json();
+    const bool handled = ui::monitor_handle_event(state, event, ui::monitor_book(&state));
+    state.toasts.clear();
+    return handled;
+}
+
+}  // namespace
+
+TEST(monitor_desktop_working_success_mark_read) {
+    TestHomeGuard home("gc_monitor_desktop_working");
+    auto store = std::make_shared<SessionStore>(2);
+    SessionMeta unrelated = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    unrelated.title = "Unrelated active thread";
+    unrelated.unread = false;
+    ASSERT_TRUE(store->save_meta(unrelated).ok);
+
+    const fs::path script = home.dir / "mock-monitor.sh";
+    const fs::path count_file = home.dir / "mock-monitor.count";
+    ASSERT_TRUE(monitor_test_write_mock(script, true));
+    const std::string id = "monitor-desktop-basic";
+    auto added = add_monitor(monitor_test_definition(id, script, count_file), unix_time_ms());
+    ASSERT_OK(added);
+
+    ui::AppState state(Config::defaults(), store, nullptr);
+    MonitorTestWorkerGuard worker_guard(state);
+    state.active_cwd = home.dir;
+    state.reload_sessions();
+    state.route = ui::RouteKind::Thread;
+    state.active_session_id = unrelated.id;
+
+    const auto tick_started = std::chrono::steady_clock::now();
+    state.poll_agent_events();  // launches the real core sweep on its worker
+    const auto tick_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - tick_started).count();
+    ASSERT_TRUE(tick_ms < 500);  // the mock itself sleeps for one second
+
+    const bool saw_working = monitor_test_pump_until(state, [&] {
+        const auto rows = ui::monitor_status_rows(state);
+        const auto* row = monitor_test_row(rows, id);
+        return row && row->running && row->status == "Working";
+    });
+    ASSERT_TRUE(saw_working);
+
+    ui::ShellView shell(state);
+    MockUiRenderer renderer;
+    auto render_pass = [&] {
+        renderer.clear_frame();
+        ui::Rect main_rc, insp_rc;
+        shell.render_frame(renderer, renderer.vp, main_rc, insp_rc);
+        shell.render_overlays(renderer, renderer.vp);
+    };
+    render_pass();
+    ASSERT_TRUE(renderer.has_text_containing("Working"));
+    const auto working_snapshot = shell.accessibility_snapshot();
+    const auto working_ax = monitor_test_ax_children(
+        ui::ShellView::monitor_accessibility_nodes(working_snapshot, true, true));
+    const auto* working_row = monitor_test_ax_row(working_ax, id);
+    ASSERT_TRUE(working_row != nullptr);
+    ASSERT_EQ(working_row->identifier, std::string("monitor-row:" + id));
+    ASSERT_TRUE(working_row->value.find("Working") != std::string::npos);
+    ASSERT_TRUE(working_row->frame.x >= working_snapshot.layout.sidebar.x &&
+                working_row->frame.y >= working_snapshot.layout.sidebar.y &&
+                working_row->frame.right() <= working_snapshot.layout.sidebar.right() &&
+                working_row->frame.bottom() <= working_snapshot.layout.sidebar.bottom());
+
+    const bool saw_success = monitor_test_pump_until(state, [&] {
+        const auto rows = ui::monitor_status_rows(state);
+        const auto* row = monitor_test_row(rows, id);
+        return row && !row->running && row->status == "success" && row->unread;
+    });
+    ASSERT_TRUE(saw_success);
+    ASSERT_TRUE(monitor_test_pump_idle(state));
+
+    bool success_toast = false;
+    for (const auto& toast : state.toasts) {
+        if (toast.title == "Monitor succeeded") success_toast = true;
+    }
+    ASSERT_TRUE(success_toast);
+    ASSERT_EQ(read_file(count_file), std::string("run\n"));
+    auto durable = load_monitor(id);
+    ASSERT_OK(durable);
+    ASSERT_EQ(durable.value().run_count, 1u);
+    ASSERT_EQ(durable.value().last_status, std::string("success"));
+    ASSERT_FALSE(durable.value().enabled);
+    ASSERT_EQ(durable.value().stop_reason, std::string("one-shot"));
+
+    // Further throttled sweeps reload the disabled one-shot but never execute
+    // its command a second time.
+    for (int i = 0; i < 65; ++i) {
+        state.poll_agent_events();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    ASSERT_EQ(read_file(count_file), std::string("run\n"));
+
+    state.toasts.clear();
+    render_pass();
+    const auto success_snapshot = shell.accessibility_snapshot();
+    const auto success_ax = monitor_test_ax_children(
+        ui::ShellView::monitor_accessibility_nodes(success_snapshot, true, true));
+    const auto* success_row = monitor_test_ax_row(success_ax, id);
+    ASSERT_TRUE(success_row != nullptr);
+    ASSERT_TRUE(success_row->activatable);
+    ASSERT_TRUE(success_row->value.find("Mark read") != std::string::npos);
+    const ui::Rect stable_frame = success_row->frame;
+
+    const ui::ShellView::AccessibilityHit* monitor_hit = nullptr;
+    for (const auto& hit : success_snapshot.hits.sidebar_monitors) {
+        if (hit.key == id) monitor_hit = &hit;
+    }
+    ASSERT_TRUE(monitor_hit != nullptr);
+    ASSERT_EQ(monitor_hit->rect, stable_frame);
+
+    // Activation goes through ShellView's ordinary mouse hit testing, not an
+    // AX-specific mutation and not an implicit active-thread unread fallback.
+    ui::InputEvent click;
+    click.type = ui::InputEvent::Type::MouseDown;
+    click.button = 0;
+    click.click_count = 1;
+    click.pos = {stable_frame.x + stable_frame.w * 0.5f,
+                 stable_frame.y + stable_frame.h * 0.5f};
+    ASSERT_TRUE(shell.handle_event(click, renderer.vp));
+    auto rows_after_read = ui::monitor_status_rows(state);
+    const auto* read_row = monitor_test_row(rows_after_read, id);
+    ASSERT_TRUE(read_row != nullptr);
+    ASSERT_FALSE(read_row->unread);
+    for (const auto& meta : state.sessions) {
+        if (meta.id == unrelated.id) ASSERT_FALSE(meta.unread);
+    }
+    auto stored_unrelated = store->load_meta(unrelated.id);
+    ASSERT_OK(stored_unrelated);
+    ASSERT_FALSE(stored_unrelated.value().unread);
+    ASSERT_FALSE(state.toasts.empty());
+    ASSERT_TRUE(state.toasts.back().detail.find("monitor-ok") != std::string::npos);
+
+    state.toasts.clear();
+    render_pass();
+    const auto read_snapshot = shell.accessibility_snapshot();
+    const auto read_ax = monitor_test_ax_children(
+        ui::ShellView::monitor_accessibility_nodes(read_snapshot, true, true));
+    const auto* ax_after_read = monitor_test_ax_row(read_ax, id);
+    ASSERT_TRUE(ax_after_read != nullptr);
+    ASSERT_EQ(ax_after_read->identifier, std::string("monitor-row:" + id));
+    ASSERT_EQ(ax_after_read->frame, stable_frame);
+    ASSERT_FALSE(ax_after_read->activatable);
+    ASSERT_TRUE(ax_after_read->value.find("Mark read") == std::string::npos);
+}
+
+TEST(monitor_desktop_ax_identity_geometry_recovery) {
+    TestHomeGuard home("gc_monitor_desktop_ax");
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(Config::defaults(), store, nullptr);
+    MonitorTestWorkerGuard worker_guard(state);
+    state.route = ui::RouteKind::Home;
+    state.sidebar_open = true;
+    ASSERT_TRUE(monitor_test_inject_success(state, "alpha"));
+    ASSERT_TRUE(monitor_test_inject_success(state, "beta"));
+
+    ui::ShellView::AccessibilitySnapshot snapshot;
+    snapshot.state = &state;
+    snapshot.layout.viewport = {800.f, 600.f};
+    snapshot.layout.sidebar = {40.f, 50.f, 300.f, 500.f};
+    snapshot.hits.sidebar_panel = snapshot.layout.sidebar;
+    snapshot.hits.sidebar_monitors_header = {50.f, 70.f, 280.f, 28.f};
+    const ui::Rect alpha_rect{50.f, 110.f, 280.f, 28.f};
+    const ui::Rect beta_rect{50.f, 150.f, 280.f, 28.f};
+    snapshot.hits.sidebar_monitors = {
+        ui::ShellView::AccessibilityHit{alpha_rect, "alpha"},
+        ui::ShellView::AccessibilityHit{beta_rect, "beta"},
+    };
+
+    const auto baseline_roots = ui::ShellView::monitor_accessibility_nodes(snapshot, true, true);
+    const auto baseline = monitor_test_ax_children(baseline_roots);
+    ASSERT_EQ(baseline.size(), 2u);
+    std::set<std::string> identities;
+    for (const auto& row : baseline) {
+        identities.insert(row.identifier);
+        ASSERT_TRUE(row.activatable);
+        ASSERT_TRUE(row.value.find("Mark read") != std::string::npos);
+        ASSERT_TRUE(row.frame.x >= snapshot.layout.sidebar.x &&
+                    row.frame.y >= snapshot.layout.sidebar.y &&
+                    row.frame.right() <= snapshot.layout.sidebar.right() &&
+                    row.frame.bottom() <= snapshot.layout.sidebar.bottom());
+    }
+    ASSERT_EQ(identities.size(), 2u);
+    ASSERT_TRUE(identities.count("monitor-row:alpha") == 1);
+    ASSERT_TRUE(identities.count("monitor-row:beta") == 1);
+    const auto repeated = monitor_test_ax_children(
+        ui::ShellView::monitor_accessibility_nodes(snapshot, true, true));
+    ASSERT_TRUE(baseline == repeated);  // stable id, value and current-frame geometry
+
+    // Duplicate logical ids never produce duplicate AX identities and close
+    // every monitor action for that ambiguous frame.
+    auto duplicate = snapshot;
+    duplicate.hits.sidebar_monitors.push_back(
+        ui::ShellView::AccessibilityHit{alpha_rect, "alpha"});
+    const auto duplicate_rows = monitor_test_ax_children(
+        ui::ShellView::monitor_accessibility_nodes(duplicate, true, true));
+    ASSERT_EQ(duplicate_rows.size(), 2u);
+    std::set<std::string> duplicate_identities;
+    for (const auto& row : duplicate_rows) {
+        duplicate_identities.insert(row.identifier);
+        ASSERT_FALSE(row.activatable);
+        ASSERT_FALSE(row.enabled);
+        ASSERT_FALSE(row.value_valid);
+    }
+    ASSERT_EQ(duplicate_identities.size(), 2u);
+
+    // Different ids with overlapping frames also fail closed. An overlap with
+    // an existing sidebar action blocks only the affected monitor row.
+    auto overlap = snapshot;
+    overlap.hits.sidebar_monitors[1].rect = alpha_rect;
+    const auto overlap_rows = monitor_test_ax_children(
+        ui::ShellView::monitor_accessibility_nodes(overlap, true, true));
+    ASSERT_EQ(overlap_rows.size(), 2u);
+    for (const auto& row : overlap_rows) {
+        ASSERT_FALSE(row.activatable);
+        ASSERT_FALSE(row.enabled);
+    }
+    auto action_overlap = snapshot;
+    action_overlap.hits.sidebar_blockers.push_back(alpha_rect);
+    const auto action_rows = monitor_test_ax_children(
+        ui::ShellView::monitor_accessibility_nodes(action_overlap, true, true));
+    const auto* blocked_alpha = monitor_test_ax_row(action_rows, "alpha");
+    const auto* independent_beta = monitor_test_ax_row(action_rows, "beta");
+    ASSERT_TRUE(blocked_alpha != nullptr && independent_beta != nullptr);
+    ASSERT_FALSE(blocked_alpha->activatable);
+    ASSERT_TRUE(independent_beta->activatable);
+
+    // Partial and stale hits are not published as actionable geometry; one
+    // bad hit closes the remaining monitor actions for that frame as well.
+    auto partial = snapshot;
+    partial.hits.sidebar_monitors[0].rect =
+        {50.f, partial.layout.sidebar.bottom() - 10.f, 280.f, 28.f};
+    const auto partial_rows = monitor_test_ax_children(
+        ui::ShellView::monitor_accessibility_nodes(partial, true, true));
+    ASSERT_TRUE(monitor_test_ax_row(partial_rows, "alpha") == nullptr);
+    const auto* partial_beta = monitor_test_ax_row(partial_rows, "beta");
+    ASSERT_TRUE(partial_beta != nullptr);
+    ASSERT_FALSE(partial_beta->activatable);
+    ASSERT_FALSE(partial_beta->enabled);
+
+    auto stale = snapshot;
+    stale.hits.sidebar_monitors[0].key = "missing-monitor";
+    const auto stale_rows = monitor_test_ax_children(
+        ui::ShellView::monitor_accessibility_nodes(stale, true, true));
+    ASSERT_TRUE(monitor_test_ax_row(stale_rows, "missing-monitor") == nullptr);
+    const auto* stale_beta = monitor_test_ax_row(stale_rows, "beta");
+    ASSERT_TRUE(stale_beta != nullptr);
+    ASSERT_FALSE(stale_beta->activatable);
+
+    // Overlay/suppressed publication and uncertain scroll/panel geometry are
+    // reversible: the next complete current frame proves activation again.
+    ASSERT_TRUE(ui::ShellView::monitor_accessibility_nodes(snapshot, true, false).empty());
+    const auto read_only = monitor_test_ax_children(
+        ui::ShellView::monitor_accessibility_nodes(snapshot, false, true));
+    ASSERT_EQ(read_only.size(), 2u);
+    for (const auto& row : read_only) {
+        ASSERT_FALSE(row.activatable);
+        ASSERT_TRUE(row.enabled);
+    }
+    auto scrolled = snapshot;
+    scrolled.sidebar_scroll = 24.f;
+    ASSERT_TRUE(ui::ShellView::monitor_accessibility_nodes(scrolled, true, true).empty());
+    auto stale_panel = snapshot;
+    stale_panel.hits.sidebar_panel = {};
+    ASSERT_TRUE(ui::ShellView::monitor_accessibility_nodes(stale_panel, true, true).empty());
+    const auto recovered = monitor_test_ax_children(
+        ui::ShellView::monitor_accessibility_nodes(snapshot, true, true));
+    ASSERT_EQ(recovered.size(), 2u);
+    for (const auto& row : recovered) ASSERT_TRUE(row.activatable);
+}
+
+TEST(monitor_desktop_lock_contention_skip_recovery) {
+    TestHomeGuard home("gc_monitor_desktop_contention");
+    auto store = std::make_shared<SessionStore>(2);
+    const fs::path script = home.dir / "mock-contention.sh";
+    const fs::path count_file = home.dir / "mock-contention.count";
+    ASSERT_TRUE(monitor_test_write_mock(script, false));
+    const std::string id = "monitor-desktop-contention";
+    auto added = add_monitor(monitor_test_definition(id, script, count_file), unix_time_ms());
+    ASSERT_OK(added);
+
+    ui::AppState state(Config::defaults(), store, nullptr);
+    MonitorTestWorkerGuard worker_guard(state);
+    const fs::path lock_path = home.dir / "monitors-frontend-sweep.lock";
+    const int raw_fd = ::open(lock_path.c_str(), O_RDWR | O_CREAT, 0600);
+    MonitorTestFd held(raw_fd);
+    ASSERT_TRUE(held.fd >= 0);
+    ASSERT_EQ(::flock(held.fd, LOCK_EX | LOCK_NB), 0);
+
+    state.poll_agent_events();
+    ASSERT_TRUE(monitor_test_pump_idle(state));
+    ASSERT_FALSE(fs::exists(count_file));  // contended sweep never executes
+    for (const auto& toast : state.toasts) {
+        ASSERT_TRUE(toast.title != "Monitor sweep failed");
+    }
+    auto book = ui::find_monitor_book(&state);
+    ASSERT_TRUE(book != nullptr);
+    {
+        std::lock_guard<std::mutex> lk(book->mu);
+        ASSERT_EQ(book->last_sweep_error,
+                  std::string("monitor sweep already in progress"));
+    }
+
+    // Releasing the typed contention condition permits a later real sweep.
+    (void)::flock(held.fd, LOCK_UN);
+    (void)::close(held.fd);
+    held.fd = -1;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    const bool recovered = monitor_test_pump_until(state, [&] {
+        const auto rows = ui::monitor_status_rows(state);
+        const auto* row = monitor_test_row(rows, id);
+        return row && row->status == "success" && row->unread;
+    });
+    ASSERT_TRUE(recovered);
+    ASSERT_TRUE(monitor_test_pump_idle(state));
+    ASSERT_EQ(read_file(count_file), std::string("run\n"));
+}
+
+TEST(monitor_desktop_lock_io_error_visible_recovery) {
+    TestHomeGuard home("gc_monitor_desktop_lock_io");
+    auto store = std::make_shared<SessionStore>(2);
+    const fs::path script = home.dir / "mock-lock-io.sh";
+    const fs::path count_file = home.dir / "mock-lock-io.count";
+    ASSERT_TRUE(monitor_test_write_mock(script, false));
+    const fs::path core_lock = monitors_dir() / ".sweep.lock";
+    fs::create_directories(core_lock);  // open(O_RDWR) fails: real I/O error
+    const std::string id = "monitor-desktop-lock-io";
+    auto added = add_monitor(monitor_test_definition(id, script, count_file), unix_time_ms());
+    ASSERT_OK(added);
+
+    ui::AppState state(Config::defaults(), store, nullptr);
+    MonitorTestWorkerGuard worker_guard(state);
+    state.poll_agent_events();
+    ASSERT_TRUE(monitor_test_pump_idle(state));
+    ASSERT_FALSE(fs::exists(count_file));
+    bool visible_lock_error = false;
+    for (const auto& toast : state.toasts) {
+        if (toast.title == "Monitor sweep failed" && toast.is_error &&
+            toast.detail.find("lock") != std::string::npos) {
+            visible_lock_error = true;
+        }
+    }
+    ASSERT_TRUE(visible_lock_error);  // not suppressed or misreported as a skip
+    auto book = ui::find_monitor_book(&state);
+    ASSERT_TRUE(book != nullptr);
+    {
+        std::lock_guard<std::mutex> lk(book->mu);
+        ASSERT_FALSE(book->last_sweep_error.empty());
+        ASSERT_TRUE(book->last_sweep_error != "monitor sweep already in progress");
+    }
+
+    fs::remove_all(core_lock);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    const bool recovered = monitor_test_pump_until(state, [&] {
+        const auto rows = ui::monitor_status_rows(state);
+        const auto* row = monitor_test_row(rows, id);
+        return row && row->status == "success" && row->unread;
+    });
+    ASSERT_TRUE(recovered);
+    ASSERT_TRUE(monitor_test_pump_idle(state));
+    ASSERT_EQ(read_file(count_file), std::string("run\n"));
+    auto durable = load_monitor(id);
+    ASSERT_OK(durable);
+    ASSERT_EQ(durable.value().run_count, 1u);
+}
+
+TEST(monitor_desktop_teardown_detached_worker) {
+    TestHomeGuard home("gc_monitor_desktop_teardown");
+    auto store = std::make_shared<SessionStore>(2);
+    const fs::path script = home.dir / "mock-teardown.sh";
+    const fs::path count_file = home.dir / "mock-teardown.count";
+    ASSERT_TRUE(monitor_test_write_mock(script, true));
+    const std::string id = "monitor-desktop-teardown";
+    auto added = add_monitor(monitor_test_definition(id, script, count_file), unix_time_ms());
+    ASSERT_OK(added);
+
+    const ui::AppState* key = nullptr;
+    auto book = ui::find_monitor_book(key);
+    bool launched = false;
+    bool busy_at_teardown = false;
+    {
+        ui::AppState state(Config::defaults(), store, nullptr);
+        key = &state;
+        state.poll_agent_events();
+        book = ui::find_monitor_book(&state);
+        launched = book != nullptr;
+        if (book) {
+            std::lock_guard<std::mutex> lk(book->mu);
+            busy_at_teardown = book->sweep_in_flight;
+        }
+        // AppState is destroyed while the one-second mock is still running.
+        // No assertion returns early between launch and the wait below.
+    }
+
+    const bool flagged_destroyed =
+        book && book->destroyed.load(std::memory_order_acquire);
+    const bool erased = ui::find_monitor_book(key) == nullptr;
+    const bool idle = monitor_test_wait_book_idle(book, 6000);
+    ASSERT_TRUE(launched);
+    ASSERT_TRUE(busy_at_teardown);
+    ASSERT_TRUE(flagged_destroyed);
+    ASSERT_TRUE(erased);
+    ASSERT_TRUE(idle);
+    ASSERT_EQ(read_file(count_file), std::string("run\n"));
+
+    // The already executing local command finishes under the core's existing
+    // timeout/persistence policy; its UI completion is dropped after teardown.
+    auto durable = load_monitor(id);
+    ASSERT_OK(durable);
+    ASSERT_EQ(durable.value().run_count, 1u);
+    ASSERT_EQ(durable.value().last_status, std::string("success"));
+}
+
+// ===========================================================================
 // Main
 // ===========================================================================
 
 int main() {
-    std::cout << "GreenCode test suite: " << registry().size() << " tests\n\n";
+    const char* raw_filter = std::getenv("GC_TEST_FILTER");
+    const std::string filter = raw_filter ? raw_filter : "";
+    size_t selected = 0;
+    for (const auto& tc : registry()) {
+        if (filter.empty() || tc.name.find(filter) != std::string::npos) ++selected;
+    }
+    std::cout << "GreenCode test suite: " << selected << " tests\n";
+    if (!filter.empty()) std::cout << "GC_TEST_FILTER: " << filter << "\n";
+    std::cout << "\n";
+    if (selected == 0) {
+        std::cout << "No tests matched the requested filter\n";
+        return 2;
+    }
 
     int passed = 0;
     int failed = 0;
     std::vector<std::string> failure_names;
 
     for (const auto& tc : registry()) {
+        if (!filter.empty() && tc.name.find(filter) == std::string::npos) continue;
         g_current_failed = false;
         const int assertions_before = g_assertions_run;
         tc.func();
