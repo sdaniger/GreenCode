@@ -110,6 +110,16 @@ struct ThreadRuntime {
     bool running = false;
 };
 
+// A completed, core-validated side-chat answer waiting for one explicit
+// delivery into the parent composer. The request is consumed at most once.
+struct SideChatComposerRequest {
+    std::string operation_id;
+    std::string parent_id;
+    std::string side_chat_id;
+    std::string quote;
+    std::string composer_text;
+};
+
 class AppState {
 public:
     AppState(Config cfg, std::shared_ptr<SessionStore> store, PlatformWindow* window);
@@ -128,6 +138,7 @@ public:
     std::vector<TabItem> tabs;
     std::vector<std::string> nav_history;
     size_t nav_cursor = 0;
+    uint64_t location_generation = 0;  // every applied route/thread change, including back/forward
 
     // Panes
     bool sidebar_open = true;
@@ -232,6 +243,17 @@ public:
     bool any_running() const noexcept;
 };
 
+// Native /side and /btw parsing and the single-consumer composer handoff used
+// by the desktop shell and ChatView. Invalid commands return an engaged optional
+// with an empty/invalid prompt so AppState can reject them without a parent send.
+// Successful delivery is one-shot per operation; refused delivery is retryable.
+std::optional<std::string> side_chat_command_prompt(const std::string& text);
+std::optional<SideChatComposerRequest> side_chat_take_composer_request(AppState& st);
+bool side_chat_composer_request_valid(const AppState& st,
+                                      const SideChatComposerRequest& request);
+bool side_chat_mark_composer_delivered(AppState& st,
+                                       const SideChatComposerRequest& request);
+
 // Synara-style project selector shared by shell chrome, chat landing/composer,
 // command palette and accessibility snapshots. Implemented in shell/top_strip.cpp;
 // declarations live here so main.cpp needs no private ShellView/ChatView access.
@@ -273,6 +295,9 @@ public:
         std::vector<AccessibilityHit> sidebar_thread_unsnooze{};
         Rect sidebar_monitors_header{};
         std::vector<AccessibilityHit> sidebar_monitors{};
+        Rect sidebar_side_chat_header{};
+        std::vector<AccessibilityHit> sidebar_side_chat_rows{};
+        std::vector<AccessibilityHit> sidebar_side_chat_bring_back{};
         // Other current-frame sidebar regions used to fail monitor activation
         // closed on any overlap; monitor rows themselves are not included.
         std::vector<Rect> sidebar_blockers{};
@@ -309,6 +334,13 @@ public:
     // hits. Duplicate ids, stale/scrolled geometry, overlays and any overlap
     // fail closed; a later valid frame can recover without latched state.
     static std::vector<AccessibilityNode> monitor_accessibility_nodes(
+        const AccessibilitySnapshot& snapshot,
+        bool activation_allowed,
+        bool publish_sidebar);
+
+    // Side-chat status and explicit Bring back action use the same current-frame
+    // geometry, overlay, duplicate and overlap fail-closed rules.
+    static std::vector<AccessibilityNode> side_chat_accessibility_nodes(
         const AccessibilitySnapshot& snapshot,
         bool activation_allowed,
         bool publish_sidebar);
@@ -374,11 +406,18 @@ public:
     bool handle_event(const InputEvent& ev, Rect bounds);
     void focus_composer();
     void insert_text_into_composer(std::string_view text);
+    // Appends without replacing a selection or an in-progress draft.
+    void append_text_to_composer(std::string_view text);
 
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+enum class SideChatDeliveryResult : uint8_t { None, Delivered, Refused };
+// Consumes at most one pending request and delivers it only while the requested
+// parent is active. Refusal never falls back to another thread or auto-sends.
+SideChatDeliveryResult side_chat_deliver_composer_request(AppState& st, ChatView& chat);
 
 class InspectorDock {
 public:

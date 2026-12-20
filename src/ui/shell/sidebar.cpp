@@ -958,6 +958,109 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
         y += 4.f;
     }
 
+    // ── Forked side chat: one current/last operation + explicit Bring back ──
+    // The fork itself reloads into the ordinary thread rows above. This compact
+    // status row only exposes progress/errors and the core-validated action.
+    const std::optional<SideChatStatusRow> side_chat = side_chat_status(st);
+    if (side_chat) {
+        const Rect header{x, y, w, shell::kSidebarRowHeight};
+        if (header.contains(mp)) r.push_quad(header, tk.list_hover, metrics::RADIUS_SM);
+        r.draw_icon(side_chat->worker_in_flight ? IconId::Spinner : IconId::Workflows,
+                    {header.x + 4.f, header.y + (header.h - 13.f) * 0.5f, 13.f, 13.f},
+                    side_chat->worker_in_flight ? tk.accent : tk.text_tertiary,
+                    side_chat->worker_in_flight ? r.animation_time() * 1.6f : 0.f);
+        r.push_clipped_text(side_chat->worker_in_flight ? "Working" : "Side chat",
+                            {header.x + 22.f, header.y, w - 92.f, header.h},
+                            metrics::TEXT_UI_SM,
+                            side_chat->worker_in_flight ? tk.accent : tk.text_tertiary,
+                            FontStyle::UiSemiBold, true);
+        r.push_clipped_text("tools off", {header.right() - 58.f, header.y, 52.f, header.h},
+                            metrics::TEXT_UI_SM, tk.text_tertiary, FontStyle::Ui, true);
+        H.sidebar_side_chat_header = header;
+        y += header.h;
+
+        const Rect row_rc{x + 4.f, y, w - 4.f, shell::kSidebarThreadRowHeight};
+        const bool hovered = row_rc.contains(mp);
+        if (hovered) r.push_quad(row_rc, tk.list_hover, metrics::RADIUS_MD);
+        const bool failed = side_chat->status == "failed" || side_chat->status == "cancelled" ||
+                            side_chat->status == "timeout" || !side_chat->error.empty();
+        const Rect icon_rc{row_rc.x + 6.f, row_rc.y + (row_rc.h - 14.f) * 0.5f, 14.f, 14.f};
+        if (side_chat->worker_in_flight) {
+            r.draw_icon(IconId::Spinner, icon_rc, tk.accent, r.animation_time() * 1.6f);
+        } else if (failed) {
+            r.draw_icon(IconId::Close, icon_rc, tk.destructive);
+        } else if (side_chat->answer_complete) {
+            r.draw_icon(IconId::Check, icon_rc, tk.success);
+        } else {
+            r.draw_icon(IconId::Clock, icon_rc, tk.text_tertiary);
+        }
+
+        const bool bring_back_eligible =
+            side_chat->status == "completed" && side_chat->answer_complete &&
+            !side_chat->side_chat_id.empty() && !side_chat->worker_in_flight &&
+            !side_chat->composer_pending && !side_chat->delivered;
+        float trailing = row_rc.right() - 6.f;
+        std::optional<Rect> bring_back_rect;
+        if (bring_back_eligible) {
+            const std::string label = "Bring back";
+            const float button_w = r.measure_text(label, metrics::TEXT_UI_SM,
+                                                  FontStyle::UiSemiBold).w + 12.f;
+            const Rect button{trailing - button_w, row_rc.y + 4.f, button_w,
+                              row_rc.h - 8.f};
+            bring_back_rect = button;
+            const bool over = button.contains(mp);
+            r.push_quad(button, over ? tk.list_active : tk.editor_bg, metrics::RADIUS_SM,
+                        1.f, over ? tk.accent : tk.border);
+            r.push_clipped_text(label, {button.x + 6.f, button.y, button.w - 12.f, button.h},
+                                metrics::TEXT_UI_SM, over ? tk.accent : tk.text_secondary,
+                                FontStyle::UiSemiBold, true);
+            trailing = button.x - 6.f;
+        }
+
+        const std::string status_text = side_chat->worker_in_flight ? "Working"
+            : side_chat->delivered ? "Delivered"
+            : side_chat->composer_pending ? "Ready" : side_chat->status;
+        const float status_w = std::min(72.f, r.measure_text(status_text, metrics::TEXT_UI_SM,
+                                                             FontStyle::Ui).w + 4.f);
+        r.push_clipped_text(shell::ellipsize(r, status_text, status_w, metrics::TEXT_UI_SM,
+                                             FontStyle::Ui),
+                            {trailing - status_w, row_rc.y, status_w, row_rc.h},
+                            metrics::TEXT_UI_SM,
+                            side_chat->worker_in_flight ? tk.accent
+                                : failed ? tk.destructive : tk.text_tertiary,
+                            FontStyle::Ui, true);
+        trailing -= status_w + 6.f;
+        const float text_x = icon_rc.right() + 6.f;
+        const float text_w = std::max(0.f, trailing - text_x);
+        const std::string title = side_chat->prompt.empty() ? side_chat->side_chat_id
+                                                            : side_chat->prompt;
+        r.push_clipped_text(shell::ellipsize(r, title, text_w, metrics::TEXT_UI, FontStyle::Ui),
+                            {text_x, row_rc.y, text_w, row_rc.h}, metrics::TEXT_UI,
+                            failed ? tk.destructive : tk.text_secondary, FontStyle::Ui, true);
+
+        if (hovered) {
+            tooltip_text = side_chat->delivered && side_chat->error.empty()
+                ? "Delivered to the parent composer · one-shot"
+                : side_chat->error.empty()
+                    ? shell::one_line(side_chat->quote, 240)
+                    : shell::one_line(side_chat->error, 240);
+            tooltip_anchor = row_rc;
+        }
+        const Rect panel = layout.sidebar;
+        const auto complete = [&](Rect rect) {
+            return !rect.empty() && rect.x >= panel.x && rect.y >= panel.y &&
+                   rect.right() <= panel.right() && rect.bottom() <= panel.bottom();
+        };
+        if (complete(row_rc)) {
+            H.sidebar_side_chat_rows.push_back({row_rc, side_chat->operation_id});
+        }
+        if (bring_back_rect && complete(*bring_back_rect) && complete(row_rc)) {
+            H.sidebar_side_chat_bring_back.push_back(
+                {*bring_back_rect, side_chat->operation_id});
+        }
+        y += row_rc.h + 4.f;
+    }
+
     // ── Needs you section: workflow runs waiting on human approval ────────
     // (t3code "Needs you"; listed above Snoozed because an approval question
     // is actionable while a snoozed thread is deliberately parked.)
@@ -1275,6 +1378,14 @@ bool ShellView::Impl::event_sidebar(const InputEvent& ev) {
             for (const auto& h : H.sidebar_monitors) {
                 if (h.rect.contains(p)) {
                     (void)mark_monitor_read(st, h.key);
+                    return true;
+                }
+            }
+            // Bring back is last so every pre-existing action keeps priority
+            // on a stale overlap. The action revalidates the current operation.
+            for (const auto& h : H.sidebar_side_chat_bring_back) {
+                if (h.rect.contains(p)) {
+                    (void)side_chat_bring_back(st, h.key);
                     return true;
                 }
             }

@@ -903,6 +903,581 @@ bool poll_monitors_impl(AppState& st, uint64_t now_ms) {
 }
 
 // ---------------------------------------------------------------------------
+// Forked one-prompt side chats (minimal desktop slice)
+// ---------------------------------------------------------------------------
+
+enum class SideChatWorkerKind : uint8_t { None, Run, BringBack };
+
+struct SideChatCompletion {
+    SideChatWorkerKind kind = SideChatWorkerKind::None;
+    std::string operation_id;
+    bool ok = false;
+    std::string error;
+    std::optional<SideChatResult> run_result;
+    std::optional<SideChatBringBack> bring_back_result;
+    std::vector<SideChatRecord> records;  // failure-path correlation only
+};
+
+struct SideChatLocation {
+    RouteKind route = RouteKind::Home;
+    std::string session_id;
+    size_t nav_cursor = 0;
+    size_t nav_history_size = 0;
+    uint64_t generation = 0;
+};
+
+SideChatLocation side_chat_location_snapshot(const AppState& st) {
+    return SideChatLocation{st.route, st.active_session_id, st.nav_cursor,
+                            st.nav_history.size(), st.location_generation};
+}
+
+bool side_chat_location_matches(const AppState& st, const SideChatLocation& expected) {
+    return st.route == expected.route && st.active_session_id == expected.session_id &&
+           st.nav_cursor == expected.nav_cursor &&
+           st.nav_history.size() == expected.nav_history_size &&
+           st.location_generation == expected.generation;
+}
+
+struct SideChatBook {
+    std::mutex mu;
+    uint64_t next_operation_id = 0;
+    SideChatWorkerKind worker_kind = SideChatWorkerKind::None;
+    bool worker_active = false;  // physical worker lifetime, for teardown tests
+    SideChatStatusRow row;
+    SideChatLocation bring_back_location;
+    std::vector<SideChatCompletion> completed;
+    std::optional<SideChatComposerRequest> pending_composer;
+    std::atomic<bool> cancel{false};
+    std::atomic<bool> destroyed{false};
+};
+
+std::mutex g_side_chat_mu;
+std::map<const AppState*, std::shared_ptr<SideChatBook>> g_side_chat_books;
+constexpr uint64_t kSideChatUiTimeoutMs = 60000;
+
+std::shared_ptr<SideChatBook> side_chat_book(const AppState* st) {
+    std::lock_guard<std::mutex> lk(g_side_chat_mu);
+    auto& book = g_side_chat_books[st];
+    if (!book) book = std::make_shared<SideChatBook>();
+    return book;
+}
+
+std::shared_ptr<SideChatBook> find_side_chat_book(const AppState* st) {
+    std::lock_guard<std::mutex> lk(g_side_chat_mu);
+    const auto it = g_side_chat_books.find(st);
+    return it != g_side_chat_books.end() ? it->second : nullptr;
+}
+
+std::optional<std::string> side_chat_command_prompt_impl(const std::string& text) {
+    size_t begin = 0;
+    while (begin < text.size() && std::isspace(static_cast<unsigned char>(text[begin]))) ++begin;
+    if (begin >= text.size() || text[begin] != '/') return std::nullopt;
+    size_t token_end = begin + 1;
+    while (token_end < text.size() &&
+           !std::isspace(static_cast<unsigned char>(text[token_end]))) {
+        ++token_end;
+    }
+    std::string command = text.substr(begin + 1, token_end - begin - 1);
+    for (char& c : command) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (command != "side" && command != "btw") return std::nullopt;
+    size_t prompt_begin = token_end;
+    while (prompt_begin < text.size() &&
+           std::isspace(static_cast<unsigned char>(text[prompt_begin]))) {
+        ++prompt_begin;
+    }
+    size_t prompt_end = text.size();
+    while (prompt_end > prompt_begin &&
+           std::isspace(static_cast<unsigned char>(text[prompt_end - 1]))) {
+        --prompt_end;
+    }
+    // Engaged even for an empty or slash-prefixed prompt: AppState must reject
+    // it visibly rather than letting it fall through to an ordinary parent send.
+    return text.substr(prompt_begin, prompt_end - prompt_begin);
+}
+
+std::string side_chat_bounded_text(std::string text, size_t limit = 2000) {
+    if (text.size() <= limit) return text;
+    shell::utf8_cut_to(text, limit);
+    text += "...";
+    return text;
+}
+
+void side_chat_queue_completion(const std::shared_ptr<SideChatBook>& book,
+                                SideChatCompletion completion) {
+    std::lock_guard<std::mutex> lk(book->mu);
+    book->worker_active = false;
+    if (!book->destroyed.load(std::memory_order_acquire)) {
+        book->completed.push_back(std::move(completion));
+    }
+}
+
+void side_chat_run_worker(std::shared_ptr<SideChatBook> book,
+                          std::shared_ptr<SessionStore> store, Config cfg,
+                          std::string parent_id, std::string prompt,
+                          std::string operation_id) {
+    SideChatCompletion completion;
+    completion.kind = SideChatWorkerKind::Run;
+    completion.operation_id = operation_id;
+    try {
+        SideChatRunOptions options;
+        options.timeout_ms = kSideChatUiTimeoutMs;
+        options.cancel_flag = &book->cancel;
+        options.permission_policy = SideChatPermissionPolicy::Deny;
+        // No callback crosses state_mu_/MutationGuard/registry lock order.
+        options.permission_handler = {};
+        options.inherit_parent_model = true;
+        // One literal prompt means no compaction request and no tool loop.
+        options.compaction_enabled = false;
+        auto result = run_side_chat_with_options(store, cfg, parent_id, prompt, options);
+        completion.ok = result.ok;
+        if (result.ok) {
+            completion.run_result = std::move(result.value());
+        } else {
+            completion.error = result.err;
+            auto records = list_side_chats();
+            if (records.ok) {
+                completion.records = std::move(records.value());
+            } else {
+                completion.error += "; registry refresh failed: " + records.err;
+            }
+        }
+    } catch (const std::exception& error) {
+        completion.ok = false;
+        completion.error = std::string("side chat worker threw: ") + error.what();
+    } catch (...) {
+        completion.ok = false;
+        completion.error = "side chat worker threw an unknown exception";
+    }
+    side_chat_queue_completion(book, std::move(completion));
+}
+
+void side_chat_bring_back_worker(std::shared_ptr<SideChatBook> book,
+                                 std::shared_ptr<SessionStore> store,
+                                 std::string parent_id, std::string side_chat_id,
+                                 std::string operation_id) {
+    SideChatCompletion completion;
+    completion.kind = SideChatWorkerKind::BringBack;
+    completion.operation_id = operation_id;
+    try {
+        auto result = bring_back_side_chat(store, parent_id, side_chat_id);
+        completion.ok = result.ok;
+        if (result.ok) {
+            completion.bring_back_result = std::move(result.value());
+        } else {
+            completion.error = result.err;
+        }
+    } catch (const std::exception& error) {
+        completion.ok = false;
+        completion.error = std::string("side chat bring-back threw: ") + error.what();
+    } catch (...) {
+        completion.ok = false;
+        completion.error = "side chat bring-back threw an unknown exception";
+    }
+    side_chat_queue_completion(book, std::move(completion));
+}
+
+bool start_side_chat_ui(AppState& st, const std::string& prompt,
+                        const std::vector<ImageAttachment>& images) {
+    if (!images.empty()) {
+        st.push_toast("Side chat is text only", "Remove attachments before using /side or /btw", true);
+        return false;
+    }
+    if (prompt.empty() || prompt.front() == '/') {
+        st.push_toast("Side chat prompt required",
+                      "Use /side <one literal non-slash prompt> or /btw <prompt>", true);
+        return false;
+    }
+    if (st.route != RouteKind::Thread || st.active_session_id.empty() || !st.store ||
+        st.is_ephemeral_draft(st.active_session_id) ||
+        !find_session(st, st.active_session_id)) {
+        st.push_toast("Saved parent thread required",
+                      "Open a persisted parent before starting a side chat; drafts are not promoted",
+                      true);
+        return false;
+    }
+    if (auto runtime = st.active_runtime();
+        runtime && (runtime->running || (runtime->agent && runtime->agent->is_running()))) {
+        st.push_toast("Side chat unavailable during parent turn",
+                      "Wait for the parent turn to finish; in-progress turns are not included in side-chat forks",
+                      true);
+        return false;
+    }
+
+    const std::string parent_id = st.active_session_id;
+    const auto book = side_chat_book(&st);
+    std::string operation_id;
+    bool already_in_progress = false;
+    {
+        std::lock_guard<std::mutex> lk(book->mu);
+        if (book->destroyed.load(std::memory_order_acquire)) return false;
+        already_in_progress = book->worker_kind != SideChatWorkerKind::None ||
+                              book->pending_composer.has_value();
+        if (!already_in_progress) {
+            operation_id = "side-chat-ui-" + std::to_string(++book->next_operation_id);
+            book->row = SideChatStatusRow{};
+            book->bring_back_location = SideChatLocation{};
+            book->row.operation_id = operation_id;
+            book->row.parent_id = parent_id;
+            book->row.prompt = prompt;
+            book->row.started_at = unix_time_ms();
+            book->row.worker_in_flight = true;
+            book->worker_kind = SideChatWorkerKind::Run;
+            book->worker_active = true;
+            book->cancel.store(false, std::memory_order_release);
+        }
+    }
+    if (already_in_progress) {
+        st.push_toast("Side chat already in progress",
+                      "Wait for the current operation and composer delivery before retrying", true);
+        return false;
+    }
+
+    try {
+        std::thread([book, store = st.store, cfg = st.cfg, parent_id, prompt, operation_id]() {
+            side_chat_run_worker(book, store, cfg, parent_id, prompt, operation_id);
+        }).detach();
+    } catch (const std::exception& error) {
+        {
+            std::lock_guard<std::mutex> lk(book->mu);
+            book->worker_kind = SideChatWorkerKind::None;
+            book->worker_active = false;
+            book->row.worker_in_flight = false;
+            book->row.status = "failed";
+            book->row.error = error.what();
+        }
+        st.push_toast("Side chat failed", error.what(), true);
+        return false;
+    }
+    st.push_toast("Side chat working",
+                  "Tools and compaction off · parent transcript, meta and goal unchanged", false);
+    return true;
+}
+
+bool side_chat_bring_back_impl(AppState& st, const std::string& operation_id) {
+    const auto book = find_side_chat_book(&st);
+    if (!book) return false;
+    std::string parent_id;
+    std::string side_chat_id;
+    bool valid = false;
+    {
+        std::lock_guard<std::mutex> lk(book->mu);
+        valid = !book->destroyed.load(std::memory_order_acquire) &&
+                book->worker_kind == SideChatWorkerKind::None &&
+                !book->pending_composer && !book->row.delivered &&
+                book->row.operation_id == operation_id &&
+                book->row.status == "completed" && book->row.answer_complete &&
+                !book->row.side_chat_id.empty();
+        if (valid) {
+            parent_id = book->row.parent_id;
+            side_chat_id = book->row.side_chat_id;
+            book->bring_back_location = side_chat_location_snapshot(st);
+            book->worker_kind = SideChatWorkerKind::BringBack;
+            book->worker_active = true;
+            book->row.worker_in_flight = true;
+            book->row.bring_back_in_flight = true;
+            book->row.error.clear();
+        }
+    }
+    if (!valid) {
+        st.push_toast("Bring back unavailable",
+                      "Only the current completed, not-yet-delivered side-chat answer can be returned", true);
+        return false;
+    }
+
+    try {
+        std::thread([book, store = st.store, parent_id, side_chat_id, operation_id]() {
+            side_chat_bring_back_worker(book, store, parent_id, side_chat_id, operation_id);
+        }).detach();
+    } catch (const std::exception& error) {
+        {
+            std::lock_guard<std::mutex> lk(book->mu);
+            book->worker_kind = SideChatWorkerKind::None;
+            book->worker_active = false;
+            book->row.worker_in_flight = false;
+            book->row.bring_back_in_flight = false;
+            book->row.error = error.what();
+        }
+        st.push_toast("Bring back failed", error.what(), true);
+        return false;
+    }
+    st.push_toast("Bring back working", "Validating the completed answer off the UI thread", false);
+    return true;
+}
+
+std::optional<SideChatStatusRow> side_chat_status_impl(const AppState& st) {
+    const auto book = find_side_chat_book(&st);
+    if (!book) return std::nullopt;
+    std::lock_guard<std::mutex> lk(book->mu);
+    if (book->row.operation_id.empty()) return std::nullopt;
+    return book->row;
+}
+
+std::optional<SideChatRecord> side_chat_unique_failure_record(
+    const std::vector<SideChatRecord>& records, const SideChatStatusRow& row) {
+    std::optional<SideChatRecord> matched;
+    bool ambiguous = false;
+    for (const auto& record : records) {
+        if (record.parent_id != row.parent_id || record.prompt != row.prompt) continue;
+        if (record.created_at < row.started_at &&
+            row.started_at - record.created_at > 1) {
+            continue;
+        }
+        if (matched) {
+            ambiguous = true;
+            break;
+        }
+        matched = record;
+    }
+    return ambiguous ? std::nullopt : matched;
+}
+
+void side_chat_apply_record_locked(SideChatStatusRow& row, const SideChatRecord& record) {
+    row.side_chat_id = record.id;
+    row.parent_id = record.parent_id;
+    row.status = record.status;
+    row.error = record.error;
+    row.answer = record.answer;
+    row.quote = record.quote;
+    row.answer_complete = record.status == "completed" && record.answer_complete;
+}
+
+bool side_chat_apply_run_completion(AppState& st,
+                                    const std::shared_ptr<SideChatBook>& book,
+                                    const SideChatCompletion& completion) {
+    // Registration can succeed before a later run/finalization error, so every
+    // attempted run reloads sessions; failure correlation never hides a fork.
+    bool reload = true;
+    std::string toast_title;
+    std::string toast_detail;
+    bool toast_error = false;
+    {
+        std::lock_guard<std::mutex> lk(book->mu);
+        if (book->destroyed.load(std::memory_order_acquire) ||
+            book->row.operation_id != completion.operation_id) {
+            return false;
+        }
+        book->worker_kind = SideChatWorkerKind::None;
+        book->row.worker_in_flight = false;
+        book->row.bring_back_in_flight = false;
+        book->row.composer_pending = false;
+        book->pending_composer.reset();
+
+        if (completion.run_result) {
+            const SideChatRecord& record = completion.run_result->record;
+            side_chat_apply_record_locked(book->row, record);
+            book->row.composer_text.clear();
+            reload = true;
+            if (book->row.status == "completed" && book->row.answer_complete) {
+                toast_title = "Side chat completed";
+                toast_detail = side_chat_bounded_text(record.answer, 500);
+            } else if (book->row.status == "completed") {
+                // Only an explicitly incomplete "completed" record needs a
+                // synthetic UI error. Timeout/cancelled/other core outcomes
+                // keep their own status and diagnostic text.
+                book->row.status = "failed";
+                book->row.answer_complete = false;
+                book->row.error = "core returned an incomplete side-chat answer";
+                toast_title = "Side chat failed";
+                toast_detail = book->row.error;
+                toast_error = true;
+            } else {
+                toast_title = "Side chat " + book->row.status;
+                toast_detail = side_chat_bounded_text(book->row.error);
+                toast_error = true;
+            }
+        } else {
+            book->row.status = "failed";
+            book->row.error = side_chat_bounded_text(completion.error);
+            book->row.answer.clear();
+            book->row.quote.clear();
+            book->row.composer_text.clear();
+            book->row.answer_complete = false;
+            if (auto record = side_chat_unique_failure_record(completion.records, book->row)) {
+                book->row.side_chat_id = record->id;
+                book->row.status = record->status;
+                reload = true;
+            }
+            if (book->row.error.empty()) book->row.error = "side chat failed";
+            toast_title = "Side chat failed";
+            toast_detail = book->row.error;
+            toast_error = true;
+        }
+    }
+    if (reload) {
+        // The fork becomes an ordinary flat sidebar/thread row. No parent-link
+        // renderer exists in this base, and no automatic navigation occurs.
+        st.reload_sessions();
+    }
+    st.push_toast(std::move(toast_title), std::move(toast_detail), toast_error);
+    return true;
+}
+
+bool side_chat_apply_bring_back_completion(AppState& st,
+                                           const std::shared_ptr<SideChatBook>& book,
+                                           const SideChatCompletion& completion) {
+    std::optional<SideChatComposerRequest> request;
+    SideChatLocation expected_location;
+    std::string toast_title;
+    std::string toast_detail;
+    bool toast_error = false;
+    {
+        std::lock_guard<std::mutex> lk(book->mu);
+        if (book->destroyed.load(std::memory_order_acquire) ||
+            book->row.operation_id != completion.operation_id || book->row.delivered) {
+            return false;
+        }
+        book->worker_kind = SideChatWorkerKind::None;
+        book->row.worker_in_flight = false;
+        book->row.bring_back_in_flight = false;
+
+        const auto& result = completion.bring_back_result;
+        const bool valid = completion.ok && result &&
+                           book->row.status == "completed" && book->row.answer_complete &&
+                           result->parent_id == book->row.parent_id &&
+                           result->side_chat_id == book->row.side_chat_id &&
+                           !result->composer_text.empty();
+        if (!valid) {
+            book->row.error = side_chat_bounded_text(
+                completion.error.empty() ? "core refused the completed answer" : completion.error);
+            book->row.composer_pending = false;
+            toast_title = "Bring back refused";
+            toast_detail = book->row.error;
+            toast_error = true;
+        } else {
+            book->row.answer = result->answer;
+            book->row.quote = result->quote;
+            book->row.composer_text = result->composer_text;
+            book->row.error.clear();
+            expected_location = book->bring_back_location;
+            request = SideChatComposerRequest{book->row.operation_id, book->row.parent_id,
+                                              book->row.side_chat_id, result->quote,
+                                              result->composer_text};
+        }
+    }
+
+    if (request) {
+        // Never yank the user back to the parent if they changed location after
+        // clicking. Generation also detects away/back and back/forward round
+        // trips rather than comparing only the final session id.
+        const bool location_changed = !side_chat_location_matches(st, expected_location);
+        if (location_changed) {
+            request.reset();
+        } else if (!find_session(st, request->parent_id)) {
+            request.reset();
+        } else {
+            // navigate() applies the ordinary tab/runtime location path but unlike
+            // open_thread() does not clear unread or save parent metadata.
+            st.navigate(RouteKind::Thread, request->parent_id);
+            if (st.route != RouteKind::Thread || st.active_session_id != request->parent_id) {
+                request.reset();
+            }
+        }
+        std::lock_guard<std::mutex> lk(book->mu);
+        if (request && !book->row.delivered &&
+            book->row.operation_id == request->operation_id &&
+            book->row.status == "completed" && book->row.answer_complete &&
+            !book->row.worker_in_flight) {
+            book->pending_composer = *request;
+            book->row.composer_pending = true;
+            toast_title = "Bring back ready";
+            toast_detail = "Edit the parent composer; nothing was sent";
+        } else {
+            book->row.composer_pending = false;
+            book->row.error = location_changed
+                ? "Active thread changed since Bring back was clicked; nothing was delivered"
+                : "parent thread changed before composer delivery";
+            toast_title = "Bring back refused";
+            toast_detail = book->row.error;
+            toast_error = true;
+        }
+    }
+    st.push_toast(std::move(toast_title), std::move(toast_detail), toast_error);
+    return true;
+}
+
+bool poll_side_chats_impl(AppState& st, uint64_t now_ms) {
+    (void)now_ms;
+    const auto book = find_side_chat_book(&st);
+    if (!book) return false;
+    std::vector<SideChatCompletion> completions;
+    {
+        std::lock_guard<std::mutex> lk(book->mu);
+        if (book->destroyed.load(std::memory_order_acquire)) return false;
+        completions.swap(book->completed);
+    }
+    bool changed = false;
+    for (const auto& completion : completions) {
+        if (completion.kind == SideChatWorkerKind::Run) {
+            changed = side_chat_apply_run_completion(st, book, completion) || changed;
+        } else if (completion.kind == SideChatWorkerKind::BringBack) {
+            changed = side_chat_apply_bring_back_completion(st, book, completion) || changed;
+        }
+    }
+    return changed;
+}
+
+std::optional<SideChatComposerRequest> side_chat_take_composer_request_impl(AppState& st) {
+    const auto book = find_side_chat_book(&st);
+    if (!book) return std::nullopt;
+    std::lock_guard<std::mutex> lk(book->mu);
+    if (!book->pending_composer) return std::nullopt;
+    if (book->row.delivered) {
+        book->pending_composer.reset();
+        book->row.composer_pending = false;
+        return std::nullopt;
+    }
+    auto request = std::move(book->pending_composer);
+    book->pending_composer.reset();
+    book->row.composer_pending = false;
+    return request;
+}
+
+bool side_chat_composer_request_valid_impl(const AppState& st,
+                                           const SideChatComposerRequest& request) {
+    if (st.route != RouteKind::Thread || st.active_session_id != request.parent_id ||
+        request.operation_id.empty() || request.side_chat_id.empty() ||
+        request.composer_text.empty()) {
+        return false;
+    }
+    const auto book = find_side_chat_book(&st);
+    if (!book) return false;
+    std::lock_guard<std::mutex> lk(book->mu);
+    return book->row.operation_id == request.operation_id &&
+           book->row.parent_id == request.parent_id &&
+           book->row.side_chat_id == request.side_chat_id &&
+           book->row.status == "completed" && book->row.answer_complete &&
+           !book->row.delivered && !book->row.worker_in_flight &&
+           !book->row.bring_back_in_flight &&
+           book->row.composer_text == request.composer_text &&
+           book->row.quote == request.quote;
+}
+
+bool side_chat_mark_composer_delivered_impl(AppState& st,
+                                            const SideChatComposerRequest& request) {
+    if (st.route != RouteKind::Thread || st.active_session_id != request.parent_id) {
+        return false;
+    }
+    const auto book = find_side_chat_book(&st);
+    if (!book) return false;
+    std::lock_guard<std::mutex> lk(book->mu);
+    const bool matches = book->row.operation_id == request.operation_id &&
+                         book->row.parent_id == request.parent_id &&
+                         book->row.side_chat_id == request.side_chat_id &&
+                         book->row.status == "completed" && book->row.answer_complete &&
+                         !book->row.delivered && !book->row.worker_in_flight &&
+                         !book->row.bring_back_in_flight &&
+                         book->row.composer_text == request.composer_text &&
+                         book->row.quote == request.quote && !request.composer_text.empty();
+    if (!matches) return false;
+    book->row.delivered = true;
+    book->row.composer_pending = false;
+    book->row.error.clear();
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // Navigation helpers
 // ---------------------------------------------------------------------------
 
@@ -924,12 +1499,15 @@ bool parse_nav_key(const std::string& key, RouteKind& out_route, std::string& ou
 }
 
 void apply_location(AppState& st, RouteKind r, const std::string& session_id) {
+    const bool changed = st.route != r ||
+        (r == RouteKind::Thread && !session_id.empty() && st.active_session_id != session_id);
     st.route = r;
     if (r == RouteKind::Thread && !session_id.empty()) {
         st.active_session_id = session_id;
         ensure_tab(st, session_id);
         (void)st.ensure_runtime(session_id);
     }
+    if (changed) ++st.location_generation;
 }
 
 }  // namespace
@@ -948,6 +1526,36 @@ bool mark_monitor_read(AppState& st, const std::string& id) {
 
 bool poll_monitors(AppState& st, uint64_t now_ms) {
     return poll_monitors_impl(st, now_ms);
+}
+
+std::optional<std::string> side_chat_command_prompt(const std::string& text) {
+    return side_chat_command_prompt_impl(text);
+}
+
+std::optional<SideChatStatusRow> side_chat_status(const AppState& st) {
+    return side_chat_status_impl(st);
+}
+
+bool poll_side_chats(AppState& st, uint64_t now_ms) {
+    return poll_side_chats_impl(st, now_ms);
+}
+
+bool side_chat_bring_back(AppState& st, const std::string& operation_id) {
+    return side_chat_bring_back_impl(st, operation_id);
+}
+
+std::optional<SideChatComposerRequest> side_chat_take_composer_request(AppState& st) {
+    return side_chat_take_composer_request_impl(st);
+}
+
+bool side_chat_composer_request_valid(const AppState& st,
+                                      const SideChatComposerRequest& request) {
+    return side_chat_composer_request_valid_impl(st, request);
+}
+
+bool side_chat_mark_composer_delivered(AppState& st,
+                                       const SideChatComposerRequest& request) {
+    return side_chat_mark_composer_delivered_impl(st, request);
 }
 
 namespace pr_watch_detail {
@@ -1031,6 +1639,17 @@ AppState::~AppState() {
     {
         std::lock_guard<std::mutex> lk(g_monitor_mu);
         g_monitor_books.erase(this);
+    }
+    // Side-chat workers retain only their book, Config and SessionStore. Mark
+    // cancellation/destruction and erase the registry before runtime teardown;
+    // late completions are dropped and never dereference this AppState/window.
+    if (auto book = find_side_chat_book(this)) {
+        book->cancel.store(true, std::memory_order_release);
+        book->destroyed.store(true, std::memory_order_release);
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_side_chat_mu);
+        g_side_chat_books.erase(this);
     }
     // Answer outstanding permission requests and cancel live turns so worker
     // threads never hang; AgentSession destructors then join the workers.
@@ -2183,6 +2802,12 @@ bool AppState::send_user_prompt(const std::string& text, std::vector<ImageAttach
     });
     if ((text.empty() || blank) && images.empty()) return false;
 
+    // Native side chats intercept before thread creation, runtime creation,
+    // draft promotion, transcript/queue mutation, or an ordinary provider send.
+    if (auto prompt = side_chat_command_prompt(text)) {
+        return start_side_chat_ui(*this, *prompt, images);
+    }
+
     std::string sid;
     if (route == RouteKind::Thread && !active_session_id.empty()) {
         sid = active_session_id;
@@ -3008,6 +3633,10 @@ bool AppState::poll_agent_events() {
     // the core timeout stay on the monitor worker; this hook only drains
     // thread-safe events/completions and applies the existing sweep throttle.
     if (poll_monitors(*this, now)) changed = true;
+
+    // Side-chat completions append after every existing poll hook. Workers own
+    // provider/registry waits; this hook only applies completed UI state.
+    if (poll_side_chats(*this, now)) changed = true;
 
     std::vector<std::string> evict_after;
     for (auto& [sid, rt] : runtimes) {

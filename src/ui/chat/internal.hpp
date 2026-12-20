@@ -55,7 +55,7 @@ bool retry_failed_turn(AppState& st, const std::string& sid);
 // declaration in shell/internal.hpp). The model picker's shift-click fan-out
 // falls back to these when the live window-server modifier poll cannot see
 // synthetic input mods.
-Modifiers last_pointer_mods(uint64_t* out_ms = nullptr);
+Modifiers last_pointer_mods(uint64_t* out_ms);
 
 }  // namespace greencode::ui
 

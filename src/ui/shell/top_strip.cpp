@@ -757,6 +757,9 @@ ShellView::AccessibilitySnapshot ShellView::accessibility_snapshot() const {
     snapshot.hits.sidebar_thread_unsnooze = copy_hits(impl.hits.sidebar_thread_unsnooze);
     snapshot.hits.sidebar_monitors_header = impl.hits.sidebar_monitors_header;
     snapshot.hits.sidebar_monitors = copy_hits(impl.hits.sidebar_monitors);
+    snapshot.hits.sidebar_side_chat_header = impl.hits.sidebar_side_chat_header;
+    snapshot.hits.sidebar_side_chat_rows = copy_hits(impl.hits.sidebar_side_chat_rows);
+    snapshot.hits.sidebar_side_chat_bring_back = copy_hits(impl.hits.sidebar_side_chat_bring_back);
 
     // Monitor AX activation fails closed on any current-frame overlap. Copy
     // the other sidebar regions into the value snapshot rather than letting
@@ -783,7 +786,8 @@ ShellView::AccessibilitySnapshot ShellView::accessibility_snapshot() const {
                              impl.hits.sidebar_header_chevron, impl.hits.sidebar_rename_field,
                              impl.hits.sidebar_snoozed_header, impl.hits.sidebar_needs_you_header,
                              impl.hits.sidebar_hubs_header, impl.hits.sidebar_monitors_header,
-                             impl.hits.sidebar_chats_header, impl.hits.sidebar_approval_reason_field,
+                             impl.hits.sidebar_side_chat_header, impl.hits.sidebar_chats_header,
+                             impl.hits.sidebar_approval_reason_field,
                              impl.hits.sidebar_seam}) {
         if (!rect.empty()) snapshot.hits.sidebar_blockers.push_back(rect);
     }
@@ -869,6 +873,18 @@ std::vector<AccessibilityNode> ShellView::monitor_accessibility_nodes(
                 break;
             }
         }
+        for (const auto& other : snapshot.hits.sidebar_side_chat_rows) {
+            if (overlaps(hit.rect, other.rect)) {
+                blocked = true;
+                break;
+            }
+        }
+        for (const auto& other : snapshot.hits.sidebar_side_chat_bring_back) {
+            if (overlaps(hit.rect, other.rect)) {
+                blocked = true;
+                break;
+            }
+        }
 
         AccessibilityNode row;
         row.role = AccessibilityRole::Row;
@@ -899,6 +915,140 @@ std::vector<AccessibilityNode> ShellView::monitor_accessibility_nodes(
     if (list.children.empty()) return roots;
     list.value = std::to_string(list.children.size());
     list.value_valid = rows_unambiguous && hits_current;
+    roots.push_back(std::move(list));
+    return roots;
+}
+
+std::vector<AccessibilityNode> ShellView::side_chat_accessibility_nodes(
+    const AccessibilitySnapshot& snapshot,
+    bool activation_allowed,
+    bool publish_sidebar) {
+    std::vector<AccessibilityNode> roots;
+    if (!publish_sidebar || !snapshot.state) return roots;
+    const AppState& state = *snapshot.state;
+    const Rect viewport{0.f, 0.f, snapshot.layout.viewport.w, snapshot.layout.viewport.h};
+    const Rect sidebar = snapshot.layout.sidebar;
+    const auto within = [](Rect outer, Rect inner) {
+        return !inner.empty() && inner.x >= outer.x && inner.y >= outer.y &&
+               inner.right() <= outer.right() && inner.bottom() <= outer.bottom();
+    };
+    const auto overlaps = [](Rect a, Rect b) { return !a.intersect(b).empty(); };
+    if (state.route == RouteKind::Settings || !state.sidebar_open || sidebar.empty() ||
+        snapshot.hits.sidebar_panel != sidebar || !within(viewport, sidebar) ||
+        !std::isfinite(snapshot.sidebar_scroll) ||
+        std::fabs(snapshot.sidebar_scroll) > 0.01f || snapshot.dragging_sidebar) {
+        return roots;
+    }
+
+    const auto status = side_chat_status(state);
+    if (!status || (snapshot.hits.sidebar_side_chat_rows.empty() &&
+                    snapshot.hits.sidebar_side_chat_bring_back.empty())) {
+        return roots;
+    }
+    const std::string& operation_id = status->operation_id;
+    bool hits_current = true;
+    bool ids_unique = true;
+    std::optional<Rect> row_rect;
+    std::optional<Rect> button_rect;
+    std::set<std::string> row_ids;
+    std::set<std::string> button_ids;
+
+    for (const auto& hit : snapshot.hits.sidebar_side_chat_rows) {
+        if (hit.key != operation_id || !within(sidebar, hit.rect) ||
+            !within(viewport, hit.rect)) {
+            hits_current = false;
+            continue;
+        }
+        if (!row_ids.insert(hit.key).second || row_rect) {
+            ids_unique = false;
+            continue;
+        }
+        row_rect = hit.rect;
+    }
+    for (const auto& hit : snapshot.hits.sidebar_side_chat_bring_back) {
+        if (hit.key != operation_id || !within(sidebar, hit.rect) ||
+            !within(viewport, hit.rect)) {
+            hits_current = false;
+            continue;
+        }
+        if (!button_ids.insert(hit.key).second || button_rect) {
+            ids_unique = false;
+            continue;
+        }
+        button_rect = hit.rect;
+    }
+    if (!row_rect) return roots;
+
+    const bool eligible = status->status == "completed" && status->answer_complete &&
+                          !status->side_chat_id.empty() && !status->worker_in_flight &&
+                          !status->composer_pending && !status->delivered;
+    if (button_rect && (!eligible || !within(*row_rect, *button_rect))) {
+        // A stale or no-longer-eligible action is never published.
+        hits_current = false;
+        button_rect.reset();
+    }
+    if (eligible && !button_rect) hits_current = false;
+
+    bool row_blocked = overlaps(*row_rect, snapshot.hits.sidebar_seam) ||
+                       overlaps(*row_rect, snapshot.hits.sidebar_side_chat_header);
+    auto block_with = [&](Rect rect, bool& blocked) {
+        if (blocked) return;
+        for (const Rect& blocker : snapshot.hits.sidebar_blockers) {
+            if (overlaps(rect, blocker)) {
+                blocked = true;
+                return;
+            }
+        }
+        for (const auto& monitor : snapshot.hits.sidebar_monitors) {
+            if (overlaps(rect, monitor.rect)) {
+                blocked = true;
+                return;
+            }
+        }
+    };
+    block_with(*row_rect, row_blocked);
+    bool button_blocked = row_blocked;
+    if (button_rect) block_with(*button_rect, button_blocked);
+
+    AccessibilityNode list;
+    list.role = AccessibilityRole::List;
+    list.identifier = "side-chat-sidebar";
+    list.target_key = "workspace-side-chat";
+    list.label = "Side chat";
+    list.frame = sidebar;
+
+    AccessibilityNode row;
+    row.role = AccessibilityRole::Row;
+    row.identifier = "side-chat-row:" + operation_id;
+    row.target_key = operation_id;
+    row.label = status->prompt.empty() ? "Side chat" : status->prompt;
+    row.frame = *row_rect;
+    row.value = status->delivered ? "Delivered" : status->status;
+    if (!status->side_chat_id.empty()) row.value += " · " + status->side_chat_id;
+    if (!status->error.empty()) row.value += " · " + shell::one_line(status->error, 240);
+    const bool row_valid = !row_blocked && hits_current && ids_unique;
+    row.value_valid = row_valid;
+    row.enabled = row_valid;
+    row.activatable = false;  // status only; the fork uses ordinary thread rows
+    list.children.push_back(std::move(row));
+
+    if (button_rect) {
+        AccessibilityNode button;
+        button.role = AccessibilityRole::Button;
+        button.identifier = "side-chat-bring-back:" + operation_id;
+        button.target_key = operation_id;
+        button.label = "Bring back";
+        button.value = "Return the completed answer to the parent composer";
+        button.frame = *button_rect;
+        const bool button_valid = !button_blocked && hits_current && ids_unique;
+        button.value_valid = button_valid;
+        button.enabled = button_valid;
+        button.activatable = activation_allowed && button_valid;
+        list.children.push_back(std::move(button));
+    }
+
+    list.value = std::to_string(list.children.size());
+    list.value_valid = hits_current && ids_unique;
     roots.push_back(std::move(list));
     return roots;
 }
@@ -1323,6 +1473,9 @@ bool ShellView::Impl::over_shell_button(Point p) const {
         if (h.rect.contains(p)) return true;
     }
     for (const auto& h : H.sidebar_monitors) {
+        if (h.rect.contains(p)) return true;
+    }
+    for (const auto& h : H.sidebar_side_chat_bring_back) {
         if (h.rect.contains(p)) return true;
     }
     for (const auto& h : H.sidebar_show_more) {

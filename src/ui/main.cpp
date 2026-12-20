@@ -425,6 +425,8 @@ std::vector<AccessibilityNode> make_live_accessibility_nodes_from_snapshots(
             const bool action_overlap = hit_contains(shell.hits.sidebar_thread_pin, center) ||
                 hit_contains(shell.hits.sidebar_thread_archive, center) ||
                 hit_contains(shell.hits.sidebar_thread_unsnooze, center) ||
+                hit_contains(shell.hits.sidebar_side_chat_rows, center) ||
+                hit_contains(shell.hits.sidebar_side_chat_bring_back, center) ||
                 shell.hits.sidebar_seam.contains(center);
             row.activatable = activation_allowed && !action_overlap;
             threads.children.push_back(std::move(row));
@@ -452,6 +454,9 @@ std::vector<AccessibilityNode> make_live_accessibility_nodes_from_snapshots(
     auto monitor_nodes = ShellView::monitor_accessibility_nodes(
         shell, activation_allowed, publish_workspace_sidebar);
     for (auto& node : monitor_nodes) workspace.children.push_back(std::move(node));
+    auto side_chat_nodes = ShellView::side_chat_accessibility_nodes(
+        shell, activation_allowed, publish_workspace_sidebar);
+    for (auto& node : side_chat_nodes) workspace.children.push_back(std::move(node));
 
     // Top-strip controls also use the current shell hits rather than a second
     // approximation of responsive/narrow geometry.
@@ -943,6 +948,13 @@ int main(int argc, char* argv[]) {
 
             // Poll agent events from active sessions.
             if (state.poll_agent_events()) {
+                changed = true;
+            }
+
+            // A core-validated side-chat answer is appended only while its
+            // parent is active. Delivery consumes one request and never sends.
+            if (side_chat_deliver_composer_request(state, chat) !=
+                SideChatDeliveryResult::None) {
                 changed = true;
             }
 

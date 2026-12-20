@@ -77,6 +77,21 @@
 #include "../src/ui/shell/toasts.cpp"
 #include "../src/ui/shell/shortcuts_modal.cpp"
 
+// Chat views are also executable-target sources. Include the real implementation
+// so side-chat composer delivery and hit testing run in-process without a GUI.
+#include "../src/ui/chat/internal.hpp"
+#include "../src/ui/chat/markdown.cpp"
+#include "../src/ui/chat/transcript.cpp"
+#include "../src/ui/chat/work_log.cpp"
+// Unity-test inclusion only: composer.cpp and markdown.cpp each have a
+// TU-local lower_copy in the same chat anonymous namespace. Production builds
+// keep them in separate translation units; rename this inclusion's helper.
+#define lower_copy side_chat_test_composer_lower_copy
+#include "../src/ui/chat/composer.cpp"
+#undef lower_copy
+#include "../src/ui/chat/model_picker.cpp"
+#include "../src/ui/chat/chat_view.cpp"
+
 // Settings route is compiled into the `greencode` executable target, not into
 // any library; include it directly so the settings page render + event logic
 // can be exercised with MockUiRenderer.
@@ -11335,6 +11350,903 @@ TEST(side_chat_quote_json_roundtrip_and_ambiguous_ids_fail_closed) {
     ASSERT_FALSE(invalid.ok);
     auto invalid_bring = bring_back_side_chat(store, "../side");
     ASSERT_FALSE(invalid_bring.ok);
+}
+
+// ===========================================================================
+// Desktop side-chat vertical-slice tests
+// ===========================================================================
+
+namespace {
+
+std::string side_chat_test_shell_quote(const fs::path& path) {
+    const std::string input = path.string();
+    std::string out = "'";
+    for (const char c : input) {
+        if (c == '\'') {
+            out += "'\\''";
+        } else {
+            out.push_back(c);
+        }
+    }
+    out.push_back('\'');
+    return out;
+}
+
+void side_chat_test_replace_all(std::string& text, const std::string& needle,
+                                const std::string& replacement) {
+    size_t at = 0;
+    while ((at = text.find(needle, at)) != std::string::npos) {
+        text.replace(at, needle.size(), replacement);
+        at += replacement.size();
+    }
+}
+
+bool side_chat_test_write_fake_acp(const fs::path& script, const fs::path& prompt_log,
+                                   const std::string& answer, int delay_seconds) {
+    std::string body = R"ACP(#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"initialize"'*)
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"sessionCapabilities\":{\"resume\":{}}}}}" ;;
+    *'"session/new"'*)
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"fake-backend-session\"}}" ;;
+    *'"session/prompt"'*)
+      echo prompt >> @LOG@
+      sleep @DELAY@
+      echo "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"fake-backend-session\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":@ANSWER@}}}}"
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":1,\"outputTokens\":1}}}" ;;
+    *)
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"unknown method\"}}" ;;
+  esac
+done
+)ACP";
+    side_chat_test_replace_all(body, "@LOG@", side_chat_test_shell_quote(prompt_log));
+    side_chat_test_replace_all(body, "@DELAY@", std::to_string(delay_seconds));
+    // @ANSWER@ sits inside the script's double-quoted echo. Escape the JSON
+    // string for that shell layer as well as for JSON; raw quotes previously
+    // produced malformed ACP and correctly caused a no-textual-answer failure.
+    const std::string answer_json = Json(answer).dump();
+    std::string shell_answer;
+    for (const char c : answer_json) {
+        if (c == '\\' || c == '"' || c == '$' || c == '`') shell_answer.push_back('\\');
+        shell_answer.push_back(c);
+    }
+    side_chat_test_replace_all(body, "@ANSWER@", shell_answer);
+    write_file(script, body);
+    std::error_code ec;
+    fs::permissions(script, fs::perms::owner_all, fs::perm_options::add, ec);
+    return !ec && fs::exists(script);
+}
+
+size_t side_chat_test_prompt_count(const fs::path& prompt_log) {
+    std::ifstream input(prompt_log);
+    size_t count = 0;
+    std::string line;
+    while (std::getline(input, line)) {
+        if (line == "prompt") ++count;
+    }
+    return count;
+}
+
+Config side_chat_test_config(const fs::path& fake_acp) {
+    Config cfg = Config::defaults();
+    cfg.model = "fake-model";
+    cfg.providers.clear();  // routing mistakes fail closed; never reach a real provider
+    cfg.backends.clear();
+    cfg.compaction_enabled = false;
+    cfg.compaction_mid_turn = false;
+    cfg.no_tools = true;
+    cfg.tools.clear();
+    BackendCfg fake;
+    fake.name = "fake";
+    fake.protocol = ExternalProtocol::Acp;
+    fake.command = {fake_acp.string()};
+    fake.available = true;
+    fake.enabled = true;
+    cfg.backends.push_back(fake);
+    return cfg;
+}
+
+SessionMeta side_chat_test_parent_meta(const fs::path& cwd, const Config& cfg,
+                                       const std::string& id) {
+    SessionMeta meta = SessionMeta::create_new(cwd, cfg.model, "fake");
+    meta.id = id;
+    meta.title = "Parent thread";
+    meta.mode = PermissionMode::Ask;
+    GoalState goal;
+    goal.criteria = "Preserve the parent goal";
+    goal.paused = false;
+    goal.updated = 42;
+    meta.goal = goal;
+    return meta;
+}
+
+bool side_chat_test_save_parent(const std::shared_ptr<SessionStore>& store,
+                                const SessionMeta& meta) {
+    if (!store->save_meta(meta).ok) return false;
+    Message user = Message::user("parent question");
+    user.timestamp_ms = 1;
+    if (!store->append_message(meta.id, user).ok) return false;
+    Message assistant;
+    assistant.role = Role::Assistant;
+    assistant.timestamp_ms = 2;
+    assistant.content.push_back(Block::make_text("parent answer"));
+    return store->append_message(meta.id, assistant).ok;
+}
+
+std::pair<std::string, std::string> side_chat_test_parent_bytes(const std::string& parent_id) {
+    return {read_file(session_meta_path(parent_id)),
+            read_file(SessionStore::sessions_dir() / (parent_id + ".jsonl"))};
+}
+
+template <typename BookPtr>
+bool side_chat_test_wait_worker(const BookPtr& book, int timeout_ms = 10000) {
+    if (!book) return true;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        {
+            std::lock_guard<std::mutex> lk(book->mu);
+            if (!book->worker_active) return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return false;
+}
+
+struct SideChatTestWorkerGuard {
+    explicit SideChatTestWorkerGuard(ui::AppState& state_) : state(state_) {}
+    ~SideChatTestWorkerGuard() {
+        auto book = ui::find_side_chat_book(&state);
+        if (book) book->cancel.store(true, std::memory_order_release);
+        (void)side_chat_test_wait_worker(book);
+    }
+    ui::AppState& state;
+};
+
+bool side_chat_test_pump_until(ui::AppState& state,
+                               const std::function<bool()>& predicate,
+                               int timeout_ms = 10000) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        state.poll_agent_events();
+        if (predicate()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return false;
+}
+
+const SessionMeta* side_chat_test_session(const ui::AppState& state, const std::string& id) {
+    for (const auto& meta : state.sessions) {
+        if (meta.id == id) return &meta;
+    }
+    return nullptr;
+}
+
+std::vector<ui::AccessibilityNode> side_chat_test_ax_children(
+    const std::vector<ui::AccessibilityNode>& roots) {
+    for (const auto& root : roots) {
+        if (root.identifier == "side-chat-sidebar") return root.children;
+    }
+    return {};
+}
+
+const ui::AccessibilityNode* side_chat_test_ax_node(
+    const std::vector<ui::AccessibilityNode>& nodes, const std::string& identifier) {
+    for (const auto& node : nodes) {
+        if (node.identifier == identifier) return &node;
+    }
+    return nullptr;
+}
+
+}  // namespace
+
+TEST(side_chat_desktop_end_to_end_bring_back) {
+    TestHomeGuard home("gc_side_chat_desktop_e2e");
+    const fs::path script = home.dir / "fake-acp.sh";
+    const fs::path prompt_log = home.dir / "prompts.log";
+    const std::string answer = "side answer α";
+    ASSERT_TRUE(side_chat_test_write_fake_acp(script, prompt_log, answer, 1));
+    const Config cfg = side_chat_test_config(script);
+    auto store = std::make_shared<SessionStore>(2);
+    const SessionMeta parent = side_chat_test_parent_meta(home.dir, cfg, "parent-side-chat");
+    ASSERT_TRUE(side_chat_test_save_parent(store, parent));
+
+    ui::AppState state(cfg, store, nullptr);
+    SideChatTestWorkerGuard worker_guard(state);
+    state.active_cwd = home.dir;
+    state.reload_sessions();
+    state.open_thread(parent.id);
+    const auto parent_before = side_chat_test_parent_bytes(parent.id);
+    const size_t runtimes_before = state.runtimes.size();
+    const size_t sessions_before = state.sessions.size();
+    const size_t tabs_before = state.tabs.size();
+    const size_t parent_turns_before = state.active_runtime()->turns.size();
+
+    // Drive the actual composer key route with an open, empty slash popup.
+    // This regression guard proves Enter is not swallowed before interception.
+    ui::chat::ChatCtx composer_ctx(state);
+    composer_ctx.composer.text = "/side literal question";
+    composer_ctx.composer.cursor = composer_ctx.composer.text.size();
+    composer_ctx.composer.slash_open = true;
+    composer_ctx.composer.slash_matches.clear();
+    ui::InputEvent enter;
+    enter.type = ui::InputEvent::Type::KeyDown;
+    enter.key = ui::KeyCode::Enter;
+    const auto tick_started = std::chrono::steady_clock::now();
+    ASSERT_TRUE(ui::chat::composer_handle_key(composer_ctx, enter));
+    const auto tick_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - tick_started).count();
+    ASSERT_TRUE(tick_ms < 500);  // fake provider deliberately sleeps for one second
+    ASSERT_TRUE(composer_ctx.composer.text.empty());
+    ASSERT_FALSE(composer_ctx.composer.slash_open);
+    ASSERT_EQ(state.active_session_id, parent.id);
+    ASSERT_EQ(state.runtimes.size(), runtimes_before);
+    ASSERT_EQ(state.sessions.size(), sessions_before);
+    ASSERT_EQ(state.tabs.size(), tabs_before);
+    ASSERT_EQ(state.active_runtime()->turns.size(), parent_turns_before);
+    ASSERT_TRUE(side_chat_test_parent_bytes(parent.id) == parent_before);
+    auto status = ui::side_chat_status(state);
+    ASSERT_TRUE(status.has_value());
+    ASSERT_EQ(status->status, std::string("Working"));
+    ASSERT_EQ(status->prompt, std::string("literal question"));
+    ASSERT_EQ(status->permission_policy, std::string("deny"));
+    ASSERT_TRUE(side_chat_test_prompt_count(prompt_log) <= 1);
+
+    // The alias is intercepted too; a double submit cannot queue parent work or
+    // start a second provider request while the first operation is outstanding.
+    ASSERT_FALSE(state.send_user_prompt("/btw second question"));
+    ASSERT_EQ(state.active_session_id, parent.id);
+    ASSERT_EQ(state.runtimes.size(), runtimes_before);
+    ASSERT_TRUE(side_chat_test_parent_bytes(parent.id) == parent_before);
+    ASSERT_TRUE(side_chat_test_prompt_count(prompt_log) <= 1);
+
+    const bool completed = side_chat_test_pump_until(state, [&] {
+        const auto current = ui::side_chat_status(state);
+        return current && current->status == "completed" && current->answer_complete;
+    });
+    if (!completed) {
+        const auto current = ui::side_chat_status(state);
+        std::fprintf(stderr,
+                     "side-chat e2e diagnostic: home=%s prompts=%zu status=%s error=%s side_id=%s\n",
+                     home.dir.c_str(), side_chat_test_prompt_count(prompt_log),
+                     current ? current->status.c_str() : "<none>",
+                     current ? current->error.c_str() : "<none>",
+                     current ? current->side_chat_id.c_str() : "<none>");
+        for (const auto& toast : state.toasts) {
+            std::fprintf(stderr, "side-chat toast: %s: %s\n", toast.title.c_str(),
+                         toast.detail.c_str());
+        }
+    }
+    ASSERT_TRUE(completed);
+    ASSERT_EQ(side_chat_test_prompt_count(prompt_log), 1u);
+    status = ui::side_chat_status(state);
+    ASSERT_TRUE(status.has_value());
+    ASSERT_FALSE(status->side_chat_id.empty());
+    ASSERT_FALSE(status->worker_in_flight);
+    ASSERT_EQ(status->quote, side_chat_quote(answer));
+    ASSERT_EQ(state.active_session_id, parent.id);
+    ASSERT_EQ(state.sessions.size(), sessions_before + 1);
+    ASSERT_TRUE(side_chat_test_parent_bytes(parent.id) == parent_before);
+    ASSERT_EQ(state.active_runtime()->turns.size(), parent_turns_before);
+    const std::string side_id = status->side_chat_id;
+    const std::string operation_id = status->operation_id;
+    const SessionMeta* side_meta = side_chat_test_session(state, side_id);
+    ASSERT_TRUE(side_meta != nullptr);
+    ASSERT_TRUE(side_meta->parent.has_value());
+    ASSERT_EQ(*side_meta->parent, parent.id);
+    ASSERT_FALSE(side_meta->goal.has_value());
+    const SessionMeta* parent_meta = side_chat_test_session(state, parent.id);
+    ASSERT_TRUE(parent_meta != nullptr && parent_meta->goal.has_value());
+    ASSERT_EQ(parent_meta->goal->criteria, std::string("Preserve the parent goal"));
+
+    // The reloaded fork is an ordinary sidebar thread and navigates through the
+    // existing hit path; no separate side-chat panel or tab is involved.
+    state.toasts.clear();
+    ui::ShellView shell(state);
+    MockUiRenderer renderer;
+    auto render_shell = [&] {
+        renderer.clear_frame();
+        ui::Rect main_rc, insp_rc;
+        shell.render_frame(renderer, renderer.vp, main_rc, insp_rc);
+        shell.render_overlays(renderer, renderer.vp);
+    };
+    render_shell();
+    auto snapshot = shell.accessibility_snapshot();
+    const ui::ShellView::AccessibilityHit* fork_hit = nullptr;
+    for (const auto& hit : snapshot.hits.sidebar_threads) {
+        if (hit.key == side_id) fork_hit = &hit;
+    }
+    ASSERT_TRUE(fork_hit != nullptr);
+    ui::InputEvent click;
+    click.type = ui::InputEvent::Type::MouseDown;
+    click.button = 0;
+    click.click_count = 1;
+    click.pos = {fork_hit->rect.x + fork_hit->rect.w * 0.5f,
+                 fork_hit->rect.y + fork_hit->rect.h * 0.5f};
+    ASSERT_TRUE(shell.handle_event(click, renderer.vp));
+    ASSERT_EQ(state.active_session_id, side_id);
+    ASSERT_TRUE(side_chat_test_parent_bytes(parent.id) == parent_before);
+
+    state.toasts.clear();
+    render_shell();
+    snapshot = shell.accessibility_snapshot();
+    const ui::ShellView::AccessibilityHit* bring_hit = nullptr;
+    for (const auto& hit : snapshot.hits.sidebar_side_chat_bring_back) {
+        if (hit.key == operation_id) bring_hit = &hit;
+    }
+    ASSERT_TRUE(bring_hit != nullptr);
+    const auto ax_nodes = side_chat_test_ax_children(
+        ui::ShellView::side_chat_accessibility_nodes(snapshot, true, true));
+    const auto* ax_row = side_chat_test_ax_node(ax_nodes, "side-chat-row:" + operation_id);
+    const auto* ax_button = side_chat_test_ax_node(
+        ax_nodes, "side-chat-bring-back:" + operation_id);
+    ASSERT_TRUE(ax_row != nullptr && ax_button != nullptr);
+    ASSERT_FALSE(ax_row->activatable);
+    ASSERT_TRUE(ax_button->activatable);
+    ASSERT_EQ(ax_button->frame, bring_hit->rect);
+
+    // Use the real ChatView append/delivery path. Existing text is preserved,
+    // the exact core quote is appended, and no second provider turn is sent.
+    ui::ChatView chat(state);
+    chat.append_text_to_composer("existing draft");
+    ASSERT_EQ(chat.accessibility_snapshot().composer.text, std::string("existing draft"));
+    click.pos = {bring_hit->rect.x + bring_hit->rect.w * 0.5f,
+                 bring_hit->rect.y + bring_hit->rect.h * 0.5f};
+    ASSERT_TRUE(shell.handle_event(click, renderer.vp));
+
+    const bool composer_ready = side_chat_test_pump_until(state, [&] {
+        const auto current = ui::side_chat_status(state);
+        return current && current->composer_pending;
+    });
+    ASSERT_TRUE(composer_ready);
+    ASSERT_EQ(state.active_session_id, parent.id);
+    ASSERT_EQ(side_chat_test_prompt_count(prompt_log), 1u);
+    ASSERT_TRUE(side_chat_test_parent_bytes(parent.id) == parent_before);
+    ASSERT_EQ(ui::side_chat_deliver_composer_request(state, chat),
+              ui::SideChatDeliveryResult::Delivered);
+    const std::string composer_text = chat.accessibility_snapshot().composer.text;
+    ASSERT_TRUE(composer_text.find("existing draft") != std::string::npos);
+    ASSERT_TRUE(composer_text.find(side_chat_quote(answer)) != std::string::npos);
+    ASSERT_TRUE(composer_text.find("existing draft") < composer_text.find(side_chat_quote(answer)));
+    ASSERT_EQ(side_chat_test_prompt_count(prompt_log), 1u);
+    ASSERT_FALSE(state.active_runtime()->running);
+    ASSERT_TRUE(side_chat_test_parent_bytes(parent.id) == parent_before);
+
+    // Successful delivery is deliberately one-shot per operation. Neither a
+    // stale action nor another delivery tick may append the quote again.
+    status = ui::side_chat_status(state);
+    ASSERT_TRUE(status.has_value());
+    ASSERT_TRUE(status->delivered);
+    ASSERT_FALSE(status->composer_pending);
+    ASSERT_FALSE(ui::side_chat_bring_back(state, operation_id));
+    render_shell();
+    snapshot = shell.accessibility_snapshot();
+    ASSERT_TRUE(snapshot.hits.sidebar_side_chat_bring_back.empty());
+    const auto delivered_nodes = side_chat_test_ax_children(
+        ui::ShellView::side_chat_accessibility_nodes(snapshot, true, true));
+    const auto* delivered_row = side_chat_test_ax_node(
+        delivered_nodes, "side-chat-row:" + operation_id);
+    ASSERT_TRUE(delivered_row != nullptr);
+    ASSERT_TRUE(delivered_row->value.find("Delivered") != std::string::npos);
+    ASSERT_TRUE(side_chat_test_ax_node(
+        delivered_nodes, "side-chat-bring-back:" + operation_id) == nullptr);
+
+    const std::string after_delivery = chat.accessibility_snapshot().composer.text;
+    ASSERT_EQ(ui::side_chat_deliver_composer_request(state, chat),
+              ui::SideChatDeliveryResult::None);
+    ASSERT_EQ(chat.accessibility_snapshot().composer.text, after_delivery);
+    ASSERT_EQ(side_chat_test_prompt_count(prompt_log), 1u);
+    ASSERT_TRUE(side_chat_test_parent_bytes(parent.id) == parent_before);
+}
+
+TEST(side_chat_desktop_validation_and_refusals) {
+    const auto side = ui::side_chat_command_prompt("  /side hello world  ");
+    ASSERT_TRUE(side.has_value());
+    ASSERT_EQ(*side, std::string("hello world"));
+    const auto btw = ui::side_chat_command_prompt("/btw   literal  text  ");
+    ASSERT_TRUE(btw.has_value());
+    ASSERT_EQ(*btw, std::string("literal  text"));
+    const auto empty = ui::side_chat_command_prompt("/side");
+    ASSERT_TRUE(empty.has_value() && empty->empty());
+    const auto slash = ui::side_chat_command_prompt("/side /help");
+    ASSERT_TRUE(slash.has_value());
+    ASSERT_EQ(*slash, std::string("/help"));
+    ASSERT_FALSE(ui::side_chat_command_prompt("/sidefoo hello").has_value());
+    ASSERT_FALSE(ui::side_chat_command_prompt("ordinary text").has_value());
+
+    TestHomeGuard home("gc_side_chat_desktop_validation");
+    const fs::path script = home.dir / "fake-acp.sh";
+    const fs::path prompt_log = home.dir / "prompts.log";
+    ASSERT_TRUE(side_chat_test_write_fake_acp(script, prompt_log, "unused", 0));
+    const Config cfg = side_chat_test_config(script);
+    auto store = std::make_shared<SessionStore>(2);
+    const SessionMeta parent = side_chat_test_parent_meta(home.dir, cfg, "parent-validation");
+    ASSERT_TRUE(side_chat_test_save_parent(store, parent));
+    ui::AppState state(cfg, store, nullptr);
+    SideChatTestWorkerGuard worker_guard(state);
+    state.active_cwd = home.dir;
+    state.reload_sessions();
+    state.open_thread(parent.id);
+    const auto parent_before = side_chat_test_parent_bytes(parent.id);
+    const size_t runtimes_before = state.runtimes.size();
+
+    ASSERT_FALSE(state.send_user_prompt("/side"));
+    ASSERT_FALSE(state.send_user_prompt("/side /help"));
+    const std::vector<ImageAttachment> images(1);
+    ASSERT_FALSE(state.send_user_prompt("/side literal", images));
+    ASSERT_EQ(state.active_session_id, parent.id);
+    ASSERT_EQ(state.runtimes.size(), runtimes_before);
+    ASSERT_EQ(side_chat_test_prompt_count(prompt_log), 0u);
+    ASSERT_TRUE(side_chat_test_parent_bytes(parent.id) == parent_before);
+
+    // A running parent turn is rejected explicitly: an in-progress turn is not
+    // silently captured as though it were part of the fork's persisted prefix.
+    auto parent_runtime = state.active_runtime();
+    ASSERT_TRUE(parent_runtime != nullptr);
+    parent_runtime->running = true;
+    const bool accepted_during_parent = state.send_user_prompt("/side literal");
+    parent_runtime->running = false;
+    ASSERT_FALSE(accepted_during_parent);
+    ASSERT_TRUE(std::any_of(state.toasts.begin(), state.toasts.end(), [](const ui::ToastItem& toast) {
+        return toast.title == "Side chat unavailable during parent turn" &&
+               toast.detail.find("in-progress turns are not included") != std::string::npos;
+    }));
+    ASSERT_FALSE(ui::side_chat_status(state).has_value());
+    ASSERT_EQ(side_chat_test_prompt_count(prompt_log), 0u);
+    ASSERT_TRUE(side_chat_test_parent_bytes(parent.id) == parent_before);
+
+    // An unsaved draft is never promoted to make side chat possible.
+    const std::string draft = state.create_new_thread(home.dir);
+    ASSERT_FALSE(draft.empty());
+    ASSERT_TRUE(state.is_ephemeral_draft(draft));
+    const size_t sessions_before = state.sessions.size();
+    ASSERT_FALSE(state.send_user_prompt("/btw literal"));
+    ASSERT_EQ(state.active_session_id, draft);
+    ASSERT_TRUE(state.is_ephemeral_draft(draft));
+    ASSERT_EQ(state.sessions.size(), sessions_before);
+    ASSERT_EQ(side_chat_test_prompt_count(prompt_log), 0u);
+    ASSERT_TRUE(side_chat_test_parent_bytes(parent.id) == parent_before);
+
+    auto refused = [&](const SideChatRecord& record) {
+        if (!save_side_chat(record).ok) return false;
+        auto result = bring_back_side_chat(store, parent.id, record.id);
+        return !result.ok;
+    };
+    SideChatRecord running;
+    running.id = "running-side";
+    running.parent_id = parent.id;
+    running.prompt = "literal";
+    running.status = "running";
+    running.partial_answer = "partial";
+    running.answer_complete = false;
+    ASSERT_TRUE(refused(running));
+
+    SideChatRecord partial;
+    partial.id = "partial-side";
+    partial.parent_id = parent.id;
+    partial.prompt = "literal";
+    partial.status = "completed";
+    partial.answer = "partial";
+    partial.answer_complete = false;
+    ASSERT_TRUE(refused(partial));
+
+    SideChatRecord failed;
+    failed.id = "failed-side";
+    failed.parent_id = parent.id;
+    failed.prompt = "literal";
+    failed.status = "failed";
+    failed.error = "fake failure";
+    failed.answer_complete = false;
+    ASSERT_TRUE(refused(failed));
+
+    // The normal action independently revalidates its current row before any
+    // worker or navigation is started.
+    auto book = ui::side_chat_book(&state);
+    {
+        std::lock_guard<std::mutex> lk(book->mu);
+        book->row = ui::SideChatStatusRow{};
+        book->row.operation_id = "op-running";
+        book->row.parent_id = parent.id;
+        book->row.side_chat_id = running.id;
+        book->row.status = "running";
+        book->row.answer_complete = false;
+    }
+    ASSERT_FALSE(ui::side_chat_bring_back(state, "op-running"));
+    {
+        std::lock_guard<std::mutex> lk(book->mu);
+        ASSERT_EQ(book->worker_kind, ui::SideChatWorkerKind::None);
+        ASSERT_FALSE(book->worker_active);
+        ASSERT_FALSE(book->pending_composer.has_value());
+    }
+    ASSERT_FALSE(ui::side_chat_take_composer_request(state).has_value());
+    ASSERT_EQ(side_chat_test_prompt_count(prompt_log), 0u);
+    ASSERT_TRUE(side_chat_test_parent_bytes(parent.id) == parent_before);
+}
+
+TEST(side_chat_desktop_completion_preserves_core_status) {
+    TestHomeGuard home("gc_side_chat_desktop_status");
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(Config::defaults(), store, nullptr);
+    SideChatTestWorkerGuard worker_guard(state);
+    auto book = ui::side_chat_book(&state);
+
+    auto apply_record = [&](const SideChatRecord& record, const std::string& operation_id) {
+        {
+            std::lock_guard<std::mutex> lk(book->mu);
+            book->row = ui::SideChatStatusRow{};
+            book->row.operation_id = operation_id;
+            book->row.parent_id = "parent-status";
+            book->row.status = "Working";
+            book->row.worker_in_flight = true;
+            book->worker_kind = ui::SideChatWorkerKind::Run;
+            ui::SideChatCompletion completion;
+            completion.kind = ui::SideChatWorkerKind::Run;
+            completion.operation_id = operation_id;
+            completion.ok = true;
+            SideChatResult result;
+            result.record = record;
+            completion.run_result = std::move(result);
+            book->completed.push_back(std::move(completion));
+        }
+        (void)state.poll_agent_events();
+        return ui::side_chat_status(state);
+    };
+
+    SideChatRecord timeout;
+    timeout.id = "timeout-side";
+    timeout.parent_id = "parent-status";
+    timeout.status = "timeout";
+    timeout.error = "side chat timed out after 60000ms";
+    timeout.answer_complete = false;
+    auto current = apply_record(timeout, "op-timeout");
+    ASSERT_TRUE(current.has_value());
+    ASSERT_EQ(current->status, std::string("timeout"));
+    ASSERT_EQ(current->error, timeout.error);
+    ASSERT_FALSE(current->answer_complete);
+    ASSERT_FALSE(current->delivered);
+
+    SideChatRecord cancelled;
+    cancelled.id = "cancelled-side";
+    cancelled.parent_id = "parent-status";
+    cancelled.status = "cancelled";
+    cancelled.error = "side chat cancelled by teardown";
+    cancelled.answer_complete = false;
+    current = apply_record(cancelled, "op-cancelled");
+    ASSERT_TRUE(current.has_value());
+    ASSERT_EQ(current->status, std::string("cancelled"));
+    ASSERT_EQ(current->error, cancelled.error);
+    ASSERT_FALSE(current->answer_complete);
+
+    // Only this contradictory completed-but-incomplete result gets a synthetic
+    // UI error; the timeout/cancelled diagnostics above remain untouched.
+    SideChatRecord incomplete;
+    incomplete.id = "incomplete-side";
+    incomplete.parent_id = "parent-status";
+    incomplete.status = "completed";
+    incomplete.error = "core diagnostic";
+    incomplete.answer = "partial";
+    incomplete.answer_complete = false;
+    current = apply_record(incomplete, "op-incomplete");
+    ASSERT_TRUE(current.has_value());
+    ASSERT_EQ(current->status, std::string("failed"));
+    ASSERT_EQ(current->error, std::string("core returned an incomplete side-chat answer"));
+    ASSERT_FALSE(current->answer_complete);
+    ASSERT_FALSE(current->delivered);
+}
+
+TEST(side_chat_desktop_bring_back_location_change_refused) {
+    TestHomeGuard home("gc_side_chat_desktop_location");
+    const fs::path script = home.dir / "fake-acp.sh";
+    const fs::path prompt_log = home.dir / "prompts.log";
+    ASSERT_TRUE(side_chat_test_write_fake_acp(script, prompt_log, "unused", 0));
+    const Config cfg = side_chat_test_config(script);
+    auto store = std::make_shared<SessionStore>(2);
+    const SessionMeta parent = side_chat_test_parent_meta(home.dir, cfg, "parent-location");
+    ASSERT_TRUE(side_chat_test_save_parent(store, parent));
+    SessionMeta side = SessionMeta::create_new(home.dir, cfg.model, "fake");
+    side.id = "side-location";
+    side.parent = parent.id;
+    ASSERT_OK(store->save_meta(side));
+    SessionMeta other = SessionMeta::create_new(home.dir, cfg.model, "fake");
+    other.id = "other-location";
+    ASSERT_OK(store->save_meta(other));
+
+    ui::AppState state(cfg, store, nullptr);
+    SideChatTestWorkerGuard worker_guard(state);
+    state.active_cwd = home.dir;
+    state.reload_sessions();
+    state.open_thread(side.id);
+    const auto parent_before = side_chat_test_parent_bytes(parent.id);
+    auto book = ui::side_chat_book(&state);
+    const std::string operation_id = "op-location";
+    {
+        std::lock_guard<std::mutex> lk(book->mu);
+        book->row = ui::SideChatStatusRow{};
+        book->row.operation_id = operation_id;
+        book->row.parent_id = parent.id;
+        book->row.side_chat_id = side.id;
+        book->row.status = "completed";
+        book->row.answer = "answer";
+        book->row.quote = "> answer";
+        book->row.composer_text = "> answer";
+        book->row.answer_complete = true;
+        book->row.worker_in_flight = true;
+        book->row.bring_back_in_flight = true;
+        book->worker_kind = ui::SideChatWorkerKind::BringBack;
+        book->bring_back_location = ui::side_chat_location_snapshot(state);
+    }
+
+    // Back/forward returns to the same visible thread and cursor, but it is
+    // still a location change after the click and must not authorize delivery.
+    ui::SideChatLocation clicked;
+    {
+        std::lock_guard<std::mutex> lk(book->mu);
+        clicked = book->bring_back_location;
+    }
+    state.go_back();
+    state.go_forward();
+    ASSERT_EQ(state.active_session_id, side.id);
+    ASSERT_FALSE(ui::side_chat_location_matches(state, clicked));
+    {
+        std::lock_guard<std::mutex> lk(book->mu);
+        book->bring_back_location = ui::side_chat_location_snapshot(state);
+    }
+
+    // A normal switch to another thread after the click must not be overridden
+    // by the completion's automatic parent navigation.
+    state.open_thread(other.id);
+    ASSERT_EQ(state.active_session_id, other.id);
+    {
+        std::lock_guard<std::mutex> lk(book->mu);
+        ui::SideChatCompletion completion;
+        completion.kind = ui::SideChatWorkerKind::BringBack;
+        completion.operation_id = operation_id;
+        completion.ok = true;
+        SideChatBringBack result;
+        result.parent_id = parent.id;
+        result.side_chat_id = side.id;
+        result.answer = "answer";
+        result.quote = "> answer";
+        result.composer_text = "> answer";
+        completion.bring_back_result = std::move(result);
+        book->completed.push_back(std::move(completion));
+    }
+    (void)state.poll_agent_events();
+
+    ASSERT_EQ(state.route, ui::RouteKind::Thread);
+    ASSERT_EQ(state.active_session_id, other.id);
+    const auto current = ui::side_chat_status(state);
+    ASSERT_TRUE(current.has_value());
+    ASSERT_EQ(current->status, std::string("completed"));
+    ASSERT_TRUE(current->answer_complete);
+    ASSERT_FALSE(current->composer_pending);
+    ASSERT_FALSE(current->delivered);
+    ASSERT_EQ(current->error,
+              std::string("Active thread changed since Bring back was clicked; nothing was delivered"));
+    {
+        std::lock_guard<std::mutex> lk(book->mu);
+        ASSERT_EQ(book->worker_kind, ui::SideChatWorkerKind::None);
+        ASSERT_FALSE(book->pending_composer.has_value());
+    }
+    ui::ChatView chat(state);
+    ASSERT_EQ(ui::side_chat_deliver_composer_request(state, chat),
+              ui::SideChatDeliveryResult::None);
+    ASSERT_TRUE(chat.accessibility_snapshot().composer.text.empty());
+    ASSERT_EQ(side_chat_test_prompt_count(prompt_log), 0u);
+    ASSERT_TRUE(side_chat_test_parent_bytes(parent.id) == parent_before);
+}
+
+TEST(side_chat_desktop_ax_fail_closed) {
+    TestHomeGuard home("gc_side_chat_desktop_ax");
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(Config::defaults(), store, nullptr);
+    SideChatTestWorkerGuard worker_guard(state);
+    state.route = ui::RouteKind::Home;
+    state.sidebar_open = true;
+    auto book = ui::side_chat_book(&state);
+    {
+        std::lock_guard<std::mutex> lk(book->mu);
+        book->row = ui::SideChatStatusRow{};
+        book->row.operation_id = "op-ax";
+        book->row.parent_id = "parent-ax";
+        book->row.side_chat_id = "side-ax";
+        book->row.prompt = "Question";
+        book->row.status = "completed";
+        book->row.answer = "answer";
+        book->row.quote = "quoted answer";
+        book->row.composer_text = "quoted answer";
+        book->row.answer_complete = true;
+    }
+
+    ui::ShellView::AccessibilitySnapshot snapshot;
+    snapshot.state = &state;
+    snapshot.layout.viewport = {800.f, 600.f};
+    snapshot.layout.sidebar = {40.f, 50.f, 300.f, 500.f};
+    snapshot.hits.sidebar_panel = snapshot.layout.sidebar;
+    snapshot.hits.sidebar_side_chat_header = {50.f, 70.f, 280.f, 28.f};
+    const ui::Rect row_rect{50.f, 110.f, 280.f, 28.f};
+    const ui::Rect button_rect{220.f, 114.f, 100.f, 20.f};
+    snapshot.hits.sidebar_side_chat_rows = {
+        ui::ShellView::AccessibilityHit{row_rect, "op-ax"},
+    };
+    snapshot.hits.sidebar_side_chat_bring_back = {
+        ui::ShellView::AccessibilityHit{button_rect, "op-ax"},
+    };
+
+    const auto baseline_roots = ui::ShellView::side_chat_accessibility_nodes(snapshot, true, true);
+    const auto baseline = side_chat_test_ax_children(baseline_roots);
+    ASSERT_EQ(baseline.size(), 2u);
+    const auto* row = side_chat_test_ax_node(baseline, "side-chat-row:op-ax");
+    const auto* button = side_chat_test_ax_node(baseline, "side-chat-bring-back:op-ax");
+    ASSERT_TRUE(row != nullptr && button != nullptr);
+    ASSERT_FALSE(row->activatable);
+    ASSERT_TRUE(button->activatable);
+    ASSERT_EQ(button->frame, button_rect);
+    ASSERT_TRUE(button_rect.x >= row_rect.x && button_rect.y >= row_rect.y &&
+                button_rect.right() <= row_rect.right() &&
+                button_rect.bottom() <= row_rect.bottom());
+    const auto repeated = side_chat_test_ax_children(
+        ui::ShellView::side_chat_accessibility_nodes(snapshot, true, true));
+    ASSERT_TRUE(baseline == repeated);
+
+    auto duplicate = snapshot;
+    duplicate.hits.sidebar_side_chat_bring_back.push_back(
+        ui::ShellView::AccessibilityHit{button_rect, "op-ax"});
+    const auto duplicate_nodes = side_chat_test_ax_children(
+        ui::ShellView::side_chat_accessibility_nodes(duplicate, true, true));
+    ASSERT_EQ(duplicate_nodes.size(), 2u);
+    std::set<std::string> identities;
+    for (const auto& node : duplicate_nodes) {
+        identities.insert(node.identifier);
+        ASSERT_FALSE(node.activatable);
+        ASSERT_FALSE(node.enabled);
+        ASSERT_FALSE(node.value_valid);
+    }
+    ASSERT_EQ(identities.size(), 2u);
+
+    auto overlap = snapshot;
+    overlap.hits.sidebar_blockers.push_back(button_rect);
+    const auto overlap_nodes = side_chat_test_ax_children(
+        ui::ShellView::side_chat_accessibility_nodes(overlap, true, true));
+    const auto* overlap_button = side_chat_test_ax_node(
+        overlap_nodes, "side-chat-bring-back:op-ax");
+    ASSERT_TRUE(overlap_button != nullptr);
+    ASSERT_FALSE(overlap_button->activatable);
+    ASSERT_FALSE(overlap_button->enabled);
+
+    auto monitor_overlap = snapshot;
+    monitor_overlap.hits.sidebar_monitors = {
+        ui::ShellView::AccessibilityHit{button_rect, "monitor-a"},
+    };
+    const auto monitor_nodes = side_chat_test_ax_children(
+        ui::ShellView::side_chat_accessibility_nodes(monitor_overlap, true, true));
+    const auto* monitor_button = side_chat_test_ax_node(
+        monitor_nodes, "side-chat-bring-back:op-ax");
+    ASSERT_TRUE(monitor_button != nullptr);
+    ASSERT_FALSE(monitor_button->activatable);
+
+    auto partial = snapshot;
+    partial.hits.sidebar_side_chat_bring_back[0].rect =
+        {220.f, partial.layout.sidebar.bottom() - 5.f, 100.f, 20.f};
+    const auto partial_nodes = side_chat_test_ax_children(
+        ui::ShellView::side_chat_accessibility_nodes(partial, true, true));
+    ASSERT_TRUE(side_chat_test_ax_node(partial_nodes, "side-chat-bring-back:op-ax") == nullptr);
+    const auto* partial_row = side_chat_test_ax_node(partial_nodes, "side-chat-row:op-ax");
+    ASSERT_TRUE(partial_row != nullptr);
+    ASSERT_FALSE(partial_row->enabled);
+
+    auto stale = snapshot;
+    stale.hits.sidebar_side_chat_bring_back[0].key = "stale-operation";
+    const auto stale_nodes = side_chat_test_ax_children(
+        ui::ShellView::side_chat_accessibility_nodes(stale, true, true));
+    ASSERT_TRUE(side_chat_test_ax_node(stale_nodes, "side-chat-bring-back:op-ax") == nullptr);
+
+    ASSERT_TRUE(ui::ShellView::side_chat_accessibility_nodes(snapshot, true, false).empty());
+    const auto read_only = side_chat_test_ax_children(
+        ui::ShellView::side_chat_accessibility_nodes(snapshot, false, true));
+    const auto* read_only_button = side_chat_test_ax_node(
+        read_only, "side-chat-bring-back:op-ax");
+    ASSERT_TRUE(read_only_button != nullptr);
+    ASSERT_FALSE(read_only_button->activatable);
+    ASSERT_TRUE(read_only_button->enabled);
+    auto scrolled = snapshot;
+    scrolled.sidebar_scroll = 18.f;
+    ASSERT_TRUE(ui::ShellView::side_chat_accessibility_nodes(scrolled, true, true).empty());
+    auto stale_panel = snapshot;
+    stale_panel.hits.sidebar_panel = {};
+    ASSERT_TRUE(ui::ShellView::side_chat_accessibility_nodes(stale_panel, true, true).empty());
+    const auto recovered = side_chat_test_ax_children(
+        ui::ShellView::side_chat_accessibility_nodes(snapshot, true, true));
+    ASSERT_TRUE(recovered == baseline);
+
+    // A stale rendered action is refused against current state, not trusted.
+    {
+        std::lock_guard<std::mutex> lk(book->mu);
+        book->row.status = "failed";
+        book->row.answer_complete = false;
+    }
+    ASSERT_FALSE(ui::side_chat_bring_back(state, "op-ax"));
+    {
+        std::lock_guard<std::mutex> lk(book->mu);
+        ASSERT_EQ(book->worker_kind, ui::SideChatWorkerKind::None);
+        ASSERT_FALSE(book->worker_active);
+        book->row.status = "completed";
+        book->row.answer_complete = true;
+        book->row.error.clear();
+        book->row.delivered = true;
+    }
+    ASSERT_FALSE(ui::side_chat_bring_back(state, "op-ax"));
+    auto delivered_snapshot = snapshot;
+    delivered_snapshot.hits.sidebar_side_chat_bring_back.clear();
+    const auto delivered_nodes = side_chat_test_ax_children(
+        ui::ShellView::side_chat_accessibility_nodes(delivered_snapshot, true, true));
+    ASSERT_EQ(delivered_nodes.size(), 1u);
+    const auto* delivered_row = side_chat_test_ax_node(
+        delivered_nodes, "side-chat-row:op-ax");
+    ASSERT_TRUE(delivered_row != nullptr);
+    ASSERT_TRUE(delivered_row->value.find("Delivered") != std::string::npos);
+    ASSERT_TRUE(side_chat_test_ax_node(
+        delivered_nodes, "side-chat-bring-back:op-ax") == nullptr);
+}
+
+TEST(side_chat_desktop_teardown_cancels_without_state_access) {
+    TestHomeGuard home("gc_side_chat_desktop_teardown");
+    const fs::path script = home.dir / "fake-acp.sh";
+    const fs::path prompt_log = home.dir / "prompts.log";
+    ASSERT_TRUE(side_chat_test_write_fake_acp(script, prompt_log, "late answer", 1));
+    const Config cfg = side_chat_test_config(script);
+    auto store = std::make_shared<SessionStore>(2);
+    const SessionMeta parent = side_chat_test_parent_meta(home.dir, cfg, "parent-teardown");
+    ASSERT_TRUE(side_chat_test_save_parent(store, parent));
+
+    const ui::AppState* key = nullptr;
+    auto book = ui::find_side_chat_book(key);
+    std::pair<std::string, std::string> parent_before;
+    bool launched = false;
+    bool prompt_started = false;
+    bool busy_at_teardown = false;
+    {
+        ui::AppState state(cfg, store, nullptr);
+        key = &state;
+        state.active_cwd = home.dir;
+        state.reload_sessions();
+        state.open_thread(parent.id);
+        parent_before = side_chat_test_parent_bytes(parent.id);
+        launched = state.send_user_prompt("/side teardown question");
+        book = ui::find_side_chat_book(&state);
+        if (launched) {
+            for (int i = 0; i < 200 && side_chat_test_prompt_count(prompt_log) == 0; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        }
+        prompt_started = side_chat_test_prompt_count(prompt_log) == 1;
+        if (book) {
+            std::lock_guard<std::mutex> lk(book->mu);
+            busy_at_teardown = book->worker_active;
+        }
+        // Destroy while the fake provider is sleeping. No assertion returns
+        // early between launch and the physical-worker wait below.
+    }
+
+    const bool flagged = book && book->destroyed.load(std::memory_order_acquire) &&
+                         book->cancel.load(std::memory_order_acquire);
+    const bool erased = ui::find_side_chat_book(key) == nullptr;
+    const bool idle = side_chat_test_wait_worker(book, 15000);
+    ASSERT_TRUE(launched);
+    ASSERT_TRUE(prompt_started);
+    ASSERT_TRUE(busy_at_teardown);
+    ASSERT_TRUE(flagged);
+    ASSERT_TRUE(erased);
+    ASSERT_TRUE(idle);
+    ASSERT_EQ(side_chat_test_prompt_count(prompt_log), 1u);
+    ASSERT_TRUE(side_chat_test_parent_bytes(parent.id) == parent_before);
+    if (book) {
+        std::lock_guard<std::mutex> lk(book->mu);
+        ASSERT_TRUE(book->completed.empty());  // late UI completion was dropped
+        ASSERT_FALSE(book->pending_composer.has_value());
+        ASSERT_FALSE(book->worker_active);
+    }
 }
 
 // ===========================================================================

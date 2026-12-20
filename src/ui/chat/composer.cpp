@@ -1792,6 +1792,16 @@ bool composer_handle_key(ChatCtx& ctx, const InputEvent& ev) {
     // on the next vertical key instead of retrying on every rendered frame.
     if (ev.key == KeyCode::Up || ev.key == KeyCode::Down) ensure_prompt_history(ctx);
 
+    // /side and /btw are deliberately absent from the ordinary slash-command
+    // registry. Without this route, an open popup with zero matches consumes
+    // Enter before composer_send() and the native side-chat gesture is dead.
+    // Keep popup/IME/modifier behavior unchanged for every other command.
+    if (!c.ime_active && ev.key == KeyCode::Enter && !m.shift && !m.alt && !m.cmd && !m.ctrl &&
+        side_chat_command_prompt(trim_copy(c.text)).has_value()) {
+        composer_send(ctx);
+        return true;
+    }
+
     // Popup navigation first.
     if (c.at_open || c.slash_open) {
         switch (ev.key) {
@@ -2042,13 +2052,14 @@ void composer_send(ChatCtx& ctx, FollowUp follow_up) {
     const RecallDraftSnapshot saved_recall = snapshot_live_draft_recall(c);
     std::string text = trim_copy(c.text);
     if (text.empty() && c.images.empty()) return;
+    const bool side_chat_command = side_chat_command_prompt(text).has_value();
     // The snapshot above owns the pre-recall draft. History hydration is
     // deliberately deferred until after every rejection guard below, so an
     // early return cannot clear the only in-memory copy of that draft.
 
     // Slash-command guard: text starting with '/' is a command invocation
     // attempt and must never be silently sent as a chat message.
-    if (!text.empty() && text.front() == '/') {
+    if (!side_chat_command && !text.empty() && text.front() == '/') {
         const size_t tok_end = text.find_first_of(" \t\n");
         const std::string cmd =
             lower_copy(text.substr(1, tok_end == std::string::npos ? std::string::npos : tok_end - 1));
@@ -2096,7 +2107,8 @@ void composer_send(ChatCtx& ctx, FollowUp follow_up) {
         }
     }
     AppState& st = ctx.state;
-    if (!ctx.model_picker.pending.empty() && st.route != RouteKind::Thread) {
+    if (!side_chat_command && !ctx.model_picker.pending.empty() &&
+        st.route != RouteKind::Thread) {
         // Model selection must be applied before the first-send promotion.
         // If that promotion fails, this new draft remains active and the
         // composer below remains untouched so the user can retry.
@@ -2125,7 +2137,7 @@ void composer_send(ChatCtx& ctx, FollowUp follow_up) {
     c.at_open = false;
     c.slash_open = false;
     ctx.stick_bottom = true;
-    if (!text.empty() && !AgentSession::is_slash_command(text)) {
+    if (!side_chat_command && !text.empty() && !AgentSession::is_slash_command(text)) {
         // send_user_prompt() may have created and switched to a fresh thread;
         // hydrate against that destination before appending the new prompt.
         ensure_prompt_history(ctx);

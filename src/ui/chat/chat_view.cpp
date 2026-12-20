@@ -517,4 +517,30 @@ void ChatView::insert_text_into_composer(std::string_view text) {
     chat::composer_insert_text(ctx, text);
 }
 
+void ChatView::append_text_to_composer(std::string_view text) {
+    // Existing append helper: nonempty drafts gain a new line rather than
+    // having their text or selection replaced.
+    chat::composer_apply_queued_edit(impl_->ctx, std::string(text));
+}
+
+SideChatDeliveryResult side_chat_deliver_composer_request(AppState& st, ChatView& chat) {
+    auto request = side_chat_take_composer_request(st);
+    if (!request) return SideChatDeliveryResult::None;
+    if (!side_chat_composer_request_valid(st, *request)) {
+        st.push_toast("Bring back refused",
+                      "The side chat or parent changed before composer delivery", true);
+        return SideChatDeliveryResult::Refused;
+    }
+    // Mark before appending so even a repeated/stale delivery path cannot add
+    // the same operation's quote twice. Refusals before this point stay retryable.
+    if (!side_chat_mark_composer_delivered(st, *request)) {
+        st.push_toast("Bring back refused",
+                      "This side-chat answer was already delivered or changed", true);
+        return SideChatDeliveryResult::Refused;
+    }
+    chat.append_text_to_composer(request->composer_text);
+    chat.focus_composer();
+    return SideChatDeliveryResult::Delivered;
+}
+
 }  // namespace greencode::ui

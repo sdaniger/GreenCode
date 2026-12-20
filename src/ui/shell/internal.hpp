@@ -24,6 +24,7 @@
 
 #include "greencode/core/hubs.hpp"      // Synara-style project hubs/coordinator core
 #include "greencode/core/monitors.hpp"  // Durable local-command monitors
+#include "greencode/core/side_chat.hpp" // Durable one-prompt forked side chats
 #include "greencode/core/workflow.hpp"  // WorkflowApprovalChoice (rich object-form gates)
 #include "greencode/ui/app.hpp"
 
@@ -522,6 +523,9 @@ struct ShellHits {
     std::vector<KeyedHit> sidebar_hub_remove{};  // key = hub id (hover remove button)
     Rect sidebar_monitors_header{};       // durable-monitor Working/status section
     std::vector<KeyedHit> sidebar_monitors{};  // key = monitor id; click = explicit Mark read
+    Rect sidebar_side_chat_header{};      // one current/last forked side-chat operation
+    std::vector<KeyedHit> sidebar_side_chat_rows{};  // key = stable UI operation id
+    std::vector<KeyedHit> sidebar_side_chat_bring_back{};  // key = stable UI operation id
     std::vector<KeyedHit> sidebar_approval_approve{};  // key = workflow run id
     std::vector<KeyedHit> sidebar_approval_reject{};   // hover actions on "Needs you" rows
     std::vector<KeyedHit> sidebar_approval_cancel{};
@@ -1112,6 +1116,45 @@ std::vector<MonitorStatusRow> monitor_status_rows(const AppState& st);
 bool monitor_sweep_in_flight(const AppState& st);
 bool poll_monitors(AppState& st, uint64_t now_ms);
 bool mark_monitor_read(AppState& st, const std::string& id);
+
+// ---------------------------------------------------------------------------
+// Forked one-prompt side chats (minimal desktop vertical slice)
+//
+// /side and /btw intercept before ordinary parent send. One outstanding
+// operation per AppState keeps completion correlation and double-submit behavior
+// deterministic. The worker uses the real core registry/fork/run/bring-back APIs
+// with tools and compaction disabled and SideChatPermissionPolicy::Deny; no
+// permission callback crosses the core lock contract. Workers retain only the
+// book, Config and SessionStore, never AppState or PlatformWindow.
+//
+// Completed forks reload into the existing flat session sidebar. Bring back is
+// explicit, core-revalidated, and delivers composer_text at most once per
+// operation to the parent composer without auto-send. A thread/location change
+// after the click refuses delivery without navigating. Interactive permission
+// prompts and parent-link nesting are outside this slice.
+// ---------------------------------------------------------------------------
+struct SideChatStatusRow {
+    std::string operation_id;
+    std::string parent_id;
+    std::string side_chat_id;
+    std::string prompt;
+    std::string status = "Working";  // Working | completed | failed | cancelled | timeout
+    std::string error;
+    std::string answer;
+    std::string quote;
+    std::string composer_text;
+    std::string permission_policy = "deny";
+    uint64_t started_at = 0;
+    bool answer_complete = false;
+    bool worker_in_flight = false;
+    bool bring_back_in_flight = false;
+    bool composer_pending = false;
+    bool delivered = false;  // successful composer delivery is one-shot per operation
+};
+
+std::optional<SideChatStatusRow> side_chat_status(const AppState& st);
+bool poll_side_chats(AppState& st, uint64_t now_ms);
+bool side_chat_bring_back(AppState& st, const std::string& operation_id);
 
 // ---------------------------------------------------------------------------
 // Last pointer-event modifiers (defined in top_strip.cpp)
