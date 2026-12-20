@@ -9269,6 +9269,992 @@ TEST(tasks_route_board_list_geometry_and_status_cas) {
 }
 
 // ===========================================================================
+// Hubs UI tests (Synara-style hubs/coordinator desktop frontend)
+// REBASED onto HEAD 70334e72d53d0c6d78135072c24b824c997dd354.
+//
+// Integrated into tests/greencode_tests.cpp by the parent so the normal
+// greencode_tests target runs these regressions on every make test.
+// Every test uses a real ui::AppState + ui::ShellView + MockUiRenderer against
+// an isolated TestHomeGuard home; no live provider, window, or network.
+//
+// Coexistence notes for this base:
+//  - 6497462 made New-thread creation memory-only (ephemeral_drafts) and added
+//    the Projects palette section (SelectProject) + project picker. Binding an
+//    ephemeral draft now promotes it via AppState::persist_ephemeral_draft
+//    before the core bind; tests assert that path and the draft predicate.
+//  - 70334e7 added the poll_pr_watch_desktop tick hook; tests assert the shared
+//    poll_agent_events tick keeps every hook's behavior.
+// ===========================================================================
+
+namespace {
+
+// Seed a durable waiting-for-approval run whose workflow_file lies at
+// `workflow_file` (directly through the core, like another process would).
+bool hubs_ui_make_approval(const std::string& id, const fs::path& workflow_file) {
+    WorkflowRunRecord rec;
+    rec.run_id = id;
+    rec.workflow_name = "hubs-ui-test";
+    rec.workflow_file = workflow_file.string();
+    rec.status = WorkflowRunStatus::WaitingForApproval;
+    rec.created_at = 1;
+    rec.started_at = 1;
+    rec.pending_approval_step = "gate";
+    rec.pending_approval_question = "ship?";
+    rec.approval_requested_at = 1;
+    return save_workflow_run(rec).ok;
+}
+
+const HubSummary* hubs_ui_find(const std::vector<HubSummary>& rows, const std::string& hub_id) {
+    for (const auto& r : rows) {
+        if (r.hub.id == hub_id) return &r;
+    }
+    return nullptr;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// create / list / switch / remove through the real core API, non-destructive
+// ---------------------------------------------------------------------------
+TEST(hubs_ui_create_list_switch_remove) {
+    TestHomeGuard home("gc_hubs_ui_crud");
+    const fs::path project = home.dir / "proj-a";
+    fs::create_directories(project);
+
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(Config::defaults(), store, nullptr);
+    state.active_cwd = project;
+    state.reload_sessions();
+    ASSERT_TRUE(ui::hub_rows(state).empty());
+
+    // Create through the UI wrapper (which calls the real core create_hub).
+    HubAppearance appearance;
+    appearance.coordinator_name = "Alpha Coord";
+    appearance.coordinator_icon = "bot";
+    appearance.coordinator_color = "violet";
+    auto created = ui::hub_create_for_project(state, project, appearance);
+    ASSERT_TRUE(created.has_value());
+    const std::string hub_id = created->hub.id;
+    const std::string coordinator_id = created->hub.coordinator_thread_id;
+    ASSERT_FALSE(hub_id.empty());
+    ASSERT_FALSE(coordinator_id.empty());
+    ASSERT_EQ(created->hub.coordinator_name, std::string("Alpha Coord"));
+    ASSERT_FALSE(state.toasts.empty());
+    ASSERT_EQ(state.toasts.back().title, std::string("Hub created"));
+    ASSERT_FALSE(state.toasts.back().is_error);
+
+    // List: the core-backed cache carries the hub with its coordinator.
+    auto rows = ui::hub_rows(state);
+    ASSERT_EQ(rows.size(), 1u);
+    ASSERT_EQ(rows[0].hub.id, hub_id);
+    ASSERT_TRUE(rows[0].coordinator.has_value());
+    ASSERT_TRUE(rows[0].project_exists);
+    ASSERT_EQ(rows[0].pending_approval_count, size_t{0});
+    ASSERT_TRUE(ui::hub_last_error(state).empty());
+
+    // The coordinator thread joined the session list (create persists a real
+    // SessionMeta; the wrapper reloads so the UI sees it). It is persisted by
+    // the core, never an ephemeral draft.
+    bool found_session = false;
+    for (const auto& m : state.sessions) {
+        if (m.id == coordinator_id) found_session = true;
+    }
+    ASSERT_TRUE(found_session);
+    ASSERT_FALSE(state.is_ephemeral_draft(coordinator_id));
+
+    // Switch: opens the designated coordinator thread through existing
+    // navigation (tabs + route + runtime).
+    ASSERT_TRUE(ui::hub_open_coordinator(state, hub_id));
+    ASSERT_TRUE(state.route == ui::RouteKind::Thread);
+    ASSERT_EQ(state.active_session_id, coordinator_id);
+    bool tab_found = false;
+    for (const auto& t : state.tabs) {
+        if (t.session_id == coordinator_id) tab_found = true;
+    }
+    ASSERT_TRUE(tab_found);
+
+    // Remove: non-destructive — the hub designation goes away, the coordinator
+    // SessionMeta and its transcript stay in the SessionStore.
+    ASSERT_TRUE(ui::hub_remove_by_id(state, hub_id));
+    ASSERT_TRUE(ui::hub_rows(state).empty());
+    ASSERT_EQ(state.toasts.back().title, std::string("Hub removed"));
+    auto meta = store->load_meta(coordinator_id);
+    ASSERT_TRUE(meta.ok);
+    ASSERT_EQ(meta.value().title, std::string("Alpha Coord"));
+    // The session is still listed and openable after hub removal.
+    state.reload_sessions();
+    bool still_listed = false;
+    for (const auto& m : state.sessions) {
+        if (m.id == coordinator_id) still_listed = true;
+    }
+    ASSERT_TRUE(still_listed);
+    // Removing again is a visible not-found, not a crash.
+    const size_t toasts_before = state.toasts.size();
+    ASSERT_FALSE(ui::hub_remove_by_id(state, hub_id));
+    ASSERT_EQ(state.toasts.size(), toasts_before + 1);
+    ASSERT_TRUE(state.toasts.back().is_error);
+    ASSERT_EQ(state.toasts.back().title, std::string("Hub not found"));
+}
+
+// ---------------------------------------------------------------------------
+// duplicate / wrong-project / already-coordinator rejection with visible
+// errors, plus ephemeral-draft bind coexistence (6497462)
+// ---------------------------------------------------------------------------
+TEST(hubs_ui_duplicate_and_wrong_project_rejected) {
+    TestHomeGuard home("gc_hubs_ui_reject");
+    const fs::path project_a = home.dir / "proj-a";
+    const fs::path project_b = home.dir / "proj-b";
+    const fs::path project_c = home.dir / "proj-c";
+    fs::create_directories(project_a);
+    fs::create_directories(project_b);
+    fs::create_directories(project_c);
+
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(Config::defaults(), store, nullptr);
+    state.active_cwd = project_a;
+    state.reload_sessions();
+
+    auto created = ui::hub_create_for_project(state, project_a, HubAppearance{});
+    ASSERT_TRUE(created.has_value());
+    const std::string coord_a = created->hub.coordinator_thread_id;
+    ASSERT_EQ(ui::hub_rows(state).size(), 1u);
+
+    // Duplicate create for the same project: core rejects; UI shows an error
+    // toast and keeps the existing hub.
+    size_t toasts_before = state.toasts.size();
+    ASSERT_FALSE(ui::hub_create_for_project(state, project_a, HubAppearance{}).has_value());
+    ASSERT_EQ(state.toasts.size(), toasts_before + 1);
+    ASSERT_TRUE(state.toasts.back().is_error);
+    ASSERT_EQ(state.toasts.back().title, std::string("Couldn't create hub"));
+    ASSERT_EQ(ui::hub_rows(state).size(), 1u);
+
+    // Wrong-project bind: a thread rooted in project B cannot be bound to
+    // project C (core enforces thread-cwd-within-project).
+    SessionMeta outside = SessionMeta::create_new(project_b, "zzunknownprovider/model-x");
+    ASSERT_TRUE(store->save_meta(outside).ok);
+    state.reload_sessions();
+    toasts_before = state.toasts.size();
+    ASSERT_FALSE(ui::hub_bind_thread(state, project_c, outside.id, HubAppearance{}).has_value());
+    ASSERT_EQ(state.toasts.size(), toasts_before + 1);
+    ASSERT_TRUE(state.toasts.back().is_error);
+    ASSERT_EQ(state.toasts.back().title, std::string("Couldn't bind hub"));
+    ASSERT_EQ(ui::hub_rows(state).size(), 1u);
+
+    // Already-coordinator bind: hub A's coordinator cannot coordinate a second
+    // hub whose project contains its cwd (here: the home dir contains proj-a).
+    toasts_before = state.toasts.size();
+    ASSERT_FALSE(ui::hub_bind_thread(state, home.dir, coord_a, HubAppearance{}).has_value());
+    ASSERT_EQ(state.toasts.size(), toasts_before + 1);
+    ASSERT_TRUE(state.toasts.back().is_error);
+    ASSERT_EQ(ui::hub_rows(state).size(), 1u);
+
+    // Positive bind: a persisted thread rooted inside project C becomes its
+    // coordinator; binding does NOT rewrite the thread (core contract).
+    SessionMeta inside = SessionMeta::create_new(project_c, "zzunknownprovider/model-x");
+    inside.title = "Existing thread";
+    ASSERT_TRUE(store->save_meta(inside).ok);
+    state.reload_sessions();
+    auto bound = ui::hub_bind_thread(state, project_c, inside.id, HubAppearance{});
+    ASSERT_TRUE(bound.has_value());
+    ASSERT_EQ(bound->hub.coordinator_thread_id, inside.id);
+    ASSERT_EQ(ui::hub_rows(state).size(), 2u);
+    auto meta = store->load_meta(inside.id);
+    ASSERT_TRUE(meta.ok);
+    ASSERT_EQ(meta.value().title, std::string("Existing thread"));
+    ASSERT_EQ(state.toasts.back().title, std::string("Hub bound"));
+
+    // Unknown thread id is rejected visibly.
+    toasts_before = state.toasts.size();
+    ASSERT_FALSE(ui::hub_bind_thread(state, project_b, "no-such-thread-id", HubAppearance{})
+                     .has_value());
+    ASSERT_EQ(state.toasts.size(), toasts_before + 1);
+    ASSERT_TRUE(state.toasts.back().is_error);
+
+    // Coexistence (6497462): binding an EPHEMERAL draft promotes it through
+    // the draft system's own persist_ephemeral_draft path first, then binds —
+    // the core resolves coordinators through the SessionStore, so a durable
+    // hub cannot point at a memory-only draft.
+    const fs::path project_d = home.dir / "proj-d";
+    fs::create_directories(project_d);
+    const std::string draft_id = state.create_new_thread(project_d);
+    ASSERT_FALSE(draft_id.empty());
+    ASSERT_TRUE(state.is_ephemeral_draft(draft_id));
+    auto bound_draft = ui::hub_bind_thread(state, project_d, draft_id, HubAppearance{});
+    ASSERT_TRUE(bound_draft.has_value());
+    ASSERT_EQ(bound_draft->hub.coordinator_thread_id, draft_id);
+    ASSERT_FALSE(state.is_ephemeral_draft(draft_id));  // promoted, not bypassed
+    ASSERT_TRUE(store->load_meta(draft_id).ok);
+    ASSERT_EQ(ui::hub_rows(state).size(), 3u);
+}
+
+// ---------------------------------------------------------------------------
+// pending-approval badge refresh (computed by the core, refreshed by the UI)
+// ---------------------------------------------------------------------------
+TEST(hubs_ui_approval_badge_refresh) {
+    TestHomeGuard home("gc_hubs_ui_badge");
+    const fs::path project = home.dir / "proj-a";
+    fs::create_directories(project);
+
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(Config::defaults(), store, nullptr);
+    state.active_cwd = project;
+    state.reload_sessions();
+
+    auto created = ui::hub_create_for_project(state, project, HubAppearance{});
+    ASSERT_TRUE(created.has_value());
+    ASSERT_EQ(ui::hub_rows(state).size(), 1u);
+    ASSERT_EQ(ui::hub_rows(state)[0].pending_approval_count, size_t{0});
+
+    // Seed a waiting approval whose workflow file lies INSIDE the hub project
+    // (through the core directly, like another process would).
+    ASSERT_TRUE(hubs_ui_make_approval("run-badge-1", created->hub.project_path / "wf.json"));
+    ASSERT_TRUE(ui::refresh_hubs(state, true));
+    ASSERT_EQ(ui::hub_rows(state)[0].pending_approval_count, size_t{1});
+
+    // An approval outside the project is not charged to the hub.
+    ASSERT_TRUE(hubs_ui_make_approval("run-badge-2", home.dir / "elsewhere" / "wf.json"));
+    (void)ui::refresh_hubs(state, true);
+    ASSERT_EQ(ui::hub_rows(state)[0].pending_approval_count, size_t{1});
+
+    // Throttled refresh does not re-read within the interval (same pattern as
+    // the approval list): the forced refresh above just ran.
+    ASSERT_FALSE(ui::refresh_hubs(state, false));
+
+    // The run is answered elsewhere: its record leaves the waiting state and
+    // the badge drops on the next forced refresh.
+    {
+        WorkflowRunRecord rec;
+        rec.run_id = "run-badge-1";
+        rec.workflow_name = "hubs-ui-test";
+        rec.workflow_file = (created->hub.project_path / "wf.json").string();
+        rec.status = WorkflowRunStatus::Completed;
+        rec.created_at = 1;
+        rec.started_at = 1;
+        ASSERT_TRUE(save_workflow_run(rec).ok);
+    }
+    (void)ui::refresh_hubs(state, true);
+    ASSERT_EQ(ui::hub_rows(state)[0].pending_approval_count, size_t{0});
+
+    // Regression pin for review low (1): API-written records keep correct
+    // badges even after the project directory is deleted (the hand-edited
+    // trailing-slash undercount is a CORE low owned by the parent's core
+    // patch; this UI creates only API-written records). The record stays
+    // listable with project_exists=false and the count still computed.
+    ASSERT_TRUE(hubs_ui_make_approval("run-badge-3", created->hub.project_path / "wf2.json"));
+    (void)ui::refresh_hubs(state, true);
+    ASSERT_EQ(ui::hub_rows(state)[0].pending_approval_count, size_t{1});
+    fs::remove_all(project);
+    (void)ui::refresh_hubs(state, true);
+    const auto rows_after_delete = ui::hub_rows(state);  // named: find returns a pointer into it
+    const HubSummary* stale = hubs_ui_find(rows_after_delete, created->hub.id);
+    ASSERT_TRUE(stale != nullptr);
+    ASSERT_FALSE(stale->project_exists);
+    ASSERT_EQ(stale->pending_approval_count, size_t{1});
+}
+
+// ---------------------------------------------------------------------------
+// stale path + corrupt-record recovery without bricking valid rows, with the
+// visible quarantine notice (review low 2)
+// ---------------------------------------------------------------------------
+TEST(hubs_ui_stale_and_corrupt_recovery) {
+    TestHomeGuard home("gc_hubs_ui_stale");
+    const fs::path project_a = home.dir / "proj-a";
+    const fs::path project_b = home.dir / "proj-b";
+    fs::create_directories(project_a);
+    fs::create_directories(project_b);
+
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(Config::defaults(), store, nullptr);
+    state.active_cwd = project_a;
+    state.reload_sessions();
+
+    auto created_a = ui::hub_create_for_project(state, project_a, HubAppearance{});
+    auto created_b = ui::hub_create_for_project(state, project_b, HubAppearance{});
+    ASSERT_TRUE(created_a.has_value() && created_b.has_value());
+    ASSERT_EQ(ui::hub_rows(state).size(), 2u);
+
+    ui::ShellView shell(state);
+    MockUiRenderer renderer;
+    auto render_pass = [&]() {
+        renderer.clear_frame();
+        ui::Rect main_rc, insp_rc;
+        shell.render_frame(renderer, renderer.vp, main_rc, insp_rc);
+        shell.render_overlays(renderer, renderer.vp);
+    };
+
+    // Stale path: delete project B's directory. The record stays listable,
+    // flagged project_exists=false with a visible "project missing" marker;
+    // the valid row A is unaffected.
+    fs::remove_all(project_b);
+    ASSERT_TRUE(ui::refresh_hubs(state, true));
+    auto rows = ui::hub_rows(state);
+    ASSERT_EQ(rows.size(), 2u);
+    const HubSummary* stale_b = hubs_ui_find(rows, created_b->hub.id);
+    const HubSummary* valid_a = hubs_ui_find(rows, created_a->hub.id);
+    ASSERT_TRUE(stale_b != nullptr && valid_a != nullptr);
+    ASSERT_FALSE(stale_b->project_exists);
+    ASSERT_TRUE(valid_a->project_exists);
+    state.toasts.clear();
+    render_pass();
+    ASSERT_TRUE(renderer.has_text_containing("Hubs"));
+    ASSERT_TRUE(renderer.has_text_containing("project missing"));
+
+    // Switching to the stale hub still works while its coordinator thread
+    // loads (the thread outlives the project directory)...
+    ASSERT_TRUE(ui::hub_open_coordinator(state, created_b->hub.id));
+    ASSERT_EQ(state.active_session_id, created_b->hub.coordinator_thread_id);
+    // ...and the stale record is removable by id.
+    ASSERT_TRUE(ui::hub_remove_by_id(state, created_b->hub.id));
+    ASSERT_EQ(ui::hub_rows(state).size(), 1u);
+
+    // Coordinator-thread-missing stale case: delete the thread's meta file;
+    // the row stays listable with an error, switching refuses with a visible
+    // toast, and removal still works.
+    const std::string coord_a = created_a->hub.coordinator_thread_id;
+    fs::remove(SessionStore::sessions_dir() / (coord_a + ".meta.json"));
+    (void)ui::refresh_hubs(state, true);
+    rows = ui::hub_rows(state);
+    ASSERT_EQ(rows.size(), 1u);
+    ASSERT_FALSE(rows[0].coordinator.has_value());
+    ASSERT_FALSE(rows[0].coordinator_error.empty());
+    state.toasts.clear();
+    render_pass();
+    ASSERT_TRUE(renderer.has_text_containing("thread missing"));
+    const size_t toasts_before = state.toasts.size();
+    ASSERT_FALSE(ui::hub_open_coordinator(state, created_a->hub.id));
+    ASSERT_EQ(state.toasts.size(), toasts_before + 1);
+    ASSERT_TRUE(state.toasts.back().is_error);
+    ASSERT_EQ(state.toasts.back().title, std::string("Coordinator thread unavailable"));
+    ASSERT_TRUE(ui::hub_remove_by_id(state, created_a->hub.id));
+    ASSERT_TRUE(ui::hub_rows(state).empty());
+
+    // Corrupt-record recovery: inject a semantically invalid row next to a
+    // valid one. The core quarantines the bad row (review low 2: the list API
+    // is silent about it) and keeps the valid row; the UI surfaces a visible
+    // quarantine notice instead of silently dropping the row.
+    auto created_c = ui::hub_create_for_project(state, project_a, HubAppearance{});
+    ASSERT_TRUE(created_c.has_value());
+    {
+        const fs::path records = hubs_records_path();
+        std::string parse_error;
+        auto root = Json::parse(read_file(records), &parse_error);
+        ASSERT_TRUE(root.has_value());
+        Json broken = Json::object();
+        broken["id"] = "broken-row-1";
+        broken["project_path"] = "relative/not-absolute";  // invalid: must be absolute
+        broken["coordinator_thread_id"] = "nonexistent-thread";
+        broken["coordinator_name"] = "Broken";
+        (*root)["hubs"].push_back(std::move(broken));
+        write_file(records, root->dump(2));
+    }
+    (void)ui::refresh_hubs(state, true);
+    rows = ui::hub_rows(state);
+    ASSERT_EQ(rows.size(), 1u);  // only the valid row remains listed
+    ASSERT_EQ(rows[0].hub.id, created_c->hub.id);
+    ASSERT_TRUE(ui::hub_last_error(state).empty());
+    // The broken row was preserved under quarantine, not silently dropped...
+    ASSERT_TRUE(fs::is_directory(hubs_quarantine_dir()));
+    ASSERT_TRUE(ui::hub_quarantined_count(state) >= 1u);
+    // ...and the UI renders the visible notice.
+    state.toasts.clear();
+    render_pass();
+    ASSERT_TRUE(renderer.has_text_containing("quarantined"));
+    // The valid row still switches and removes cleanly.
+    ASSERT_TRUE(ui::hub_open_coordinator(state, created_c->hub.id));
+    ASSERT_TRUE(ui::hub_remove_by_id(state, created_c->hub.id));
+
+    // Whole-store corruption: an unparseable hubs.json is moved aside by the
+    // core with a reason sidecar; the UI recovers to an empty, healthy list
+    // (plus the quarantine notice) instead of bricking.
+    auto created_d = ui::hub_create_for_project(state, project_a, HubAppearance{});
+    ASSERT_TRUE(created_d.has_value());
+    write_file(hubs_records_path(), "{not valid json");
+    (void)ui::refresh_hubs(state, true);
+    ASSERT_TRUE(ui::hub_rows(state).empty());
+    ASSERT_TRUE(ui::hub_last_error(state).empty());
+    ASSERT_TRUE(ui::hub_quarantined_count(state) >= 1u);
+    state.toasts.clear();
+    render_pass();
+    ASSERT_TRUE(renderer.has_text_containing("quarantined"));
+    // Recovery: a fresh create works on the recovered store.
+    auto created_e = ui::hub_create_for_project(state, project_a, HubAppearance{});
+    ASSERT_TRUE(created_e.has_value());
+    ASSERT_EQ(ui::hub_rows(state).size(), 1u);
+}
+
+// ---------------------------------------------------------------------------
+// appearance roundtrip: icon/color/name persist and map to glyphs/tints;
+// invalid appearance is rejected visibly
+// ---------------------------------------------------------------------------
+TEST(hubs_ui_appearance_roundtrip) {
+    TestHomeGuard home("gc_hubs_ui_appearance");
+    const fs::path project = home.dir / "proj-a";
+    fs::create_directories(project);
+
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(Config::defaults(), store, nullptr);
+    state.active_cwd = project;
+    state.reload_sessions();
+
+    HubAppearance appearance;
+    appearance.coordinator_name = "Design Hub";
+    appearance.coordinator_icon = "flask";
+    appearance.coordinator_color = "cyan";
+    auto created = ui::hub_create_for_project(state, project, appearance);
+    ASSERT_TRUE(created.has_value());
+    ASSERT_EQ(created->hub.coordinator_icon, std::string("flask"));
+    ASSERT_EQ(created->hub.coordinator_color, std::string("cyan"));
+
+    // The coordinator SessionMeta carries the identity into the existing
+    // fields (title, pinned, sidebar_color as packed 0xRRGGBB).
+    auto meta = store->load_meta(created->hub.coordinator_thread_id);
+    ASSERT_TRUE(meta.ok);
+    ASSERT_EQ(meta.value().title, std::string("Design Hub"));
+    ASSERT_TRUE(meta.value().pinned);
+    ASSERT_TRUE(meta.value().sidebar_color.has_value());
+    ASSERT_EQ(*meta.value().sidebar_color, uint32_t{0x06B6D4});
+
+    // Roundtrip through the cache (backed by a fresh core read): the
+    // appearance survives and maps to the same glyph/color.
+    auto rows = ui::hub_rows(state);
+    ASSERT_EQ(rows.size(), 1u);
+    ASSERT_EQ(rows[0].hub.coordinator_name, std::string("Design Hub"));
+    ASSERT_EQ(rows[0].hub.coordinator_icon, std::string("flask"));
+    ASSERT_EQ(rows[0].hub.coordinator_color, std::string("cyan"));
+    ASSERT_TRUE(ui::hub_icon_for_key(rows[0].hub.coordinator_icon) == ui::IconId::Commit);
+    auto rgb = ui::hub_color_for_key(rows[0].hub.coordinator_color);
+    ASSERT_TRUE(rgb.has_value());
+    ASSERT_EQ(*rgb, uint32_t{0x06B6D4});
+
+    // Unknown keys fall back safely (forward-compatible reads).
+    ASSERT_TRUE(ui::hub_icon_for_key("no-such-icon") == ui::hub_icon_for_key("hub"));
+    ASSERT_FALSE(ui::hub_color_for_key("no-such-color").has_value());
+    ASSERT_FALSE(ui::hub_color_for_key("default").has_value());
+
+    // The sidebar renders the coordinator identity (name + Hubs section).
+    // Toasts cleared so their text cannot satisfy the assertion for us.
+    ui::ShellView shell(state);
+    MockUiRenderer renderer;
+    state.toasts.clear();
+    renderer.clear_frame();
+    ui::Rect main_rc, insp_rc;
+    shell.render_frame(renderer, renderer.vp, main_rc, insp_rc);
+    shell.render_overlays(renderer, renderer.vp);
+    ASSERT_TRUE(renderer.has_text_containing("Hubs"));
+    ASSERT_TRUE(renderer.has_text_containing("Design Hub"));
+
+    // Invalid appearance is rejected by core validation with a visible error
+    // toast; no hub is created.
+    HubAppearance bad;
+    bad.coordinator_icon = "not-a-real-icon";
+    const size_t before = state.toasts.size();
+    ASSERT_FALSE(ui::hub_create_for_project(state, home.dir, bad).has_value());
+    ASSERT_EQ(state.toasts.size(), before + 1);
+    ASSERT_TRUE(state.toasts.back().is_error);
+    ASSERT_EQ(state.toasts.back().title, std::string("Couldn't create hub"));
+    ASSERT_EQ(ui::hub_rows(state).size(), 1u);
+}
+
+// ---------------------------------------------------------------------------
+// palette keyboard activation: create / switch / remove (with confirm
+// overlay Enter + Esc) / bind — all driven through real key events — plus
+// PaletteAction dispatch coexistence with the 6497462 Projects section
+// ---------------------------------------------------------------------------
+TEST(hubs_ui_palette_keyboard_activation) {
+    TestHomeGuard home("gc_hubs_ui_palette");
+    const fs::path project = home.dir / "proj-a";
+    fs::create_directories(project);
+
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(Config::defaults(), store, nullptr);
+    state.active_cwd = project;
+    state.reload_sessions();
+    ui::ShellView shell(state);
+    MockUiRenderer renderer;
+
+    auto render_pass = [&]() {
+        renderer.clear_frame();
+        ui::Rect main_rc, insp_rc;
+        shell.render_frame(renderer, renderer.vp, main_rc, insp_rc);
+        shell.render_overlays(renderer, renderer.vp);
+    };
+    auto key = [&](ui::KeyCode k) {
+        ui::InputEvent ev;
+        ev.type = ui::InputEvent::Type::KeyDown;
+        ev.key = k;
+        return shell.handle_event(ev, renderer.vp);
+    };
+    auto type_text = [&](const std::string& text) {
+        ui::InputEvent ev;
+        ev.type = ui::InputEvent::Type::TextInput;
+        ev.text = text;
+        return shell.handle_event(ev, renderer.vp);
+    };
+    auto open_palette = [&]() {
+        ui::InputEvent ev;
+        ev.type = ui::InputEvent::Type::KeyDown;
+        ev.key = ui::KeyCode::Char;
+        ev.mods.cmd = true;
+        ev.codepoint = 'k';
+        if (!shell.handle_event(ev, renderer.vp)) return false;
+        return state.command_palette_open;
+    };
+
+    // 1. Create via keyboard: cmd+k, type "create hub", Enter.
+    ASSERT_TRUE(open_palette());
+    render_pass();  // fresh-open frame initializes the palette (clears query) before typing
+    type_text("create hub");
+    render_pass();
+    ASSERT_TRUE(renderer.has_text_containing("Create hub for current project"));
+    ASSERT_TRUE(key(ui::KeyCode::Enter));
+    ASSERT_FALSE(state.command_palette_open);
+    auto rows = ui::hub_rows(state);
+    ASSERT_EQ(rows.size(), 1u);
+    const std::string hub_id = rows[0].hub.id;
+    const std::string coordinator_id = rows[0].hub.coordinator_thread_id;
+    // Default appearance: coordinator name = project basename.
+    ASSERT_EQ(rows[0].hub.coordinator_name, std::string("proj-a"));
+
+    // 2. Remove via keyboard with Esc cancel first: cmd+k, "remove hub",
+    // Enter opens the confirmation overlay (never removes directly).
+    ASSERT_TRUE(open_palette());
+    render_pass();
+    type_text("remove hub");
+    render_pass();
+    ASSERT_TRUE(renderer.has_text_containing("Remove hub: proj-a"));
+    ASSERT_TRUE(key(ui::KeyCode::Enter));
+    ASSERT_FALSE(state.command_palette_open);
+    render_pass();
+    // The confirmation overlay is visible and states the non-destructive
+    // behavior.
+    ASSERT_TRUE(renderer.has_text_containing("Remove hub?"));
+    ASSERT_TRUE(renderer.has_text_containing("coordinator thread and its transcript are kept"));
+    ASSERT_EQ(ui::hub_rows(state).size(), 1u);  // not removed yet
+    // Esc cancels: the hub survives.
+    ASSERT_TRUE(key(ui::KeyCode::Escape));
+    render_pass();
+    ASSERT_FALSE(renderer.has_text_containing("Remove hub?"));
+    ASSERT_EQ(ui::hub_rows(state).size(), 1u);
+
+    // 3. Remove via keyboard with Enter confirm.
+    ASSERT_TRUE(open_palette());
+    render_pass();
+    type_text("remove hub");
+    ASSERT_TRUE(key(ui::KeyCode::Enter));
+    render_pass();
+    ASSERT_TRUE(renderer.has_text_containing("Remove hub?"));
+    ASSERT_TRUE(key(ui::KeyCode::Enter));  // confirm
+    ASSERT_TRUE(ui::hub_rows(state).empty());
+    ASSERT_EQ(state.toasts.back().title, std::string("Hub removed"));
+    // Non-destructive: the coordinator session still exists.
+    ASSERT_TRUE(store->load_meta(coordinator_id).ok);
+
+    // 4. Bind via keyboard on a FRESH project. At this base create_new_thread
+    // is memory-only (ephemeral draft); binding promotes it through the draft
+    // system's own path before the core can resolve it.
+    const fs::path project_b = home.dir / "proj-b";
+    fs::create_directories(project_b);
+    const std::string thread_id = state.create_new_thread(project_b);
+    ASSERT_FALSE(thread_id.empty());
+    ASSERT_TRUE(state.is_ephemeral_draft(thread_id));
+    ASSERT_TRUE(state.route == ui::RouteKind::Thread);
+    ASSERT_TRUE(open_palette());
+    render_pass();
+    type_text("bind active");
+    render_pass();
+    ASSERT_TRUE(renderer.has_text_containing("Bind active thread as hub coordinator"));
+    ASSERT_TRUE(key(ui::KeyCode::Enter));
+    rows = ui::hub_rows(state);
+    ASSERT_EQ(rows.size(), 1u);
+    ASSERT_EQ(rows[0].hub.coordinator_thread_id, thread_id);
+    ASSERT_EQ(rows[0].hub.coordinator_name, std::string("proj-b"));
+    // Coexistence: the draft was promoted (not bypassed) and is now persisted.
+    ASSERT_FALSE(state.is_ephemeral_draft(thread_id));
+    ASSERT_TRUE(store->load_meta(thread_id).ok);
+
+    // 5. PaletteAction dispatch coexistence with the Projects section: querying
+    // "proj-b" matches SelectProject (Projects) AND OpenHub/RemoveHub (Hubs).
+    // Enter on the first match must run SelectProject (their behavior
+    // preserved); Down+Enter must run OpenHub (ours).
+    state.navigate(ui::RouteKind::Home);
+    ASSERT_TRUE(open_palette());
+    render_pass();
+    type_text("proj-b");
+    render_pass();
+    ASSERT_TRUE(renderer.has_text_containing("Hubs"));
+    ASSERT_TRUE(key(ui::KeyCode::Enter));  // first match = SelectProject
+    ASSERT_FALSE(state.command_palette_open);
+    // select_project on a different existing project: active_cwd switches,
+    // session cleared, Home route; tabs and the hub are untouched.
+    ASSERT_EQ(state.active_cwd.generic_string(), project_b.generic_string());
+    ASSERT_TRUE(state.route == ui::RouteKind::Home);
+    ASSERT_TRUE(state.active_session_id.empty());
+    ASSERT_EQ(ui::hub_rows(state).size(), 1u);
+
+    // Reopen: Down moves past SelectProject to the Hubs-section OpenHub entry.
+    ASSERT_TRUE(open_palette());
+    render_pass();
+    type_text("proj-b");
+    render_pass();
+    ASSERT_TRUE(key(ui::KeyCode::Down));
+    ASSERT_TRUE(key(ui::KeyCode::Enter));
+    ASSERT_TRUE(state.route == ui::RouteKind::Thread);
+    ASSERT_EQ(state.active_session_id, thread_id);
+    (void)hub_id;
+}
+
+// ---------------------------------------------------------------------------
+// sidebar mouse path: row click switches, hover remove button opens the
+// confirmation overlay, overlay buttons work by click
+// ---------------------------------------------------------------------------
+TEST(hubs_ui_sidebar_mouse_and_confirm_overlay) {
+    TestHomeGuard home("gc_hubs_ui_mouse");
+    const fs::path project = home.dir / "proj-a";
+    fs::create_directories(project);
+
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(Config::defaults(), store, nullptr);
+    state.active_cwd = project;
+    state.sidebar_width = ui::metrics::SIDEBAR_DEFAULT_WIDTH;
+    state.reload_sessions();
+
+    auto created = ui::hub_create_for_project(state, project, HubAppearance{});
+    ASSERT_TRUE(created.has_value());
+    const std::string hub_id = created->hub.id;
+    const std::string coordinator_id = created->hub.coordinator_thread_id;
+
+    ui::ShellView shell(state);
+    MockUiRenderer renderer;
+    auto render_pass = [&]() {
+        renderer.clear_frame();
+        ui::Rect main_rc, insp_rc;
+        shell.render_frame(renderer, renderer.vp, main_rc, insp_rc);
+        shell.render_overlays(renderer, renderer.vp);
+    };
+    auto click_at = [&](ui::Point p) {
+        ui::InputEvent ev;
+        ev.type = ui::InputEvent::Type::MouseDown;
+        ev.button = 0;
+        ev.pos = p;
+        return shell.handle_event(ev, renderer.vp);
+    };
+    auto move_to = [&](ui::Point p) {
+        ui::InputEvent ev;
+        ev.type = ui::InputEvent::Type::MouseMove;
+        ev.pos = p;
+        return shell.handle_event(ev, renderer.vp);
+    };
+
+    // Clear transient toasts: their text renders after the sidebar and would
+    // collide with box_of lookups for coordinate-based clicks.
+    state.toasts.clear();
+    // The hub row renders with the coordinator identity.
+    render_pass();
+    auto name_box = renderer.box_of("proj-a");
+    ASSERT_TRUE(name_box.has_value());
+
+    // Hover the row, then click the trailing remove button (22px button at the
+    // row's right edge: panel.right() - 38 .. panel.right() - 16).
+    move_to({name_box->x + 4.f, name_box->y + name_box->h * 0.5f});
+    render_pass();
+    const float panel_right = ui::metrics::RAIL_WIDTH + state.sidebar_width;
+    const ui::Point remove_pt{panel_right - 27.f, name_box->y + name_box->h * 0.5f};
+    ASSERT_TRUE(click_at(remove_pt));
+    render_pass();
+    // The confirmation overlay opened (clear confirmation, not instant remove).
+    ASSERT_TRUE(renderer.has_text_containing("Remove hub?"));
+    ASSERT_EQ(ui::hub_rows(state).size(), 1u);
+
+    // Click "Cancel": overlay closes, hub survives.
+    auto cancel_box = renderer.box_of("Cancel");
+    ASSERT_TRUE(cancel_box.has_value());
+    ASSERT_TRUE(click_at({cancel_box->x + 4.f, cancel_box->y + cancel_box->h * 0.5f}));
+    render_pass();
+    ASSERT_FALSE(renderer.has_text_containing("Remove hub?"));
+    ASSERT_EQ(ui::hub_rows(state).size(), 1u);
+
+    // Open again via the hover remove button and click "Remove hub".
+    move_to({name_box->x + 4.f, name_box->y + name_box->h * 0.5f});
+    render_pass();
+    name_box = renderer.box_of("proj-a");
+    ASSERT_TRUE(name_box.has_value());
+    ASSERT_TRUE(click_at({panel_right - 27.f, name_box->y + name_box->h * 0.5f}));
+    render_pass();
+    ASSERT_TRUE(renderer.has_text_containing("Remove hub?"));
+    auto remove_box = renderer.box_of("Remove hub");
+    ASSERT_TRUE(remove_box.has_value());
+    ASSERT_TRUE(click_at({remove_box->x + 4.f, remove_box->y + remove_box->h * 0.5f}));
+    ASSERT_TRUE(ui::hub_rows(state).empty());
+    // Non-destructive: the coordinator thread survives.
+    ASSERT_TRUE(store->load_meta(coordinator_id).ok);
+
+    // Row click switches to the coordinator: recreate, then click the row.
+    auto created2 = ui::hub_create_for_project(state, project, HubAppearance{});
+    ASSERT_TRUE(created2.has_value());
+    state.navigate(ui::RouteKind::Home);
+    state.toasts.clear();
+    render_pass();
+    name_box = renderer.box_of("proj-a");
+    ASSERT_TRUE(name_box.has_value());
+    ASSERT_TRUE(click_at({name_box->x + 4.f, name_box->y + name_box->h * 0.5f}));
+    ASSERT_TRUE(state.route == ui::RouteKind::Thread);
+    ASSERT_EQ(state.active_session_id, created2->hub.coordinator_thread_id);
+    (void)hub_id;
+}
+
+// ---------------------------------------------------------------------------
+// existing sidebar / navigation / snooze / tabs / drafts / queue preservation
+// under the HEAD ephemeral-draft semantics (6497462)
+// ---------------------------------------------------------------------------
+TEST(hubs_ui_existing_sidebar_navigation_preserved) {
+    TestHomeGuard home("gc_hubs_ui_regress");
+    const fs::path project = home.dir / "proj-a";
+    fs::create_directories(project);
+
+    auto store = std::make_shared<SessionStore>(2);
+    SessionMeta normal = SessionMeta::create_new(project, "zzunknownprovider/model-x");
+    normal.title = "Normal thread";
+    normal.queue.push_back("queued follow-up");
+    normal.draft = "half-written draft";
+    ASSERT_TRUE(store->save_meta(normal).ok);
+    SessionMeta snoozed = SessionMeta::create_new(project, "zzunknownprovider/model-x");
+    snoozed.title = "Snoozed thread";
+    snoozed.snoozed_until = unix_time_ms() + 3600000;
+    ASSERT_TRUE(store->save_meta(snoozed).ok);
+    // A persisted but empty thread: HEAD semantics fail visible (never hidden
+    // merely for lacking title/messages).
+    SessionMeta persisted_empty = SessionMeta::create_new(project, "zzunknownprovider/model-x");
+    ASSERT_TRUE(store->save_meta(persisted_empty).ok);
+
+    ui::AppState state(Config::defaults(), store, nullptr);
+    state.active_cwd = project;
+    state.reload_sessions();
+
+    // Ephemeral draft through the real HEAD creation path (memory-only), then
+    // navigate away so it becomes hideable.
+    const std::string draft_id = state.create_new_thread(project);
+    ASSERT_TRUE(state.is_ephemeral_draft(draft_id));
+    state.open_thread(normal.id);
+
+    // Distinct coordinator name keeps render assertions specific (the default
+    // name would collide with the project/thread labels).
+    HubAppearance regress_appearance;
+    regress_appearance.coordinator_name = "Regress Hub";
+    auto created = ui::hub_create_for_project(state, project, regress_appearance);
+    ASSERT_TRUE(created.has_value());
+
+    // HEAD draft predicate preserved: ephemeral+untitled+inactive+no-turns
+    // hides; persisted-empty fails visible; hub operations never promote or
+    // discard drafts.
+    const SessionMeta* draft_meta = nullptr;
+    const SessionMeta* persisted_empty_meta = nullptr;
+    for (const auto& m : state.sessions) {
+        if (m.id == draft_id) draft_meta = &m;
+        if (m.id == persisted_empty.id) persisted_empty_meta = &m;
+    }
+    ASSERT_TRUE(draft_meta != nullptr && persisted_empty_meta != nullptr);
+    ASSERT_TRUE(ui::session_is_empty_draft(state, *draft_meta));
+    ASSERT_FALSE(ui::session_is_empty_draft(state, *persisted_empty_meta));
+    ASSERT_TRUE(state.is_ephemeral_draft(draft_id));  // still a draft after hub create
+
+    ui::ShellView shell(state);
+    MockUiRenderer renderer;
+    auto render_pass = [&]() {
+        renderer.clear_frame();
+        ui::Rect main_rc, insp_rc;
+        shell.render_frame(renderer, renderer.vp, main_rc, insp_rc);
+        shell.render_overlays(renderer, renderer.vp);
+    };
+    auto click_at = [&](ui::Point p) {
+        ui::InputEvent ev;
+        ev.type = ui::InputEvent::Type::MouseDown;
+        ev.button = 0;
+        ev.pos = p;
+        return shell.handle_event(ev, renderer.vp);
+    };
+
+    // Expand the (default-collapsed) Snoozed section so its row is visible.
+    state.expanded_projects["__snoozed__"] = true;
+    state.toasts.clear();
+    render_pass();
+    // Existing sections still render alongside the new Hubs section.
+    ASSERT_TRUE(renderer.has_text_containing("Projects"));
+    ASSERT_TRUE(renderer.has_text_containing("Normal thread"));
+    ASSERT_TRUE(renderer.has_text_containing("Snoozed"));
+    ASSERT_TRUE(renderer.has_text_containing("Snoozed thread"));
+    ASSERT_TRUE(renderer.has_text_containing("Hubs"));
+    ASSERT_TRUE(renderer.has_text_containing("Regress Hub"));
+
+    // Sidebar filter applies to hub rows (filter to a hub): a non-matching
+    // filter hides the hub row; clearing restores it. (Toasts cleared; the
+    // distinct hub name cannot collide with tab pills at this point.)
+    state.sidebar_filter = "no-such-hub-name";
+    render_pass();
+    ASSERT_FALSE(renderer.has_text_containing("Regress Hub"));
+    state.sidebar_filter.clear();
+    render_pass();
+    ASSERT_TRUE(renderer.has_text_containing("Regress Hub"));
+
+    // Snooze partitioning is unchanged by hub operations.
+    std::vector<const SessionMeta*> active_ptrs;
+    std::vector<const SessionMeta*> snoozed_ptrs;
+    ui::partition_snoozed_sessions(state, unix_time_ms(), active_ptrs, snoozed_ptrs);
+    bool snoozed_found = false;
+    for (const SessionMeta* m : snoozed_ptrs) {
+        if (m->id == snoozed.id) snoozed_found = true;
+    }
+    ASSERT_TRUE(snoozed_found);
+
+    // Tabs and navigation history survive hub operations. Tabs so far: the
+    // ephemeral draft tab + the normal thread tab.
+    ASSERT_EQ(state.tabs.size(), 2u);
+    ASSERT_TRUE(ui::hub_open_coordinator(state, created->hub.id));
+    ASSERT_EQ(state.active_session_id, created->hub.coordinator_thread_id);
+    ASSERT_EQ(state.tabs.size(), 3u);
+    state.go_back();
+    ASSERT_EQ(state.active_session_id, normal.id);
+    state.go_forward();
+    ASSERT_EQ(state.active_session_id, created->hub.coordinator_thread_id);
+
+    // Queue and draft fields on the pre-existing persisted thread are
+    // untouched (hub mutations never write session metadata).
+    auto normal_meta = store->load_meta(normal.id);
+    ASSERT_TRUE(normal_meta.ok);
+    ASSERT_EQ(normal_meta.value().queue.size(), 1u);
+    ASSERT_EQ(normal_meta.value().queue[0], std::string("queued follow-up"));
+    ASSERT_EQ(normal_meta.value().draft, std::string("half-written draft"));
+
+    // Thread row click navigation still works with the Hubs section present.
+    render_pass();
+    auto row = renderer.box_of("Normal thread");
+    ASSERT_TRUE(row.has_value());
+    ASSERT_TRUE(click_at({row->x + 4.f, row->y + row->h * 0.5f}));
+    ASSERT_TRUE(state.route == ui::RouteKind::Thread);
+    ASSERT_EQ(state.active_session_id, normal.id);
+
+    // Hub removal leaves the pre-existing threads, tabs, drafts, and queue
+    // intact.
+    ASSERT_TRUE(ui::hub_remove_by_id(state, created->hub.id));
+    ASSERT_EQ(state.tabs.size(), 3u);  // all tabs still open
+    auto normal_after = store->load_meta(normal.id);
+    ASSERT_TRUE(normal_after.ok);
+    ASSERT_EQ(normal_after.value().queue.size(), 1u);
+    auto empty_after = store->load_meta(persisted_empty.id);
+    ASSERT_TRUE(empty_after.ok);
+    ASSERT_TRUE(empty_after.value().title.empty());
+    // The ephemeral draft is still a draft (never promoted/discarded by hub
+    // operations) and still tracked by the draft system.
+    ASSERT_TRUE(state.is_ephemeral_draft(draft_id));
+    ASSERT_TRUE(state.ephemeral_drafts.find(draft_id) != state.ephemeral_drafts.end());
+}
+
+// ---------------------------------------------------------------------------
+// poll_agent_events coexistence (70334e7 PR-watch hook + approval hook + hub
+// hook share the one UI tick) and shared-list coherence
+// ---------------------------------------------------------------------------
+TEST(hubs_ui_poll_tick_coexistence) {
+    TestHomeGuard home("gc_hubs_ui_polltick");
+    const fs::path project = home.dir / "proj-a";
+    fs::create_directories(project);
+
+    auto store = std::make_shared<SessionStore>(2);
+    SessionMeta normal = SessionMeta::create_new(project, "zzunknownprovider/model-x");
+    normal.title = "Normal thread";
+    ASSERT_TRUE(store->save_meta(normal).ok);
+
+    ui::AppState state(Config::defaults(), store, nullptr);
+    state.active_cwd = project;
+    state.reload_sessions();
+
+    // Quiet tick: no toasts, snoozes, approvals, hubs, or PR-watch state in
+    // the isolated home -> every hook (approvals, PR-watch, hubs) is quiet.
+    ASSERT_FALSE(state.poll_agent_events());
+
+    // Both list subsystems coexist in one AppState: seed a waiting approval
+    // inside the hub project and force-refresh each list through its own path.
+    auto created = ui::hub_create_for_project(state, project, HubAppearance{});
+    ASSERT_TRUE(created.has_value());
+    ASSERT_TRUE(hubs_ui_make_approval("run-tick-1", created->hub.project_path / "wf.json"));
+    (void)ui::refresh_pending_approvals(state, true);
+    (void)ui::refresh_hubs(state, true);
+    ASSERT_EQ(ui::pending_approval_rows(state).size(), 1u);
+    ASSERT_EQ(ui::hub_rows(state).size(), 1u);
+    ASSERT_EQ(ui::hub_rows(state)[0].pending_approval_count, size_t{1});
+
+    // Answered elsewhere -> both lists drop it on their next forced refresh.
+    {
+        WorkflowRunRecord rec;
+        rec.run_id = "run-tick-1";
+        rec.workflow_name = "hubs-ui-test";
+        rec.workflow_file = (created->hub.project_path / "wf.json").string();
+        rec.status = WorkflowRunStatus::Completed;
+        rec.created_at = 1;
+        rec.started_at = 1;
+        ASSERT_TRUE(save_workflow_run(rec).ok);
+    }
+    (void)ui::refresh_pending_approvals(state, true);
+    (void)ui::refresh_hubs(state, true);
+    ASSERT_EQ(ui::pending_approval_rows(state).size(), 0u);
+    ASSERT_EQ(ui::hub_rows(state)[0].pending_approval_count, size_t{0});
+
+    // The shared tick path still runs the snooze sweep with all hooks
+    // present: expire a snooze in memory and poll once.
+    for (auto& m : state.sessions) {
+        if (m.id == normal.id) m.snoozed_until = 1;  // long past
+    }
+    ASSERT_TRUE(state.poll_agent_events());  // sweep fired -> changed
+    for (const auto& m : state.sessions) {
+        if (m.id == normal.id) ASSERT_EQ(m.snoozed_until, uint64_t{0});
+    }
+    bool awake_toast = false;
+    for (const auto& t : state.toasts) {
+        if (t.title == "Thread awake") awake_toast = true;
+    }
+    ASSERT_TRUE(awake_toast);
+    // Hub state survives the tick untouched.
+    ASSERT_EQ(ui::hub_rows(state).size(), 1u);
+}
+
+// ---------------------------------------------------------------------------
+// review low (3): mutation failure messaging never assumes nothing committed
+// and refreshes the list so the UI shows the true state before a retry
+// ---------------------------------------------------------------------------
+TEST(hubs_ui_failure_messaging_refreshes_state) {
+    TestHomeGuard home("gc_hubs_ui_failmsg");
+    const fs::path project = home.dir / "proj-a";
+    fs::create_directories(project);
+
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(Config::defaults(), store, nullptr);
+    state.active_cwd = project;
+    state.reload_sessions();
+
+    // Duplicate-create failure: the toast carries the core error plus the
+    // verify-before-retrying guidance, and the list still shows the truth.
+    ASSERT_TRUE(ui::hub_create_for_project(state, project, HubAppearance{}).has_value());
+    const size_t before = state.toasts.size();
+    ASSERT_FALSE(ui::hub_create_for_project(state, project, HubAppearance{}).has_value());
+    ASSERT_EQ(state.toasts.size(), before + 1);
+    ASSERT_TRUE(state.toasts.back().is_error);
+    ASSERT_TRUE(state.toasts.back().detail.find("verify") != std::string::npos ||
+                state.toasts.back().detail.find("refreshed") != std::string::npos ||
+                state.toasts.back().detail.find("reloaded") != std::string::npos);
+    ASSERT_EQ(ui::hub_rows(state).size(), 1u);
+
+    // Bind failure carries the same guidance.
+    SessionMeta outside = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    ASSERT_TRUE(store->save_meta(outside).ok);
+    state.reload_sessions();
+    const size_t before_bind = state.toasts.size();
+    ASSERT_FALSE(ui::hub_bind_thread(state, home.dir / "proj-b", outside.id, HubAppearance{})
+                     .has_value());
+    ASSERT_EQ(state.toasts.size(), before_bind + 1);
+    ASSERT_TRUE(state.toasts.back().is_error);
+    ASSERT_TRUE(state.toasts.back().detail.find("verify") != std::string::npos ||
+                state.toasts.back().detail.find("refreshed") != std::string::npos);
+}
+
+// ===========================================================================
 // Main
 // ===========================================================================
 

@@ -827,6 +827,13 @@ void ShellView::render_overlays(IRenderer& r, Size viewport) {
     } else {
         impl.shortcuts_was_open = false;
     }
+    if (!impl.hub_confirm_remove_id.empty()) {
+        impl.render_hub_confirm(r);
+    } else {
+        impl.hits.hub_confirm_card = Rect{};
+        impl.hits.hub_confirm_remove = Rect{};
+        impl.hits.hub_confirm_cancel = Rect{};
+    }
     impl.render_tooltip(r);
 }
 
@@ -840,7 +847,7 @@ void ShellView::Impl::render_tooltip(IRenderer& r) {
     AppState& st = state;
     // Never over modal overlays or open menus/popovers.
     if (st.command_palette_open || st.shortcuts_modal_open || !menu_thread_id.empty() ||
-        !open_usage_provider.empty()) {
+        !open_usage_provider.empty() || !hub_confirm_remove_id.empty()) {
         return;
     }
     const Theme& tk = r.theme();
@@ -934,6 +941,14 @@ bool ShellView::handle_event(const InputEvent& ev, Size viewport) {
     // Project picker is a modal popover even when its anchor lives in ChatView.
     if (project_picker_is_open(st)) {
         (void)impl.event_project_picker(ev);
+        impl.update_cursor();
+        return true;
+    }
+
+    // Hub removal confirmation is modal: it captures everything while open
+    // (Enter confirms, Esc/outside click aborts).
+    if (!impl.hub_confirm_remove_id.empty()) {
+        (void)impl.event_hub_confirm(ev);
         impl.update_cursor();
         return true;
     }

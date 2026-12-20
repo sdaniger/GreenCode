@@ -48,6 +48,12 @@ std::vector<shell::PaletteEntry> ShellView::Impl::build_palette_entries() const 
         {shell::PaletteAction::OpenFolder, "Open folder...", "", IconId::Folder},
         {shell::PaletteAction::OpenSettings, "Settings", "⌘,", IconId::Settings},
         {shell::PaletteAction::OpenShortcuts, "Keyboard shortcuts", "⌘/", IconId::Help},
+        // Synara-style hubs: create/bind go through the real core API; the
+        // icons mirror the sidebar's hub glyph mapping.
+        {shell::PaletteAction::CreateHubForCurrentProject, "Create hub for current project", "",
+         IconId::Workflows},
+        {shell::PaletteAction::BindActiveThreadAsHub, "Bind active thread as hub coordinator", "",
+         IconId::Pin},
     };
     for (const auto& def : kActions) {
         if (!matches(def.label)) continue;
@@ -111,16 +117,59 @@ std::vector<shell::PaletteEntry> ShellView::Impl::build_palette_entries() const 
         ++count;
     }
 
+    // Hubs (Synara-style project hubs): one switch entry plus one remove entry
+    // per cached hub row, ranked after Projects/Threads and before the goal
+    // launches. Rows carry the coordinator identity: mapped icon, coordinator
+    // color tint, and the project basename (+ pending-approval/stale hints).
+    for (const auto& summary : hub_rows(st)) {
+        const std::string name = summary.hub.coordinator_name.empty() ? summary.hub.id
+                                                                      : summary.hub.coordinator_name;
+        const std::string project_name = shell::path_basename(summary.hub.project_path);
+        const bool hub_match = matches(name) || matches(project_name);
+        if (hub_match) {
+            shell::PaletteEntry e;
+            e.action = shell::PaletteAction::OpenHub;
+            e.id = summary.hub.id;
+            e.label = name;
+            e.section = "Hubs";
+            e.icon = hub_icon_for_key(summary.hub.coordinator_icon);
+            e.accent_rgb = hub_color_for_key(summary.hub.coordinator_color);
+            std::string hint = project_name;
+            if (summary.pending_approval_count > 0) {
+                hint += " · " + std::to_string(summary.pending_approval_count) + " waiting";
+            }
+            if (!summary.project_exists) {
+                hint += " · project missing";
+            } else if (!summary.coordinator_error.empty()) {
+                hint += " · thread missing";
+            }
+            e.hint = std::move(hint);
+            out.push_back(std::move(e));
+        }
+        const std::string remove_label = "Remove hub: " + name;
+        if (hub_match || matches(remove_label)) {
+            shell::PaletteEntry rm;
+            rm.action = shell::PaletteAction::RemoveHub;
+            rm.id = summary.hub.id;
+            rm.label = remove_label;
+            rm.section = "Hubs";
+            rm.icon = IconId::Close;
+            rm.hint = project_name;
+            out.push_back(std::move(rm));
+        }
+    }
+
     // Goal-driven orchestration launches: when the user has typed something,
     // offer to launch a pipeline / fan-out with that text as the goal.
     //
-    // Ranking rationale (top to bottom): static actions > thread matches >
-    // goal launches. Static actions come first so an exact label match (e.g.
-    // searching "orchestration" to open the board) still wins on Enter.
-    // Thread matches come before the goal launches so searching a thread
-    // never pre-selects an orchestration launch. The goal-launch entries
-    // stay present whenever the query is non-empty: when nothing else
-    // matches they are the only entries and launch directly, as before.
+    // Ranking rationale (top to bottom): static actions > project matches >
+    // thread matches > hub matches > goal launches. Static actions come first
+    // so an exact label match (e.g. searching "orchestration" to open the
+    // board) still wins on Enter. Thread matches come before the goal
+    // launches so searching a thread never pre-selects an orchestration
+    // launch. The goal-launch entries stay present whenever the query is
+    // non-empty: when nothing else matches they are the only entries and
+    // launch directly, as before.
     if (!q.empty()) {
         std::string goal = palette_query;
         const size_t first = goal.find_first_not_of(" \t\n\r");
@@ -251,6 +300,36 @@ void ShellView::Impl::run_palette_action(const shell::PaletteEntry& entry) {
         case shell::PaletteAction::OpenThread:
             st.open_thread(entry.id);
             break;
+        case shell::PaletteAction::CreateHubForCurrentProject: {
+            const std::filesystem::path project = hub_context_project(st);
+            if (project.empty()) {
+                st.push_toast("Couldn't create hub", "No current project", true);
+                break;
+            }
+            // Default appearance: the core derives the coordinator name from
+            // the project basename and uses the "hub"/"default" icon/color.
+            (void)hub_create_for_project(st, project, HubAppearance{});
+            break;
+        }
+        case shell::PaletteAction::BindActiveThreadAsHub: {
+            if (st.active_session_id.empty()) {
+                st.push_toast("Couldn't bind hub",
+                              "Open the thread to designate as coordinator first", true);
+                break;
+            }
+            (void)hub_bind_thread(st, hub_context_project(st), st.active_session_id,
+                                  HubAppearance{});
+            break;
+        }
+        case shell::PaletteAction::OpenHub:
+            (void)hub_open_coordinator(st, entry.id);
+            break;
+        case shell::PaletteAction::RemoveHub:
+            // Clear confirmation: open the modal overlay; removal only happens
+            // on explicit confirm (Enter/click Remove), never directly from
+            // the palette. run_palette_action already closed the palette.
+            open_hub_confirm(entry.id);
+            break;
     }
 }
 
@@ -271,6 +350,9 @@ void ShellView::Impl::render_palette(IRenderer& r) {
         palette_selected = 0;
         palette_scroll = 0.f;
         palette_dirty = true;
+        // Fresh open: refresh the core-backed hub cache once so the palette's
+        // hub list/badges are current (user-initiated, not the 50 ms tick).
+        (void)refresh_hubs(state, true);
     }
     ensure_palette_entries();
 
@@ -364,6 +446,9 @@ void ShellView::Impl::render_palette(IRenderer& r) {
         if (e.action == shell::PaletteAction::OpenThread && !e.provider.empty()) {
             r.draw_provider_badge(e.provider, icon_rc,
                                   shell::provider_accent_color(e.provider, tk));
+        } else if (e.accent_rgb.has_value()) {
+            // Hub rows: the coordinator color tints the mapped icon.
+            r.draw_icon(e.icon, icon_rc, Color::hex(*e.accent_rgb));
         } else {
             r.draw_icon(e.icon, icon_rc, selected ? tk.foreground : tk.text_secondary);
         }

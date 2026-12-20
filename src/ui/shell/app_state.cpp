@@ -140,6 +140,83 @@ std::shared_ptr<ApprovalBook> find_approval_book(const AppState* st) {
 }
 
 // ---------------------------------------------------------------------------
+// Per-instance hub book (Synara-style project hubs)
+//
+// Same file-local-registry pattern as g_books/g_approvals: the cached
+// list_hubs() rows live here, keyed by AppState* and torn down in ~AppState,
+// so the public AppState header needs no new field. This book is a
+// READ-THROUGH UI CACHE ONLY — every mutation goes through the real core API
+// (create_hub/bind_hub/remove_hub_by_id), which owns validation, locking,
+// persistence, and quarantine; no second store exists. All core calls are
+// synchronous on the UI thread: they are small local file reads/writes
+// (hubs.json, one SessionMeta per hub, workflow-runs/*.json), throttled to
+// shell::kHubRefreshMs on the tick exactly like the approval list; no worker
+// threads are involved.
+// ---------------------------------------------------------------------------
+
+struct HubBook {
+    std::mutex mu;
+    std::vector<HubSummary> rows;
+    uint64_t last_refresh_ms = 0;
+    bool loaded = false;
+    std::string last_error;  // last list_hubs() failure; "" when healthy
+    // Read-only count of artifacts preserved under hubs/quarantine by the
+    // core. The core's list API does not report quarantines in its result, so
+    // the UI inspects the quarantine directory (read-only; the core remains
+    // the sole writer) to surface a visible notice instead of silently
+    // dropping rows. Known core low: a transient EACCES/chmod during
+    // quarantine deactivates records without auto-restore; when that makes
+    // list_hubs() fail, last_error above carries the visible notice instead.
+    size_t quarantined = 0;
+    std::atomic<bool> destroyed{false};
+};
+
+std::mutex g_hub_mu;
+std::map<const AppState*, std::shared_ptr<HubBook>> g_hub_books;
+
+std::shared_ptr<HubBook> hub_book(const AppState* st) {
+    std::lock_guard<std::mutex> lk(g_hub_mu);
+    auto& p = g_hub_books[st];
+    if (!p) p = std::make_shared<HubBook>();
+    return p;
+}
+
+std::shared_ptr<HubBook> find_hub_book(const AppState* st) {
+    std::lock_guard<std::mutex> lk(g_hub_mu);
+    auto it = g_hub_books.find(st);
+    return it != g_hub_books.end() ? it->second : nullptr;
+}
+
+// Read-only count of the artifacts the core preserved under
+// hubs/quarantine (record-*.json and store-*.json(+reason) files). Never
+// writes, never mutates: the core owns that directory exclusively.
+size_t count_quarantine_artifacts() {
+    std::error_code ec;
+    const std::filesystem::path dir = hubs_quarantine_dir();
+    if (!std::filesystem::is_directory(dir, ec) || ec) return 0;
+    size_t count = 0;
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        ++count;
+    }
+    return count;
+}
+
+// Display-relevant comparison for change detection (HubSummary declares no
+// operator== and the core header is frozen for this feature).
+bool hub_summary_equal(const HubSummary& a, const HubSummary& b) {
+    return a.hub.id == b.hub.id && a.hub.project_path == b.hub.project_path &&
+           a.hub.coordinator_thread_id == b.hub.coordinator_thread_id &&
+           a.hub.coordinator_name == b.hub.coordinator_name &&
+           a.hub.coordinator_icon == b.hub.coordinator_icon &&
+           a.hub.coordinator_color == b.hub.coordinator_color &&
+           a.hub.updated_at_ms == b.hub.updated_at_ms &&
+           a.project_exists == b.project_exists &&
+           a.pending_approval_count == b.pending_approval_count &&
+           a.coordinator_error == b.coordinator_error &&
+           a.coordinator.has_value() == b.coordinator.has_value();
+}
+
+// ---------------------------------------------------------------------------
 // Per-instance toast-action registry (L15: snooze-toast Undo)
 //
 // Same frozen-header constraint as g_books/g_approvals: ToastItem (app.hpp)
@@ -508,6 +585,16 @@ AppState::~AppState() {
         g_approvals.erase(this);
     }
     {
+        std::lock_guard<std::mutex> lk(g_hub_mu);
+        auto it = g_hub_books.find(this);
+        if (it != g_hub_books.end()) {
+            // No workers hold the hub book (all core calls are synchronous on
+            // the UI thread); flag + erase for consistency with the other books.
+            it->second->destroyed.store(true, std::memory_order_release);
+            g_hub_books.erase(it);
+        }
+    }
+    {
         std::lock_guard<std::mutex> lk(g_book_mu);
         g_books.erase(this);
     }
@@ -581,6 +668,8 @@ void AppState::reload_sessions() {
     // Refresh the "Needs you" approval list (covers window focus / manual
     // reload paths that call reload_sessions).
     (void)refresh_pending_approvals(*this, true);
+    // Refresh the cached hub list + pending-approval badges on every reload.
+    (void)refresh_hubs(*this, true);
     rebuild_projects(*this);
 }
 
@@ -1253,6 +1342,249 @@ bool poll_pending_approvals(AppState& st) {
     // another process appear without restarting the GUI.
     if (refresh_pending_approvals(st, false)) changed = true;
     return changed;
+}
+
+// ---------------------------------------------------------------------------
+// Synara-style project hubs (core-backed; see internal.hpp for the contract)
+// ---------------------------------------------------------------------------
+
+// Pending-approval badges come straight from the core's computed
+// HubSummary::pending_approval_count (never persisted, never recomputed here).
+// Known core low (parent's core patch owns the fix; NOT fixed in this UI
+// patch): the core's approval-to-hub path matching lacks path_key
+// normalization, so a HAND-EDITED stored record whose project_path keeps a
+// trailing slash can undercount badges after the directory is deleted.
+// API-written records (the only kind this UI creates, via create_hub/bind_hub)
+// store canonical paths and are unaffected; a regression test pins that
+// UI-relevant guarantee.
+bool refresh_hubs(AppState& st, bool force) {
+    auto book = hub_book(&st);
+    const uint64_t now = unix_time_ms();
+    {
+        std::lock_guard<std::mutex> lk(book->mu);
+        if (!force && book->loaded && now - book->last_refresh_ms < shell::kHubRefreshMs) {
+            return false;  // throttled: the 50 ms tick is too hot for disk reads
+        }
+        book->last_refresh_ms = now;
+        book->loaded = true;
+    }
+    auto res = list_hubs();
+    // Count quarantine artifacts outside the book lock (read-only I/O); the
+    // core may have just preserved new records during this very list_hubs().
+    const size_t quarantined = count_quarantine_artifacts();
+    std::lock_guard<std::mutex> lk(book->mu);
+    if (!res.ok) {
+        // Keep showing the last good rows; surface the error inline so valid
+        // rows are never bricked by a transient or corrupt-store failure.
+        book->last_error = res.err;
+        book->quarantined = quarantined;
+        return false;
+    }
+    book->last_error.clear();
+    const std::vector<HubSummary>& fresh = res.value();
+    bool changed = fresh.size() != book->rows.size() || quarantined != book->quarantined;
+    if (!changed) {
+        for (size_t i = 0; i < fresh.size(); ++i) {
+            if (!hub_summary_equal(fresh[i], book->rows[i])) {
+                changed = true;
+                break;
+            }
+        }
+    }
+    book->rows = fresh;
+    book->quarantined = quarantined;
+    return changed;
+}
+
+std::vector<HubSummary> hub_rows(const AppState& st) {
+    auto book = find_hub_book(&st);
+    if (!book) return {};
+    std::lock_guard<std::mutex> lk(book->mu);
+    return book->rows;
+}
+
+std::string hub_last_error(const AppState& st) {
+    auto book = find_hub_book(&st);
+    if (!book) return {};
+    std::lock_guard<std::mutex> lk(book->mu);
+    return book->last_error;
+}
+
+size_t hub_quarantined_count(const AppState& st) {
+    auto book = find_hub_book(&st);
+    if (!book) return 0;
+    std::lock_guard<std::mutex> lk(book->mu);
+    return book->quarantined;
+}
+
+bool poll_hubs(AppState& st) {
+    return refresh_hubs(st, false);
+}
+
+std::filesystem::path hub_context_project(const AppState& st) {
+    // The active thread's cwd when a thread is active, else active_cwd. The
+    // sessions vector is the merged visible view (persisted + ephemeral
+    // drafts), so draft threads resolve here too.
+    std::filesystem::path cwd = st.active_cwd;
+    if (st.route == RouteKind::Thread && !st.active_session_id.empty()) {
+        for (const auto& m : st.sessions) {
+            if (m.id == st.active_session_id) {
+                cwd = m.cwd;
+                break;
+            }
+        }
+    }
+    if (cwd.empty()) return cwd;
+    // Prefer the enclosing known project root (longest match) so create/bind
+    // target the project rather than a subdirectory of it.
+    std::filesystem::path best;
+    size_t best_len = 0;
+    for (const auto& p : st.projects) {
+        const std::string key = p.generic_string();
+        if (shell::path_within(cwd, p) && key.size() > best_len) {
+            best = p;
+            best_len = key.size();
+        }
+    }
+    return best.empty() ? cwd : best;
+}
+
+std::optional<HubSummary> hub_create_for_project(AppState& st,
+                                                 const std::filesystem::path& project,
+                                                 const HubAppearance& appearance) {
+    HubCreateOptions options;
+    options.appearance = appearance;
+    options.model = st.cfg.model;  // empty falls back to Config::defaults() in the core
+    options.backend = st.active_backend.empty() ? "native" : st.active_backend;
+    options.mode = st.cfg.mode;
+    auto res = create_hub(project, options);
+    if (!res.ok) {
+        // Known core low: only create_hub disambiguates a post-rename
+        // failure, and even there the write may have committed. Never assume
+        // nothing was persisted: reload so the UI shows the true state before
+        // any retry, and say so in the toast.
+        st.reload_sessions();
+        st.push_toast("Couldn't create hub",
+                      res.err + " — state reloaded; verify the hub list before retrying", true);
+        return std::nullopt;
+    }
+    HubSummary summary = std::move(res.value());
+    st.push_toast("Hub created", summary.hub.coordinator_name);
+    // The create persisted a new coordinator SessionMeta; reload so the thread
+    // list, projects, and the hub cache all pick it up (reload_sessions also
+    // force-refreshes the hub book and re-merges any ephemeral drafts).
+    st.reload_sessions();
+    return summary;
+}
+
+std::optional<HubSummary> hub_bind_thread(AppState& st, const std::filesystem::path& project,
+                                          const std::string& thread_id,
+                                          const HubAppearance& appearance) {
+    // Coexistence with the ephemeral-draft system: the core resolves the
+    // coordinator through the SessionStore, so an un-promoted draft cannot be
+    // bound as-is. Persist it first through the draft system's OWN promotion
+    // path (never by writing the store directly); promotion is create-only,
+    // fails closed, and leaves the draft + runtime untouched on failure.
+    if (st.is_ephemeral_draft(thread_id)) {
+        auto promoted = st.persist_ephemeral_draft(thread_id);
+        if (!promoted.ok) {
+            st.push_toast("Couldn't bind hub",
+                          "The thread is an unsaved draft and could not be persisted first: " +
+                              promoted.err,
+                          true);
+            return std::nullopt;
+        }
+    }
+    auto res = bind_hub(project, thread_id, appearance);
+    if (!res.ok) {
+        // Known core low: bind's store rewrite can report failure after a
+        // committed rename (no post-rename disambiguation outside create_hub).
+        // Refresh so the UI reflects the possibly-committed state, and never
+        // tell the user it is safe to retry blindly.
+        (void)refresh_hubs(st, true);
+        st.push_toast("Couldn't bind hub",
+                      res.err + " — hub list refreshed; verify state before retrying", true);
+        return std::nullopt;
+    }
+    HubSummary summary = std::move(res.value());
+    st.push_toast("Hub bound", summary.hub.coordinator_name);
+    (void)refresh_hubs(st, true);
+    return summary;
+}
+
+bool hub_remove_by_id(AppState& st, const std::string& hub_id) {
+    auto res = remove_hub_by_id(hub_id);
+    if (!res.ok) {
+        // Same post-rename ambiguity as bind (known core low): refresh first,
+        // then report; the list shows whether the removal actually committed.
+        (void)refresh_hubs(st, true);
+        st.push_toast("Couldn't remove hub",
+                      res.err + " — hub list refreshed; verify state before retrying", true);
+        return false;
+    }
+    if (!res.value()) {
+        st.push_toast("Hub not found", "It may have been removed already", true);
+        (void)refresh_hubs(st, true);
+        return false;
+    }
+    // Non-destructive by core contract: only the hub designation is removed;
+    // the coordinator SessionMeta and its transcript stay in the SessionStore.
+    st.push_toast("Hub removed", "Coordinator thread and transcript kept");
+    (void)refresh_hubs(st, true);
+    return true;
+}
+
+bool hub_open_coordinator(AppState& st, const std::string& hub_id) {
+    auto res = find_hub_by_id(hub_id);
+    if (!res.ok) {
+        st.push_toast("Couldn't open hub", res.err, true);
+        return false;
+    }
+    if (!res.value().has_value()) {
+        st.push_toast("Hub not found", "It may have been removed already", true);
+        (void)refresh_hubs(st, true);
+        return false;
+    }
+    const HubSummary summary = std::move(res.value()).value();
+    if (!summary.coordinator.has_value()) {
+        // Stale/quarantined record: the designated thread cannot be loaded.
+        // Refuse with a visible error instead of navigating nowhere; the row
+        // stays removable from the sidebar.
+        st.push_toast("Coordinator thread unavailable",
+                      summary.coordinator_error.empty()
+                          ? "The designated thread could not be loaded"
+                          : summary.coordinator_error,
+                      true);
+        return false;
+    }
+    st.open_thread(summary.hub.coordinator_thread_id);
+    return true;
+}
+
+IconId hub_icon_for_key(std::string_view key) {
+    // Frontend-local mapping of the core's Synara coordinator icon keys onto
+    // the existing IconId glyphs. Unknown keys fall back to the "hub" glyph,
+    // matching the core's forward-compatible read tolerance.
+    if (key == "bot") return IconId::Account;
+    if (key == "brain") return IconId::Sparkles;
+    if (key == "lightbulb") return IconId::Sun;
+    if (key == "flask") return IconId::Commit;
+    if (key == "target") return IconId::Tasks;
+    if (key == "agents") return IconId::Plugins;
+    if (key == "zap" || key == "fast") return IconId::SendUp;
+    if (key == "star") return IconId::Sparkles;
+    if (key == "globe") return IconId::Globe;
+    if (key == "puzzle" || key == "blocks") return IconId::Grid;
+    if (key == "gift") return IconId::Plus;
+    if (key == "book") return IconId::File;
+    if (key == "bug") return IconId::CodeReview;
+    if (key == "flag") return IconId::Pin;
+    return IconId::Workflows;  // "hub" and unknown keys
+}
+
+std::optional<uint32_t> hub_color_for_key(std::string_view key) {
+    // "default" and unknown keys return nullopt -> theme default tint.
+    return hub_coordinator_color_rgb(key);
 }
 
 
@@ -2189,11 +2521,19 @@ bool AppState::poll_agent_events() {
 
     // "Needs you": drain finished approval answers into toasts + throttled
     // (3 s) refresh of the waiting-runs list — disk reads, not every tick.
-    if (poll_pending_approvals(*this)) changed = true;
+    if (poll_pending_approvals(*this)) {
+        changed = true;
+        // An approval changed; refresh the hub list immediately so a hub's
+        // pending-approval badge never lags an answer.
+        (void)refresh_hubs(*this, true);
+    }
 
     // Drain durable PR-watch receipts and route wakes on the UI thread. The
     // potentially 30 s gh sweep itself runs only on the component's worker.
     if (poll_pr_watch_desktop(*this)) changed = true;
+
+    // Hubs: throttled refresh of the cached list (badges, stale state).
+    if (poll_hubs(*this)) changed = true;
 
     std::vector<std::string> evict_after;
     for (auto& [sid, rt] : runtimes) {

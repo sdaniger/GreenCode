@@ -17,10 +17,12 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "greencode/core/hubs.hpp"      // Synara-style project hubs/coordinator core
 #include "greencode/core/workflow.hpp"  // WorkflowApprovalChoice (rich object-form gates)
 #include "greencode/ui/app.hpp"
 
@@ -124,6 +126,11 @@ inline constexpr size_t kMaxLiveRuntimes = 6;
 // "Needs you" approval-list refresh throttle: list_pending_approvals() reads
 // workflow-runs/*.json from disk, far too hot for the 50 ms UI tick.
 inline constexpr uint64_t kApprovalRefreshMs = 3000;
+
+// Hub list refresh throttle: list_hubs() reads hubs/hubs.json, the coordinator
+// SessionMetas, and workflow-runs/*.json (for the per-hub pending-approval
+// badges) from disk, far too hot for the 50 ms UI tick.
+inline constexpr uint64_t kHubRefreshMs = 3000;
 
 // ---------------------------------------------------------------------------
 // Synara chrome surface tokens
@@ -504,6 +511,9 @@ struct ShellHits {
     Rect sidebar_rename_field{};
     Rect sidebar_snoozed_header{};     // collapsible "Snoozed" section header
     Rect sidebar_needs_you_header{};   // collapsible "Needs you" section header
+    Rect sidebar_hubs_header{};        // collapsible "Hubs" section header
+    std::vector<KeyedHit> sidebar_hubs{};        // key = hub id (row click switches to the coordinator)
+    std::vector<KeyedHit> sidebar_hub_remove{};  // key = hub id (hover remove button)
     std::vector<KeyedHit> sidebar_approval_approve{};  // key = workflow run id
     std::vector<KeyedHit> sidebar_approval_reject{};   // hover actions on "Needs you" rows
     std::vector<KeyedHit> sidebar_approval_cancel{};
@@ -537,6 +547,11 @@ struct ShellHits {
     Rect palette_card{};
     Rect palette_input{};
     std::vector<Rect> palette_rows{};  // aligned with Impl::palette_entries
+
+    // Hub removal confirmation overlay (sidebar.cpp)
+    Rect hub_confirm_card{};
+    Rect hub_confirm_remove{};
+    Rect hub_confirm_cancel{};
 
     // Project picker popover (anchored below the project chip)
     Rect project_picker_card{};
@@ -622,16 +637,25 @@ enum class PaletteAction : uint8_t {
     // Appended after the existing enumerators so their values stay stable.
     SwitchProject,  // opens the top-strip project picker (keyboard activation)
     SelectProject,  // id = project path; runs the shared select_project helper
+    // Synara-style hubs/coordinator. Appended after the existing enumerators
+    // (including the project-picker actions) so their values stay stable.
+    CreateHubForCurrentProject,
+    BindActiveThreadAsHub,
+    OpenHub,    // id = hub id; switches to the designated coordinator thread
+    RemoveHub,  // id = hub id; opens the confirmation overlay, never removes directly
 };
 
 struct PaletteEntry {
     PaletteAction action = PaletteAction::NewThread;
-    std::string id;        // session id for OpenThread
+    std::string id;        // session id for OpenThread, hub id for OpenHub/RemoveHub, project path for SelectProject
     std::string label;
     std::string hint;      // right-aligned meta (shortcut or project name)
-    std::string section;   // "Actions" | "Threads"
+    std::string section;   // "Actions" | "Projects" | "Threads" | "Hubs" | "Launch"
     IconId icon = IconId::Command;
     std::string provider;  // provider id for thread rows (badge)
+    // Hub rows: the coordinator color as packed 0xRRGGBB (nullopt for
+    // "default"/unknown keys -> the normal selected/secondary tint).
+    std::optional<uint32_t> accent_rgb;
 };
 
 struct UsageLimitRow {
@@ -978,6 +1002,78 @@ bool answer_approval_choice_async(AppState& st, const std::string& run_id,
 bool poll_pending_approvals(AppState& st);
 
 // ---------------------------------------------------------------------------
+// Synara-style project hubs (defined in app_state.cpp + sidebar.cpp +
+// palette.cpp)
+//
+// The CORE owns all durable state (include/greencode/core/hubs.hpp): hub
+// records live in home_dir()/hubs/hubs.json and coordinator transcripts stay
+// in the existing SessionStore. This frontend only calls the real core API
+// (create_hub / bind_hub / list_hubs / find_hub_by_id / remove_hub_by_id); it
+// keeps no second persistence store and never bypasses core validation or
+// locking. The cached list below is a read-through UI cache only.
+//
+// Per-AppState state lives in a file-local book (the same pattern as the
+// approval/monitor books), so the public AppState header needs no new field.
+//   refresh_hubs           — disk refresh via list_hubs(); force=false
+//                            throttles to shell::kHubRefreshMs. On failure the
+//                            last good rows are kept and the error is recorded
+//                            for inline display. Returns true when the visible
+//                            row set changed (redraw hint).
+//   hub_rows               — copy of the cached HubSummary rows (oldest first).
+//   hub_last_error         — last list_hubs() failure ("" when healthy); the
+//                            sidebar renders it inline instead of bricking the
+//                            valid rows.
+//   hub_quarantined_count  — read-only count of artifacts the core preserved
+//                            under hubs/quarantine. The core's list API reports
+//                            quarantines silently, so the UI inspects the
+//                            directory (read-only) to show a visible notice
+//                            rather than silently dropping rows.
+//   poll_hubs              — UI-tick integration (throttled refresh); called
+//                            from AppState::poll_agent_events alongside the
+//                            approval and PR-watch hooks. Reload paths
+//                            (reload_sessions) call refresh_hubs force=true,
+//                            and an approval-list change force-refreshes so a
+//                            hub's pending-approval badge never lags an answer.
+//   hub_context_project    — project root for create/bind: the enclosing known
+//                            project of the active thread (or active_cwd).
+//   hub_create_for_project — create_hub() + toast + book/session refresh.
+//   hub_bind_thread        — bind_hub() + toast + book refresh. Coexists with
+//                            the ephemeral-draft system: an un-promoted draft
+//                            is first persisted through the draft system's own
+//                            AppState::persist_ephemeral_draft (the core
+//                            resolves coordinators through the SessionStore);
+//                            promotion failure leaves the draft untouched and
+//                            is surfaced visibly.
+//   hub_remove_by_id       — remove_hub_by_id() + toast + book refresh.
+//                            NON-DESTRUCTIVE: never deletes the coordinator
+//                            SessionMeta or its transcript (core guarantee).
+//   hub_open_coordinator   — switch to the hub: open_thread() on the
+//                            designated coordinator; a visible error toast
+//                            when the thread cannot be loaded (stale record).
+//   hub_icon_for_key       — maps a core coordinator icon key to an IconId;
+//                            unknown keys fall back to the "hub" glyph (the
+//                            core tolerates unknown keys on reads).
+//   hub_color_for_key      — packed 0xRRGGBB for a core color key (nullopt
+//                            for "default"/unknown -> theme default tint).
+// ---------------------------------------------------------------------------
+bool refresh_hubs(AppState& st, bool force = false);
+std::vector<HubSummary> hub_rows(const AppState& st);
+std::string hub_last_error(const AppState& st);
+size_t hub_quarantined_count(const AppState& st);
+bool poll_hubs(AppState& st);
+std::filesystem::path hub_context_project(const AppState& st);
+std::optional<HubSummary> hub_create_for_project(AppState& st,
+                                                 const std::filesystem::path& project,
+                                                 const HubAppearance& appearance);
+std::optional<HubSummary> hub_bind_thread(AppState& st, const std::filesystem::path& project,
+                                          const std::string& thread_id,
+                                          const HubAppearance& appearance);
+bool hub_remove_by_id(AppState& st, const std::string& hub_id);
+bool hub_open_coordinator(AppState& st, const std::string& hub_id);
+IconId hub_icon_for_key(std::string_view key);
+std::optional<uint32_t> hub_color_for_key(std::string_view key);
+
+// ---------------------------------------------------------------------------
 // Last pointer-event modifiers (defined in top_strip.cpp)
 //
 // The shell's event handler records the mods of every MouseMove/MouseDown/
@@ -1171,6 +1267,18 @@ struct ShellView::Impl {
     std::string approval_reason_run_id;
     std::string approval_reason_choice;
     std::string approval_reason_buf;
+
+    // Hub removal confirmation overlay (sidebar.cpp): empty = closed. Set by
+    // the sidebar hover remove button and the palette "Remove hub" action;
+    // Enter/click Remove confirms, Esc/Cancel/outside click aborts. Removal
+    // itself always goes through hub_remove_by_id (the real core API) and is
+    // non-destructive to the coordinator thread. The name/project are display
+    // caches captured at open time so rendering never hits disk per frame.
+    std::string hub_confirm_remove_id;
+    std::string hub_confirm_remove_name;
+    std::string hub_confirm_remove_project;
+    void open_hub_confirm(const std::string& hub_id);
+    void close_hub_confirm();
     Rect open_usage_anchor{};
     std::shared_ptr<shell::QuotaCache> quota_cache = std::make_shared<shell::QuotaCache>();
 
@@ -1182,13 +1290,14 @@ struct ShellView::Impl {
     void render_sidebar_settings(IRenderer& r, float x, float& y, float w);
 
     // Overlays (rail.cpp / palette.cpp / toasts.cpp / shortcuts_modal.cpp /
-    // top_strip.cpp project picker).
+    // top_strip.cpp project picker / sidebar.cpp hub confirm).
     void render_usage_popover(IRenderer& r);
     void render_project_picker(IRenderer& r);
     void render_thread_menu(IRenderer& r);
     void render_palette(IRenderer& r);
     void render_toasts(IRenderer& r);
     void render_shortcuts_modal(IRenderer& r);
+    void render_hub_confirm(IRenderer& r);  // sidebar.cpp — hub removal confirmation
     void render_tooltip(IRenderer& r);  // top_strip.cpp — hover tooltip (M7/M8)
 
     // Event handling per region.
@@ -1207,6 +1316,7 @@ struct ShellView::Impl {
     bool event_palette(const InputEvent& ev);
     bool event_toasts(const InputEvent& ev);
     bool event_shortcuts(const InputEvent& ev);
+    bool event_hub_confirm(const InputEvent& ev);  // sidebar.cpp — modal capture
 
     // Palette support (palette.cpp).
     std::vector<shell::PaletteEntry> build_palette_entries() const;

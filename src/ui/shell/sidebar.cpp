@@ -69,6 +69,7 @@ struct MenuItem {
 constexpr const char* kChatsKey = "__chats__";
 constexpr const char* kSnoozedKey = "__snoozed__";
 constexpr const char* kNeedsYouKey = "__needs_you__";
+constexpr const char* kHubsKey = "__hubs__";
 
 }  // namespace
 
@@ -695,6 +696,165 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
         y += 4.f;
     }
 
+    // ── Hubs section: Synara-style project hubs + coordinator identity ────
+    // Rows come from the core-backed cache (hub_rows -> list_hubs()). A list
+    // failure keeps the last good rows and shows the error inline instead of
+    // bricking them; stale/quarantined records render with a warning marker
+    // and stay removable. Clicking a row switches to the coordinator thread;
+    // the hover remove button opens the confirmation overlay.
+    const std::vector<HubSummary> hub_list = hub_rows(st);
+    const std::string hub_error = hub_last_error(st);
+    const size_t hub_quarantined = hub_quarantined_count(st);
+    if (!hub_list.empty() || !hub_error.empty() || hub_quarantined > 0) {
+        // Default-expanded (like Needs you): the hubs show without an extra
+        // click; the header click toggles like every other section.
+        const auto hub_exp_it = st.expanded_projects.find(kHubsKey);
+        const bool hubs_expanded = hub_exp_it == st.expanded_projects.end() ? true : hub_exp_it->second;
+        const Rect header{x, y, w, shell::kSidebarRowHeight};
+        const bool header_hovered = header.contains(mp);
+        if (header_hovered) r.push_quad(header, tk.list_hover, metrics::RADIUS_SM);
+        r.draw_icon(IconId::Workflows,
+                    {header.x + 4.f, header.y + (header.h - 13.f) * 0.5f, 13.f, 13.f},
+                    header_hovered ? tk.text_secondary : tk.text_tertiary);
+        r.push_clipped_text("Hubs", {header.x + 22.f, header.y, w - 64.f, header.h},
+                            metrics::TEXT_UI_SM, tk.text_tertiary, FontStyle::UiSemiBold, true);
+        const std::string hub_count = std::to_string(hub_list.size());
+        const float hcw = r.measure_text(hub_count, metrics::TEXT_UI_SM, FontStyle::UiSemiBold).w;
+        r.push_clipped_text(hub_count, {header.right() - 36.f - hcw, header.y, hcw + 2.f, header.h},
+                            metrics::TEXT_UI_SM, tk.text_tertiary, FontStyle::UiSemiBold, true);
+        r.draw_icon(hubs_expanded ? IconId::ChevronDown : IconId::ChevronRightSm,
+                    {header.right() - 20.f, header.y + (header.h - 12.f) * 0.5f, 12.f, 12.f},
+                    tk.text_tertiary);
+        H.sidebar_hubs_header = header;
+        y += header.h;
+        if (hubs_expanded) {
+            if (!hub_error.empty()) {
+                // Inline error row: the last good rows (if any) still render
+                // below it; the error never replaces them.
+                const std::string shown = shell::ellipsize(r, "Hubs unavailable: " + hub_error,
+                                                           w - 12.f, metrics::TEXT_UI_SM,
+                                                           FontStyle::Ui);
+                r.push_clipped_text(shown, {x + 4.f, y, w - 8.f, shell::kSidebarThreadRowHeight},
+                                    metrics::TEXT_UI_SM, tk.destructive, FontStyle::Ui, true);
+                y += shell::kSidebarThreadRowHeight;
+            }
+            if (hub_quarantined > 0) {
+                // Visible quarantine notice (known core low: the list API
+                // reports quarantines silently). The core preserved the rows
+                // under hubs/quarantine; nothing was silently dropped. Kept
+                // short enough to survive sidebar-width ellipsization.
+                const std::string notice = std::to_string(hub_quarantined) +
+                                           " quarantined · hubs/quarantine";
+                const std::string shown = shell::ellipsize(r, notice, w - 12.f,
+                                                           metrics::TEXT_UI_SM, FontStyle::Ui);
+                r.push_clipped_text(shown, {x + 4.f, y, w - 8.f, shell::kSidebarThreadRowHeight},
+                                    metrics::TEXT_UI_SM, tk.warning, FontStyle::Ui, true);
+                y += shell::kSidebarThreadRowHeight;
+            }
+            for (const auto& summary : hub_list) {
+                const std::string project_name = shell::path_basename(summary.hub.project_path);
+                if (!st.sidebar_filter.empty() &&
+                    !shell::contains_case_insensitive(summary.hub.coordinator_name,
+                                                      st.sidebar_filter) &&
+                    !shell::contains_case_insensitive(project_name, st.sidebar_filter)) {
+                    continue;
+                }
+                const Rect row{x + 4.f, y, w - 4.f, shell::kSidebarThreadRowHeight};
+                const bool row_hovered = row.contains(mp);
+                const bool active = st.route == RouteKind::Thread &&
+                                    summary.coordinator.has_value() &&
+                                    st.active_session_id == summary.hub.coordinator_thread_id;
+                if (active) {
+                    r.push_quad(row, tk.list_active, metrics::RADIUS_MD);
+                } else if (row_hovered) {
+                    r.push_quad(row, tk.list_hover, metrics::RADIUS_MD);
+                }
+
+                // Coordinator identity: icon key mapped to a glyph, tinted
+                // with the coordinator color ("default"/unknown -> tertiary).
+                const std::optional<uint32_t> rgb =
+                    hub_color_for_key(summary.hub.coordinator_color);
+                const Color icon_color =
+                    rgb.has_value() ? Color::hex(*rgb) : tk.text_tertiary;
+                const Rect icon_rc{row.x + 6.f, row.y + (row.h - 14.f) * 0.5f, 14.f, 14.f};
+                r.draw_icon(hub_icon_for_key(summary.hub.coordinator_icon), icon_rc, icon_color);
+                const float text_x = icon_rc.right() + 6.f;
+
+                // Trailing cluster, placed right to left: hover remove button,
+                // pending-approval badge, stale marker, project hint.
+                float trailing = row.right() - 6.f;
+                if (row_hovered) {
+                    const Rect remove_btn{trailing - 22.f, row.y + (row.h - 22.f) * 0.5f, 22.f,
+                                          22.f};
+                    const bool over = remove_btn.contains(mp);
+                    if (over) r.push_quad(remove_btn, tk.list_active, metrics::RADIUS_SM);
+                    r.draw_icon(IconId::Close, shell::centered_rect(remove_btn, 13.f, 13.f),
+                                over ? tk.destructive : tk.text_tertiary);
+                    H.sidebar_hub_remove.push_back({remove_btn, summary.hub.id});
+                    trailing = remove_btn.x - 2.f;
+                }
+                if (summary.pending_approval_count > 0) {
+                    const std::string badge =
+                        std::to_string(summary.pending_approval_count);
+                    const float bw =
+                        r.measure_text(badge, metrics::TEXT_UI_SM, FontStyle::UiSemiBold).w +
+                        10.f;
+                    const Rect pill{trailing - bw, row.y + (row.h - 16.f) * 0.5f, bw, 16.f};
+                    r.push_quad(pill, tk.warning.with_alpha(0.18f), metrics::RADIUS_SM);
+                    r.push_clipped_text(badge, {pill.x + 5.f, pill.y, pill.w - 10.f, pill.h},
+                                        metrics::TEXT_UI_SM, tk.warning, FontStyle::UiSemiBold,
+                                        true);
+                    trailing = pill.x - 4.f;
+                }
+                std::string stale_label;
+                if (!summary.project_exists) {
+                    stale_label = "project missing";
+                } else if (!summary.coordinator_error.empty()) {
+                    stale_label = "thread missing";
+                }
+                if (!stale_label.empty()) {
+                    const float sw =
+                        r.measure_text(stale_label, metrics::TEXT_UI_SM, FontStyle::Ui).w;
+                    r.push_clipped_text(stale_label,
+                                        {trailing - sw - 2.f, row.y, sw + 2.f, row.h},
+                                        metrics::TEXT_UI_SM, tk.warning, FontStyle::Ui, true);
+                    trailing -= sw + 8.f;
+                }
+                // Project basename hint, right-aligned ahead of the cluster
+                // when it fits; the coordinator name keeps the rest.
+                if (!project_name.empty()) {
+                    const float full_hint_w =
+                        r.measure_text(project_name, metrics::TEXT_UI_SM, FontStyle::Ui).w + 8.f;
+                    if (text_x + 60.f + full_hint_w < trailing) {
+                        r.push_clipped_text(
+                            shell::ellipsize(r, project_name, full_hint_w - 8.f,
+                                             metrics::TEXT_UI_SM, FontStyle::Ui),
+                            {trailing - full_hint_w, row.y, full_hint_w - 2.f, row.h},
+                            metrics::TEXT_UI_SM, tk.text_tertiary, FontStyle::Ui, true);
+                        trailing -= full_hint_w;
+                    }
+                }
+                const float name_w = std::max(0.f, trailing - 4.f - text_x);
+                if (name_w > 4.f) {
+                    const std::string& name = summary.hub.coordinator_name.empty()
+                                                  ? summary.hub.id
+                                                  : summary.hub.coordinator_name;
+                    r.push_clipped_text(
+                        shell::ellipsize(r, name, name_w, metrics::TEXT_UI, FontStyle::Ui),
+                        {text_x, row.y, name_w, row.h}, metrics::TEXT_UI,
+                        active ? tk.foreground : tk.text_secondary, FontStyle::Ui, true);
+                }
+                if (row_hovered && !summary.coordinator_error.empty()) {
+                    tooltip_text = summary.coordinator_error;
+                    tooltip_anchor = row;
+                }
+                H.sidebar_hubs.push_back({row, summary.hub.id});
+                y += row.h;
+            }
+        }
+        y += 4.f;
+    }
+
     // ── Needs you section: workflow runs waiting on human approval ────────
     // (t3code "Needs you"; listed above Snoozed because an approval question
     // is actionable while a snoozed thread is deliberately parked.)
@@ -919,6 +1079,27 @@ bool ShellView::Impl::event_sidebar(const InputEvent& ev) {
                     st.expanded_projects[h.key] = !st.expanded_projects[h.key];
                     return true;
                 }
+            }
+            for (const auto& h : H.sidebar_hub_remove) {
+                if (h.rect.contains(p)) {
+                    // Clear confirmation: open the modal overlay; removal only
+                    // happens on explicit confirm (Enter/click Remove).
+                    open_hub_confirm(h.key);
+                    return true;
+                }
+            }
+            for (const auto& h : H.sidebar_hubs) {
+                if (h.rect.contains(p)) {
+                    (void)hub_open_coordinator(st, h.key);
+                    return true;
+                }
+            }
+            if (H.sidebar_hubs_header.contains(p)) {
+                // Default-expanded section: an absent key means expanded.
+                const auto it = st.expanded_projects.find(kHubsKey);
+                const bool cur = it == st.expanded_projects.end() ? true : it->second;
+                st.expanded_projects[kHubsKey] = !cur;
+                return true;
             }
             if (H.sidebar_chats_header.contains(p)) {
                 st.expanded_projects[kChatsKey] = !st.expanded_projects[kChatsKey];
@@ -1390,6 +1571,151 @@ void ShellView::Impl::commit_rename() {
         (void)state.save_session_meta(*m);
         for (auto& tab : state.tabs)
             if (tab.session_id == id) tab.title = title;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hub removal confirmation overlay
+//
+// Clear, explicit confirmation before any hub removal: the dialog names the
+// hub and its project and states that the coordinator thread and transcript
+// are kept. Keyboard equivalent: Enter confirms, Esc cancels. The actual
+// removal always goes through hub_remove_by_id (the real core API,
+// non-destructive to the coordinator session); this overlay only gates it.
+// ---------------------------------------------------------------------------
+
+void ShellView::Impl::open_hub_confirm(const std::string& hub_id) {
+    hub_confirm_remove_id = hub_id;
+    hub_confirm_remove_name = hub_id;
+    hub_confirm_remove_project.clear();
+    // Display cache from the core-backed row cache (no disk I/O per frame).
+    for (const auto& summary : hub_rows(state)) {
+        if (summary.hub.id == hub_id) {
+            hub_confirm_remove_name = summary.hub.coordinator_name.empty()
+                                          ? summary.hub.id
+                                          : summary.hub.coordinator_name;
+            hub_confirm_remove_project = shell::path_basename(summary.hub.project_path);
+            return;
+        }
+    }
+    // Not in the cache (e.g. a stale palette entry): resolve once through the
+    // core so the dialog still names the right hub.
+    auto found = find_hub_by_id(hub_id);
+    if (found.ok && found.value().has_value()) {
+        const HubSummary& summary = found.value().value();
+        hub_confirm_remove_name = summary.hub.coordinator_name.empty()
+                                      ? summary.hub.id
+                                      : summary.hub.coordinator_name;
+        hub_confirm_remove_project = shell::path_basename(summary.hub.project_path);
+    }
+}
+
+void ShellView::Impl::close_hub_confirm() {
+    hub_confirm_remove_id.clear();
+    hub_confirm_remove_name.clear();
+    hub_confirm_remove_project.clear();
+}
+
+void ShellView::Impl::render_hub_confirm(IRenderer& r) {
+    shell::ShellHits& H = hits;
+    H.hub_confirm_card = Rect{};
+    H.hub_confirm_remove = Rect{};
+    H.hub_confirm_cancel = Rect{};
+    if (hub_confirm_remove_id.empty()) return;
+
+    const Theme& tk = r.theme();
+    const Size vp = layout.viewport;
+    const Point mp = mouse;
+
+    // Dim backdrop + centered card.
+    r.push_quad({0.f, 0.f, vp.w, vp.h}, Color::hex(0x000000, 0.45f));
+    const float card_w = std::min(420.f, vp.w - 40.f);
+    const float card_h = 176.f;
+    const Rect card{(vp.w - card_w) * 0.5f, std::max(96.f, vp.h * 0.5f - card_h * 0.5f), card_w,
+                    card_h};
+    r.push_quad(card, tk.popover_bg, metrics::RADIUS_XL, 1.f, tk.popover_border, 24.f);
+    H.hub_confirm_card = card;
+
+    r.push_clipped_text("Remove hub?", {card.x + 20.f, card.y + 16.f, card.w - 40.f, 20.f},
+                        metrics::TEXT_UI, tk.foreground, FontStyle::UiBold, true);
+    const std::string line1 =
+        "Hub \"" + hub_confirm_remove_name + "\"" +
+        (hub_confirm_remove_project.empty() ? "" : " (" + hub_confirm_remove_project + ")") +
+        " will be removed.";
+    r.push_clipped_text(
+        shell::ellipsize(r, line1, card.w - 40.f, metrics::TEXT_UI_SM, FontStyle::Ui),
+        {card.x + 20.f, card.y + 44.f, card.w - 40.f, 16.f}, metrics::TEXT_UI_SM,
+        tk.text_secondary, FontStyle::Ui, true);
+    r.push_clipped_text("The coordinator thread and its transcript are kept.",
+                        {card.x + 20.f, card.y + 62.f, card.w - 40.f, 16.f},
+                        metrics::TEXT_UI_SM, tk.text_tertiary, FontStyle::Ui, true);
+    r.push_clipped_text("Enter removes · Esc cancels",
+                        {card.x + 20.f, card.y + 84.f, card.w - 40.f, 16.f},
+                        metrics::TEXT_UI_XS, tk.text_tertiary, FontStyle::Ui, true);
+
+    // Buttons: [Cancel] [Remove hub] anchored bottom-right.
+    const float btn_h = 28.f;
+    const float btn_y = card.bottom() - btn_h - 16.f;
+    const float remove_w =
+        r.measure_text("Remove hub", metrics::TEXT_UI_SM, FontStyle::UiSemiBold).w + 24.f;
+    const Rect remove_btn{card.right() - 20.f - remove_w, btn_y, remove_w, btn_h};
+    const float cancel_w =
+        r.measure_text("Cancel", metrics::TEXT_UI_SM, FontStyle::UiMedium).w + 24.f;
+    const Rect cancel_btn{remove_btn.x - 8.f - cancel_w, btn_y, cancel_w, btn_h};
+    const bool remove_hovered = remove_btn.contains(mp);
+    const bool cancel_hovered = cancel_btn.contains(mp);
+    r.push_quad(remove_btn,
+                remove_hovered ? tk.destructive : tk.destructive.with_alpha(0.85f),
+                metrics::RADIUS_SM);
+    r.push_clipped_text("Remove hub",
+                        {remove_btn.x + 12.f, remove_btn.y, remove_btn.w - 24.f, remove_btn.h},
+                        metrics::TEXT_UI_SM, Color::hex(0xffffff), FontStyle::UiSemiBold, true);
+    if (cancel_hovered) r.push_quad(cancel_btn, tk.list_hover, metrics::RADIUS_SM);
+    r.push_clipped_text("Cancel",
+                        {cancel_btn.x + 12.f, cancel_btn.y, cancel_btn.w - 24.f, cancel_btn.h},
+                        metrics::TEXT_UI_SM,
+                        cancel_hovered ? tk.foreground : tk.text_secondary, FontStyle::UiMedium,
+                        true);
+    H.hub_confirm_remove = remove_btn;
+    H.hub_confirm_cancel = cancel_btn;
+}
+
+bool ShellView::Impl::event_hub_confirm(const InputEvent& ev) {
+    AppState& st = state;
+    shell::ShellHits& H = hits;
+    switch (ev.type) {
+        case InputEvent::Type::KeyDown:
+            if (ev.key == KeyCode::Escape) {
+                close_hub_confirm();
+                return true;
+            }
+            if (ev.key == KeyCode::Enter) {
+                const std::string id = hub_confirm_remove_id;
+                close_hub_confirm();
+                (void)hub_remove_by_id(st, id);
+                return true;
+            }
+            return true;  // modal: swallow everything else
+        case InputEvent::Type::MouseDown: {
+            if (ev.button != 0) return true;
+            if (H.hub_confirm_remove.contains(ev.pos)) {
+                const std::string id = hub_confirm_remove_id;
+                close_hub_confirm();
+                (void)hub_remove_by_id(st, id);
+                return true;
+            }
+            if (H.hub_confirm_cancel.contains(ev.pos)) {
+                close_hub_confirm();
+                return true;
+            }
+            if (!H.hub_confirm_card.contains(ev.pos)) {
+                close_hub_confirm();  // outside click aborts
+                return true;
+            }
+            return true;
+        }
+        default:
+            return true;  // modal swallows everything else
     }
 }
 
