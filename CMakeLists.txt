@@ -97,6 +97,7 @@ set(GREENCODE_CORE_SOURCES
     src/core/config.cpp
     src/core/auth.cpp
     src/core/session.cpp
+    src/core/side_chat.cpp
     src/core/git.cpp
     src/core/pr_watch.cpp
     src/core/workspace_meta.cpp
@@ -178,6 +179,7 @@ set(GREENCODE_CLI_SOURCES
     src/cli/subcommands.cpp
     src/cli/serve.cpp
     src/cli/service.cpp
+    src/cli/side_chat.cpp
     src/cli/monitors.cpp
     src/cli/hubs.cpp
 )

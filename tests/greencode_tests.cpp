@@ -9,11 +9,18 @@
 
 #include <sys/types.h>  // pid_t for inspector/internal.hpp
 #include <sys/resource.h>  // RLIMIT_FSIZE mid-write fault injection
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <signal.h>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -40,6 +47,7 @@
 #include "greencode/core/monitors.hpp"
 #include "greencode/core/provider.hpp"
 #include "greencode/core/session.hpp"
+#include "greencode/core/side_chat.hpp"
 #include "greencode/core/task_delegation.hpp"
 #include "greencode/core/tools.hpp"
 #include "greencode/core/toml.hpp"
@@ -10819,10 +10827,533 @@ TEST(monitor_desktop_teardown_detached_worker) {
 }
 
 // ===========================================================================
+// Side-chat regression tests (loopback only)
+// ===========================================================================
+
+namespace {
+
+// Minimal OpenAI-compatible SSE server. It binds only to 127.0.0.1 and joins
+// its accept thread on destruction, including when an assertion returns early.
+class SideChatLoopbackServer {
+public:
+    SideChatLoopbackServer() {
+        fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd_ < 0) return;
+        int yes = 1;
+        (void)::setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        address.sin_port = 0;
+        if (::bind(fd_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 ||
+            ::listen(fd_, 8) != 0) {
+            return;
+        }
+        socklen_t length = sizeof(address);
+        if (::getsockname(fd_, reinterpret_cast<sockaddr*>(&address), &length) != 0) return;
+        port_ = ntohs(address.sin_port);
+        worker_ = std::thread([this] { accept_loop(); });
+    }
+
+    ~SideChatLoopbackServer() {
+        stop_.store(true);
+        if (worker_.joinable()) worker_.join();
+        if (fd_ >= 0) ::close(fd_);
+    }
+
+    SideChatLoopbackServer(const SideChatLoopbackServer&) = delete;
+    SideChatLoopbackServer& operator=(const SideChatLoopbackServer&) = delete;
+
+    bool ok() const { return fd_ >= 0 && port_ != 0 && worker_.joinable(); }
+    uint16_t port() const { return port_; }
+    int requests() const { return requests_.load(); }
+    std::string last_body() const {
+        std::lock_guard<std::mutex> lock(body_mu_);
+        return last_body_;
+    }
+
+private:
+    static bool send_all(int fd, const std::string& value) {
+        size_t offset = 0;
+        while (offset < value.size()) {
+            const ssize_t n = ::send(fd, value.data() + offset, value.size() - offset, 0);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return false;
+            offset += static_cast<size_t>(n);
+        }
+        return true;
+    }
+
+    void accept_loop() {
+        while (!stop_.load()) {
+            pollfd pfd{fd_, POLLIN, 0};
+            const int ready = ::poll(&pfd, 1, 50);
+            if (ready < 0 && errno == EINTR) continue;
+            if (ready <= 0) continue;
+            const int client = ::accept(fd_, nullptr, nullptr);
+            if (client < 0) continue;
+            handle(client);
+            ::close(client);
+        }
+    }
+
+    void handle(int client) {
+        std::string received;
+        char buffer[4096];
+        size_t header_end = std::string::npos;
+        while (header_end == std::string::npos) {
+            const ssize_t n = ::recv(client, buffer, sizeof(buffer), 0);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return;
+            received.append(buffer, static_cast<size_t>(n));
+            header_end = received.find("\r\n\r\n");
+        }
+
+        size_t content_length = 0;
+        const std::string headers = received.substr(0, header_end);
+        size_t line_begin = 0;
+        while (line_begin < headers.size()) {
+            size_t line_end = headers.find("\r\n", line_begin);
+            if (line_end == std::string::npos) line_end = headers.size();
+            const std::string line = headers.substr(line_begin, line_end - line_begin);
+            if (line.rfind("Content-Length:", 0) == 0) {
+                content_length = static_cast<size_t>(std::strtoul(line.c_str() + 15, nullptr, 10));
+            }
+            line_begin = line_end + 2;
+        }
+        const size_t body_begin = header_end + 4;
+        while (received.size() - body_begin < content_length) {
+            const ssize_t n = ::recv(client, buffer, sizeof(buffer), 0);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return;
+            received.append(buffer, static_cast<size_t>(n));
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(body_mu_);
+            last_body_ = received.substr(body_begin, content_length);
+        }
+        requests_.fetch_add(1);
+        const std::string events =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"side answer\\nsecond line\"},"
+            "\"finish_reason\":\"stop\"}]}\n\n"
+            "data: [DONE]\n\n";
+        const std::string response =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " +
+            std::to_string(events.size()) + "\r\nConnection: close\r\n\r\n" + events;
+        (void)send_all(client, response);
+    }
+
+    int fd_ = -1;
+    uint16_t port_ = 0;
+    std::atomic<bool> stop_{false};
+    std::atomic<int> requests_{0};
+    std::thread worker_;
+    mutable std::mutex body_mu_;
+    std::string last_body_;
+};
+
+Config side_chat_loopback_config(uint16_t port, const std::string& model) {
+    Config cfg = Config::defaults();
+    cfg.model = model;
+    cfg.mode = PermissionMode::Full;  // must not implicitly approve side-chat tools
+    cfg.no_tools = true;
+    cfg.tools.clear();
+    cfg.compaction_enabled = false;
+    cfg.compaction_mid_turn = false;
+    cfg.context_files = false;
+    cfg.skills_enabled = false;
+    cfg.rules_enabled = false;
+    ProviderCfg provider;
+    provider.name = "loopback";
+    provider.wire = WireKind::OpenAI;
+    provider.base_url = "http://127.0.0.1:" + std::to_string(port) + "/v1";
+    provider.api_key = "loopback-test";
+    provider.enabled = true;
+    cfg.providers["loopback"] = provider;
+    return cfg;
+}
+
+std::string g_side_chat_test_executable;
+
+int side_chat_registry_worker_main(const fs::path& home, const std::string& id,
+                                   const std::string& parent_id, const fs::path& start_file) {
+    set_test_home_override(home);
+    for (int i = 0; i < 30000 && ::access(start_file.c_str(), F_OK) != 0; ++i) {
+        ::usleep(1000);
+    }
+    if (::access(start_file.c_str(), F_OK) != 0) return 3;
+
+    SideChatRecord record;
+    record.id = id;
+    record.parent_id = parent_id;
+    record.status = "completed";
+    record.answer = "answer for " + id;
+    record.quote = side_chat_quote(record.answer);
+    record.answer_complete = true;
+    record.created_at = unix_time_ms();
+    record.updated_at = record.created_at;
+    const auto saved = save_side_chat(record);
+    return saved.ok ? 0 : 2;
+}
+
+pid_t spawn_side_chat_registry_writer(const fs::path& home, const std::string& id,
+                                      const std::string& parent_id, const fs::path& start_file) {
+    // Exec a fresh copy of this test binary. The child never continues running
+    // C++ after fork, which is unsafe if an earlier test left a thread alive.
+    std::vector<std::string> args{
+        g_side_chat_test_executable, "--side-chat-registry-worker", home.string(),
+        id, parent_id, start_file.string()};
+    std::vector<char*> argv;
+    for (std::string& arg : args) argv.push_back(arg.data());
+    argv.push_back(nullptr);
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        if (g_side_chat_test_executable.find('/') == std::string::npos) {
+            ::execvp(argv[0], argv.data());
+        } else {
+            ::execv(argv[0], argv.data());
+        }
+        _exit(127);
+    }
+    return pid;
+}
+
+bool wait_side_chat_registry_workers(const std::vector<pid_t>& pids) {
+    std::vector<bool> finished(pids.size(), false);
+    size_t remaining = pids.size();
+    bool okay = true;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (remaining > 0 && std::chrono::steady_clock::now() < deadline) {
+        for (size_t i = 0; i < pids.size(); ++i) {
+            if (finished[i]) continue;
+            int status = 0;
+            pid_t result;
+            do {
+                result = ::waitpid(pids[i], &status, WNOHANG);
+            } while (result < 0 && errno == EINTR);
+            if (result == pids[i]) {
+                finished[i] = true;
+                --remaining;
+                if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+                    okay = false;
+                    std::cerr << "side-chat registry worker " << pids[i]
+                              << " failed with status " << status << "\n";
+                }
+            } else if (result < 0) {
+                finished[i] = true;
+                --remaining;
+                okay = false;
+            }
+        }
+        if (remaining > 0) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    for (size_t i = 0; i < pids.size(); ++i) {
+        if (finished[i]) continue;
+        std::cerr << "side-chat registry worker " << pids[i] << " timed out; killing\n";
+        ::kill(pids[i], SIGKILL);
+        int status = 0;
+        while (::waitpid(pids[i], &status, 0) < 0 && errno == EINTR) {}
+        okay = false;
+    }
+    return okay && remaining == 0;
+}
+
+}  // namespace
+
+TEST(side_chat_loopback_run_preserves_parent_and_refuses_nesting) {
+    TestHomeGuard home("gc_side_chat_loopback");
+    SideChatLoopbackServer server;
+    ASSERT_TRUE(server.ok());
+    auto store = std::make_shared<SessionStore>();
+
+    SessionMeta parent = SessionMeta::create_new(home.dir / "work", "loopback/test-model");
+    parent.title = "Parent transcript";
+    parent.mode = PermissionMode::Full;
+    parent.goal = GoalState{"parent autonomous criterion", false, 12345};
+    ASSERT_OK(store->save_meta(parent));
+    ASSERT_OK(store->append_message(parent.id, Message::user("parent question")));
+    ASSERT_OK(store->append_message(parent.id, Message::assistant_text("parent answer")));
+
+    const fs::path parent_jsonl = SessionStore::sessions_dir() / (parent.id + ".jsonl");
+    const fs::path parent_meta = session_meta_path(parent.id);
+    ASSERT_TRUE(fs::exists(parent_jsonl));
+    ASSERT_TRUE(fs::exists(parent_meta));
+    const std::string parent_jsonl_before = read_file(parent_jsonl);
+    const std::string parent_meta_before = read_file(parent_meta);
+    const Config cfg = side_chat_loopback_config(server.port(), parent.model);
+
+    auto result = run_side_chat(cfg, parent.id, "side prompt", store);
+    ASSERT_OK(result);
+    ASSERT_EQ(server.requests(), 1);
+    ASSERT_EQ(result.value().answer, std::string("side answer\nsecond line"));
+    ASSERT_EQ(result.value().quote, std::string("> side answer\n> second line"));
+    ASSERT_EQ(result.value().parent_id, parent.id);
+    ASSERT_NE(result.value().side_chat_id, parent.id);
+    ASSERT_FALSE(result.value().side_meta.goal.has_value());
+
+    auto side_meta = store->load_meta(result.value().side_chat_id);
+    ASSERT_OK(side_meta);
+    ASSERT_EQ(side_meta.value().parent.value_or(""), parent.id);
+    ASSERT_FALSE(side_meta.value().goal.has_value());
+    auto persisted_parent = store->load_meta(parent.id);
+    ASSERT_OK(persisted_parent);
+    ASSERT_TRUE(persisted_parent.value().goal.has_value());
+    ASSERT_EQ(persisted_parent.value().goal->criteria, std::string("parent autonomous criterion"));
+    ASSERT_EQ(read_file(parent_jsonl), parent_jsonl_before);
+    ASSERT_EQ(read_file(parent_meta), parent_meta_before);
+
+    auto side_full = store->load_full(result.value().side_chat_id);
+    ASSERT_OK(side_full);
+    ASSERT_EQ(side_full.value().messages.size(), size_t(4));
+    auto records = list_side_chats();
+    ASSERT_OK(records);
+    ASSERT_EQ(records.value().size(), size_t(1));
+    ASSERT_EQ(records.value()[0].id, result.value().side_chat_id);
+    ASSERT_EQ(records.value()[0].parent_id, parent.id);
+    ASSERT_EQ(records.value()[0].status, std::string("completed"));
+    ASSERT_TRUE(records.value()[0].answer_complete);
+
+    const auto request = Json::parse(server.last_body());
+    ASSERT_TRUE(request.has_value());
+    ASSERT_TRUE((*request)["messages"].is_array());
+    bool saw_side_prompt = false;
+    bool saw_parent_history = false;
+    for (const Json& message : (*request)["messages"].as_array()) {
+        const std::string content = message.get_str("content");
+        if (content.find("side prompt") != std::string::npos) saw_side_prompt = true;
+        if (content.find("parent question") != std::string::npos) saw_parent_history = true;
+    }
+    ASSERT_TRUE(saw_side_prompt);
+    ASSERT_TRUE(saw_parent_history);
+
+    auto nested = run_side_chat(cfg, result.value().side_chat_id, "nested prompt", store);
+    ASSERT_FALSE(nested.ok);
+    ASSERT_TRUE(nested.err.find("side chat of a side chat") != std::string::npos);
+    auto fork_of_side = store->fork_session(result.value().side_chat_id);
+    ASSERT_OK(fork_of_side);
+    auto nested_ancestor = run_side_chat(cfg, fork_of_side.value().id, "nested ancestor", store);
+    ASSERT_FALSE(nested_ancestor.ok);
+    ASSERT_TRUE(nested_ancestor.err.find("side chat of a side chat") != std::string::npos);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    ASSERT_EQ(server.requests(), 1);
+    ASSERT_EQ(read_file(parent_jsonl), parent_jsonl_before);
+    ASSERT_EQ(read_file(parent_meta), parent_meta_before);
+
+    // A fresh store models a restart: the completed answer and quote remain
+    // available without consulting the original store's transcript cache.
+    auto restarted = std::make_shared<SessionStore>();
+    auto bring = bring_back_side_chat(restarted, result.value().side_chat_id);
+    ASSERT_OK(bring);
+    ASSERT_EQ(bring.value().parent_id, parent.id);
+    ASSERT_EQ(bring.value().side_chat_id, result.value().side_chat_id);
+    ASSERT_EQ(bring.value().answer, std::string("side answer\nsecond line"));
+    ASSERT_EQ(bring.value().quote, std::string("> side answer\n> second line"));
+    ASSERT_EQ(bring.value().composer_text, bring.value().quote);
+    ASSERT_EQ(read_file(parent_jsonl), parent_jsonl_before);
+    ASSERT_EQ(read_file(parent_meta), parent_meta_before);
+}
+
+TEST(side_chat_registry_concurrent_process_writers_retain_all_records) {
+    TestHomeGuard home("gc_side_chat_registry_processes");
+    SessionStore store;
+    SessionMeta parent = SessionMeta::create_new(home.dir / "work", "loopback/test-model");
+    parent.id = "registry-parent";
+    ASSERT_OK(store.save_meta(parent));
+
+    constexpr int kWriters = 32;
+    const fs::path start_file = home.dir / "registry-start";
+    std::vector<pid_t> pids;
+    bool spawn_ok = true;
+    for (int i = 0; i < kWriters; ++i) {
+        const std::string id = "concurrent-side-" + std::to_string(i);
+        const pid_t pid = spawn_side_chat_registry_writer(home.dir, id, parent.id, start_file);
+        if (pid < 0) {
+            spawn_ok = false;
+            break;
+        }
+        pids.push_back(pid);
+    }
+    // Release all workers together so an unlocked read/modify/write registry
+    // reliably exposes lost updates rather than passing due to serialized exec.
+    write_file(start_file, "go\n");
+    const bool workers_ok = wait_side_chat_registry_workers(pids);
+    ASSERT_TRUE(spawn_ok);
+    ASSERT_TRUE(workers_ok);
+
+    auto records = list_side_chats();
+    ASSERT_OK(records);
+    ASSERT_EQ(records.value().size(), static_cast<size_t>(kWriters));
+    std::set<std::string> ids;
+    for (const SideChatRecord& record : records.value()) ids.insert(record.id);
+    ASSERT_EQ(ids.size(), static_cast<size_t>(kWriters));
+    for (int i = 0; i < kWriters; ++i) {
+        ASSERT_EQ(ids.count("concurrent-side-" + std::to_string(i)), size_t(1));
+    }
+}
+
+TEST(side_chat_bring_back_rejects_incomplete_and_survives_restart) {
+    TestHomeGuard home("gc_side_chat_bring_back");
+    SessionStore store;
+    SessionMeta parent = SessionMeta::create_new(home.dir / "work", "loopback/test-model");
+    parent.id = "bring-back-parent";
+    ASSERT_OK(store.save_meta(parent));
+    ASSERT_OK(store.append_message(parent.id, Message::user("parent question")));
+    auto store_ptr = std::make_shared<SessionStore>();
+
+    SideChatRecord running;
+    running.id = "running-partial-side";
+    running.parent_id = parent.id;
+    running.status = "running";
+    running.owner_pid = static_cast<int64_t>(::getpid());
+    running.created_at = unix_time_ms();
+    running.updated_at = running.created_at;
+    running.heartbeat_at = running.created_at;
+    running.answer = "running partial text";
+    running.answer_complete = true;  // normalization must clear this
+    ASSERT_OK(save_side_chat(running));
+    auto loaded_running = load_side_chat(running.id);
+    ASSERT_OK(loaded_running);
+    ASSERT_EQ(loaded_running.value().status, std::string("running"));
+    ASSERT_FALSE(loaded_running.value().answer_complete);
+    auto running_bring = bring_back_side_chat(store_ptr, running.id);
+    ASSERT_FALSE(running_bring.ok);
+    ASSERT_TRUE(running_bring.err.find("not complete") != std::string::npos);
+
+    SideChatRecord partial;
+    partial.id = "completed-partial-side";
+    partial.parent_id = parent.id;
+    partial.status = "completed";
+    partial.answer = "diagnostic text explicitly marked incomplete";
+    partial.quote = side_chat_quote(partial.answer);
+    partial.answer_complete = false;
+    partial.created_at = unix_time_ms();
+    partial.updated_at = partial.created_at;
+    ASSERT_OK(save_side_chat(partial));
+    auto loaded_partial = load_side_chat(partial.id);
+    ASSERT_OK(loaded_partial);
+    ASSERT_FALSE(loaded_partial.value().answer_complete);
+    auto partial_bring = bring_back_side_chat(store_ptr, partial.id);
+    ASSERT_FALSE(partial_bring.ok);
+    ASSERT_TRUE(partial_bring.err.find("not complete") != std::string::npos);
+
+    auto fork = store.fork_session(parent.id);
+    ASSERT_OK(fork);
+    SideChatRecord completed;
+    completed.id = fork.value().id;
+    completed.parent_id = parent.id;
+    completed.base_message_count = 1;
+    completed.status = "completed";
+    completed.answer = "persisted answer\nsecond line";
+    completed.quote = side_chat_quote(completed.answer);
+    completed.answer_complete = true;
+    completed.answer_source = "registry";
+    completed.created_at = unix_time_ms();
+    completed.updated_at = completed.created_at;
+    ASSERT_OK(save_side_chat(completed));
+
+    auto restarted = std::make_shared<SessionStore>();
+    auto bring = bring_back_side_chat(restarted, completed.id);
+    ASSERT_OK(bring);
+    ASSERT_EQ(bring.value().parent_id, parent.id);
+    ASSERT_EQ(bring.value().side_chat_id, completed.id);
+    ASSERT_EQ(bring.value().answer, completed.answer);
+    ASSERT_EQ(bring.value().quote, std::string("> persisted answer\n> second line"));
+    ASSERT_EQ(bring.value().composer_text, bring.value().quote);
+    ASSERT_EQ(bring.value().answer_source, std::string("registry"));
+}
+
+TEST(side_chat_quote_json_roundtrip_and_ambiguous_ids_fail_closed) {
+    TestHomeGuard home("gc_side_chat_json_ids");
+    const std::string answer = "first\n\nthird\r\nfourth";
+    const std::string quote = "> first\n>\n> third\n> fourth";
+    ASSERT_EQ(side_chat_quote(answer), quote);
+    ASSERT_EQ(side_chat_quote(""), std::string());
+
+    SideChatRecord original;
+    original.id = "json-side";
+    original.parent_id = "json-parent";
+    original.prompt = "prompt\nwith lines";
+    original.base_message_count = 3;
+    original.answer = answer;
+    original.quote = quote;
+    original.status = "completed";
+    original.answer_complete = true;
+    original.answer_message_index = 5;
+    original.answer_source = "transcript";
+    original.partial_answer = "diagnostic";
+    const auto parsed = Json::parse(original.to_json().dump());
+    ASSERT_TRUE(parsed.has_value());
+    const SideChatRecord restored = SideChatRecord::from_json(*parsed);
+    ASSERT_EQ(restored.id, original.id);
+    ASSERT_EQ(restored.parent_id, original.parent_id);
+    ASSERT_EQ(restored.prompt, original.prompt);
+    ASSERT_EQ(restored.base_message_count.value_or(0), uint64_t(3));
+    ASSERT_EQ(restored.answer, answer);
+    ASSERT_EQ(restored.quote, quote);
+    ASSERT_EQ(restored.status, std::string("completed"));
+    ASSERT_TRUE(restored.answer_complete);
+    ASSERT_EQ(restored.answer_message_index.value_or(0), uint64_t(5));
+    ASSERT_EQ(restored.answer_source, std::string("transcript"));
+    ASSERT_EQ(restored.partial_answer, std::string("diagnostic"));
+
+    SideChatBringBack bring;
+    bring.parent_id = original.parent_id;
+    bring.side_chat_id = original.id;
+    bring.answer = answer;
+    bring.quote = quote;
+    bring.composer_text = quote;
+    bring.answer_message_index = 5;
+    bring.answer_source = "transcript";
+    const auto bring_json = Json::parse(bring.to_json().dump());
+    ASSERT_TRUE(bring_json.has_value());
+    ASSERT_EQ(bring_json->get_str("parent_id"), original.parent_id);
+    ASSERT_EQ(bring_json->get_str("side_chat_id"), original.id);
+    ASSERT_EQ(bring_json->get_str("answer"), answer);
+    ASSERT_EQ(bring_json->get_str("quote"), quote);
+    ASSERT_EQ(bring_json->get_str("composer_text"), quote);
+    ASSERT_EQ(bring_json->get_int("answer_message_index", -1), int64_t(5));
+
+    SideChatRecord a;
+    a.id = "ambiguous-side-a";
+    a.parent_id = "parent";
+    a.status = "completed";
+    a.answer = "a";
+    a.answer_complete = true;
+    SideChatRecord b = a;
+    b.id = "ambiguous-side-b";
+    b.answer = "b";
+    ASSERT_OK(save_side_chat(a));
+    ASSERT_OK(save_side_chat(b));
+    auto ambiguous = load_side_chat("ambiguous-side-");
+    ASSERT_FALSE(ambiguous.ok);
+    ASSERT_TRUE(ambiguous.err.find("ambiguous") != std::string::npos);
+    auto store = std::make_shared<SessionStore>();
+    auto ambiguous_bring = bring_back_side_chat(store, "ambiguous-side-");
+    ASSERT_FALSE(ambiguous_bring.ok);
+    auto invalid = load_side_chat("../side");
+    ASSERT_FALSE(invalid.ok);
+    auto invalid_bring = bring_back_side_chat(store, "../side");
+    ASSERT_FALSE(invalid_bring.ok);
+}
+
+// ===========================================================================
 // Main
 // ===========================================================================
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 0 && argv[0]) {
+        g_side_chat_test_executable = argv[0];
+        if (g_side_chat_test_executable.find('/') != std::string::npos) {
+            std::error_code ec;
+            const fs::path absolute = fs::absolute(g_side_chat_test_executable, ec);
+            if (!ec) g_side_chat_test_executable = absolute.lexically_normal().string();
+        }
+    }
+    if (argc == 6 && std::string_view(argv[1]) == "--side-chat-registry-worker") {
+        return side_chat_registry_worker_main(
+            fs::path(argv[2]), argv[3], argv[4], fs::path(argv[5]));
+    }
     const char* raw_filter = std::getenv("GC_TEST_FILTER");
     const std::string filter = raw_filter ? raw_filter : "";
     size_t selected = 0;

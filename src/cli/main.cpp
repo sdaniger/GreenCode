@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include "side_chat.hpp"
 #include "monitors.hpp"
 #include "pr_watch.hpp"
 #include "hubs.hpp"
@@ -64,6 +65,8 @@ void print_usage() {
         "  auth list|ls | import | login <provider> [--key <k>] | logout <provider>\n"
         "  thread list [--json] | show <id> [--json] | fork <id> | delete <id>\n"
         "          start [text...] | send <id> <text...>   (ids may be prefixes)\n"
+        "  side-chat run [--json] [--timeout-ms N] [--cancel-after-ms N] <parent-id> <prompt...>\n"
+        "          list [--json] | show <id> [--json] | bring-back <id> [--json]\n"
         "  config path | list | get <key> | set <key> <value> | reset <key>\n"
         "  triage [symptom...]       open a scratch investigation thread (read-only until confirmed)\n"
         "  serve [--port N] [--rotate] [--tls-cert PATH --tls-key PATH]\n"
@@ -161,6 +164,13 @@ int main(int argc, char** argv) {
     bool flags_done = false;
     for (size_t i = 0; i < args.size(); i++) {
         const std::string& a = args[i];
+        // Side-chat parses its own tail so literal prompt words such as --json
+        // survive.  Global flags must precede this subcommand.  Early
+        // pr-watch/monitor/hubs dispatch above is intentionally unchanged.
+        if (!positionals.empty() && positionals[0] == "side-chat") {
+            positionals.push_back(a);
+            continue;
+        }
         if (!flags_done && a == "--") {
             flags_done = true;
             continue;
@@ -293,7 +303,7 @@ int main(int argc, char** argv) {
     if (!positionals.empty()) {
         static const char* kKnown[] = {
             "auth", "thread", "config", "triage", "serve", "service", "guest-link",
-            "hubs", "hub", "workflow", "orchestrate", "update", "acp", "mcp", "mcp-computer",
+            "hubs", "hub", "side-chat", "workflow", "orchestrate", "update", "acp", "mcp", "mcp-computer",
         };
         bool known = false;
         for (const char* k : kKnown) {
@@ -388,6 +398,7 @@ int main(int argc, char** argv) {
         if (opts.subcommand == "mcp-computer") return run_mcp_computer_server(opts, cfg);
         if (opts.subcommand == "serve") return run_serve(opts, cfg);
         if (opts.subcommand == "service") return run_service(opts, cfg);
+        if (opts.subcommand == "side-chat") return run_side_chat(opts, cfg);
         if (opts.subcommand == "hubs" || opts.subcommand == "hub") return run_hubs(opts, cfg);
         return run_subcommand(opts, cfg);
     }
