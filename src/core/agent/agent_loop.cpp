@@ -36,10 +36,11 @@ public:
     TurnFinalizer(std::atomic<bool>& running, EventQueue& events, const std::atomic<bool>& cancel,
                   std::shared_ptr<SessionStore> store, const std::string& session_id,
                   const std::string& turn_error, const bool& handoff_committed,
+                  const std::atomic<bool>& turn_committed,
                   std::function<void()> on_running_false = {})
         : running_(running), events_(events), cancel_(cancel), store_(std::move(store)),
           session_id_(session_id), turn_error_(turn_error), handoff_committed_(handoff_committed),
-          on_running_false_(std::move(on_running_false)) {}
+          turn_committed_(turn_committed), on_running_false_(std::move(on_running_false)) {}
     ~TurnFinalizer() {
         // Best-effort transcript annotation for a failed turn: an assistant-role
         // message with empty content carrying the error text, so a dangling user
@@ -67,7 +68,10 @@ public:
         }
         Event done;
         done.kind = Event::Kind::Done;
-        if (cancel_.load(std::memory_order_acquire) && !handoff_committed_) done.text = "cancelled";
+        if (cancel_.load(std::memory_order_acquire) && !handoff_committed_ &&
+            !turn_committed_.load(std::memory_order_acquire)) {
+            done.text = "cancelled";
+        }
         events_.push(std::move(done));
     }
 
@@ -81,6 +85,7 @@ private:
     // References AgentSession::turn_error_ (worker thread only).
     const std::string& turn_error_;
     const bool& handoff_committed_;
+    const std::atomic<bool>& turn_committed_;
     std::function<void()> on_running_false_;
 };
 
@@ -106,6 +111,65 @@ void emit_notify(EventQueue& events, const std::string& text) {
     Event event;
     event.kind = Event::Kind::Notify;
     event.text = text;
+    events.push(std::move(event));
+}
+
+void emit_error_event(EventQueue& events, const std::string& text) {
+    Event event;
+    event.kind = Event::Kind::Error;
+    event.text = text;
+    event.is_error = true;
+    events.push(std::move(event));
+}
+
+bool same_goal_state(const std::optional<GoalState>& a, const std::optional<GoalState>& b) {
+    if (a.has_value() != b.has_value()) return false;
+    if (!a) return true;
+    return a->criteria == b->criteria && a->paused == b->paused && a->updated == b->updated;
+}
+
+std::string goal_continuation_prompt(const std::string& criteria) {
+    return "Continue working toward the persistent goal until every criterion is fully met.\n\n"
+           "Goal criteria:\n" + criteria +
+           "\n\nInspect the current transcript and workspace, make concrete and verifiable progress, "
+           "and do not redefine success around a smaller task. When every criterion is fully satisfied, "
+           "respond with GOAL_MET on a line by itself. If any criterion remains unmet, do not respond "
+           "with GOAL_MET; continue working instead.";
+}
+
+bool has_goal_met_marker(std::string_view text) {
+    size_t begin = 0;
+    while (begin <= text.size()) {
+        size_t end = text.find('\n', begin);
+        if (end == std::string_view::npos) end = text.size();
+        size_t first = begin;
+        size_t last = end;
+        while (first < last && std::isspace(static_cast<unsigned char>(text[first]))) ++first;
+        while (last > first && std::isspace(static_cast<unsigned char>(text[last - 1]))) --last;
+        if (last - first == 8 && text.substr(first, last - first) == "GOAL_MET") return true;
+        if (end == text.size()) break;
+        begin = end + 1;
+    }
+    return false;
+}
+
+void emit_goal_event(EventQueue& events, Event::Kind kind, const std::string& status,
+                     const std::string& text, const SessionMeta& meta,
+                     uint32_t continuation = 0) {
+    Event event;
+    event.kind = kind;
+    event.name = "goal";
+    event.text = text;
+    event.is_error = kind == Event::Kind::Error;
+    event.input = Json::object();
+    event.input["status"] = status;
+    event.input["criteria"] = meta.goal ? meta.goal->criteria : "";
+    event.input["paused"] = meta.goal && meta.goal->paused;
+    event.input["updated"] = static_cast<int64_t>(meta.goal ? meta.goal->updated : 0);
+    event.input["continuation"] = static_cast<int64_t>(continuation);
+    event.input["cap"] = static_cast<int64_t>(AgentSession::kGoalContinuationCap);
+    event.input["armed"] = status == "active" || status == "continuation";
+    event.input["waiting"] = status == "waiting";
     events.push(std::move(event));
 }
 
@@ -422,7 +486,9 @@ AgentSession::AgentSession(Config cfg, SessionMeta meta, std::shared_ptr<Session
 }
 
 AgentSession::~AgentSession() {
-    cancel();
+    // Destroying an idle session must not pause a persisted active goal. An
+    // actual active-turn shutdown is an explicit stop and does pause it.
+    if (running_.load(std::memory_order_acquire) || handoff_active_.load(std::memory_order_acquire)) cancel();
     join_worker();
     std::lock_guard<std::mutex> lock(active_backends_mutex);
     active_backends.erase(this);
@@ -431,6 +497,69 @@ AgentSession::~AgentSession() {
 SessionMeta AgentSession::meta() const {
     std::lock_guard<std::mutex> lock(state_mu_);
     return meta_;
+}
+
+bool AgentSession::goal_armed_locked() const noexcept {
+    return meta_.goal && !meta_.goal->paused &&
+           !cancel_flag_.load(std::memory_order_acquire) &&
+           (goal_continuation_pending_ || goal_turn_active_);
+}
+
+bool AgentSession::goal_armed() const {
+    std::lock_guard<std::mutex> lock(state_mu_);
+    return goal_armed_locked();
+}
+
+Result<SessionMeta> AgentSession::mutate_meta_locked(const MetaUpdate& update,
+                                                      const MetaCommit& commit,
+                                                      bool allow_create) const {
+    // Caller holds state_mu_. Never reverse this order: handoff CAS uses the
+    // same state -> mutation order, and store methods are reentrant here.
+    if (!store_ || meta_.id.empty())
+        return Result<SessionMeta>::failure("no session store or session id");
+    auto mutation = SessionStore::lock_mutation(meta_.id);
+    if (!mutation.ok()) return Result<SessionMeta>::failure(mutation.error());
+
+    auto loaded = store_->load_meta(meta_.id);
+    SessionMeta latest;
+    if (loaded) {
+        latest = std::move(loaded.value());
+    } else if (allow_create && loaded.err.rfind("session not found:", 0) == 0) {
+        latest = meta_;
+    } else {
+        return Result<SessionMeta>::failure(loaded.err);
+    }
+
+    auto updated = update(latest);
+    if (!updated) return Result<SessionMeta>::failure(updated.err);
+    auto saved = store_->save_meta(latest);
+    if (!saved) return Result<SessionMeta>::failure(saved.err);
+
+    // Memory changes happen only after persistence succeeds, while the outer
+    // state and mutation guards still exclude handoff and other goal writers.
+    commit(latest);
+    return Result<SessionMeta>::success(std::move(latest));
+}
+
+Result<SessionMeta> AgentSession::save_queue_locked(const std::vector<std::string>& queue) const {
+    const SessionMeta before = meta_;
+    return mutate_meta_locked(
+        [&](SessionMeta& latest) -> Result<void> {
+            latest.queue = queue;
+            latest.updated = unix_time_ms();
+            return Result<void>::success();
+        },
+        [&](const SessionMeta& latest) {
+            if (!same_goal_state(before.goal, latest.goal)) {
+                goal_continuation_pending_ = false;
+                goal_continuation_count_ = 0;
+                goal_turn_active_ = false;
+            }
+            meta_.queue = latest.queue;
+            meta_.goal = latest.goal;
+            meta_.updated = latest.updated;
+        },
+        true);
 }
 
 std::vector<Message> AgentSession::messages() const {
@@ -500,11 +629,14 @@ Result<ModelHandoffReport> AgentSession::handoff_model(std::string model, uint64
     // A new explicit operation starts with a fresh cooperative cancellation
     // generation, matching send_prompt. Esc after this point is honored.
     cancel_flag_.store(false, std::memory_order_release);
-    return handoff_model_impl(model, token_budget);
+    auto result = handoff_model_impl(model, token_budget);
+    if (handoff_goal_cancel_) cancel();  // impl returned; no CAS guard remains
+    return result;
 }
 
 Result<ModelHandoffReport> AgentSession::handoff_model_impl(
     const std::string& model, uint64_t token_budget) {
+    handoff_goal_cancel_ = false;
     Config cfg;
     SessionMeta meta;
     std::shared_ptr<SessionStore> store;
@@ -536,6 +668,10 @@ Result<ModelHandoffReport> AgentSession::handoff_model_impl(
     };
     auto cancelled = [&](const std::string& reason) -> Result<ModelHandoffReport> {
         report.cancelled = true;
+        // The caller pauses the goal after this function returns and every
+        // state/mutation guard is gone. Never lock state_mu_ while CAS holds
+        // its mutation guard here.
+        handoff_goal_cancel_ = true;
         const std::string text = "model handoff cancelled: " + reason +
                                  "; model remains " + (meta.model.empty() ? cfg.model : meta.model);
         emit_model_handoff_event(events_, Event::Kind::Notify, "cancelled", text, report);
@@ -761,7 +897,7 @@ Result<ModelHandoffReport> AgentSession::handoff_model_impl(
 
 bool AgentSession::try_run_model_handoff(const std::string& text) {
     if (text.size() < 2 || text[0] != '/') return false;
-    const size_t sp = text.find(' ');
+    const size_t sp = text.find_first_of(" \t");
     const std::string name = text.substr(1, sp == std::string::npos ? std::string::npos : sp - 1);
     if (name != "model") return false;
     const std::string arg = sp == std::string::npos ? "" : trim_handoff_copy(text.substr(sp + 1));
@@ -810,6 +946,7 @@ bool AgentSession::try_run_model_handoff(const std::string& text) {
     }
 
     auto result = handoff_model_impl(report.model, budget);
+    if (handoff_goal_cancel_) cancel();  // impl returned; no CAS guard remains
     handoff_committed_ = result.ok && !result.value().unchanged;
     return true;
 }
@@ -875,6 +1012,7 @@ Result<void> AgentSession::send_prompt(std::string text, std::vector<ImageAttach
         if (handoff_active_.load(std::memory_order_acquire))
             return Result<void>::failure("Agent session has a model handoff in progress");
         cancel_flag_.store(false, std::memory_order_release);
+        turn_committed_.store(false, std::memory_order_release);
         running_.store(true, std::memory_order_release);
     }
     try {
@@ -981,20 +1119,23 @@ void AgentSession::apply_pending_queue_commands() const {
         }
     }
     if (changed) {
-        SessionMeta snapshot;
+        std::string persistence_error;
         {
-            std::lock_guard<std::mutex> lock(state_mu_);
-            snapshot = meta_;
+            std::unique_lock<std::mutex> lock(state_mu_);
+            auto result = save_queue_locked(meta_.queue);
+            if (!result) persistence_error = result.err;
         }
-        (void)store->save_meta(snapshot);
-        // Record the mtime our own save just produced so the next call does not
-        // re-read what we wrote (best effort; a failed save leaves it stale and
-        // the next call simply re-reads).
-        std::error_code sec;
-        const auto saved_stamp = std::filesystem::last_write_time(session_meta_path(id), sec);
-        if (!sec) {
-            std::lock_guard<std::mutex> lock(state_mu_);
-            queue_sync_stamp_ = saved_stamp;
+        if (!persistence_error.empty())
+            emit_error_event(events_, "Unable to save queue commands: " + persistence_error);
+        // Record only a successful save. A failed save leaves the stamp stale
+        // so the next accessor reloads instead of hiding the divergence.
+        if (persistence_error.empty()) {
+            std::error_code sec;
+            const auto saved_stamp = std::filesystem::last_write_time(session_meta_path(id), sec);
+            if (!sec) {
+                std::lock_guard<std::mutex> lock(state_mu_);
+                queue_sync_stamp_ = saved_stamp;
+            }
         }
     }
 }
@@ -1002,16 +1143,16 @@ void AgentSession::apply_pending_queue_commands() const {
 void AgentSession::enqueue_turn(std::string text) {
     if (text.empty()) return;
     apply_pending_queue_commands();
-    SessionMeta snapshot;
-    std::shared_ptr<SessionStore> store;
+    std::string persistence_error;
     {
-        std::lock_guard<std::mutex> lock(state_mu_);
-        meta_.queue.push_back(std::move(text));
-        meta_.updated = unix_time_ms();
-        snapshot = meta_;
-        store = store_;
+        std::unique_lock<std::mutex> lock(state_mu_);
+        std::vector<std::string> next = meta_.queue;
+        next.push_back(std::move(text));
+        auto result = save_queue_locked(next);
+        if (!result) persistence_error = result.err;
     }
-    if (store && !snapshot.id.empty()) (void)store->save_meta(snapshot);
+    if (!persistence_error.empty())
+        emit_error_event(events_, "Unable to save queued turn: " + persistence_error);
 }
 
 std::vector<std::string> AgentSession::queued_turns() const {
@@ -1022,67 +1163,175 @@ std::vector<std::string> AgentSession::queued_turns() const {
 
 bool AgentSession::remove_queued_turn(size_t index) {
     apply_pending_queue_commands();
-    SessionMeta snapshot;
-    std::shared_ptr<SessionStore> store;
+    std::string persistence_error;
     {
-        std::lock_guard<std::mutex> lock(state_mu_);
+        std::unique_lock<std::mutex> lock(state_mu_);
         if (index >= meta_.queue.size()) return false;
-        meta_.queue.erase(meta_.queue.begin() + static_cast<std::ptrdiff_t>(index));
-        meta_.updated = unix_time_ms();
-        snapshot = meta_;
-        store = store_;
+        std::vector<std::string> next = meta_.queue;
+        next.erase(next.begin() + static_cast<std::ptrdiff_t>(index));
+        auto result = save_queue_locked(next);
+        if (!result) persistence_error = result.err;
     }
-    if (store && !snapshot.id.empty()) (void)store->save_meta(snapshot);
+    if (!persistence_error.empty()) {
+        emit_error_event(events_, "Unable to remove queued turn: " + persistence_error);
+        return false;
+    }
     return true;
 }
 
 bool AgentSession::set_queued_turn(size_t index, std::string text) {
     if (text.empty()) return false;
     apply_pending_queue_commands();
-    SessionMeta snapshot;
-    std::shared_ptr<SessionStore> store;
+    std::string persistence_error;
     {
-        std::lock_guard<std::mutex> lock(state_mu_);
+        std::unique_lock<std::mutex> lock(state_mu_);
         if (index >= meta_.queue.size()) return false;
-        meta_.queue[index] = std::move(text);
-        meta_.updated = unix_time_ms();
-        snapshot = meta_;
-        store = store_;
+        std::vector<std::string> next = meta_.queue;
+        next[index] = std::move(text);
+        auto result = save_queue_locked(next);
+        if (!result) persistence_error = result.err;
     }
-    if (store && !snapshot.id.empty()) (void)store->save_meta(snapshot);
+    if (!persistence_error.empty()) {
+        emit_error_event(events_, "Unable to edit queued turn: " + persistence_error);
+        return false;
+    }
     return true;
 }
 
 void AgentSession::clear_queued_turns() {
     apply_pending_queue_commands();
-    SessionMeta snapshot;
-    std::shared_ptr<SessionStore> store;
+    std::string persistence_error;
     {
-        std::lock_guard<std::mutex> lock(state_mu_);
-        meta_.queue.clear();
-        meta_.updated = unix_time_ms();
-        snapshot = meta_;
-        store = store_;
+        std::unique_lock<std::mutex> lock(state_mu_);
+        auto result = save_queue_locked({});
+        if (!result) persistence_error = result.err;
     }
-    if (store && !snapshot.id.empty()) (void)store->save_meta(snapshot);
+    if (!persistence_error.empty())
+        emit_error_event(events_, "Unable to clear queued turns: " + persistence_error);
 }
 
 std::optional<std::string> AgentSession::pop_next_queued_turn() {
     apply_pending_queue_commands();
     std::optional<std::string> next;
-    SessionMeta snapshot;
-    std::shared_ptr<SessionStore> store;
+    std::string persistence_error;
     {
-        std::lock_guard<std::mutex> lock(state_mu_);
+        std::unique_lock<std::mutex> lock(state_mu_);
         if (meta_.queue.empty()) return std::nullopt;
-        next = std::move(meta_.queue.front());
-        meta_.queue.erase(meta_.queue.begin());
-        meta_.updated = unix_time_ms();
-        snapshot = meta_;
-        store = store_;
+        next = meta_.queue.front();
+        std::vector<std::string> remaining = meta_.queue;
+        remaining.erase(remaining.begin());
+        auto result = save_queue_locked(remaining);
+        if (!result) persistence_error = result.err;
     }
-    if (store && !snapshot.id.empty()) (void)store->save_meta(snapshot);
+    if (!persistence_error.empty()) {
+        emit_error_event(events_, "Unable to pop queued turn: " + persistence_error);
+        return std::nullopt;
+    }
     return next;
+}
+
+std::optional<std::string> AgentSession::pop_next_goal_continuation() {
+    // Queue commands may have arrived since the frontend's Done event. Check
+    // them here as well as in the finalizer so user work always has priority.
+    apply_pending_queue_commands();
+    SessionMeta snapshot;
+    std::string prompt;
+    std::string persistence_error;
+    uint32_t continuation = 0;
+    bool cap_reached = false;
+    {
+        std::unique_lock<std::mutex> lock(state_mu_);
+        std::string reload_error;
+        if (store_ && !meta_.id.empty()) {
+            auto disk = store_->load_meta(meta_.id);  // state -> mutation
+            if (disk) {
+                if (!same_goal_state(meta_.goal, disk.value().goal)) {
+                    meta_.goal = disk.value().goal;
+                    meta_.updated = disk.value().updated;
+                    goal_continuation_pending_ = false;
+                    goal_continuation_count_ = 0;
+                    goal_turn_active_ = false;
+                }
+            } else {
+                reload_error = disk.err;
+            }
+        }
+        if (!reload_error.empty()) {
+            goal_continuation_pending_ = false;
+            goal_turn_active_ = false;
+            lock.unlock();
+            emit_error_event(events_, "Unable to reload goal before continuation: " + reload_error);
+            return std::nullopt;
+        }
+        if (running_.load(std::memory_order_acquire) || !goal_continuation_pending_)
+            return std::nullopt;
+        if (!meta_.goal || meta_.goal->paused || cancel_flag_.load(std::memory_order_acquire)) {
+            goal_continuation_pending_ = false;
+            goal_turn_active_ = false;
+            return std::nullopt;
+        }
+        // Leave the pending mark intact: after the queued user turn (or a
+        // queued local command) finishes, the same eligibility can be served.
+        if (!meta_.queue.empty()) return std::nullopt;
+
+        snapshot = meta_;
+        if (goal_continuation_count_ >= kGoalContinuationCap) {
+            cap_reached = true;
+            continuation = goal_continuation_count_;
+            const std::optional<GoalState> expected_goal = snapshot.goal;
+            auto result = mutate_meta_locked(
+                [&](SessionMeta& latest) -> Result<void> {
+                    if (!latest.goal)
+                        return Result<void>::failure("goal disappeared before cap commit");
+                    if (!same_goal_state(expected_goal, latest.goal))
+                        return Result<void>::failure("goal changed before cap commit");
+                    latest.goal->paused = true;
+                    latest.updated = unix_time_ms();
+                    latest.goal->updated = latest.updated;
+                    return Result<void>::success();
+                },
+                [&](const SessionMeta& latest) {
+                    meta_.goal = latest.goal;
+                    meta_.updated = latest.updated;
+                    goal_continuation_pending_ = false;
+                    goal_turn_active_ = false;
+                    snapshot = latest;
+                });
+            if (result) snapshot = std::move(result.value());
+            else {
+                persistence_error = result.err;
+                // Fail closed without changing meta_.goal: a failed pause write
+                // must never leave a retryable armed loop.
+                goal_continuation_pending_ = false;
+                goal_turn_active_ = false;
+                snapshot = meta_;
+            }
+        } else {
+            goal_continuation_pending_ = false;
+            goal_turn_active_ = true;
+            continuation = ++goal_continuation_count_;
+            prompt = goal_continuation_prompt(meta_.goal->criteria);
+        }
+    }
+
+    if (cap_reached) {
+        if (!persistence_error.empty()) {
+            emit_goal_event(events_, Event::Kind::Error, "error",
+                            "goal cap commit failed: " + persistence_error, snapshot, continuation);
+        } else {
+            emit_goal_event(events_, Event::Kind::Notify, "cap_reached",
+                            "goal paused: automatic continuation cap (" +
+                                std::to_string(kGoalContinuationCap) + ") reached",
+                            snapshot, continuation);
+        }
+        return std::nullopt;
+    }
+
+    emit_goal_event(events_, Event::Kind::Notify, "continuation",
+                    "goal continuation " + std::to_string(continuation) + "/" +
+                        std::to_string(kGoalContinuationCap) + ": " + snapshot.goal->criteria,
+                    snapshot, continuation);
+    return prompt;
 }
 
 void AgentSession::steer(std::string text) {
@@ -1109,6 +1358,57 @@ std::vector<std::string> AgentSession::pending_steers() const {
 
 void AgentSession::cancel() {
     cancel_flag_.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        if ((!meta_.goal || meta_.goal->paused) &&
+            !goal_continuation_pending_ && !goal_turn_active_) {
+            return;  // no persistent/active autonomy needs a metadata write
+        }
+    }
+    SessionMeta snapshot;
+    std::string persistence_error;
+    bool changed = false;
+    uint32_t continuation = 0;
+    {
+        std::unique_lock<std::mutex> lock(state_mu_);
+        continuation = goal_continuation_count_;
+        snapshot = meta_;
+        auto result = mutate_meta_locked(
+            [&](SessionMeta& latest) -> Result<void> {
+                if (latest.goal && !latest.goal->paused) {
+                    changed = true;
+                    latest.goal->paused = true;
+                    latest.updated = unix_time_ms();
+                    latest.goal->updated = latest.updated;
+                }
+                return Result<void>::success();
+            },
+            [&](const SessionMeta& latest) {
+                meta_.goal = latest.goal;
+                meta_.updated = latest.updated;
+                goal_continuation_pending_ = false;
+                goal_turn_active_ = false;
+                snapshot = latest;
+            },
+            true);
+        if (result) {
+            snapshot = std::move(result.value());
+        } else {
+            persistence_error = result.err;
+            // Preserve meta_.goal on failure, but disarm the runtime so the
+            // failed stop cannot be bypassed by a frontend Done drain.
+            goal_continuation_pending_ = false;
+            goal_turn_active_ = false;
+            snapshot = meta_;
+        }
+    }
+    if (!persistence_error.empty()) {
+        emit_goal_event(events_, Event::Kind::Error, "error",
+                        "goal pause persistence failed: " + persistence_error, snapshot, continuation);
+    } else if (changed) {
+        emit_goal_event(events_, Event::Kind::Notify, "paused",
+                        "goal paused: cancellation requested", snapshot, continuation);
+    }
 }
 
 void AgentSession::join_worker() {
@@ -1137,16 +1437,31 @@ Result<void> AgentSession::rewind_to(size_t message_index) {
     messages.erase(messages.begin() + static_cast<std::ptrdiff_t>(message_index), messages.end());
     auto rewritten = store->rewrite_messages(meta.id, messages);
     if (!rewritten) return Result<void>::failure(rewritten.err);
-    meta.updated = unix_time_ms();
-    // The agent's own session still holds the dropped turns: start it over from the transcript.
-    meta.backend_session.clear();
-    backend_reset_ = true;
-    {
-        std::lock_guard<std::mutex> lock(state_mu_);
-        meta_ = meta;
-    }
-    auto saved = store->save_meta(meta);
-    return saved ? Result<void>::success() : Result<void>::failure(saved.err);
+
+    // The transcript changed, so any external agent must be restarted even if
+    // the following metadata save reports an error.
+    backend_reset_.store(true, std::memory_order_release);
+    std::unique_lock<std::mutex> lock(state_mu_);
+    auto result = mutate_meta_locked(
+        [&](SessionMeta& latest) -> Result<void> {
+            latest.updated = unix_time_ms();
+            latest.backend_session.clear();
+            // Preserve the reloaded goal and every unrelated concurrent field.
+            return Result<void>::success();
+        },
+        [&](const SessionMeta& latest) {
+            meta_.updated = latest.updated;
+            meta_.backend_session = latest.backend_session;
+            meta_.goal = latest.goal;
+            // A synthetic prompt based on the dropped context is no longer
+            // safe. Active goals become waiting and need explicit resume.
+            goal_continuation_pending_ = false;
+            goal_continuation_count_ = 0;
+            goal_turn_active_ = false;
+        },
+        true);
+    if (!result) return Result<void>::failure(result.err);
+    return Result<void>::success();
 }
 
 void AgentSession::emit_turn_error(const std::string& text) {
@@ -1179,7 +1494,15 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
     // (worker thread only).
     turn_error_.clear();
     handoff_committed_ = false;
+    turn_committed_.store(false, std::memory_order_release);
+    goal_met_ = false;
     bool model_handoff = false;
+    bool model_turn = false;
+    // Only an already-armed activation may evaluate GOAL_MET or schedule its
+    // next synthetic turn. In particular, a normal user turn after restart
+    // must not implicitly re-arm a persisted active-but-waiting goal.
+    bool goal_turn_was_armed = false;
+    std::optional<GoalState> goal_turn_generation;
     // Constructed after the snapshot variables so they outlive it (reverse
     // destruction order); session_id binds to meta.id, which may be created below.
     // on_running_false sweeps steers that missed the turn's last drain point into
@@ -1187,7 +1510,7 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
     // is pushed, so a steer consumed by a concurrent queue accessor in that window
     // is converted instead of dangling in the memory-only steer queue.
     TurnFinalizer turn_finalizer(running_, events_, cancel_flag_, store, meta.id, turn_error_,
-        handoff_committed_, [this, &store]() {
+        handoff_committed_, turn_committed_, [this]() {
             // Sweep external steers that missed the turn's last drain point into
             // durable queued follow-ups. Runs after running_ is cleared and
             // before Done is pushed, paired with the running_ re-check under
@@ -1200,35 +1523,211 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
                 orphaned.swap(external_steer_queue_);
             }
             if (orphaned.empty()) return;
-            std::shared_ptr<SessionStore> st = store;
+            std::string persistence_error;
             {
-                std::lock_guard<std::mutex> lock(state_mu_);
-                for (std::string& text : orphaned) meta_.queue.push_back(std::move(text));
-                meta_.updated = unix_time_ms();
-                if (st && !meta_.id.empty()) (void)st->save_meta(meta_);
+                std::unique_lock<std::mutex> lock(state_mu_);
+                const SessionMeta before = meta_;
+                auto result = mutate_meta_locked(
+                    [&](SessionMeta& latest) -> Result<void> {
+                        for (const std::string& text : orphaned) latest.queue.push_back(text);
+                        latest.updated = unix_time_ms();
+                        return Result<void>::success();
+                    },
+                    [&](const SessionMeta& latest) {
+                        if (!same_goal_state(before.goal, latest.goal)) {
+                            goal_continuation_pending_ = false;
+                            goal_continuation_count_ = 0;
+                            goal_turn_active_ = false;
+                        }
+                        meta_.queue = latest.queue;
+                        meta_.goal = latest.goal;
+                        meta_.updated = latest.updated;
+                    },
+                    true);
+                if (!result) persistence_error = result.err;
+            }
+            if (!persistence_error.empty()) {
+                // Do not drop the steer silently on a failed save. Requeue it
+                // for the next idle queue sweep and surface the failure.
+                {
+                    std::lock_guard<std::mutex> lock(steer_mu_);
+                    external_steer_queue_.insert(external_steer_queue_.begin(),
+                                                 orphaned.begin(), orphaned.end());
+                }
+                Event event;
+                event.kind = Event::Kind::Error;
+                event.text = "Unable to save orphaned steering: " + persistence_error;
+                event.is_error = true;
+                events_.push(std::move(event));
             }
         });
 
-    ScopeGuard meta_finalizer([this, &meta, &store, &permissions, &model_handoff]() {
+    ScopeGuard meta_finalizer([this, &meta, &permissions, &model_handoff, &model_turn,
+                               &goal_turn_was_armed, &goal_turn_generation]() {
         // Handoff owns its metadata CAS/commit/rollback. A generic turn-final
         // save here could overwrite the concurrent generation that CAS just
         // rejected, so do not save stale worker metadata on this path.
         if (model_handoff) return;
         meta.updated = unix_time_ms();
-        // The turn marker is already cleared at this point, so MCP queue tools
-        // may have applied edits directly to the saved meta while the turn was
-        // ending; adopt them instead of clobbering with this save. (Command
-        // file ops are deliberately NOT consumed here: running_ is still true,
-        // and a steer applied now would never be drained by this turn — the
-        // next queue accessor applies them with the correct idle semantics.)
+        // Adopt queue edits before taking the outer transaction. Command-file
+        // operations are deliberately not consumed while running_ is true.
         resync_queue_from_disk();
-        std::lock_guard<std::mutex> lock(state_mu_);
-        meta_.title = meta.title;
-        meta_.total_usage = meta.total_usage;
-        meta_.updated = meta.updated;
-        meta_.mode = permissions->mode();
-        if (meta_.backend == meta.backend) meta_.backend_session = meta.backend_session;
-        (void)store->save_meta(meta_);
+
+        bool emit_goal = false;
+        Event::Kind goal_kind = Event::Kind::Notify;
+        std::string goal_status;
+        std::string goal_text;
+        SessionMeta goal_event_meta;
+        uint32_t goal_continuation = 0;
+        bool cancellation_observed = false;
+        std::string persistence_error;
+        SessionMeta before;
+        {
+            std::unique_lock<std::mutex> lock(state_mu_);
+            before = meta_;
+            bool next_pending = model_turn ? false : goal_continuation_pending_;
+            uint32_t next_count = goal_continuation_count_;
+            auto result = mutate_meta_locked(
+                [&](SessionMeta& latest) -> Result<void> {
+                    // Merge only turn-owned fields into the latest generation;
+                    // all concurrent goal/draft/model/UI fields stay intact.
+                    latest.title = meta.title;
+                    latest.total_usage = meta.total_usage;
+                    latest.updated = meta.updated;
+                    latest.mode = permissions->mode();
+                    if (latest.backend == meta.backend) latest.backend_session = meta.backend_session;
+                    latest.queue = meta_.queue;
+
+                    cancellation_observed = cancel_flag_.load(std::memory_order_acquire);
+                    if (model_turn && !cancellation_observed && cancel_file_requested(meta.id)) {
+                        cancel_flag_.store(true, std::memory_order_release);
+                        cancellation_observed = true;
+                    }
+                    if (!model_turn) return Result<void>::success();
+                    if (!same_goal_state(goal_turn_generation, latest.goal) ||
+                        !same_goal_state(before.goal, latest.goal)) {
+                        // The marker and continuation count belong to the old
+                        // generation. Compare with the turn-start generation as
+                        // well as the latest memory snapshot: a queue reload may
+                        // already have adopted the new goal into meta_. Adopt the
+                        // new goal as waiting, never met.
+                        next_pending = false;
+                        next_count = 0;
+                        goal_continuation = 0;
+                        return Result<void>::success();
+                    }
+
+                    goal_continuation = next_count;
+                    if (!latest.goal) {
+                        next_pending = false;
+                        next_count = 0;
+                    } else if (cancellation_observed) {
+                        next_pending = false;
+                        if (!latest.goal->paused) {
+                            latest.goal->paused = true;
+                            latest.updated = unix_time_ms();
+                            latest.goal->updated = latest.updated;
+                            goal_event_meta = latest;
+                            emit_goal = true;
+                            goal_status = "paused";
+                            goal_text = "goal paused: cancellation requested";
+                        }
+                    } else if (!turn_error_.empty()) {
+                        next_pending = false;
+                        if (!latest.goal->paused) {
+                            latest.goal->paused = true;
+                            latest.updated = unix_time_ms();
+                            latest.goal->updated = latest.updated;
+                            goal_event_meta = latest;
+                            emit_goal = true;
+                            goal_status = "paused";
+                            goal_text = "goal paused after turn error; resume explicitly to retry";
+                        }
+                    } else if (latest.goal->paused) {
+                        // Paused goals are not active evaluation loops.
+                        next_pending = false;
+                    } else if (!goal_turn_was_armed) {
+                        // Active-but-waiting is inert: ordinary model output,
+                        // including a marker-like GOAL_MET line, neither clears
+                        // nor re-arms it. Explicit /goal resume is required.
+                        next_pending = false;
+                        next_count = 0;
+                    } else if (goal_met_) {
+                        goal_event_meta = latest;
+                        goal_text = "goal met; goal cleared: " + latest.goal->criteria;
+                        latest.goal.reset();
+                        latest.updated = unix_time_ms();
+                        next_pending = false;
+                        next_count = 0;
+                        goal_continuation = 0;
+                        emit_goal = true;
+                        // Autonomous status is a Notify: non-JSON headless
+                        // reserves stdout for model text, not goal metadata.
+                        goal_kind = Event::Kind::Notify;
+                        goal_status = "met";
+                    } else if (next_count >= kGoalContinuationCap) {
+                        next_pending = false;
+                        latest.goal->paused = true;
+                        latest.updated = unix_time_ms();
+                        latest.goal->updated = latest.updated;
+                        goal_event_meta = latest;
+                        emit_goal = true;
+                        goal_status = "cap_reached";
+                        goal_text = "goal paused: automatic continuation cap (" +
+                                    std::to_string(kGoalContinuationCap) + ") reached";
+                    } else {
+                        // pop_next_goal_continuation re-checks the queue before
+                        // handing out this armed synthetic prompt.
+                        next_pending = true;
+                    }
+                    return Result<void>::success();
+                },
+                [&](const SessionMeta& latest) {
+                    // Post-save memory commit, still under state + mutation.
+                    meta_.title = latest.title;
+                    meta_.total_usage = latest.total_usage;
+                    meta_.updated = latest.updated;
+                    meta_.mode = latest.mode;
+                    if (meta_.backend == meta.backend && latest.backend == meta.backend)
+                        meta_.backend_session = latest.backend_session;
+                    meta_.queue = latest.queue;
+                    meta_.goal = latest.goal;
+                    goal_continuation_pending_ = next_pending;
+                    goal_continuation_count_ = next_count;
+                    goal_turn_active_ = false;
+                },
+                true);
+            if (result) {
+                // Cancellation observed before this transaction still wins.
+                // Later Esc arrives after the commit and cannot relabel Done.
+                turn_committed_.store(turn_error_.empty() && !cancellation_observed,
+                                      std::memory_order_release);
+            } else {
+                persistence_error = result.err;
+                goal_continuation_pending_ = false;
+                goal_turn_active_ = false;
+                turn_committed_.store(false, std::memory_order_release);
+            }
+        }
+
+        if (!persistence_error.empty()) {
+            const std::string text = "Unable to save session metadata: " + persistence_error;
+            if (emit_goal) {
+                // TurnFinalizer annotates turn_error_; the structured goal
+                // Error is the visible event, avoiding a duplicate generic one.
+                turn_error_ = text;
+                goal_kind = Event::Kind::Error;
+                goal_status = "error";
+                goal_text = text;
+                goal_event_meta = before;
+            } else {
+                emit_turn_error(text);
+            }
+        }
+        if (emit_goal) {
+            emit_goal_event(events_, goal_kind, goal_status, goal_text,
+                            goal_event_meta, goal_continuation);
+        }
     });
 
     try {
@@ -1237,19 +1736,55 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
             std::lock_guard<std::mutex> lock(state_mu_);
             meta_.id = meta.id;
         }
-        // The turn-start save must not clobber queue edits that landed in
-        // meta_.queue after this worker's snapshot (in-app enqueues or
-        // cross-process commands applied by another thread): always persist
-        // the freshest queue.
+        SessionMeta started;
+        std::string start_error;
         {
-            std::lock_guard<std::mutex> lock(state_mu_);
-            meta.queue = meta_.queue;
+            std::unique_lock<std::mutex> lock(state_mu_);
+            const SessionMeta before = meta_;
+            auto result = mutate_meta_locked(
+                [&](SessionMeta& latest) -> Result<void> {
+                    latest.id = meta.id;
+                    latest.cwd = meta.cwd;
+                    if (latest.created == 0) latest.created = meta.created;
+                    if (latest.title.empty()) latest.title = meta.title;
+                    latest.model = meta.model;
+                    latest.backend = meta.backend;
+                    latest.backend_session = meta.backend_session;
+                    latest.mode = meta.mode;
+                    latest.total_usage = meta.total_usage;
+                    latest.queue = meta_.queue;
+                    latest.updated = unix_time_ms();
+                    // latest.goal is intentionally authoritative: all goal
+                    // mutations commit disk before memory, so never restore a
+                    // stale worker snapshot over a concurrent goal write.
+                    return Result<void>::success();
+                },
+                [&](const SessionMeta& latest) {
+                    if (!same_goal_state(before.goal, latest.goal)) {
+                        goal_continuation_pending_ = false;
+                        goal_continuation_count_ = 0;
+                        goal_turn_active_ = false;
+                    }
+                    meta_.created = latest.created;
+                    meta_.title = latest.title;
+                    meta_.model = latest.model;
+                    meta_.backend = latest.backend;
+                    meta_.backend_session = latest.backend_session;
+                    meta_.mode = latest.mode;
+                    meta_.total_usage = latest.total_usage;
+                    meta_.queue = latest.queue;
+                    meta_.goal = latest.goal;
+                    meta_.updated = latest.updated;
+                },
+                true);
+            if (result) started = std::move(result.value());
+            else start_error = result.err;
         }
-        auto saved = store->save_meta(meta);
-        if (!saved) {
-            emit_turn_error("Unable to save session metadata: " + saved.err);
+        if (!start_error.empty()) {
+            emit_turn_error("Unable to save session metadata: " + start_error);
             return;
         }
+        meta = std::move(started);
 
         // /model with a target is a budgeted same-session handoff. Bare
         // /model and every other core slash command keep their existing path.
@@ -1263,6 +1798,17 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
         // through AgentSession::is_slash_command / slash_commands().
         if (try_run_slash_command(prompt, meta, store, cfg, permissions)) return;
 
+        model_turn = true;
+        {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            // A manual turn supersedes an armed prompt. This turn's finalizer
+            // will arm at most one fresh continuation after it completes, but
+            // only if this activation was explicitly armed before the turn.
+            goal_turn_was_armed = goal_armed_locked();
+            goal_turn_generation = meta_.goal;
+            goal_continuation_pending_ = false;
+        }
+
         // Cross-process turn marker so other processes (MCP wait_thread) can
         // observe that this session is running a turn. Removed on every exit
         // path, including errors and cancellation.
@@ -1271,9 +1817,38 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
 
         if (meta.title.empty()) {
             meta.title = make_title(prompt.empty() && !images.empty() ? "Image message" : prompt);
-            std::lock_guard<std::mutex> lock(state_mu_);
-            meta_.title = meta.title;
-            (void)store->save_meta(meta_);
+            SessionMeta titled;
+            std::string title_error;
+            {
+                std::unique_lock<std::mutex> lock(state_mu_);
+                const SessionMeta before = meta_;
+                auto result = mutate_meta_locked(
+                    [&](SessionMeta& latest) -> Result<void> {
+                        if (latest.title.empty()) {
+                            latest.title = meta.title;
+                            latest.updated = unix_time_ms();
+                        }
+                        return Result<void>::success();
+                    },
+                    [&](const SessionMeta& latest) {
+                        if (!same_goal_state(before.goal, latest.goal)) {
+                            goal_continuation_pending_ = false;
+                            goal_continuation_count_ = 0;
+                            goal_turn_active_ = false;
+                        }
+                        meta_.title = latest.title;
+                        meta_.goal = latest.goal;
+                        meta_.updated = latest.updated;
+                    },
+                    true);
+                if (result) titled = std::move(result.value());
+                else title_error = result.err;
+            }
+            if (!title_error.empty()) {
+                emit_turn_error("Unable to save session metadata: " + title_error);
+                return;
+            }
+            meta = std::move(titled);
         }
 
         Message user;
@@ -1335,6 +1910,9 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
             Message results;
             results.role = Role::User;
             auto flush = [&]() {
+                for (const Block& block : assistant.content) {
+                    if (block.kind == Block::Kind::Text && has_goal_met_marker(block.text)) goal_met_ = true;
+                }
                 const uint64_t now = unix_time_ms();
                 for (Message* m : {&assistant, &results}) {
                     if (m->content.empty()) continue;
@@ -1399,6 +1977,9 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
                 finished.store(true, std::memory_order_release);
             });
             while (!finished.load(std::memory_order_acquire)) {
+                // MCP/serve stop is file-based. Route it through cancel() so an
+                // active goal is paused as well as asking the backend to stop.
+                if (cancel_file_requested(meta.id)) cancel();
                 for (Event& event : backend_events.drain()) forward(std::move(event));
                 std::this_thread::sleep_for(std::chrono::milliseconds(3));
             }
@@ -1461,7 +2042,9 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
         auto cancel_requested = [this, &meta]() {
             if (cancel_flag_.load(std::memory_order_acquire)) return true;
             if (cancel_file_requested(meta.id)) {
-                cancel_flag_.store(true, std::memory_order_release);
+                // Unified with Esc/stop: besides setting the atomic consumed by
+                // providers, pause persistent goal autonomy immediately.
+                cancel();
                 return true;
             }
             return false;
@@ -1566,6 +2149,10 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
             }
 
             CompletionReply reply = std::move(completion.value());
+            if (has_goal_met_marker(streamed_text)) goal_met_ = true;
+            for (const Block& block : reply.blocks) {
+                if (block.kind == Block::Kind::Text && has_goal_met_marker(block.text)) goal_met_ = true;
+            }
             if (reply.blocks.empty()) {
                 if (!streamed_thinking.empty()) reply.blocks.push_back(Block::make_thinking(std::move(streamed_thinking)));
                 if (!streamed_text.empty()) reply.blocks.push_back(Block::make_text(std::move(streamed_text)));

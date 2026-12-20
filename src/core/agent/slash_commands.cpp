@@ -55,6 +55,12 @@ std::string short_id(const std::string& id) {
     return id.size() > 8 ? id.substr(0, 8) : id;
 }
 
+bool same_goal_state(const std::optional<GoalState>& a, const std::optional<GoalState>& b) {
+    if (a.has_value() != b.has_value()) return false;
+    if (!a) return true;
+    return a->criteria == b->criteria && a->paused == b->paused && a->updated == b->updated;
+}
+
 }  // namespace
 
 std::vector<SlashCommandInfo> AgentSession::slash_commands() {
@@ -65,6 +71,7 @@ std::vector<SlashCommandInfo> AgentSession::slash_commands() {
         {"mode", "/mode [ask|full|plan|readonly]", "show or set the permission mode"},
         {"plan", "/plan", "toggle plan mode (restores the previous mode when toggled off)"},
         {"thinking", "/thinking [off|minimal|low|medium|high|max|xhigh]", "show or set the reasoning effort"},
+        {"goal", "/goal <criteria>|show|pause|resume|clear", "set or control this session's persistent goal"},
         {"usage", "/usage", "show this session's token usage"},
         {"export", "/export [path]", "export the transcript (Markdown, or HTML for .html paths; no overwrite)"},
         {"compact", "/compact", "compact the context now (native sessions)"},
@@ -76,7 +83,7 @@ std::vector<SlashCommandInfo> AgentSession::slash_commands() {
 
 bool AgentSession::is_slash_command(const std::string& text) {
     if (text.size() < 2 || text[0] != '/') return false;
-    const size_t sp = text.find(' ');
+    const size_t sp = text.find_first_of(" \t");
     const std::string name = text.substr(1, sp == std::string::npos ? std::string::npos : sp - 1);
     if (name.empty()) return false;
     for (const SlashCommandInfo& info : slash_commands()) {
@@ -89,18 +96,39 @@ bool AgentSession::try_run_slash_command(const std::string& text, SessionMeta& m
                                          const std::shared_ptr<SessionStore>& store, const Config& cfg,
                                          const std::shared_ptr<PermissionEngine>& permissions) {
     if (!is_slash_command(text)) return false;
-    const size_t sp = text.find(' ');
+    const size_t sp = text.find_first_of(" \t");
     const std::string name = text.substr(1, sp == std::string::npos ? std::string::npos : sp - 1);
     const std::string arg = sp == std::string::npos ? "" : trim_copy(text.substr(sp + 1));
 
-    // Persist the current meta_ snapshot (model/mode changes made below).
-    auto persist = [this, &store]() {
-        SessionMeta snapshot;
+    // Persist model/mode-owned fields without restoring a stale goal over a
+    // concurrent writer. Goal memory itself changes only after a successful save.
+    auto persist = [this]() {
+        std::string persistence_error;
         {
-            std::lock_guard<std::mutex> lock(state_mu_);
-            snapshot = meta_;
+            std::unique_lock<std::mutex> lock(state_mu_);
+            const SessionMeta snapshot = meta_;
+            auto result = mutate_meta_locked(
+                [&](SessionMeta& latest) -> Result<void> {
+                    latest.model = snapshot.model;
+                    latest.mode = snapshot.mode;
+                    latest.backend_session = snapshot.backend_session;
+                    latest.updated = snapshot.updated;
+                    return Result<void>::success();
+                },
+                [&](const SessionMeta& latest) {
+                    if (!same_goal_state(snapshot.goal, latest.goal)) {
+                        goal_continuation_pending_ = false;
+                        goal_continuation_count_ = 0;
+                        goal_turn_active_ = false;
+                    }
+                    meta_.goal = latest.goal;
+                    meta_.updated = latest.updated;
+                },
+                true);
+            if (!result) persistence_error = result.err;
         }
-        if (store && !snapshot.id.empty()) (void)store->save_meta(snapshot);
+        if (!persistence_error.empty())
+            emit_error(events_, "unable to save session metadata: " + persistence_error);
     };
 
     if (name == "help") {
@@ -110,6 +138,177 @@ bool AgentSession::try_run_slash_command(const std::string& text, SessionMeta& m
             out += " - " + info.description;
         }
         emit_command(events_, out);
+        return true;
+    }
+
+    if (name == "goal") {
+        auto current_meta = [this]() {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            return meta_;
+        };
+        auto emit_goal = [this](Event::Kind kind, const std::string& status,
+                                const std::string& text, const SessionMeta& state,
+                                std::optional<bool> armed_snapshot = std::nullopt) {
+            const bool armed = armed_snapshot.has_value() ? *armed_snapshot : goal_armed();
+            const bool waiting = state.goal && !state.goal->paused && !armed;
+            Event event;
+            event.kind = kind;
+            event.name = "goal";
+            event.text = text;
+            event.is_error = kind == Event::Kind::Error;
+            event.input = Json::object();
+            event.input["status"] = status;
+            event.input["criteria"] = state.goal ? state.goal->criteria : "";
+            event.input["paused"] = state.goal && state.goal->paused;
+            event.input["updated"] = static_cast<int64_t>(state.goal ? state.goal->updated : 0);
+            event.input["continuation"] = 0;
+            event.input["cap"] = static_cast<int64_t>(kGoalContinuationCap);
+            event.input["armed"] = armed;
+            event.input["waiting"] = waiting;
+            events_.push(std::move(event));
+        };
+        auto goal_error = [&](const std::string& text) {
+            emit_goal(Event::Kind::Error, "error", text, current_meta());
+            return true;
+        };
+
+        std::string action = arg;
+        const bool literal = action.size() >= 2 && action[0] == '-' && action[1] == '-' &&
+                             (action.size() == 2 ||
+                              std::isspace(static_cast<unsigned char>(action[2])));
+        if (literal) action = trim_copy(action.substr(2));
+
+        if (!literal && (action.empty() || action == "show")) {
+            SessionMeta current;
+            bool armed = false;
+            std::string reload_error;
+            {
+                std::unique_lock<std::mutex> lock(state_mu_);
+                if (store && !meta_.id.empty()) {
+                    auto disk = store->load_meta(meta_.id);  // state -> mutation
+                    if (disk) {
+                        if (!same_goal_state(meta_.goal, disk.value().goal)) {
+                            meta_.goal = disk.value().goal;
+                            meta_.updated = disk.value().updated;
+                            goal_continuation_pending_ = false;
+                            goal_continuation_count_ = 0;
+                            goal_turn_active_ = false;
+                        }
+                    } else {
+                        reload_error = disk.err;
+                    }
+                }
+                current = meta_;
+                armed = goal_armed_locked();
+            }
+            if (!reload_error.empty()) {
+                emit_goal(Event::Kind::Error, "error",
+                          "goal show failed: " + reload_error, current, armed);
+                return true;
+            }
+            if (!current.goal) {
+                emit_goal(Event::Kind::CommandResult, "none", "goal: none", current, armed);
+                return true;
+            }
+            const char* status = current.goal->paused ? "paused" : (armed ? "active (armed)" : "active (waiting)");
+            std::ostringstream out;
+            out << "goal: " << current.goal->criteria << "\nstatus: " << status
+                << "\narmed: " << (armed ? "yes" : "no") << "\nupdated: " << current.goal->updated;
+            if (!current.goal->paused && !armed) out << " (use /goal resume to arm)";
+            emit_goal(Event::Kind::CommandResult,
+                      current.goal->paused ? "paused" : (armed ? "active" : "waiting"),
+                      out.str(), current, armed);
+            return true;
+        }
+
+        if (action.empty()) return goal_error("usage: /goal <criteria>|show|pause|resume|clear");
+        if (!store) return goal_error("goal update failed: no session store");
+
+        SessionMeta committed;
+        std::string validation_error;
+        std::string persistence_error;
+        std::string cleared_criteria;
+        bool replaced = false;
+        bool arm_goal = false;
+        bool resumed_waiting = false;
+        {
+            std::unique_lock<std::mutex> lock(state_mu_);
+            bool armed_before = goal_armed_locked();
+            auto result = mutate_meta_locked(
+                [&](SessionMeta& latest) -> Result<void> {
+                    if (!same_goal_state(meta_.goal, latest.goal)) armed_before = false;
+                    if (!literal && action == "clear") {
+                        if (!latest.goal) {
+                            validation_error = "no active goal to clear";
+                        } else {
+                            cleared_criteria = latest.goal->criteria;
+                            latest.goal.reset();
+                        }
+                    } else if (!literal && action == "pause") {
+                        if (!latest.goal) validation_error = "no active goal to pause";
+                        else if (latest.goal->paused) validation_error = "goal is already paused";
+                        else latest.goal->paused = true;
+                    } else if (!literal && action == "resume") {
+                        if (!latest.goal) {
+                            validation_error = "no goal to resume";
+                        } else if (latest.goal->paused) {
+                            latest.goal->paused = false;
+                            arm_goal = true;
+                        } else if (!armed_before) {
+                            // Restart loads active goals waiting/unarmed. Only
+                            // this explicit command re-arms them; construction
+                            // never launches an autonomous model call.
+                            arm_goal = true;
+                            resumed_waiting = true;
+                        } else {
+                            validation_error = "goal is already armed";
+                        }
+                    } else {
+                        replaced = latest.goal.has_value();
+                        latest.goal = GoalState{action, false, 0};
+                        arm_goal = true;
+                    }
+                    if (!validation_error.empty()) return Result<void>::failure(validation_error);
+                    latest.updated = unix_time_ms();
+                    if (latest.goal) latest.goal->updated = latest.updated;
+                    return Result<void>::success();
+                },
+                [&](const SessionMeta& latest) {
+                    // Commit memory only after the guarded save succeeds.
+                    meta_.goal = latest.goal;
+                    meta_.updated = latest.updated;
+                    goal_continuation_pending_ = arm_goal;
+                    goal_continuation_count_ = 0;
+                    goal_turn_active_ = false;
+                },
+                true);
+            if (result) committed = std::move(result.value());
+            else if (validation_error.empty()) persistence_error = result.err;
+        }
+
+        if (!validation_error.empty())
+            return goal_error("goal " + action + " failed: " + validation_error);
+        if (!persistence_error.empty()) return goal_error("goal update failed: " + persistence_error);
+
+        meta.goal = committed.goal;
+        meta.updated = committed.updated;
+        std::string status;
+        std::string out;
+        if (!literal && action == "clear") {
+            status = "cleared";
+            out = "goal cleared" + (cleared_criteria.empty() ? "" : ": " + cleared_criteria);
+        } else if (!literal && action == "pause") {
+            status = "paused";
+            out = "goal paused: " + committed.goal->criteria;
+        } else if (!literal && action == "resume") {
+            status = "active";
+            out = std::string(resumed_waiting ? "goal armed: " : "goal resumed: ") +
+                  committed.goal->criteria;
+        } else {
+            status = "active";
+            out = std::string("goal ") + (replaced ? "replaced: " : "set: ") + committed.goal->criteria;
+        }
+        emit_goal(Event::Kind::CommandResult, status, out, committed);
         return true;
     }
 

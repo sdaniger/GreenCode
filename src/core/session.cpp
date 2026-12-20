@@ -86,6 +86,13 @@ Json SessionMeta::to_json() const {
         pr["changed_at"] = static_cast<int64_t>(linked_pr->changed_at);
         j["linked_pr"] = std::move(pr);
     }
+    if (goal && !goal->criteria.empty()) {
+        Json state = Json::object();
+        state["criteria"] = goal->criteria;
+        state["paused"] = goal->paused;
+        state["updated"] = static_cast<int64_t>(goal->updated);
+        j["goal"] = std::move(state);
+    }
     return j;
 }
 
@@ -156,6 +163,14 @@ SessionMeta SessionMeta::from_json(const Json& j) {
             lp.changed_at = static_cast<uint64_t>(pr.get_int("changed_at", 0));
             meta.linked_pr = std::move(lp);
         }
+    }
+    if (j.contains("goal") && j["goal"].is_object()) {
+        const Json& state = j["goal"];
+        GoalState goal;
+        goal.criteria = state.get_str("criteria");
+        goal.paused = state.get_bool("paused", false);
+        goal.updated = static_cast<uint64_t>(state.get_int("updated", 0));
+        if (!goal.criteria.empty()) meta.goal = std::move(goal);
     }
     return meta;
 }

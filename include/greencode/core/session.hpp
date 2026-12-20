@@ -29,6 +29,16 @@ struct WorktreeBinding {
     bool auto_cleanup = false;
 };
 
+// A persistent, user-owned objective for one session. `updated` is the goal
+// state's own modification time (unix milliseconds), not the session's.
+// Paused goals remain persisted and visible but never auto-continue. Active
+// goals loaded from disk are waiting/unarmed until explicitly resumed.
+struct GoalState {
+    std::string criteria;
+    bool paused = false;
+    uint64_t updated = 0;
+};
+
 struct SessionMeta {
     std::string id;
     std::filesystem::path cwd;
@@ -56,6 +66,7 @@ struct SessionMeta {
     uint64_t snoozed_until = 0;
     Usage total_usage;
     std::optional<LinkedPr> linked_pr;
+    std::optional<GoalState> goal;
 
     static SessionMeta create_new(std::filesystem::path cwd, std::string model, std::string backend = "native");
     Json to_json() const;

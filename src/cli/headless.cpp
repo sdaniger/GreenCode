@@ -81,6 +81,18 @@ void emit_json_event(const Event& ev, const std::string& decision) {
         j["input"] = ev.input;
         j["status"] = ev.input.get_str("status");
     }
+    if (ev.name == "goal" && j.is_object()) {
+        j["name"] = "goal";
+        j["input"] = ev.input;
+        j["status"] = ev.input.get_str("status");
+        j["criteria"] = ev.input.get_str("criteria");
+        j["paused"] = ev.input.get_bool("paused", false);
+        j["updated"] = ev.input.get_int("updated", 0);
+        j["continuation"] = ev.input.get_int("continuation", 0);
+        j["cap"] = ev.input.get_int("cap", 0);
+        j["armed"] = ev.input.get_bool("armed", false);
+        j["waiting"] = ev.input.get_bool("waiting", false);
+    }
     rpc_send(j);
 }
 
@@ -124,8 +136,12 @@ void handle_event(const CliOptions& opts, const Config& cfg, const Event& ev, Tu
         case Event::Kind::CommandResult:
             if (opts.json) {
                 emit_json_event(ev, "");
+            } else if (ev.name == "goal" && ev.input.get_str("status") == "met") {
+                // Defensive routing for autonomous completion: never splice
+                // goal status into the non-JSON model stdout stream.
+                std::fprintf(stderr, "note: %s\n", ev.text.c_str());
             } else {
-                // Slash-command output is the point of the invocation: stdout.
+                // Explicit slash-command output is the point of invocation.
                 std::fprintf(stdout, "%s\n", ev.text.c_str());
             }
             break;
@@ -169,40 +185,104 @@ void handle_event(const CliOptions& opts, const Config& cfg, const Event& ev, Tu
     }
 }
 
+void emit_goal_snapshot(const AgentSession& session, const CliOptions& opts) {
+    const std::optional<GoalState> goal = session.meta().goal;
+    if (!goal) return;
+    const bool armed = session.goal_armed();
+    const bool waiting = !goal->paused && !armed;
+    const std::string status = goal->paused ? "paused" : (waiting ? "waiting" : "active");
+    if (opts.json) {
+        rpc_send(json_obj({{"type", "goal"},
+                           {"status", status},
+                           {"criteria", goal->criteria},
+                           {"paused", goal->paused},
+                           {"armed", armed},
+                           {"waiting", waiting},
+                           {"updated", static_cast<int64_t>(goal->updated)}}));
+    } else {
+        std::fprintf(stderr, "goal: %s (%s, armed=%s, updated %llu)\n", goal->criteria.c_str(),
+                     status.c_str(), armed ? "yes" : "no",
+                     static_cast<unsigned long long>(goal->updated));
+    }
+}
+
+void emit_goal_prompt(const std::string& prompt, const CliOptions& opts) {
+    if (opts.json) {
+        rpc_send(json_obj({{"type", "goal_prompt"}, {"text", prompt}}));
+    } else {
+        // Keep synthetic autonomy visible without contaminating model stdout.
+        std::fprintf(stderr, "goal prompt:\n%s\n", prompt.c_str());
+    }
+}
+
 int run_turn(AgentSession& session, const std::string& prompt, const CliOptions& opts, const Config& cfg,
              TurnStats& st) {
-    auto res = session.send_prompt(prompt);
-    if (!res.ok) {
-        std::fprintf(stderr, "greencode-cli: %s\n", res.err.c_str());
-        if (opts.json) rpc_send(json_obj({{"type", "error"}, {"message", res.err}}));
-        return 1;
-    }
-    bool done = false;
-    int idle_polls = 0;
-    while (!done) {
-        Event ev;
-        if (session.events().wait_pop(ev, 50)) {
-            idle_polls = 0;
-            handle_event(opts, cfg, ev, st);
-            if (ev.kind == Event::Kind::Done) done = true;
-            continue;
-        }
-        if (!session.is_running()) {
-            // Grace period so a worker that has not started yet is not mistaken
-            // for a finished turn.
-            if (++idle_polls >= 4) {
-                for (const auto& rest : session.events().drain()) {
-                    handle_event(opts, cfg, rest, st);
-                    if (rest.kind == Event::Kind::Done) done = true;
-                }
-                done = true;
+    std::string current = prompt;
+    bool current_is_goal = false;
+    for (;;) {
+        auto res = session.send_prompt(current);
+        if (!res.ok) {
+            if (current_is_goal) {
+                session.cancel();  // never retry a failed autonomous send
+                for (auto& rest : session.events().drain()) handle_event(opts, cfg, rest, st);
             }
-        } else {
-            idle_polls = 0;
+            std::fprintf(stderr, "greencode-cli: %s\n", res.err.c_str());
+            if (opts.json) rpc_send(json_obj({{"type", "error"}, {"message", res.err}}));
+            return 1;
         }
+        bool done = false;
+        bool cancelled = false;
+        int idle_polls = 0;
+        while (!done) {
+            Event ev;
+            if (session.events().wait_pop(ev, 50)) {
+                idle_polls = 0;
+                handle_event(opts, cfg, ev, st);
+                if (ev.kind == Event::Kind::Done) {
+                    done = true;
+                    cancelled = ev.text == "cancelled";
+                }
+                continue;
+            }
+            if (!session.is_running()) {
+                // Grace period so a worker that has not started yet is not mistaken
+                // for a finished turn.
+                if (++idle_polls >= 4) {
+                    for (const auto& rest : session.events().drain()) {
+                        handle_event(opts, cfg, rest, st);
+                        if (rest.kind == Event::Kind::Done) {
+                            done = true;
+                            cancelled = rest.text == "cancelled";
+                        }
+                    }
+                    done = true;
+                }
+            } else {
+                idle_polls = 0;
+            }
+        }
+        session.wait_idle();
+        if (st.had_error || cancelled || st.switch_to.has_value()) return st.had_error ? 1 : 0;
+
+        std::optional<std::string> next = session.pop_next_queued_turn();
+        bool goal_next = false;
+        if (!next) {
+            next = session.pop_next_goal_continuation();
+            goal_next = next.has_value();
+        }
+        // Pop/cap/reload persistence failures are emitted after the worker's
+        // Done. Drain them now so a no-next-prompt return cannot hide them.
+        for (auto& rest : session.events().drain()) handle_event(opts, cfg, rest, st);
+        if (st.had_error) return 1;
+        if (!next) return 0;
+        if (!opts.json && st.wrote_text) {
+            std::fputc('\n', stdout);
+            st.wrote_text = false;
+        }
+        if (goal_next) emit_goal_prompt(*next, opts);
+        current = std::move(*next);
+        current_is_goal = goal_next;
     }
-    session.wait_idle();
-    return st.had_error ? 1 : 0;
 }
 
 }  // namespace
@@ -239,6 +319,7 @@ int run_headless(const CliOptions& opts, const Config& cfg) {
 
     auto session = std::make_unique<AgentSession>(cfg, meta.value(), store);
     std::string current_id = meta.value().id;
+    emit_goal_snapshot(*session, opts);
     // No set_mode here: the AgentSession constructor already resolves the mode
     // (a resumed thread keeps its own persisted mode; a new thread inherits
     // the configured one), so overriding with cfg.mode would clobber it.
@@ -258,6 +339,7 @@ int run_headless(const CliOptions& opts, const Config& cfg) {
                 if (switched.ok) {
                     session = std::make_unique<AgentSession>(cfg, switched.value(), store);
                     current_id = switched.value().id;
+                    emit_goal_snapshot(*session, opts);
                 } else {
                     std::fprintf(stderr, "greencode-cli: cannot switch to session %s: %s\n",
                                  st.switch_to->c_str(), switched.err.c_str());

@@ -326,6 +326,17 @@ std::string build_header(const TuiState& st) {
     return h;
 }
 
+std::string build_goal_bar(const TuiState& st) {
+    if (!st.session) return "";
+    const std::optional<GoalState> goal = st.session->meta().goal;
+    if (!goal) return "";
+    const bool armed = st.session->goal_armed();
+    const std::string state = goal->paused ? "paused" : (armed ? "active" : "waiting");
+    const std::string color = goal->paused ? "\x1b[33m" : (armed ? "\x1b[32m" : "\x1b[36m");
+    return color + "\x1b[1mGoal (" + state + ")\x1b[0m\x1b[2m  " +
+           truncate_text(sanitize_text(goal->criteria), 160) + "\x1b[0m";
+}
+
 std::string build_hint(const TuiState& st) {
     std::string hint;
     if (st.perm_active) {
@@ -613,6 +624,7 @@ void slash_help(TuiState& st) {
         "/model <spec> [token-budget] - switch provider/model in this session with budgeted context transfer",
         "/models - list available models",
         "/thinking <low|medium|high|max|off> - set the reasoning effort",
+        "/goal <criteria> | /goal show|pause|resume|clear - control the persistent goal",
         "/compact - compact the conversation context into a forked session",
         "/clear - start a fresh session (the old one stays resumable)",
         "/resume [id] - list recent sessions or resume one",
@@ -1098,7 +1110,7 @@ void slash_wf_cancel(TuiState& st, const std::string& arg) {
 }
 
 void handle_slash(TuiState& st, const std::string& text) {
-    size_t sp = text.find(' ');
+    size_t sp = text.find_first_of(" \t");
     std::string cmd = text.substr(1, sp == std::string::npos ? std::string::npos : sp - 1);
     std::string arg = sp == std::string::npos ? "" : trim_copy(text.substr(sp + 1));
 
@@ -1258,6 +1270,64 @@ void submit_draft(TuiState& st) {
             // mid-turn (list, clear) and adds remove/edit/steer management.
             const std::string arg = text == "/queue" ? "" : trim_copy(text.substr(7));
             handle_queue_arg(st, arg, /*running=*/true);
+            st.dirty = true;
+            return;
+        }
+        const size_t goal_sp = text.find_first_of(" \t");
+        const std::string goal_cmd = text.substr(1, goal_sp == std::string::npos
+            ? std::string::npos : goal_sp - 1);
+        if (text[0] == '/' && goal_cmd == "goal") {
+            std::string action = goal_sp == std::string::npos ? "" : trim_copy(text.substr(goal_sp + 1));
+            const bool literal = action.size() >= 2 && action[0] == '-' && action[1] == '-' &&
+                                 (action.size() == 2 ||
+                                  std::isspace(static_cast<unsigned char>(action[2])));
+            if (literal) action = trim_copy(action.substr(2));
+            if (action.empty() && literal) {
+                push_line(st, LineKind::Error, "usage: /goal <criteria>|show|pause|resume|clear");
+                st.dirty = true;
+                return;
+            }
+
+            // Validate controls before a resume/new-goal interrupt can cancel
+            // useful work. The core revalidates when the queued command runs.
+            const SessionMeta current = st.session->meta();
+            if (!literal && action == "clear" && !current.goal) {
+                push_line(st, LineKind::Error, "goal clear failed: no active goal to clear");
+                st.dirty = true;
+                return;
+            }
+            if (!literal && action == "pause" && (!current.goal || current.goal->paused)) {
+                push_line(st, LineKind::Error,
+                          current.goal ? "goal pause failed: goal is already paused"
+                                       : "goal pause failed: no active goal to pause");
+                st.dirty = true;
+                return;
+            }
+            if (!literal && action == "resume" &&
+                (!current.goal || (!current.goal->paused && st.session->goal_armed()))) {
+                push_line(st, LineKind::Error,
+                          !current.goal ? "goal resume failed: no goal to resume"
+                                        : "goal resume failed: goal is already armed");
+                st.dirty = true;
+                return;
+            }
+
+            bool interrupts = literal || (!literal && action == "resume");
+            if (!literal && !action.empty() && action != "show" && action != "clear" &&
+                action != "pause" && action != "resume") {
+                interrupts = true;  // set/replace criteria
+            }
+            const size_t queued = st.session->queued_turns().size();
+            if (interrupts && queued == 0) {
+                st.session->cancel();
+                st.session->enqueue_turn(text);
+                push_line(st, LineKind::Info, "goal command queued; current turn interrupted");
+            } else {
+                // Queued user work wins: never overtake it with a goal command.
+                st.session->enqueue_turn(text);
+                push_line(st, LineKind::Info,
+                          "goal command queued (" + std::to_string(queued + 1) + " waiting)");
+            }
             st.dirty = true;
             return;
         }
@@ -1469,15 +1539,29 @@ void process_events(TuiState& st) {
                 st.stream_assistant = false;
                 st.stream_thinking = false;
                 st.branch = git::current_branch(st.cwd);
-                // Follow-up queue: send the next waiting turn, if any.
-                if (auto next = st.session->pop_next_queued_turn()) {
-                    push_line(st, LineKind::User, *next);
+                // Real user work always drains first. Only an uncancelled turn
+                // with no queued work may consume an armed goal continuation.
+                std::optional<std::string> next = st.session->pop_next_queued_turn();
+                bool goal_next = false;
+                if (!next && ev.text != "cancelled") {
+                    next = st.session->pop_next_goal_continuation();
+                    goal_next = next.has_value();
+                }
+                if (next) {
+                    // Core-local commands (including queued /goal controls) do
+                    // not create user transcript messages. Synthetic goal prompts
+                    // are real turns, so show their exact text like any prompt.
+                    if (!AgentSession::is_slash_command(*next)) push_line(st, LineKind::User, *next);
                     auto res = st.session->send_prompt(*next);
                     if (res.ok) {
                         st.running = true;
-                        push_line(st, LineKind::Info, "sending queued turn");
+                        push_line(st, LineKind::Info,
+                                  goal_next ? "sending goal continuation" : "sending queued turn");
                     } else {
-                        push_line(st, LineKind::Error, "queued turn failed to send: " + res.err);
+                        push_line(st, LineKind::Error,
+                                  std::string(goal_next ? "goal continuation" : "queued turn") +
+                                      " failed to send: " + res.err);
+                        if (goal_next) st.session->cancel();  // failed autonomy pauses, never spins
                     }
                 }
                 break;
@@ -1493,6 +1577,8 @@ void render(TuiState& st) {
     if (cols < 20) cols = 20;
     if (rows < 4) rows = 4;
 
+    const std::string goal_bar = build_goal_bar(st);
+    const int goal_rows = goal_bar.empty() ? 0 : 1;
     std::string composer_text = "> " + st.draft;
     auto cl = wrap_text_ex(composer_text, static_cast<size_t>(cols));
     size_t cursor_pos = 2 + st.cursor;
@@ -1506,7 +1592,8 @@ void render(TuiState& st) {
     }
     size_t comp_shown = std::min(cl.size() - comp_start, static_cast<size_t>(max_composer));
 
-    int body_rows = rows - 3 - static_cast<int>(comp_shown);  // header, separator, hint
+    // Chrome is header, optional goal bar, separator, and hint.
+    int body_rows = rows - 3 - goal_rows - static_cast<int>(comp_shown);
     if (body_rows < 1) body_rows = 1;
 
     std::vector<std::string> tail;
@@ -1524,6 +1611,10 @@ void render(TuiState& st) {
     out += "\x1b[?25l\x1b[H";
     out += truncate_ansi(build_header(st), static_cast<size_t>(cols));
     out += "\x1b[K\r\n";
+    if (goal_rows != 0) {
+        out += truncate_ansi(goal_bar, static_cast<size_t>(cols));
+        out += "\x1b[K\r\n";
+    }
     for (const auto& l : tail) {
         out += l;
         out += "\x1b[K\r\n";
@@ -1544,7 +1635,8 @@ void render(TuiState& st) {
     out += "\x1b[K\x1b[J";
     write_all(STDOUT_FILENO, out);
 
-    int cur_row = 3 + static_cast<int>(tail.size()) + static_cast<int>(cursor_line - comp_start);
+    int cur_row = 3 + goal_rows + static_cast<int>(tail.size()) +
+                  static_cast<int>(cursor_line - comp_start);
     int cur_col = static_cast<int>(cursor_col) + 1;
     if (cur_col > cols) cur_col = cols;
     if (cur_row > rows) cur_row = rows;

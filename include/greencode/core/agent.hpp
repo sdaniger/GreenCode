@@ -98,6 +98,17 @@ public:
     bool set_queued_turn(size_t index, std::string text);
     void clear_queued_turns();
     std::optional<std::string> pop_next_queued_turn();
+    // Maximum number of automatic goal turns per activation. Set/resume arm
+    // the first one; reaching the cap pauses instead of looping forever.
+    static constexpr uint32_t kGoalContinuationCap = 8;
+    // Returns the exact synthetic prompt for the next automatic goal turn.
+    // User-queued turns always win; paused/cancelled goals never return one.
+    // The call is single-consumer: a returned prompt is not returned again.
+    std::optional<std::string> pop_next_goal_continuation();
+    // True when a goal prompt is armed or its synthetic turn is active. An
+    // active persisted goal loads waiting/unarmed on construction and needs
+    // explicit /goal resume before any autonomous launch.
+    bool goal_armed() const;
     // Queues a steering instruction while a turn is running.
     void steer(std::string text);
     // Steering instructions not yet consumed by a running turn (test/inspection hook).
@@ -127,11 +138,14 @@ private:
     std::shared_ptr<SessionStore> store_;
     std::shared_ptr<PermissionEngine> perms_;
     std::unique_ptr<ToolRegistry> tools_;
-    EventQueue events_;
+    mutable EventQueue events_;
 
     std::atomic<bool> running_{false};
     std::atomic<bool> handoff_active_{false};
     std::atomic<bool> cancel_flag_{false};
+    // Set at the normal turn's persistence commit so a later Esc cannot
+    // relabel its already-committed Done as cancelled.
+    std::atomic<bool> turn_committed_{false};
     mutable std::mutex steer_mu_;
     std::vector<std::string> steer_queue_;
     // Steers that arrived via the cross-process command file (<id>.queue).
@@ -156,8 +170,31 @@ private:
     // Worker-thread only: a committed handoff must not be relabelled as cancelled
     // if Esc arrives after the commit but before the trailing Done event.
     bool handoff_committed_ = false;
+    // Set by handoff cancellation and handled by its caller after all CAS
+    // state/mutation guards have been released.
+    bool handoff_goal_cancel_ = false;
+    // Worker-thread only: set when this turn's assistant output contains a
+    // standalone GOAL_MET marker. Evaluated only for an armed model turn;
+    // active-but-waiting goals ignore marker-like ordinary user-turn output.
+    bool goal_met_ = false;
+    // Goal scheduling is guarded by state_mu_. Pending means this activation is
+    // eligible for its next synthetic turn (set/resume or a completed turn from
+    // an already-armed activation); count is per activation.
+    mutable bool goal_continuation_pending_ = false;
+    mutable uint32_t goal_continuation_count_ = 0;
+    // True after a synthetic prompt is popped until that turn finalizes.
+    mutable bool goal_turn_active_ = false;
 
     void join_worker();
+    bool goal_armed_locked() const noexcept;
+    // Requires state_mu_ to be held before entry (state -> mutation lock
+    // order). Holds the mutation guard across reload/modify/save and invokes
+    // commit only after a successful save, while both locks are still held.
+    using MetaUpdate = std::function<Result<void>(SessionMeta&)>;
+    using MetaCommit = std::function<void(const SessionMeta&)>;
+    Result<SessionMeta> mutate_meta_locked(const MetaUpdate& update, const MetaCommit& commit,
+                                           bool allow_create = false) const;
+    Result<SessionMeta> save_queue_locked(const std::vector<std::string>& queue) const;
     // Re-adopts the persisted queue into meta_.queue when another process
     // rewrote the meta file since queue_sync_stamp_ (the MCP queue tools apply
     // directly to the saved meta while no turn is running). Mtime-gated so

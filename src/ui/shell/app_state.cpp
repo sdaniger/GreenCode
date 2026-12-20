@@ -2081,20 +2081,28 @@ bool AppState::poll_agent_events() {
                             }
                         }
                     }
-                    // Follow-up queue: a completed (not cancelled) turn drains
-                    // the next queued prompt. Cancelled turns leave the queue
-                    // intact for the user to review, and only the focused
-                    // thread auto-sends (a background switch must not fire
-                    // queued prompts on its own).
+                    // Follow-up work: a completed (not cancelled) turn drains
+                    // the real user queue first, then an armed goal. Cancelled
+                    // turns leave both queues intact for the user to review,
+                    // and only the focused thread auto-sends (a background
+                    // switch must not fire queued work on its own).
                     if (ev.text != "cancelled" && sid == active_session_id) {
-                        if (auto next = rt->agent->pop_next_queued_turn()) {
+                        auto next = rt->agent->pop_next_queued_turn();
+                        const bool goal_next = !next.has_value();
+                        if (goal_next) next = rt->agent->pop_next_goal_continuation();
+                        if (next) {
                             rt->running = true;
                             book_set_turn_start(this, sid, now);
                             auto res = rt->agent->send_prompt(*next);
                             if (!res.ok) {
                                 rt->running = false;
                                 (void)book_take_turn_start(this, sid);
-                                push_toast("Unable to send message", res.err, true);
+                                // A popped autonomous prompt must fail closed.
+                                // Mirror TUI/headless: cancel pauses the goal
+                                // instead of leaving goal_turn_active_ wedged.
+                                if (goal_next) rt->agent->cancel();
+                                push_toast(goal_next ? "Unable to continue goal" : "Unable to send message",
+                                           res.err, true);
                             } else {
                                 for (auto& tab : tabs) {
                                     if (tab.session_id == sid) tab.running = true;
