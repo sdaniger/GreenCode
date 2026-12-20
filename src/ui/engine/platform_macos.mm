@@ -689,10 +689,20 @@ private:
     NSTrackingArea* _tracking_area;
     BOOL _animating;
     NSMutableArray<GCAccessibilityElement*>* _accessibility_elements;
+    // Current snapshot membership is keyed by the publisher's stable identifier.
+    // These dictionaries are retained across snapshots so unrelated value/focus
+    // changes do not invalidate every AX client reference.
     NSMutableDictionary<NSString*, GCAccessibilityElement*>* _accessibility_elements_by_identifier;
     NSMutableDictionary<NSString*, NSValue*>* _accessibility_frames_by_identifier;
-    std::atomic<uint64_t> _accessibility_generation;
     BOOL _accessibility_activation_valid;
+    BOOL _accessibility_identity_valid;
+    NSSize _accessibility_viewport_size;
+    BOOL _accessibility_has_viewport_size;
+    // Last focus generation reported to AX clients. This is strong only until
+    // the next focus synchronization; membership checks still reject it when
+    // it leaves the current tree.
+    GCAccessibilityElement* _accessibility_focused_element;
+    BOOL _accessibility_posting_focus_notification;
 }
 
 @property(nonatomic, assign) void* ownerContext;
@@ -702,25 +712,45 @@ private:
 - (BOOL)systemIsDark;
 - (void)layoutTrafficLights;
 - (void)setAccessibilityNodes:(const std::vector<greencode::ui::AccessibilityNode>&)nodes;
-- (uint64_t)accessibilityGeneration;
+- (BOOL)accessibilityElementIsCurrent:(GCAccessibilityElement*)element;
+- (id)accessibilityFocusedUIElement;
+- (void)updateAccessibilityFocusNotification;
 - (void)invalidateAccessibilityActivation;
 - (BOOL)accessibilityTree:(NSArray*)elements containsIdentity:(GCAccessibilityElement*)target;
+- (GCAccessibilityElement*)currentFocusedAccessibilityElement:(BOOL*)ambiguous;
+- (NSUInteger)countFocusedAccessibilityElementsInTree:(NSArray*)elements
+                                               result:(GCAccessibilityElement* __strong*)result;
 - (GCAccessibilityElement*)accessibilityElementForNode:(const greencode::ui::AccessibilityNode&)node
                                                 parent:(id)parent
                                            parentFrame:(greencode::ui::Rect)parentFrame
-                                                 index:(NSInteger)index;
+                                                 index:(NSInteger)index
+                                      previousElements:(NSDictionary<NSString*, GCAccessibilityElement*>*)previousElements
+                                          nextElements:(NSMutableDictionary<NSString*, GCAccessibilityElement*>*)nextElements
+                                            nextFrames:(NSMutableDictionary<NSString*, NSValue*>*)nextFrames
+                                         identityValid:(BOOL*)identityValid
+                                            allowReuse:(BOOL)allowReuse;
 - (BOOL)performAccessibilityPress:(GCAccessibilityElement*)element;
 @end
 
 // Virtual elements for the immediate-mode Metal canvas. The view retains the
 // top-level elements; each element retains its children and weakly references
-// its parent, as required for custom NSAccessibilityElement trees.
+// its parent, as required for custom NSAccessibilityElement trees. Elements are
+// reused by identifier only while their target, hierarchy, frame, and safety
+// capabilities remain compatible.
 @interface GCAccessibilityElement : NSAccessibilityElement
 @property(nonatomic, weak) GCMetalView* containerView;
 // Absolute logical frame in the Metal view's top-left coordinate system.
 @property(nonatomic, assign) NSRect logicalFrame;
-@property(nonatomic, assign) uint64_t generation;
+// An optional publisher target generation (for example, the active session)
+// prevents an identifier from being reused for a different logical target.
+@property(nonatomic, copy) NSString* targetKey;
 @property(nonatomic, assign, getter=isActivatable) BOOL activatable;
+@property(nonatomic, assign, getter=isEditable) BOOL editable;
+@property(nonatomic, assign, getter=isFocusable) BOOL focusable;
+@property(nonatomic, assign) BOOL focused;
+// Set only while the publisher is replacing the value from a fresh snapshot.
+// External AX writes are not allowed to diverge from the actual composer.
+@property(nonatomic, assign) BOOL applyingSnapshot;
 @end
 
 @interface GCWindowDelegate : NSObject <NSWindowDelegate>
@@ -866,12 +896,12 @@ KeyCode key_code_for_event(NSEvent* event) {
 
 - (BOOL)isAccessibilityElement {
     GCMetalView* view = self.containerView;
-    return view && self.generation == [view accessibilityGeneration];
+    return view && [view accessibilityElementIsCurrent:self];
 }
 
 - (NSRect)accessibilityFrame {
     GCMetalView* view = self.containerView;
-    if (!view || !view.window || self.generation != [view accessibilityGeneration]) {
+    if (!view || !view.window || ![view accessibilityElementIsCurrent:self]) {
         return NSZeroRect;
     }
     const NSRect logical = self.logicalFrame;
@@ -889,6 +919,32 @@ KeyCode key_code_for_event(NSEvent* event) {
 - (NSPoint)accessibilityActivationPoint {
     const NSRect frame = self.accessibilityFrame;
     return NSMakePoint(NSMidX(frame), NSMidY(frame));
+}
+
+- (void)setAccessibilityValue:(id)value {
+    if (self.applyingSnapshot) {
+        [super setAccessibilityValue:value];
+    }
+    // AX text editing is intentionally not enabled in this slice. In
+    // particular, do not let an external setValue change only this cached
+    // string while the real composer draft remains unchanged.
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+- (void)accessibilitySetValue:(id)value forAttribute:(NSAccessibilityAttributeName)attribute {
+    (void)value;
+    (void)attribute;
+    // Legacy AX writes are refused for the same reason as setAccessibilityValue:.
+}
+#pragma clang diagnostic pop
+
+- (BOOL)isAccessibilityFocused {
+    // The container is the authority for real AX focus: the element must be
+    // current, enabled, uniquely focused, focusable, and in the key window's
+    // first responder chain. A logical composer flag alone is not sufficient.
+    GCMetalView* view = self.containerView;
+    return view && [view accessibilityFocusedUIElement] == self;
 }
 
 - (BOOL)accessibilityPerformPress {
@@ -926,8 +982,12 @@ KeyCode key_code_for_event(NSEvent* event) {
         _accessibility_elements = [NSMutableArray array];
         _accessibility_elements_by_identifier = [NSMutableDictionary dictionary];
         _accessibility_frames_by_identifier = [NSMutableDictionary dictionary];
-        _accessibility_generation.store(0);
         _accessibility_activation_valid = NO;
+        _accessibility_identity_valid = YES;
+        _accessibility_viewport_size = NSZeroSize;
+        _accessibility_has_viewport_size = NO;
+        _accessibility_focused_element = nil;
+        _accessibility_posting_focus_notification = NO;
         [self updateTrackingAreas];
     }
     return self;
@@ -935,6 +995,7 @@ KeyCode key_code_for_event(NSEvent* event) {
 
 - (void)dealloc {
     [_animation_timer invalidate];
+    _accessibility_focused_element = nil;
     [_accessibility_elements removeAllObjects];
     [_accessibility_elements_by_identifier removeAllObjects];
     [_accessibility_frames_by_identifier removeAllObjects];
@@ -967,10 +1028,112 @@ KeyCode key_code_for_event(NSEvent* event) {
     return self.accessibilityChildren;
 }
 
+- (BOOL)accessibilityElementIsCurrent:(GCAccessibilityElement*)element {
+    if (!element || element.containerView != self) return NO;
+    if (_accessibility_has_viewport_size &&
+        !NSEqualSizes(_accessibility_viewport_size, self.bounds.size)) {
+        return NO;
+    }
+    NSString* identifier = element.accessibilityIdentifier;
+    if (identifier.length > 0) {
+        return _accessibility_elements_by_identifier[identifier] == element;
+    }
+    return [self accessibilityTree:_accessibility_elements containsIdentity:element];
+}
+
+- (NSUInteger)countFocusedAccessibilityElementsInTree:(NSArray*)elements
+                                               result:(GCAccessibilityElement* __strong*)result {
+    NSUInteger count = 0;
+    for (GCAccessibilityElement* element in elements) {
+        if (![self accessibilityElementIsCurrent:element]) continue;
+        if (element.isFocusable && element.focused && element.accessibilityEnabled) {
+            ++count;
+            if (result) *result = element;
+        }
+        count += [self countFocusedAccessibilityElementsInTree:element.accessibilityChildren
+                                                        result:result];
+    }
+    return count;
+}
+
+- (GCAccessibilityElement*)currentFocusedAccessibilityElement:(BOOL*)ambiguous {
+    if (ambiguous) *ambiguous = NO;
+    NSWindow* window = self.window;
+    if (!_accessibility_identity_valid || !window || !window.isKeyWindow ||
+        window.firstResponder != self) {
+        return nil;
+    }
+    GCAccessibilityElement* focused = nil;
+    const NSUInteger count = [self countFocusedAccessibilityElementsInTree:_accessibility_elements
+                                                                    result:&focused];
+    if (count > 1) {
+        // Multiple logical focus flags are ambiguous. Fail closed rather than
+        // choosing a target based on tree order.
+        if (ambiguous) *ambiguous = YES;
+        return nil;
+    }
+    return count == 1 ? focused : nil;
+}
+
+- (id)accessibilityFocusedUIElement {
+    return [self currentFocusedAccessibilityElement:nil];
+}
+
+- (void)updateAccessibilityFocusNotification {
+    if (![NSThread isMainThread]) {
+        NSAssert([NSThread isMainThread], @"Accessibility focus notifications must be on the main thread");
+        return;
+    }
+    if (_accessibility_posting_focus_notification) return;
+    if (!self.window) {
+        _accessibility_focused_element = nil;
+        return;
+    }
+
+    BOOL ambiguous = NO;
+    GCAccessibilityElement* current = [self currentFocusedAccessibilityElement:&ambiguous];
+    GCAccessibilityElement* previous = _accessibility_focused_element;
+    const BOOL valid = _accessibility_identity_valid && !ambiguous;
+    if (valid && previous == current) return;
+
+    // Publish the new state before notifying so synchronous client queries see
+    // the same focus as the notification. The tree and identity maps are already
+    // fully installed whenever this method is called for a snapshot.
+    _accessibility_focused_element = current;
+    if (!previous && !current) return;
+
+    id notification_element = nil;
+    if (current && valid && [self accessibilityElementIsCurrent:current]) {
+        notification_element = current;
+    } else if (previous && valid && [self accessibilityElementIsCurrent:previous]) {
+        // On ordinary blur there is no new element to pass. The still-current
+        // old element is the affected object and now reports isAccessibilityFocused == NO.
+        notification_element = previous;
+    } else {
+        // Never post through a removed, forged, duplicate, or otherwise stale
+        // element. The stable container announces that no unambiguous child
+        // focus is available instead.
+        notification_element = self;
+    }
+
+    _accessibility_posting_focus_notification = YES;
+    @try {
+        NSAccessibilityPostNotification(
+            notification_element, NSAccessibilityFocusedUIElementChangedNotification);
+    } @finally {
+        _accessibility_posting_focus_notification = NO;
+    }
+}
+
 - (GCAccessibilityElement*)accessibilityElementForNode:(const greencode::ui::AccessibilityNode&)node
                                                 parent:(id)parent
                                            parentFrame:(greencode::ui::Rect)parentFrame
-                                                 index:(NSInteger)index {
+                                                 index:(NSInteger)index
+                                      previousElements:(NSDictionary<NSString*, GCAccessibilityElement*>*)previousElements
+                                          nextElements:(NSMutableDictionary<NSString*, GCAccessibilityElement*>*)nextElements
+                                            nextFrames:(NSMutableDictionary<NSString*, NSValue*>*)nextFrames
+                                         identityValid:(BOOL*)identityValid
+                                            allowReuse:(BOOL)allowReuse {
     NSAssert([NSThread isMainThread], @"Accessibility snapshots must be built on the main thread");
     using greencode::ui::AccessibilityRole;
     NSAccessibilityRole role = NSAccessibilityGroupRole;
@@ -983,26 +1146,66 @@ KeyCode key_code_for_event(NSEvent* event) {
         case AccessibilityRole::StaticText: role = NSAccessibilityStaticTextRole; break;
     }
 
-    GCAccessibilityElement* element = [GCAccessibilityElement new];
-    element.containerView = self;
-    element.logicalFrame = NSMakeRect(node.frame.x, node.frame.y, node.frame.w, node.frame.h);
-    element.generation = _accessibility_generation.load();
-    element.activatable = node.activatable && node.enabled;
-    element.accessibilityRole = role;
-    element.accessibilityLabel = greencode::ui::string_from_view(node.label);
+    const NSRect logical = NSMakeRect(node.frame.x, node.frame.y, node.frame.w, node.frame.h);
     NSString* identifier = greencode::ui::string_from_view(node.identifier);
+    NSString* label = greencode::ui::string_from_view(node.label);
+    NSString* target_key = greencode::ui::string_from_view(node.target_key);
+    const BOOL activatable = node.activatable && node.enabled;
+
+    GCAccessibilityElement* element = nil;
+    if (allowReuse && identifier.length > 0) {
+        element = previousElements[identifier];
+    }
+    if (element) {
+        const BOOL same_parent = element.accessibilityParent == parent;
+        const BOOL same_role = [element.accessibilityRole isEqual:role];
+        const BOOL same_frame = NSEqualRects(element.logicalFrame, logical);
+        const BOOL same_target = [(element.targetKey ?: @"") isEqualToString:(target_key ?: @"")];
+        const BOOL same_safety = element.isActivatable == activatable &&
+                                 element.isEditable == node.editable &&
+                                 element.isFocusable == node.focusable &&
+                                 element.accessibilityEnabled == node.enabled;
+        // A label change on an activatable control can change its action. Keep
+        // value/focus/selection live, but replace that control's identity.
+        const BOOL same_action_label = !activatable ||
+            [(element.accessibilityLabel ?: @"") isEqualToString:(label ?: @"")];
+        if (!same_parent || !same_role || !same_frame || !same_target ||
+            !same_safety || !same_action_label) {
+            element = nil;
+        }
+    }
+    // A duplicate identifier makes the whole snapshot fail closed. Never put
+    // the same reused object into the tree twice.
+    if (identifier.length > 0 && nextElements[identifier] != nil) {
+        *identityValid = NO;
+        element = nil;
+    }
+    if (node.activatable && identifier.length == 0) *identityValid = NO;
+    if (!element) element = [GCAccessibilityElement new];
+
+    element.containerView = self;
+    element.logicalFrame = logical;
+    element.targetKey = target_key;
+    element.activatable = activatable;
+    element.editable = node.editable;
+    element.focusable = node.focusable;
+    element.focused = node.focused;
+    element.accessibilityRole = role;
+    element.accessibilityLabel = label;
     element.accessibilityIdentifier = identifier;
     element.accessibilityEnabled = node.enabled;
     element.accessibilitySelected = node.selected;
     element.accessibilityParent = parent;
-    if (!node.value.empty()) {
-        element.accessibilityValue = greencode::ui::string_from_view(node.value);
-    } else if (node.role == AccessibilityRole::StaticText) {
-        element.accessibilityValue = greencode::ui::string_from_view(node.label);
-    }
-    if (!node.placeholder.empty()) {
-        element.accessibilityPlaceholderValue = greencode::ui::string_from_view(node.placeholder);
-    }
+    element.applyingSnapshot = YES;
+    // value_valid is authoritative: false means the AX value attribute is
+    // absent, not an empty string (and not a role-derived placeholder).
+    element.accessibilityValue = node.value_valid
+        ? greencode::ui::string_from_view(node.value)
+        : nil;
+    element.applyingSnapshot = NO;
+    element.accessibilityPlaceholderValue = node.placeholder.empty()
+        ? nil
+        : greencode::ui::string_from_view(node.placeholder);
     if (node.role == AccessibilityRole::Row) element.accessibilityIndex = index;
 
     // Keep a parent-space frame as well as the absolute logical frame. The
@@ -1013,17 +1216,9 @@ KeyCode key_code_for_event(NSEvent* event) {
     element.accessibilityFrameInParentSpace = NSMakeRect(
         relative_x, relative_y, node.frame.w, node.frame.h);
 
-    if ([element isActivatable]) {
-        // Only current, uniquely identified, explicitly activatable nodes are
-        // entered in the press validation maps. Duplicates disable activation
-        // for the whole generation rather than risking an ambiguous target.
-        if (identifier.length == 0 || _accessibility_elements_by_identifier[identifier] != nil) {
-            _accessibility_activation_valid = NO;
-        } else {
-            _accessibility_elements_by_identifier[identifier] = element;
-            _accessibility_frames_by_identifier[identifier] =
-                [NSValue valueWithRect:element.logicalFrame];
-        }
+    if (identifier.length > 0 && nextElements[identifier] == nil) {
+        nextElements[identifier] = element;
+        nextFrames[identifier] = [NSValue valueWithRect:logical];
     }
 
     NSMutableArray* children = [NSMutableArray arrayWithCapacity:node.children.size()];
@@ -1031,7 +1226,12 @@ KeyCode key_code_for_event(NSEvent* event) {
         GCAccessibilityElement* child = [self accessibilityElementForNode:node.children[i]
                                                                    parent:element
                                                               parentFrame:node.frame
-                                                                    index:(NSInteger)i];
+                                                                    index:(NSInteger)i
+                                                         previousElements:previousElements
+                                                             nextElements:nextElements
+                                                               nextFrames:nextFrames
+                                                            identityValid:identityValid
+                                                               allowReuse:allowReuse];
         if (child) [children addObject:child];
     }
     element.accessibilityChildren = children;
@@ -1043,11 +1243,20 @@ KeyCode key_code_for_event(NSEvent* event) {
         NSAssert([NSThread isMainThread], @"Accessibility snapshots must be set on the main thread");
         return;
     }
-    const uint64_t next_generation = _accessibility_generation.load() + 1;
-    _accessibility_generation.store(next_generation == 0 ? 1 : next_generation);
-    _accessibility_activation_valid = YES;
-    _accessibility_elements_by_identifier = [NSMutableDictionary dictionary];
-    _accessibility_frames_by_identifier = [NSMutableDictionary dictionary];
+    NSDictionary<NSString*, GCAccessibilityElement*>* previous =
+        _accessibility_elements_by_identifier ?: @{};
+    NSMutableDictionary<NSString*, GCAccessibilityElement*>* next =
+        [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString*, NSValue*>* next_frames =
+        [NSMutableDictionary dictionary];
+    BOOL identity_valid = YES;
+    const NSSize viewport_size = self.bounds.size;
+    const BOOL viewport_changed = _accessibility_has_viewport_size &&
+        !NSEqualSizes(_accessibility_viewport_size, viewport_size);
+    // A resize is a geometry transition even for a control whose local rect
+    // happens to be unchanged. Do not let a retained pre-resize reference become
+    // valid again; ordinary value/focus snapshots still reuse aggressively.
+    const BOOL allow_reuse = _accessibility_identity_valid && !viewport_changed;
 
     NSMutableArray* elements = [NSMutableArray arrayWithCapacity:nodes.size()];
     const greencode::ui::Rect view_frame{
@@ -1058,14 +1267,25 @@ KeyCode key_code_for_event(NSEvent* event) {
         GCAccessibilityElement* element = [self accessibilityElementForNode:nodes[i]
                                                                      parent:self
                                                                 parentFrame:view_frame
-                                                                      index:(NSInteger)i];
+                                                                      index:(NSInteger)i
+                                                           previousElements:previous
+                                                               nextElements:next
+                                                                 nextFrames:next_frames
+                                                              identityValid:&identity_valid
+                                                                 allowReuse:allow_reuse];
         if (element) [elements addObject:element];
     }
     _accessibility_elements = elements;
-}
-
-- (uint64_t)accessibilityGeneration {
-    return _accessibility_generation.load();
+    _accessibility_elements_by_identifier = next;
+    _accessibility_frames_by_identifier = next_frames;
+    _accessibility_identity_valid = identity_valid;
+    _accessibility_viewport_size = viewport_size;
+    _accessibility_has_viewport_size = YES;
+    // A fresh, unambiguous current-frame snapshot reopens activation. If an
+    // input invalidated the old snapshot, MacPlatformWindow clears only its
+    // C++ equality cache so this method still runs for an identical tree.
+    _accessibility_activation_valid = identity_valid;
+    [self updateAccessibilityFocusNotification];
 }
 
 - (void)invalidateAccessibilityActivation {
@@ -1073,13 +1293,9 @@ KeyCode key_code_for_event(NSEvent* event) {
         NSAssert([NSThread isMainThread], @"Accessibility invalidation must be on the main thread");
         return;
     }
-    // Keep the read-only elements visible, but make every cached press fail
-    // until a fresh snapshot is published.
-    const uint64_t next_generation = _accessibility_generation.load() + 1;
-    _accessibility_generation.store(next_generation == 0 ? 1 : next_generation);
+    // Keep the current readable objects and their identifier membership. Only
+    // presses are closed until the next render proves the current frames.
     _accessibility_activation_valid = NO;
-    [_accessibility_elements_by_identifier removeAllObjects];
-    [_accessibility_frames_by_identifier removeAllObjects];
 }
 
 - (BOOL)accessibilityTree:(NSArray*)elements containsIdentity:(GCAccessibilityElement*)target {
@@ -1097,17 +1313,19 @@ KeyCode key_code_for_event(NSEvent* event) {
         NSAssert([NSThread isMainThread], @"Accessibility press must be on the main thread");
         return NO;
     }
-    if (!_accessibility_activation_valid || !element || ![element isActivatable] ||
+    if (!_accessibility_activation_valid || !_accessibility_identity_valid ||
+        !element || ![element isActivatable] ||
         ![element isAccessibilityEnabled] || element.containerView != self || !self.window) {
         return NO;
     }
-    if (element.generation != _accessibility_generation.load()) return NO;
+    if (![self accessibilityElementIsCurrent:element]) return NO;
 
     NSString* identifier = element.accessibilityIdentifier;
     if (identifier.length == 0) return NO;
     GCAccessibilityElement* current = _accessibility_elements_by_identifier[identifier];
     NSValue* current_frame = _accessibility_frames_by_identifier[identifier];
-    if (current != element || current.generation != _accessibility_generation.load() || !current_frame) {
+    if (current != element || !current_frame ||
+        ![(element.targetKey ?: @"") isEqualToString:(current.targetKey ?: @"")]) {
         return NO;
     }
 
@@ -1161,6 +1379,18 @@ KeyCode key_code_for_event(NSEvent* event) {
 
 - (BOOL)acceptsFirstResponder {
     return YES;
+}
+
+- (BOOL)becomeFirstResponder {
+    const BOOL result = [super becomeFirstResponder];
+    [self updateAccessibilityFocusNotification];
+    return result;
+}
+
+- (BOOL)resignFirstResponder {
+    const BOOL result = [super resignFirstResponder];
+    [self updateAccessibilityFocusNotification];
+    return result;
 }
 
 - (BOOL)acceptsFirstMouse:(NSEvent*)event {
@@ -1222,6 +1452,7 @@ KeyCode key_code_for_event(NSEvent* event) {
     [super viewDidMoveToWindow];
     [self layoutTrafficLights];
     [self requestOwnerRedraw];
+    [self updateAccessibilityFocusNotification];
 }
 
 - (void)viewDidChangeBackingProperties {
@@ -1629,6 +1860,16 @@ KeyCode key_code_for_event(NSEvent* event) {
     owner->handle_resize({static_cast<float>(size.width), static_cast<float>(size.height)});
     owner->layout_traffic_lights();
     owner->render_frame();
+}
+
+- (void)windowDidBecomeKeyWindow:(NSNotification*)notification {
+    GCWindow* window = static_cast<GCWindow*>(notification.object);
+    [window.metalView updateAccessibilityFocusNotification];
+}
+
+- (void)windowDidResignKeyWindow:(NSNotification*)notification {
+    GCWindow* window = static_cast<GCWindow*>(notification.object);
+    [window.metalView updateAccessibilityFocusNotification];
 }
 
 - (void)windowDidChangeBackingProperties:(NSNotification*)notification {
@@ -2074,7 +2315,8 @@ void MacPlatformWindow::invalidate_accessibility_activation() {
         NSCAssert([NSThread isMainThread], @"Accessibility invalidation must be on the main thread");
         return;
     }
-    // Force the next identical snapshot through the generation check too.
+    // Force the next identical snapshot through current-frame validation too.
+    // The view keeps its identifier-keyed objects; only press validity closes.
     accessibility_nodes_.clear();
     GCMetalView* view = view_;
     if (view) [view invalidateAccessibilityActivation];

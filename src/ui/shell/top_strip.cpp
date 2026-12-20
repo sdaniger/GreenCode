@@ -362,8 +362,10 @@ std::vector<AccessibilityNode> project_picker_accessibility(AppState& st) {
         AccessibilityNode chip;
         chip.role = AccessibilityRole::Button;
         chip.identifier = "project-chip";
+        chip.target_key = "project-chip:" + st.active_cwd.generic_string();
         chip.label = "Project: " + shell::path_basename(st.active_cwd);
         chip.value = st.active_cwd.string();
+        chip.value_valid = true;
         chip.frame = ps.chip_rect;
         chip.activatable = true;  // toggles the picker; always safe to activate
         out.push_back(std::move(chip));
@@ -372,9 +374,11 @@ std::vector<AccessibilityNode> project_picker_accessibility(AppState& st) {
         AccessibilityNode picker;
         picker.role = AccessibilityRole::Group;
         picker.identifier = "project-picker";
+        picker.target_key = "project-picker:" + st.active_cwd.generic_string();
         picker.label = "Project picker";
         picker.value =
             std::to_string(shell::project_picker_rows(st, ps.query).size()) + " projects";
+        picker.value_valid = true;
         picker.frame = ps.card_rect;
         picker.activatable = false;
         // Only current-frame, visible hit geometry is opted into activation.
@@ -474,8 +478,10 @@ void ShellView::Impl::render_project_picker(IRenderer& r) {
     if (st.window) st.window->set_ime_rect(input);
     ps.ax_input.role = AccessibilityRole::TextArea;
     ps.ax_input.identifier = "project-search";
+    ps.ax_input.target_key = "project-search:" + st.active_cwd.generic_string();
     ps.ax_input.label = "Project search";
     ps.ax_input.value = display;
+    ps.ax_input.value_valid = true;
     ps.ax_input.placeholder = "Search projects...";
     ps.ax_input.frame = input;
     ps.ax_input.activatable = true;  // center click is consumed by the modal input/card
@@ -498,9 +504,11 @@ void ShellView::Impl::render_project_picker(IRenderer& r) {
         AccessibilityNode ax_row;
         ax_row.role = AccessibilityRole::Button;
         ax_row.identifier = "project-row:" + project.path.generic_string();
+        ax_row.target_key = project.path.generic_string();
         ax_row.label = project.name;
         ax_row.value = project.path.generic_string() +
                        (project.current ? " (current project)" : "");
+        ax_row.value_valid = true;
         ax_row.frame = visible;  // exactly the hit rect used by event_project_picker
         ax_row.selected = project.current;
         ax_row.activatable = true;
@@ -543,6 +551,8 @@ void ShellView::Impl::render_project_picker(IRenderer& r) {
     H.project_picker_open_folder = open_folder;
     ps.ax_open_folder.role = AccessibilityRole::Button;
     ps.ax_open_folder.identifier = "project-open-folder";
+    ps.ax_open_folder.target_key =
+        "project-open-folder:" + st.active_cwd.generic_string();
     ps.ax_open_folder.label = "Open folder...";
     ps.ax_open_folder.frame = open_folder;
     ps.ax_open_folder.activatable = true;
@@ -714,6 +724,46 @@ ShellView::~ShellView() {
     if (impl_ && impl_->quota_cache) {
         impl_->quota_cache->destroyed.store(true, std::memory_order_release);
     }
+}
+
+ShellView::AccessibilitySnapshot ShellView::accessibility_snapshot() const {
+    const Impl& impl = *impl_;
+    AccessibilitySnapshot snapshot;
+    snapshot.state = &impl.state;
+    snapshot.layout.viewport = impl.layout.viewport;
+    snapshot.layout.main = impl.layout.main;
+    snapshot.layout.inspector = impl.layout.inspector;
+    snapshot.layout.sidebar = impl.layout.sidebar;
+    snapshot.hits.sidebar_panel = impl.hits.sidebar_panel;
+    snapshot.hits.sidebar_new_thread = impl.hits.sidebar_new_thread;
+    snapshot.hits.sidebar_toggle = impl.hits.sidebar_toggle;
+    snapshot.hits.theme_toggle = impl.hits.theme_toggle;
+    snapshot.hits.toolbar_split_pane = impl.hits.toolbar_split_pane;
+    snapshot.hits.sidebar_seam = impl.hits.sidebar_seam;
+
+    const auto copy_hits = [](const auto& source) {
+        std::vector<AccessibilityHit> result;
+        result.reserve(source.size());
+        for (const auto& hit : source) {
+            result.push_back(AccessibilityHit{hit.rect, hit.key});
+        }
+        return result;
+    };
+    snapshot.hits.sidebar_threads = copy_hits(impl.hits.sidebar_threads);
+    snapshot.hits.sidebar_thread_pin = copy_hits(impl.hits.sidebar_thread_pin);
+    snapshot.hits.sidebar_thread_archive = copy_hits(impl.hits.sidebar_thread_archive);
+    snapshot.hits.sidebar_thread_unsnooze = copy_hits(impl.hits.sidebar_thread_unsnooze);
+    snapshot.sidebar_scroll = impl.sidebar_scroll;
+    snapshot.dragging_sidebar = impl.dragging_sidebar;
+    snapshot.dragging_inspector = impl.dragging_inspector;
+    snapshot.menu_thread_id = impl.menu_thread_id;
+    snapshot.open_usage_provider = impl.open_usage_provider;
+    snapshot.renaming_id = impl.renaming_id;
+    snapshot.approval_reason_run_id = impl.approval_reason_run_id;
+    snapshot.hub_confirm_remove_id = impl.hub_confirm_remove_id;
+    snapshot.project_picker_open = project_picker_is_open(impl.state);
+    snapshot.project_picker_nodes = project_picker_accessibility(impl.state);
+    return snapshot;
 }
 
 // ---------------------------------------------------------------------------

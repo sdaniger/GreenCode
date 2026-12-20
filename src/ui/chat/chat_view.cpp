@@ -275,6 +275,52 @@ struct ChatView::Impl {
 ChatView::ChatView(AppState& state) : impl_(std::make_unique<Impl>(state)) {}
 ChatView::~ChatView() = default;
 
+ChatView::AccessibilitySnapshot ChatView::accessibility_snapshot() const {
+    const chat::ChatCtx& ctx = impl_->ctx;
+    AccessibilitySnapshot snapshot;
+    snapshot.state = &ctx.state;
+    snapshot.tray_rect = ctx.tray_rect;
+    snapshot.composer_rect = ctx.composer_rect;
+    snapshot.composer_block_top = ctx.composer_block_top;
+    snapshot.composer.text = ctx.composer.text;
+    snapshot.composer.focused = ctx.composer.focused;
+    snapshot.composer.has_images = !ctx.composer.images.empty();
+    snapshot.composer.chips_h = ctx.composer.chips_h;
+    snapshot.composer.ime_active = ctx.composer.ime_active;
+    snapshot.composer.has_marked_text = !ctx.composer.marked.empty();
+    snapshot.composer.at_open = ctx.composer.at_open;
+    snapshot.composer.slash_open = ctx.composer.slash_open;
+    snapshot.composer.line_h = ctx.composer.line_h;
+    snapshot.composer.text_x = ctx.composer.text_x;
+    snapshot.composer.text_y = ctx.composer.text_y;
+    snapshot.composer.text_w = ctx.composer.text_w;
+    snapshot.composer.view_h = ctx.composer.view_h;
+    snapshot.composer.content_h = ctx.composer.content_h;
+    snapshot.composer.scroll = ctx.composer.scroll;
+    snapshot.composer_text_frame = Rect{
+        ctx.composer.text_x - 2.f,
+        ctx.composer.text_y,
+        ctx.composer.text_w + 4.f,
+        ctx.composer.view_h};
+    snapshot.composer_text_hit_current = std::any_of(
+        ctx.hits.begin(), ctx.hits.end(), [&](const chat::HitRegion& hit) {
+            return hit.kind == chat::HitKind::ComposerArea &&
+                   hit.rect == snapshot.composer_text_frame;
+        });
+
+    const auto last_hit = [&](chat::HitKind kind) -> std::optional<Rect> {
+        for (auto it = ctx.hits.rbegin(); it != ctx.hits.rend(); ++it) {
+            if (it->kind == kind) return it->rect;
+        }
+        return std::nullopt;
+    };
+    snapshot.attach_hit = last_hit(chat::HitKind::ComposerAttach);
+    snapshot.send_hit = last_hit(chat::HitKind::ComposerSend);
+    snapshot.stop_hit = last_hit(chat::HitKind::ComposerStop);
+    snapshot.queued_preview_empty = ctx.queued_preview.empty();
+    return snapshot;
+}
+
 void ChatView::render(IRenderer& r, Rect bounds) {
     chat::ChatCtx& ctx = impl_->ctx;
     ctx.hits.clear();

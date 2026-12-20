@@ -245,8 +245,60 @@ std::vector<AccessibilityNode> project_picker_accessibility(AppState& st);
 // Component interfaces implemented across shell/, chat/, inspector/, routes/
 class ShellView {
 public:
+    // Value-only view of the last rendered frame for the accessibility
+    // publisher. These types deliberately contain no Impl pointers or mutable
+    // references; the owning view remains the sole authority for layout/hits.
+    struct AccessibilityHit {
+        Rect rect{};
+        std::string key;
+    };
+
+    struct AccessibilityLayout {
+        Size viewport{};
+        Rect main{};
+        Rect inspector{};
+        Rect sidebar{};
+    };
+
+    struct AccessibilityHits {
+        Rect sidebar_panel{};
+        Rect sidebar_new_thread{};
+        Rect sidebar_toggle{};
+        Rect theme_toggle{};
+        Rect toolbar_split_pane{};
+        Rect sidebar_seam{};
+        std::vector<AccessibilityHit> sidebar_threads{};
+        std::vector<AccessibilityHit> sidebar_thread_pin{};
+        std::vector<AccessibilityHit> sidebar_thread_archive{};
+        std::vector<AccessibilityHit> sidebar_thread_unsnooze{};
+    };
+
+    struct AccessibilitySnapshot {
+        const AppState* state = nullptr;
+        AccessibilityLayout layout{};
+        AccessibilityHits hits{};
+        float sidebar_scroll = 0.f;
+        bool dragging_sidebar = false;
+        bool dragging_inspector = false;
+        std::string menu_thread_id;
+        std::string open_usage_provider;
+        std::string renaming_id;
+        std::string approval_reason_run_id;
+        // Hubs confirmation is private ShellView modal state. Capture its identity
+        // so the publisher can fail closed without duplicating the implementation.
+        std::string hub_confirm_remove_id;
+        // Project-picker state also lives in the shell's current-frame registry,
+        // not in AppState. Capture its public AX nodes here so the publisher does
+        // not read that registry behind the snapshot boundary.
+        bool project_picker_open = false;
+        std::vector<AccessibilityNode> project_picker_nodes{};
+    };
+
     ShellView(AppState& state);
     ~ShellView();
+
+    // Returns a read-only copy of the current frame's AX-relevant state.
+    AccessibilitySnapshot accessibility_snapshot() const;
 
     // Renders TopStrip, Left Rail, Sidebar, overlays (Palette, Shortcuts, Toasts),
     // and computes inner main_rect + inspector_rect for Chat/Routes and InspectorDock.
@@ -266,8 +318,43 @@ private:
 
 class ChatView {
 public:
+    struct AccessibilityComposer {
+        std::string text;
+        bool focused = false;
+        bool has_images = false;
+        float chips_h = 0.f;
+        bool ime_active = false;
+        bool has_marked_text = false;
+        bool at_open = false;
+        bool slash_open = false;
+        float line_h = 0.f;
+        float text_x = 0.f;
+        float text_y = 0.f;
+        float text_w = 0.f;
+        float view_h = 0.f;
+        float content_h = 0.f;
+        float scroll = 0.f;
+    };
+
+    struct AccessibilitySnapshot {
+        const AppState* state = nullptr;
+        Rect tray_rect{};
+        Rect composer_rect{};
+        float composer_block_top = 0.f;
+        AccessibilityComposer composer{};
+        Rect composer_text_frame{};
+        bool composer_text_hit_current = false;
+        std::optional<Rect> attach_hit{};
+        std::optional<Rect> send_hit{};
+        std::optional<Rect> stop_hit{};
+        bool queued_preview_empty = true;
+    };
+
     explicit ChatView(AppState& state);
     ~ChatView();
+
+    // Returns a read-only copy of the current frame's AX-relevant state.
+    AccessibilitySnapshot accessibility_snapshot() const;
 
     void render(IRenderer& r, Rect bounds);
     void render_overlays(IRenderer& r, Rect bounds);

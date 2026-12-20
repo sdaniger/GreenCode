@@ -1,9 +1,11 @@
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <set>
 #include <string>
 
 #include "greencode/core/config.hpp"
@@ -285,6 +287,285 @@ std::vector<AccessibilityNode> make_basic_accessibility_nodes(
 
     roots.push_back(std::move(workspace));
     return roots;
+}
+
+void disable_accessibility_activation(AccessibilityNode& node) {
+    node.activatable = false;
+    node.editable = false;
+    for (auto& child : node.children) disable_accessibility_activation(child);
+}
+
+// Publish from the exact hit regions and composer context used by the current
+// render. If the view frame cannot be proven current, retain the old conservative
+// landmarks but make every action read-only.
+std::vector<AccessibilityNode> make_live_accessibility_nodes_from_snapshots(
+    AppState& state,
+    LayoutCache& layout,
+    IRenderer& renderer,
+    const ShellView::AccessibilitySnapshot& shell,
+    const ChatView::AccessibilitySnapshot& ctx) {
+    const auto same_size = [](Size a, Size b) {
+        return a.w == b.w && a.h == b.h;
+    };
+    const bool shell_current = shell.state == &state &&
+        same_size(shell.layout.viewport, layout.viewport) &&
+        shell.layout.main == layout.main_rect &&
+        shell.layout.inspector == layout.inspector_rect &&
+        shell.hits.sidebar_panel == shell.layout.sidebar;
+    if (!shell_current) {
+        auto fallback = make_basic_accessibility_nodes(state, layout, renderer);
+        for (auto& node : fallback) disable_accessibility_activation(node);
+        return fallback;
+    }
+
+    std::vector<AccessibilityNode> roots;
+    const Size viewport = layout.viewport;
+    if (viewport.w <= 0.f || viewport.h <= 0.f) return roots;
+    AccessibilityNode workspace = make_accessibility_node(
+        AccessibilityRole::Group, "workspace", "GreenCode",
+        Rect{0.f, 0.f, viewport.w, viewport.h});
+    workspace.target_key = "workspace";
+    const std::string workspace_context = state.active_cwd.generic_string();
+
+    const bool chat_route = state.route == RouteKind::Home ||
+                            state.route == RouteKind::Thread;
+    const bool chat_current = chat_route && ctx.state == &state &&
+        !layout.main_rect.empty() && !ctx.tray_rect.empty() &&
+        !ctx.composer_rect.empty() && std::isfinite(ctx.composer_block_top);
+    const bool project_picker_open = shell.project_picker_open;
+    const bool hub_confirm_open = !shell.hub_confirm_remove_id.empty();
+    // Command palette and Shortcuts render and dispatch above the project
+    // picker. Hub confirmation also closes every published action because this
+    // AX slice does not publish its destructive confirmation controls. Toasts,
+    // queued wakes, and older popovers leave the picker itself operable.
+    const bool project_picker_overlay_blocked = state.command_palette_open ||
+                                                state.shortcuts_modal_open ||
+                                                hub_confirm_open;
+    const bool overlay_active = state.command_palette_open ||
+        state.shortcuts_modal_open || state.model_picker_open ||
+        state.access_picker_open || project_picker_open || hub_confirm_open ||
+        !state.toasts.empty() ||
+        !shell.menu_thread_id.empty() ||
+        !shell.open_usage_provider.empty() || !shell.renaming_id.empty() ||
+        !shell.approval_reason_run_id.empty() ||
+        (chat_current && (ctx.composer.at_open || ctx.composer.slash_open ||
+                          ctx.composer.ime_active));
+    const bool activation_allowed = !overlay_active &&
+        !shell.dragging_sidebar && !shell.dragging_inspector;
+
+    auto add_live_button = [&](std::string identifier,
+                               std::string label,
+                               Rect frame,
+                               bool activatable,
+                               std::string target_key) {
+        if (!accessibility_frame_within(workspace.frame, frame)) return;
+        add_accessibility_button(workspace, std::move(identifier), std::move(label),
+                                 frame, activatable);
+        workspace.children.back().target_key = std::move(target_key);
+    };
+
+    // Sidebar rows come directly from ShellHits. In particular, do not infer
+    // visibility from state.sessions: filtering, grouping, project expansion,
+    // snoozing, and clipping have already been resolved by the real renderer.
+    const Rect sidebar = shell.layout.sidebar;
+    const bool sidebar_geometry_current = state.sidebar_open && !sidebar.empty() &&
+        accessibility_frame_within(workspace.frame, sidebar) &&
+        shell.hits.sidebar_panel == sidebar;
+    const bool sidebar_scroll_known = std::isfinite(shell.sidebar_scroll);
+    const bool sidebar_at_zero = sidebar_scroll_known &&
+                                 std::fabs(shell.sidebar_scroll) <= 0.01f;
+    if (sidebar_geometry_current) {
+        // This is deliberately reversible: a later current frame at offset zero
+        // proves the geometry again instead of latching uncertainty forever.
+        layout.sidebar_scroll_unknown = !sidebar_at_zero;
+    }
+    const bool publish_workspace_sidebar = state.route != RouteKind::Settings &&
+        sidebar_geometry_current && sidebar_at_zero && !overlay_active &&
+        !shell.dragging_sidebar;
+    if (publish_workspace_sidebar) {
+        AccessibilityNode threads = make_accessibility_node(
+            AccessibilityRole::List, "thread-sidebar", "Threads", sidebar);
+        threads.target_key = "workspace-threads";
+        std::set<std::string> row_ids;
+        bool rows_unambiguous = true;
+        const auto hit_contains = [](const auto& hits, Point point) {
+            return std::any_of(hits.begin(), hits.end(), [&](const auto& hit) {
+                return hit.rect.contains(point);
+            });
+        };
+        for (const auto& hit : shell.hits.sidebar_threads) {
+            // Hit regions are not clipped by the renderer. Expose only complete
+            // rows inside the current panel; partial/scrolled rows stay closed.
+            if (hit.key.empty() || !accessibility_frame_within(sidebar, hit.rect)) {
+                continue;
+            }
+            if (!row_ids.insert(hit.key).second) {
+                rows_unambiguous = false;
+                continue;
+            }
+            const SessionMeta* meta = nullptr;
+            for (const auto& candidate : state.sessions) {
+                if (candidate.id == hit.key) {
+                    meta = &candidate;
+                    break;
+                }
+            }
+            if (!meta) continue;
+            const std::string title = meta->title.empty() ? "New thread" : meta->title;
+            AccessibilityNode row = make_accessibility_node(
+                AccessibilityRole::Row, "thread-row:" + hit.key, title, hit.rect);
+            row.target_key = hit.key;
+            row.selected = state.route == RouteKind::Thread &&
+                           state.active_session_id == hit.key;
+            const Point center{hit.rect.x + hit.rect.w * 0.5f,
+                               hit.rect.y + hit.rect.h * 0.5f};
+            // Pin/archive/wake hits are dispatched before the row itself. If
+            // their current rectangles cover the row center, keep the row
+            // read-only rather than letting AX press a different action.
+            const bool action_overlap = hit_contains(shell.hits.sidebar_thread_pin, center) ||
+                hit_contains(shell.hits.sidebar_thread_archive, center) ||
+                hit_contains(shell.hits.sidebar_thread_unsnooze, center) ||
+                shell.hits.sidebar_seam.contains(center);
+            row.activatable = activation_allowed && !action_overlap;
+            threads.children.push_back(std::move(row));
+        }
+        if (!rows_unambiguous) {
+            for (auto& row : threads.children) row.activatable = false;
+        }
+        // This is the exact number of rows published for this frame, not a
+        // guessed total from the session store.
+        threads.value_valid = true;
+        threads.value = std::to_string(threads.children.size());
+        workspace.children.push_back(std::move(threads));
+
+        const Rect& new_thread = shell.hits.sidebar_new_thread;
+        if (accessibility_frame_within(sidebar, new_thread)) {
+            add_live_button("new-thread", "New thread", new_thread,
+                            activation_allowed && rows_unambiguous,
+                            "new-thread:" + workspace_context);
+        }
+    }
+
+    // Top-strip controls also use the current shell hits rather than a second
+    // approximation of responsive/narrow geometry.
+    add_live_button("toggle-sidebar",
+                    state.sidebar_open ? "Hide sidebar" : "Show sidebar",
+                    shell.hits.sidebar_toggle, activation_allowed, "toggle-sidebar");
+    add_live_button("toggle-theme", "Toggle theme", shell.hits.theme_toggle,
+                    activation_allowed, "toggle-theme");
+    add_live_button("toggle-inspector", "Toggle inspector",
+                    shell.hits.toolbar_split_pane, activation_allowed,
+                    "toggle-inspector");
+
+    const bool inspector_overlays_main = state.right_dock_open &&
+        !layout.inspector_rect.empty() &&
+        layout.inspector_rect.x < layout.main_rect.right() - 0.5f;
+    const bool composer_context_current = chat_current && !inspector_overlays_main;
+    const auto& composer_state = ctx.composer;
+    const Rect& composer_text_frame = ctx.composer_text_frame;
+    const bool composer_text_hit_current = ctx.composer_text_hit_current;
+    const bool composer_geometry_current = composer_context_current &&
+        std::isfinite(composer_state.text_x) &&
+        std::isfinite(composer_state.text_y) &&
+        std::isfinite(composer_state.text_w) &&
+        std::isfinite(composer_state.view_h) &&
+        composer_state.text_w > 0.f && composer_state.view_h > 0.f &&
+        composer_state.line_h > 0.f && composer_text_hit_current &&
+        accessibility_frame_within(layout.main_rect, composer_text_frame);
+
+    std::shared_ptr<ThreadRuntime> runtime;
+    const auto runtime_it = state.runtimes.find(state.active_session_id);
+    if (runtime_it != state.runtimes.end()) runtime = runtime_it->second;
+    const bool running = runtime && runtime->running;
+    const bool permission_pending = runtime && runtime->pending_permission.has_value();
+    const bool composer_chips = composer_state.has_images ||
+                                composer_state.chips_h > 0.f;
+    const bool composer_scrolled = !std::isfinite(composer_state.scroll) ||
+        std::fabs(composer_state.scroll) > 0.01f ||
+        !std::isfinite(composer_state.content_h) ||
+        !std::isfinite(composer_state.view_h) ||
+        composer_state.content_h > composer_state.view_h + 0.01f;
+    const bool composer_transient = overlay_active || composer_state.ime_active ||
+        composer_state.has_marked_text || composer_state.at_open ||
+        composer_state.slash_open || composer_chips || permission_pending ||
+        (chat_current && !ctx.queued_preview_empty);
+    const bool composer_safe = composer_geometry_current &&
+                               !composer_transient && !composer_scrolled;
+    if (composer_context_current) {
+        // As with sidebar scroll, later known frames can clear this fallback
+        // flag. The live publisher itself always uses the actual context above.
+        layout.composer_geometry_uncertain = !composer_safe || !activation_allowed;
+    }
+    const std::string composer_target =
+        std::string("composer:") +
+        (state.route == RouteKind::Thread ? "thread:" : "home:") +
+        state.active_session_id + ":" + workspace_context;
+    if (composer_safe) {
+        AccessibilityNode composer = make_accessibility_node(
+            AccessibilityRole::TextArea, "composer-text", "Composer",
+            composer_text_frame);
+        composer.target_key = composer_target;
+        composer.value_valid = true;
+        composer.value = composer_state.text;
+        composer.placeholder = "Ask anything, @ to mention files, / for commands";
+        composer.focusable = true;
+        composer.focused = composer_state.focused;
+        // Focus is activated through the ordinary ComposerArea mouse hit path.
+        // Text setting remains disabled in this slice; value is live read-only
+        // data and never interferes with marked-text/IME processing.
+        composer.editable = false;
+        composer.activatable = activation_allowed;
+        workspace.children.push_back(std::move(composer));
+    }
+
+    // The bottom controls have independent current hit rectangles. They stay
+    // visible but read-only for chips/clipped/uncertain composer frames, and are
+    // omitted entirely for overlays or an overlapping inspector.
+    if (composer_geometry_current && !overlay_active) {
+        if (ctx.attach_hit &&
+            accessibility_frame_within(layout.main_rect, *ctx.attach_hit)) {
+            add_live_button("attach-file", "Attach file", *ctx.attach_hit,
+                            composer_safe && activation_allowed,
+                            "attach:" + composer_target);
+        }
+        const auto& send = running ? ctx.stop_hit : ctx.send_hit;
+        if (send && accessibility_frame_within(layout.main_rect, *send)) {
+            add_live_button(running ? "stop-generating" : "send-message",
+                            running ? "Stop generating" : "Send message", *send,
+                            composer_safe && activation_allowed,
+                            (running ? "stop:" : "send:") + composer_target);
+        }
+    }
+
+    // The chip and open picker are shell-owned current-frame nodes captured in
+    // the snapshot. Underlying workspace activation is already closed while the
+    // picker is open; only a higher-priority modal closes the picker itself.
+    for (auto node : shell.project_picker_nodes) {
+        // An inconsistent injected/stale snapshot must never resurrect an open
+        // picker after its owning frame says the picker is closed.
+        if (!project_picker_open && node.identifier == "project-picker") continue;
+        if (project_picker_overlay_blocked ||
+            (!project_picker_open && !activation_allowed)) {
+            disable_accessibility_activation(node);
+        }
+        workspace.children.push_back(std::move(node));
+    }
+
+    roots.push_back(std::move(workspace));
+    return roots;
+}
+
+std::vector<AccessibilityNode> make_live_accessibility_nodes(
+    AppState& state,
+    LayoutCache& layout,
+    IRenderer& renderer,
+    ShellView& shell_view,
+    ChatView& chat_view) {
+    // Acquisition is the only view-dependent boundary. The builder above uses
+    // immutable values, so regression harnesses never need private Impl access.
+    return make_live_accessibility_nodes_from_snapshots(
+        state, layout, renderer,
+        shell_view.accessibility_snapshot(), chat_view.accessibility_snapshot());
 }
 
 // Track only conservative AX geometry state; this does not alter event
@@ -570,7 +851,7 @@ int main(int argc, char* argv[]) {
             window->show_media(media.path, media.rect, media.video);
             update_accessibility_route_state(state, *layout);
             window->set_accessibility_nodes(
-                make_basic_accessibility_nodes(state, *layout, r));
+                make_live_accessibility_nodes(state, *layout, r, shell, chat));
         },
 
         // on_event

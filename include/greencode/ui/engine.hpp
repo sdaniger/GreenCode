@@ -70,13 +70,25 @@ enum class AccessibilityRole : uint8_t {
 
 struct AccessibilityNode {
     AccessibilityRole role = AccessibilityRole::Group;
+    // Identifier is the stable AX identity key. target_key distinguishes a
+    // reused identifier that now refers to another logical target (for
+    // example, a composer belonging to a different session).
     std::string identifier;
+    std::string target_key;
     std::string label;
     std::string value;
+    // When true, publish value even if it is empty (an empty composer). When
+    // false, publish no AX value attribute; value and role-derived fallbacks
+    // are ignored. This keeps an intentionally empty value distinct from no
+    // value property at all.
+    bool value_valid = false;
     std::string placeholder;
     Rect frame;
     bool enabled = true;
     bool selected = false;
+    bool focusable = false;
+    bool focused = false;
+    bool editable = false;
     // Opt-in only for geometry the publisher can prove is current. The
     // default keeps uncertain custom-rendered landmarks read-only.
     bool activatable = false;
