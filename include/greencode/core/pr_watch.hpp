@@ -18,6 +18,10 @@ inline constexpr uint64_t kDefaultPrWatchMaxConsecutiveErrors = 3;
 inline constexpr uint64_t kMaxPrWatchUint64 = 9223372036854775807ull;  // INT64_MAX
 inline constexpr size_t kMaxSeenCommentIds = 4096;
 inline constexpr size_t kMaxNumericIdRanges = 4096;  // per comment/review kind
+// Opt-in desktop journal embedded in each atomically-written watch record.
+// Reaching the cap fails the poll visibly, preserves prior events and poll
+// state, and saves exponential backoff so a full journal cannot hammer gh.
+inline constexpr size_t kMaxDesktopPendingEvents = 256;
 inline constexpr int kPrWatchCommandTimeoutSec = 30;
 
 // Accepted target forms: owner/repo#123 and
@@ -80,6 +84,8 @@ struct PrWatchIdRange {
     static Result<PrWatchIdRange> from_json(const Json& j);
 };
 
+struct PrWatchEvent;
+
 struct PrWatchRecord {
     std::string id;
     // Zero is create-only for new public save calls. Persisted records start at
@@ -131,6 +137,11 @@ struct PrWatchRecord {
     // snapshot/history, stops the watch, and emits an operational PollError with
     // details.policy = "stop_without_eviction".
     std::vector<std::string> seen_comment_ids;
+    // Opt-in desktop delivery journal. poll_one appends in the same atomic
+    // record write as last_seen/dedup state; the desktop acknowledges entries
+    // only after its own durable receipt/wake exists. Default CLI sweeps leave
+    // this empty and omit it from JSON.
+    std::vector<PrWatchEvent> desktop_pending_events;
     bool dedup_overflow = false;
     std::string dedup_overflow_id;  // first unseen ID that exhausted exact state
 
@@ -177,7 +188,12 @@ struct PrWatchEvent {
     Json details = Json::object();
 
     Json to_json() const;
+    static Result<PrWatchEvent> from_json(const Json& j);
 };
+
+// Stable identity shared by the core journal and desktop outbox. It is the
+// SHA256 of the versioned canonical mirror (kind/thread/message/full JSON).
+std::string pr_watch_event_key(const PrWatchEvent& event);
 
 struct PrWatchPollOutcome {
     std::string watch_id;
@@ -224,6 +240,11 @@ struct PrWatchSweepResult {
     std::vector<PrWatchEvent> events;
     std::vector<PrWatchFileError> file_errors;
 
+    // Populated only for opt-in desktop_pending sweeps: the valid record
+    // generations read under the sweep lock, updated with each poll outcome.
+    // Consumers can recover/ack without a second blocking directory/list lock.
+    std::vector<PrWatchRecord> desktop_records;
+
     // Contention is a clean skip, not an operational error. A skipped sweep
     // performs no listing, polling, saving, or event emission.
     bool lock_acquired = true;
@@ -251,6 +272,8 @@ Result<PrWatchRecord> add_pr_watch(const PrWatchCreateOptions& options, uint64_t
 // missing record at revision 1; otherwise record.revision must equal the current
 // persisted revision. Missing nonzero-revision records and conflicts fail.
 // Reload after success, or prefer mutate_pr_watch to receive the new revision.
+// New records cannot seed desktop_pending_events. Routing changes require the
+// existing journal to be drained/acknowledged first.
 Result<void> save_pr_watch(const PrWatchRecord& record);
 using PrWatchMutation = std::function<Result<void>(PrWatchRecord&)>;
 // Atomic read-modify-write under the same lock. expected_revision is checked
@@ -261,6 +284,14 @@ using PrWatchMutation = std::function<Result<void>(PrWatchRecord&)>;
 Result<PrWatchRecord> mutate_pr_watch(const std::string& id_or_prefix,
                                       uint64_t expected_revision,
                                       const PrWatchMutation& mutation);
+// Idempotently removes journal entries whose pr_watch_event_key is listed.
+// expected_revision is CAS-checked; an already-acknowledged key is a no-op.
+// Ordinary save/mutate calls must preserve desktop_pending_events exactly.
+Result<PrWatchRecord> ack_pr_watch_desktop_events(
+    const std::string& id_or_prefix,
+    uint64_t expected_revision,
+    const std::vector<std::string>& event_keys,
+    bool wait_for_lock = true);
 // Safe explicit recovery from comment_dedup_overflow or ambiguous legacy /
 // inconsistent dedup migration. Clears raw IDs, both range sets and compatibility
 // maxima, overflow/migration flags, snapshot/baseline and error timestamps,
@@ -282,6 +313,8 @@ Result<PrWatchListResult> list_pr_watches_ex();
 // Exact ID or unambiguous prefix. Missing/ambiguous IDs are failures.
 Result<PrWatchRecord> load_pr_watch(const std::string& id_or_prefix);
 // success(false) means no match; ambiguous prefixes and I/O errors fail.
+// Removal fails closed while desktop_pending_events is nonempty, so an explicit
+// remove cannot drop the core-commit -> frontend-outbox recovery window.
 Result<bool> remove_pr_watch(const std::string& id_or_prefix);
 
 // Fetches and normalizes one PR. An empty runner selects git::run_command and
@@ -304,10 +337,19 @@ Result<PrWatchSnapshot> fetch_pr_snapshot(const PrWatchRecord& record,
 // executes under the sweep lock, must not call PR-watch store APIs, and must not
 // wait for another thread/process that needs the same lock. EventQueue
 // notification callbacks run synchronously after the sweep lock has been
-// released and may use store APIs.
+// released and may use store APIs. When desktop_pending is true, every emitted
+// event is also appended to record.desktop_pending_events in the SAME atomic
+// record write, closing the core-commit/frontend-outbox crash window. Desktop
+// consumers recover those entries with list_pr_watches_ex() and acknowledge
+// them only after their durable receipt exists. The original three-argument
+// overload passes false, preserving CLI/library behavior and JSON shape.
 Result<PrWatchSweepResult> run_due_pr_watches(uint64_t now_ms);
 Result<PrWatchSweepResult> run_due_pr_watches(uint64_t now_ms,
                                               const git::CommandRunner& runner,
                                               EventQueue* events = nullptr);
+Result<PrWatchSweepResult> run_due_pr_watches(uint64_t now_ms,
+                                              const git::CommandRunner& runner,
+                                              EventQueue* events,
+                                              bool desktop_pending);
 
 }  // namespace greencode

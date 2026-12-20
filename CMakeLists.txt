@@ -227,6 +227,7 @@ endif()
 set(GREENCODE_UI_SOURCES
     src/ui/main.cpp
     src/ui/shell/app_state.cpp
+    src/ui/shell/pr_watch_desktop.cpp
     src/ui/shell/top_strip.cpp
     src/ui/shell/rail.cpp
     src/ui/shell/sidebar.cpp
@@ -257,6 +258,21 @@ target_link_libraries(greencode PRIVATE greencode_ui_engine greencode_core)
 # greencode_tests: unit & integration tests
 # ---------------------------------------------------------------------------
 enable_testing()
-add_executable(greencode_tests tests/greencode_tests.cpp)
+add_executable(greencode_tests
+    tests/greencode_tests.cpp
+    src/ui/shell/pr_watch_desktop.cpp
+)
 target_link_libraries(greencode_tests PRIVATE greencode_ui_engine greencode_core)
 add_test(NAME greencode_tests COMMAND greencode_tests)
+
+# AppState's real integration references the project picker and shell views.
+# Link the same UI sources as the app (minus main) rather than maintaining a
+# fragile subset that fails only at link time.
+set(GREENCODE_UI_TEST_SOURCES ${GREENCODE_UI_SOURCES})
+list(REMOVE_ITEM GREENCODE_UI_TEST_SOURCES src/ui/main.cpp)
+add_executable(greencode_pr_watch_desktop_tests
+    tests/pr_watch_desktop_tests.cpp
+    ${GREENCODE_UI_TEST_SOURCES}
+)
+target_link_libraries(greencode_pr_watch_desktop_tests PRIVATE greencode_ui_engine greencode_core)
+add_test(NAME greencode_pr_watch_desktop_tests COMMAND greencode_pr_watch_desktop_tests)

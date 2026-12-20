@@ -1,5 +1,7 @@
 #include "greencode/core/pr_watch.hpp"
 
+#include "greencode/core/crypto.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -399,6 +401,20 @@ std::string validate_record(const PrWatchRecord& record) {
             return "last_seen.fetched_at exceeds INT64_MAX";
         }
     }
+    if (record.desktop_pending_events.size() > kMaxDesktopPendingEvents) {
+        return "desktop_pending_events exceeds the configured cap";
+    }
+    for (const auto& event : record.desktop_pending_events) {
+        if (event.watch_id != record.id || event.repository != record.repository ||
+            event.pr_number != record.pr_number || event.project_path != record.project_path ||
+            event.thread_id != record.thread_id) {
+            return "desktop pending event routing does not match its PR watch record; "
+                   "drain and acknowledge pending events before changing routing";
+        }
+        if (event.created_at > kMaxPrWatchUint64) {
+            return "desktop pending event created_at exceeds INT64_MAX";
+        }
+    }
     return {};
 }
 
@@ -548,6 +564,35 @@ Result<void> check_terminal_guard(const PrWatchRecord& current, const PrWatchRec
         updated.has_last_seen != current.has_last_seen ||
         updated.last_seen.state != current.last_seen.state) {
         return Result<void>::failure("terminal PR watch is immutable; remove and recreate it explicitly");
+    }
+    return Result<void>::success();
+}
+
+// Public CAS/mutation callers may change ordinary fields only while preserving
+// the desktop journal byte-for-byte. Poll appends and the dedicated ack API use
+// the locked internal write path instead, so stale clients cannot erase wakes.
+Result<void> check_desktop_pending_guard(const PrWatchRecord& current,
+                                         const PrWatchRecord& updated) {
+    if (current.desktop_pending_events.size() != updated.desktop_pending_events.size()) {
+        return Result<void>::failure(
+            "desktop_pending_events is append/ack owned; preserve it or use ack_pr_watch_desktop_events");
+    }
+    for (size_t i = 0; i < current.desktop_pending_events.size(); ++i) {
+        if (current.desktop_pending_events[i].to_json() != updated.desktop_pending_events[i].to_json()) {
+            return Result<void>::failure(
+                "desktop_pending_events is append/ack owned; preserve it or use ack_pr_watch_desktop_events");
+        }
+    }
+    return Result<void>::success();
+}
+
+Result<void> check_desktop_routing_guard(const PrWatchRecord& current,
+                                         const PrWatchRecord& updated) {
+    if (current.desktop_pending_events.empty()) return Result<void>::success();
+    if (current.repository != updated.repository || current.pr_number != updated.pr_number ||
+        current.project_path != updated.project_path || current.thread_id != updated.thread_id) {
+        return Result<void>::failure(
+            "drain and acknowledge desktop pending events before changing PR watch routing");
     }
     return Result<void>::success();
 }
@@ -1175,9 +1220,111 @@ bool terminal_state(const std::string& state, std::string& terminal) {
     return false;
 }
 
+void commit_poll_update(const PrWatchRecord& previous,
+                        PrWatchRecord& updated,
+                        std::vector<PrWatchEvent>& events,
+                        bool desktop_pending,
+                        uint64_t now,
+                        bool success_ok,
+                        const std::string& success_error,
+                        const std::string& failure_prefix,
+                        PrWatchPollOutcome& outcome) {
+    if (desktop_pending && !events.empty()) {
+        const size_t pending = previous.desktop_pending_events.size();
+        if (pending > kMaxDesktopPendingEvents ||
+            events.size() > kMaxDesktopPendingEvents - pending) {
+            // Backpressure without advancing snapshot/dedup state or dropping
+            // prior journal entries. The next successful poll re-detects the
+            // same events after acknowledgement frees space. Most importantly,
+            // a full journal must not leave next_poll_at unchanged and hammer
+            // gh once per scheduler tick (including for merged/closed PRs).
+            const std::string cap_message =
+                "desktop pending event cap " + std::to_string(kMaxDesktopPendingEvents) +
+                " reached; prior events were preserved and poll state was deferred";
+            PrWatchRecord backoff = previous;
+            backoff.last_polled_at = now;
+            backoff.last_error = cap_message;
+            if (backoff.consecutive_errors < kMaxPrWatchUint64) ++backoff.consecutive_errors;
+
+            const uint64_t base = std::max<uint64_t>(previous.interval_ms, 1000);
+            const uint64_t maximum = std::max<uint64_t>(base, 30000);
+            uint64_t delay = base;
+            for (uint64_t i = 1; i < backoff.consecutive_errors && i <= 5 && delay < maximum; ++i) {
+                if (delay > maximum / 2) {
+                    delay = maximum;
+                    break;
+                }
+                delay *= 2;
+            }
+
+            bool scheduling_failed = false;
+            std::string scheduling_error;
+            if (backoff.max_consecutive_errors > 0 &&
+                backoff.consecutive_errors >= backoff.max_consecutive_errors) {
+                backoff.active = false;
+                backoff.next_poll_at = 0;
+                backoff.stop_reason = "consecutive_poll_errors";
+            } else {
+                auto next_poll = add_interval(now, delay);
+                if (!next_poll.ok) {
+                    scheduling_failed = true;
+                    scheduling_error = next_poll.err;
+                } else {
+                    backoff.next_poll_at = next_poll.value();
+                    backoff.stop_reason.clear();
+                }
+            }
+
+            outcome.ok = false;
+            outcome.error = success_error.empty() ? cap_message
+                                                  : success_error + "; " + cap_message;
+            outcome.events.clear();
+            if (scheduling_failed) {
+                outcome.error += "; " + scheduling_error;
+                outcome.record = previous;
+                return;
+            }
+            auto revised = next_revision(previous.revision);
+            if (!revised.ok) {
+                outcome.error += "; " + revised.err;
+                outcome.record = previous;
+                return;
+            }
+            backoff.revision = revised.value();
+            auto saved = write_pr_watch_unlocked(backoff);
+            if (!saved.ok) {
+                outcome.error += "; additionally could not save cap backoff: " + saved.err;
+                outcome.record = previous;
+                return;
+            }
+            outcome.record = std::move(backoff);
+            return;
+        }
+        updated.desktop_pending_events.insert(updated.desktop_pending_events.end(),
+                                              events.begin(), events.end());
+    }
+
+    auto saved = write_pr_watch_unlocked(updated);
+    if (!saved.ok) {
+        outcome.ok = false;
+        outcome.error = failure_prefix + saved.err;
+        outcome.record = previous;
+        // Events from an unsaved generation must never be mirrored as though
+        // they were journaled. Snapshot/dedup remains at `previous`, so a later
+        // poll can detect and persist them again.
+        outcome.events.clear();
+        return;
+    }
+    outcome.ok = success_ok;
+    outcome.error = success_error;
+    outcome.record = std::move(updated);
+    outcome.events = std::move(events);
+}
+
 PrWatchPollOutcome poll_one(const PrWatchRecord& record,
                             uint64_t now,
-                            const git::CommandRunner& runner) {
+                            const git::CommandRunner& runner,
+                            bool desktop_pending) {
     PrWatchPollOutcome outcome;
     outcome.watch_id = record.id;
     if (record.dedup_migration_uncertain) {
@@ -1197,21 +1344,16 @@ PrWatchPollOutcome poll_one(const PrWatchRecord& record,
             return outcome;
         }
         updated.revision = revised.value();
-        auto saved = write_pr_watch_unlocked(updated);
-        if (!saved.ok) {
-            outcome.error = message + "; could not persist migration stop: " + saved.err;
-            outcome.record = record;
-            return outcome;
-        }
         PrWatchSnapshot empty;
         const PrWatchSnapshot& snapshot = record.has_last_seen ? record.last_seen : empty;
         PrWatchEvent event = make_event(updated, snapshot, PrWatchEventKind::PollError, now, message);
         event.details["policy"] = "legacy_highwater_reset_required";
         event.details["error"] = message;
         mark_auto_stopped(event);
-        outcome.error = message;  // operational failure; distinct from PR problem detection
-        outcome.record = std::move(updated);
-        outcome.events.push_back(std::move(event));
+        std::vector<PrWatchEvent> events;
+        events.push_back(std::move(event));
+        commit_poll_update(record, updated, events, desktop_pending, now, false, message,
+                           message + "; could not persist migration stop: ", outcome);
         return outcome;
     }
 
@@ -1254,15 +1396,8 @@ PrWatchPollOutcome poll_one(const PrWatchRecord& record,
             return outcome;
         }
         updated.revision = revised.value();
-        auto saved = write_pr_watch_unlocked(updated);
-        if (!saved.ok) {
-            outcome.error = fetched.err + "; additionally could not save watch state: " + saved.err;
-            outcome.record = record;
-            return outcome;
-        }
-        outcome.error = fetched.err;
-        outcome.record = std::move(updated);
-        outcome.events = std::move(events);
+        commit_poll_update(record, updated, events, desktop_pending, now, false, fetched.err,
+                           fetched.err + "; additionally could not save watch state: ", outcome);
         return outcome;
     }
 
@@ -1403,12 +1538,6 @@ PrWatchPollOutcome poll_one(const PrWatchRecord& record,
             return outcome;
         }
         updated.revision = revised.value();
-        auto saved = write_pr_watch_unlocked(updated);
-        if (!saved.ok) {
-            outcome.error = "could not persist comment dedup overflow: " + saved.err;
-            outcome.record = record;
-            return outcome;
-        }
         PrWatchEvent event = make_event(updated, current, PrWatchEventKind::PollError, now, message);
         event.details["comment"] = overflow_comment->to_json();
         event.details["capacity"] = json_uint(overflow_capacity);
@@ -1416,14 +1545,11 @@ PrWatchPollOutcome poll_one(const PrWatchRecord& record,
         event.details["reason"] = overflow_reason;
         event.details["policy"] = "stop_without_eviction";
         mark_auto_stopped(event);
-        outcome.ok = false;  // operational CLI/scheduler failure, not a PR detection
-        outcome.error = message;
-        outcome.record = std::move(updated);
-        // Preserve notifications already created earlier in this batch. The
-        // record remains at its prior snapshot; these events accompany the
-        // successfully saved overflow transition and must not be dropped.
-        outcome.events = std::move(events);
-        outcome.events.push_back(std::move(event));
+        events.push_back(std::move(event));
+        // Operational CLI/scheduler failure, not a PR detection. Notifications
+        // created earlier in this batch accompany the saved overflow transition.
+        commit_poll_update(record, updated, events, desktop_pending, now, false, message,
+                           "could not persist comment dedup overflow: ", outcome);
         return outcome;
     }
 
@@ -1486,16 +1612,8 @@ PrWatchPollOutcome poll_one(const PrWatchRecord& record,
         return outcome;
     }
     updated.revision = revised.value();
-    auto saved = write_pr_watch_unlocked(updated);
-    if (!saved.ok) {
-        outcome.error = "could not save PR watch " + record.id + ": " + saved.err;
-        outcome.record = record;
-        outcome.events.clear();
-        return outcome;
-    }
-    outcome.ok = true;
-    outcome.record = std::move(updated);
-    outcome.events = std::move(events);
+    commit_poll_update(record, updated, events, desktop_pending, now, true, "",
+                       "could not save PR watch " + record.id + ": ", outcome);
     return outcome;
 }
 
@@ -1718,6 +1836,11 @@ Json PrWatchRecord::to_json() const {
     Json seen = Json::array();
     for (const auto& comment_id : seen_comment_ids) seen.push_back(comment_id);
     out["seen_comment_ids"] = std::move(seen);
+    if (!desktop_pending_events.empty()) {
+        Json pending = Json::array();
+        for (const auto& event : desktop_pending_events) pending.push_back(event.to_json());
+        out["desktop_pending_events"] = std::move(pending);
+    }
     return out;
 }
 
@@ -1809,6 +1932,18 @@ Result<PrWatchRecord> PrWatchRecord::from_json(const Json& j) {
     out.dedup_migration_uncertain = j.get_bool("dedup_migration_uncertain", false);
     out.dedup_overflow = j.get_bool("dedup_overflow", false);
     out.dedup_overflow_id = j.get_str("dedup_overflow_id");
+    if (j.contains("desktop_pending_events")) {
+        if (!j["desktop_pending_events"].is_array()) {
+            return Result<PrWatchRecord>::failure("desktop_pending_events must be an array");
+        }
+        for (const auto& value : j["desktop_pending_events"].as_array()) {
+            auto event = PrWatchEvent::from_json(value);
+            if (!event.ok) {
+                return Result<PrWatchRecord>::failure("invalid desktop pending event: " + event.err);
+            }
+            out.desktop_pending_events.push_back(std::move(event.value()));
+        }
+    }
     auto migrated = migrate_dedup_state(out, has_range_state);
     if (!migrated.ok) return Result<PrWatchRecord>::failure(migrated.err);
     const std::string validation = validate_record(out);
@@ -1858,6 +1993,54 @@ Json PrWatchEvent::to_json() const {
     out["auto_stopped"] = auto_stopped;
     out["details"] = details;
     return out;
+}
+
+Result<PrWatchEvent> PrWatchEvent::from_json(const Json& j) {
+    if (!j.is_object()) return Result<PrWatchEvent>::failure("PR watch event must be an object");
+    const std::string kind_value = j.get_str("kind");
+    PrWatchEventKind parsed_kind;
+    if (kind_value == "checks_failed") parsed_kind = PrWatchEventKind::ChecksFailed;
+    else if (kind_value == "new_comment") parsed_kind = PrWatchEventKind::NewComment;
+    else if (kind_value == "merge_conflict") parsed_kind = PrWatchEventKind::MergeConflict;
+    else if (kind_value == "merged") parsed_kind = PrWatchEventKind::Merged;
+    else if (kind_value == "closed") parsed_kind = PrWatchEventKind::Closed;
+    else if (kind_value == "poll_error") parsed_kind = PrWatchEventKind::PollError;
+    else return Result<PrWatchEvent>::failure("unknown PR watch event kind '" + kind_value + "'");
+    if (!j["watch_id"].is_string() || !j["repository"].is_string() ||
+        !j["project_path"].is_string() || !j["thread_id"].is_string() ||
+        !j["message"].is_string() || !j["pr_number"].is_int() ||
+        j["pr_number"].as_int() <= 0 ||
+        j["pr_number"].as_int() > static_cast<int64_t>(std::numeric_limits<int>::max()) ||
+        (j.contains("details") && !j["details"].is_object()) ||
+        (j.contains("auto_stopped") && !j["auto_stopped"].is_bool())) {
+        return Result<PrWatchEvent>::failure("invalid PR watch event field types");
+    }
+    PrWatchEvent out;
+    out.kind = parsed_kind;
+    out.watch_id = j["watch_id"].as_string();
+    out.repository = j["repository"].as_string();
+    out.pr_number = static_cast<int>(j["pr_number"].as_int());
+    out.project_path = j["project_path"].as_string();
+    out.thread_id = j["thread_id"].as_string();
+    out.message = j["message"].as_string();
+    out.auto_stopped = j.get_bool("auto_stopped", false);
+    out.details = j.contains("details") ? j["details"] : Json::object();
+    std::string error;
+    if (!read_u64_field(j, "created_at", 0, out.created_at, error)) {
+        return Result<PrWatchEvent>::failure(error);
+    }
+    if (out.watch_id.empty() || out.repository.empty() || out.thread_id.empty()) {
+        return Result<PrWatchEvent>::failure("PR watch event routing IDs must not be empty");
+    }
+    return Result<PrWatchEvent>::success(std::move(out));
+}
+
+std::string pr_watch_event_key(const PrWatchEvent& event) {
+    const std::string canonical = std::string("greencode-pr-watch-desktop-v1\n") +
+                                  "pr_watch." + pr_watch_event_kind_to_str(event.kind) + "\n" +
+                                  event.thread_id + "\n" + event.message + "\n" +
+                                  event.to_json().dump();
+    return crypto::sha256_hex(canonical);
 }
 
 Json PrWatchPollOutcome::to_json() const {
@@ -1913,6 +2096,11 @@ Json PrWatchSweepResult::to_json() const {
     out["lock_acquired"] = lock_acquired;
     out["skipped"] = skipped;
     out["skip_reason"] = skip_reason;
+    if (!desktop_records.empty()) {
+        Json records = Json::array();
+        for (const auto& record : desktop_records) records.push_back(record.to_json());
+        out["desktop_records"] = std::move(records);
+    }
     return out;
 }
 
@@ -1999,6 +2187,10 @@ Result<void> save_pr_watch(const PrWatchRecord& record) {
             return Result<void>::failure("cannot recreate missing PR watch " + record.id +
                                          " with nonzero revision; use add_pr_watch");
         }
+        if (!record.desktop_pending_events.empty()) {
+            return Result<void>::failure(
+                "desktop_pending_events is append/ack owned; a new watch cannot seed pending events");
+        }
         PrWatchRecord created = record;
         created.revision = 1;
         return write_pr_watch_unlocked(created);
@@ -2021,6 +2213,10 @@ Result<void> save_pr_watch(const PrWatchRecord& record) {
     if (!dedup_guard.ok) return dedup_guard;
     auto terminal_guard = check_terminal_guard(current, record);
     if (!terminal_guard.ok) return terminal_guard;
+    auto pending_guard = check_desktop_pending_guard(current, record);
+    if (!pending_guard.ok) return pending_guard;
+    auto routing_guard = check_desktop_routing_guard(current, record);
+    if (!routing_guard.ok) return routing_guard;
     auto revised = next_revision(current.revision);
     if (!revised.ok) return Result<void>::failure(revised.err);
     PrWatchRecord updated = record;
@@ -2073,6 +2269,86 @@ Result<PrWatchRecord> mutate_pr_watch(const std::string& id_or_prefix,
     if (!mutated.ok) return Result<PrWatchRecord>::failure("PR watch mutation aborted: " + mutated.err);
     if (updated.id != current.id) {
         return Result<PrWatchRecord>::failure("PR watch mutation cannot change the record ID");
+    }
+    auto dedup_guard = check_dedup_reset_guard(current, updated);
+    if (!dedup_guard.ok) return Result<PrWatchRecord>::failure(dedup_guard.err);
+    auto terminal_guard = check_terminal_guard(current, updated);
+    if (!terminal_guard.ok) return Result<PrWatchRecord>::failure(terminal_guard.err);
+    auto pending_guard = check_desktop_pending_guard(current, updated);
+    if (!pending_guard.ok) return Result<PrWatchRecord>::failure(pending_guard.err);
+    auto routing_guard = check_desktop_routing_guard(current, updated);
+    if (!routing_guard.ok) return Result<PrWatchRecord>::failure(routing_guard.err);
+    const std::string validation = validate_record(updated);
+    if (!validation.empty()) return Result<PrWatchRecord>::failure(validation);
+    auto revised = next_revision(current.revision);
+    if (!revised.ok) return Result<PrWatchRecord>::failure(revised.err);
+    updated.revision = revised.value();
+    auto saved = write_pr_watch_unlocked(updated);
+    if (!saved.ok) return Result<PrWatchRecord>::failure(saved.err);
+    return Result<PrWatchRecord>::success(std::move(updated));
+}
+
+Result<PrWatchRecord> ack_pr_watch_desktop_events(
+    const std::string& id_or_prefix,
+    uint64_t expected_revision,
+    const std::vector<std::string>& event_keys,
+    bool wait_for_lock) {
+    if (expected_revision > kMaxPrWatchUint64) {
+        return Result<PrWatchRecord>::failure("expected_revision exceeds INT64_MAX");
+    }
+    if (event_keys.empty()) {
+        return Result<PrWatchRecord>::failure("desktop event acknowledgement list is empty");
+    }
+    std::set<std::string> keys;
+    for (const auto& key : event_keys) {
+        if (key.size() != 64) {
+            return Result<PrWatchRecord>::failure("desktop event key must be 64 lowercase hex characters");
+        }
+        for (const char c : key) {
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+                return Result<PrWatchRecord>::failure(
+                    "desktop event key must be 64 lowercase hex characters");
+            }
+        }
+        keys.insert(key);
+    }
+
+    PrWatchLock lock;
+    auto acquired = lock.acquire(wait_for_lock);
+    if (!acquired.ok) return Result<PrWatchRecord>::failure(acquired.err);
+    if (!acquired.value()) {
+        return Result<PrWatchRecord>::failure("PR watch acknowledgement skipped: lock contention");
+    }
+    auto all = list_pr_watches_unlocked();
+    if (!all.ok) return Result<PrWatchRecord>::failure(all.err);
+    std::vector<std::string> ids;
+    for (const auto& record : all.value().records) ids.push_back(record.id);
+    auto matched = match_id_prefix(id_or_prefix, ids);
+    if (!matched.ok) return Result<PrWatchRecord>::failure(matched.err);
+    if (!matched.value().has_value()) {
+        return Result<PrWatchRecord>::failure("no PR watch matches '" + id_or_prefix + "'");
+    }
+    auto current_it = std::find_if(all.value().records.begin(), all.value().records.end(),
+                                   [&](const PrWatchRecord& record) {
+                                       return record.id == *matched.value();
+                                   });
+    if (current_it == all.value().records.end()) {
+        return Result<PrWatchRecord>::failure("matched PR watch disappeared during acknowledgement");
+    }
+    const PrWatchRecord& current = *current_it;
+    if (current.revision != expected_revision) {
+        return Result<PrWatchRecord>::failure(
+            "PR watch revision conflict for " + current.id + ": expected " +
+            std::to_string(expected_revision) + ", current " +
+            std::to_string(current.revision));
+    }
+    PrWatchRecord updated = current;
+    auto& pending = updated.desktop_pending_events;
+    pending.erase(std::remove_if(pending.begin(), pending.end(), [&](const PrWatchEvent& event) {
+        return keys.count(pr_watch_event_key(event)) != 0;
+    }), pending.end());
+    if (pending.size() == current.desktop_pending_events.size()) {
+        return Result<PrWatchRecord>::success(current);  // idempotent already-acked key
     }
     auto dedup_guard = check_dedup_reset_guard(current, updated);
     if (!dedup_guard.ok) return Result<PrWatchRecord>::failure(dedup_guard.err);
@@ -2185,6 +2461,16 @@ Result<bool> remove_pr_watch(const std::string& id_or_prefix) {
         }
         return Result<bool>::success(false);
     }
+    const auto current = std::find_if(all.value().records.begin(), all.value().records.end(),
+                                      [&](const PrWatchRecord& record) {
+                                          return record.id == *matched.value();
+                                      });
+    if (current != all.value().records.end() && !current->desktop_pending_events.empty()) {
+        return Result<bool>::failure(
+            "cannot remove PR watch " + current->id + ": " +
+            std::to_string(current->desktop_pending_events.size()) +
+            " desktop pending event(s) must be drained and acknowledged first");
+    }
     std::error_code ec;
     const bool removed = fs::remove(pr_watches_dir() / (*matched.value() + ".json"), ec);
     if (ec) return Result<bool>::failure("cannot remove PR watch " + *matched.value() + ": " + ec.message());
@@ -2202,6 +2488,13 @@ Result<PrWatchSweepResult> run_due_pr_watches(uint64_t now_ms) {
 Result<PrWatchSweepResult> run_due_pr_watches(uint64_t now_ms,
                                               const git::CommandRunner& runner,
                                               EventQueue* queue) {
+    return run_due_pr_watches(now_ms, runner, queue, false);
+}
+
+Result<PrWatchSweepResult> run_due_pr_watches(uint64_t now_ms,
+                                              const git::CommandRunner& runner,
+                                              EventQueue* queue,
+                                              bool desktop_pending) {
     if (now_ms > kMaxPrWatchUint64) {
         return Result<PrWatchSweepResult>::failure("now_ms exceeds INT64_MAX");
     }
@@ -2221,6 +2514,7 @@ Result<PrWatchSweepResult> run_due_pr_watches(uint64_t now_ms,
     auto all = list_pr_watches_unlocked();
     if (!all.ok) return Result<PrWatchSweepResult>::failure(all.err);
     result.file_errors = all.value().file_errors;
+    if (desktop_pending) result.desktop_records = all.value().records;
     std::vector<PrWatchRecord> due;
     for (const auto& record : all.value().records) {
         if (record.active && record.next_poll_at <= now_ms) due.push_back(record);
@@ -2231,7 +2525,15 @@ Result<PrWatchSweepResult> run_due_pr_watches(uint64_t now_ms,
     });
 
     for (const auto& record : due) {
-        PrWatchPollOutcome outcome = poll_one(record, now_ms, runner);
+        PrWatchPollOutcome outcome = poll_one(record, now_ms, runner, desktop_pending);
+        if (desktop_pending) {
+            for (auto& desktop : result.desktop_records) {
+                if (desktop.id == outcome.watch_id) {
+                    desktop = outcome.record;
+                    break;
+                }
+            }
+        }
         for (const auto& event : outcome.events) result.events.push_back(event);
         result.outcomes.push_back(std::move(outcome));
     }

@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <optional>
 #include <fstream>
@@ -247,10 +248,59 @@ std::optional<SessionMeta> read_legacy_jsonl_meta(const std::string& id) {
 bool write_string_to_file(const std::filesystem::path& path, std::string_view content) {
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
-    std::ofstream file(path, std::ios::trunc);
-    if (!file) return false;
-    file << content;
-    return file.good();
+    if (ec) return false;
+
+    // Session metadata is a generation record shared by UI, agent workers and
+    // cross-process queue/goal writers. Never truncate the live generation in
+    // place: a short write, ENOSPC or crash must leave the previous complete
+    // meta available for recovery. The temp is in the same directory so rename
+    // is atomic, and is 0600 from birth before any payload is written.
+    mode_t mode = 0600;
+    struct stat existing {};
+    if (::stat(path.c_str(), &existing) == 0) {
+        // rename(2) is governed by the directory, not the target's write bits.
+        // Honour the old in-place writer's read-only/ACL behavior explicitly so
+        // atomic replacement cannot bypass a user's read-only meta file.
+        if (::access(path.c_str(), W_OK) != 0) return false;
+        mode = existing.st_mode & 0777;
+    } else if (errno != ENOENT) {
+        return false;
+    }
+    std::string pattern = path.string() + ".tmp-XXXXXX";
+    std::vector<char> temporary_name(pattern.begin(), pattern.end());
+    temporary_name.push_back('\0');
+    int fd = ::mkstemp(temporary_name.data());
+    if (fd < 0) return false;
+    const std::filesystem::path temporary(temporary_name.data());
+    auto fail = [&]() {
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+        ::unlink(temporary.c_str());
+        return false;
+    };
+
+    if (::fchmod(fd, mode) != 0) return fail();
+    size_t offset = 0;
+    while (offset < content.size()) {
+        const ssize_t written = ::write(fd, content.data() + offset, content.size() - offset);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) return fail();
+        offset += static_cast<size_t>(written);
+    }
+    int sync_result = 0;
+    do {
+        sync_result = ::fsync(fd);
+    } while (sync_result != 0 && errno == EINTR);
+    if (sync_result != 0) return fail();
+    if (::close(fd) != 0) {
+        fd = -1;  // close EINTR has unspecified descriptor state; never retry
+        return fail();
+    }
+    fd = -1;
+    if (::rename(temporary.c_str(), path.c_str()) != 0) return fail();
+    return true;
 }
 
 }  // namespace

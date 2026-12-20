@@ -21,6 +21,7 @@
 #include <utility>
 
 #include "greencode/core/workflow.hpp"
+#include "greencode/ui/pr_watch_desktop.hpp"
 
 namespace greencode::ui {
 namespace {
@@ -413,6 +414,22 @@ void apply_location(AppState& st, RouteKind r, const std::string& session_id) {
 
 }  // namespace
 
+namespace pr_watch_detail {
+
+void note_optimistic_turn(AppState& state, const std::string& thread_id, bool added) {
+    book_note_optimistic_turn(&state, thread_id, added);
+}
+
+void set_turn_start(AppState& state, const std::string& thread_id, uint64_t now_ms) {
+    book_set_turn_start(&state, thread_id, now_ms);
+}
+
+void clear_turn_start(AppState& state, const std::string& thread_id) {
+    (void)book_take_turn_start(&state, thread_id);
+}
+
+}  // namespace pr_watch_detail
+
 // Exposed via shell/internal.hpp so project selection (top_strip.cpp) can
 // reorder st.projects WITHOUT a full reload_sessions() (which reloads metas
 // and must stay free to merge other in-memory state). Keep the logic here,
@@ -466,6 +483,9 @@ AppState::AppState(Config cfg_, std::shared_ptr<SessionStore> store_, PlatformWi
 }
 
 AppState::~AppState() {
+    // Join the PR-watch worker before any runtime/store/window teardown. The
+    // worker owns only shared bookkeeping, never this AppState or the window.
+    stop_pr_watch_desktop(*this);
     // Answer outstanding permission requests and cancel live turns so worker
     // threads never hang; AgentSession destructors then join the workers.
     for (auto& [id, rt] : runtimes) {
@@ -1498,8 +1518,18 @@ std::optional<std::string> AppState::recall_last_queued() {
     if (!rt || !rt->agent) return std::nullopt;
     const auto queued = rt->agent->queued_turns();
     if (queued.empty()) return std::nullopt;
+    if (pr_watch_desktop_wake_event_id(queued.back())) {
+        push_toast("PR wake stays queued",
+                   "Automatic PR markers cannot be recalled as ordinary drafts. "
+                   "Delete the marker explicitly first.",
+                   true);
+        return std::nullopt;
+    }
     std::string text = queued.back();
-    rt->agent->remove_queued_turn(queued.size() - 1);
+    if (!rt->agent->remove_queued_turn(queued.size() - 1)) {
+        push_toast("Unable to update queue", "The queued item changed before it could be recalled", true);
+        return std::nullopt;
+    }
     // Drop the matching optimistic bubble (queued turns append one User turn
     // each, in order, so the last queued text sits at the transcript tail
     // while a turn is in flight) and unwind its commit bookkeeping.
@@ -1575,6 +1605,13 @@ bool steer_queued(AppState& st, size_t index) {
     std::vector<std::string> queued;
     auto rt = queued_action_runtime(st, queued);
     if (!rt || index >= queued.size()) return false;
+    if (pr_watch_desktop_wake_event_id(queued[index])) {
+        st.push_toast("PR wake stays queued",
+                      "Automatic PR markers cannot be steered as ordinary prompts. "
+                      "Wait for the turn boundary or Delete the marker explicitly.",
+                      true);
+        return false;
+    }
     if (!rt->running) {
         st.push_toast("Steer needs a running turn",
                       "Start a turn first, or use Edit to move the message into the draft", true);
@@ -1589,7 +1626,10 @@ bool steer_queued(AppState& st, size_t index) {
                       "Slash commands run when the current turn finishes", false);
         return false;
     }
-    rt->agent->remove_queued_turn(index);
+    if (!rt->agent->remove_queued_turn(index)) {
+        st.push_toast("Unable to update queue", "The queued item changed before it could be steered", true);
+        return false;
+    }
     remove_queued_bubble(st, *rt, queued, index);
     // Mirror send_user_prompt's steer path: an optimistic bubble with no
     // commit bookkeeping (steers emit no UserMessageCommitted; the agent loop
@@ -1611,8 +1651,18 @@ std::optional<std::string> edit_queued(AppState& st, size_t index) {
     std::vector<std::string> queued;
     auto rt = queued_action_runtime(st, queued);
     if (!rt || index >= queued.size()) return std::nullopt;
+    if (pr_watch_desktop_wake_event_id(queued[index])) {
+        st.push_toast("PR wake stays queued",
+                      "Automatic PR markers cannot be edited into ordinary prompts. "
+                      "Delete the marker explicitly if you do not want this wake.",
+                      true);
+        return std::nullopt;
+    }
     std::string text = queued[index];
-    rt->agent->remove_queued_turn(index);
+    if (!rt->agent->remove_queued_turn(index)) {
+        st.push_toast("Unable to update queue", "The queued item changed before it could be edited", true);
+        return std::nullopt;
+    }
     remove_queued_bubble(st, *rt, queued, index);
     touch_session_updated(st);
     return text;
@@ -1622,7 +1672,17 @@ bool delete_queued(AppState& st, size_t index) {
     std::vector<std::string> queued;
     auto rt = queued_action_runtime(st, queued);
     if (!rt || index >= queued.size()) return false;
-    rt->agent->remove_queued_turn(index);
+    const auto pr_marker = pr_watch_desktop_wake_event_id(queued[index]);
+    // Delete is the explicit escape hatch for a failed/stale PR wake. It never
+    // pops/sends the marker through the ordinary user path and releases its
+    // in-flight bookkeeping only after the durable removal succeeds.
+    if (!rt->agent->remove_queued_turn(index)) {
+        st.push_toast("Unable to update queue", "The queued item changed before it could be deleted", true);
+        return false;
+    }
+    if (pr_marker) {
+        pr_watch_desktop_queue_entry_removed(st, rt->session_id, *pr_marker);
+    }
     remove_queued_bubble(st, *rt, queued, index);
     touch_session_updated(st);
     return true;
@@ -1652,6 +1712,13 @@ bool send_oldest_queued(AppState& st) {
     std::vector<std::string> queued;
     auto rt = queued_action_runtime(st, queued);
     if (!rt || queued.empty()) return false;
+    if (pr_watch_desktop_wake_event_id(queued.front())) {
+        st.push_toast("PR wake stays queued",
+                      "Automatic PR markers cannot be sent through the ordinary queue. "
+                      "Wait for Done or Delete the marker explicitly.",
+                      true);
+        return false;
+    }
     if (rt->running) {
         // t3code: slash commands wait for the current turn to finish rather
         // than steering into it; "send now" merely moves them to the front,
@@ -2124,6 +2191,10 @@ bool AppState::poll_agent_events() {
     // (3 s) refresh of the waiting-runs list — disk reads, not every tick.
     if (poll_pending_approvals(*this)) changed = true;
 
+    // Drain durable PR-watch receipts and route wakes on the UI thread. The
+    // potentially 30 s gh sweep itself runs only on the component's worker.
+    if (poll_pr_watch_desktop(*this)) changed = true;
+
     std::vector<std::string> evict_after;
     for (auto& [sid, rt] : runtimes) {
         if (!rt || !rt->agent) continue;
@@ -2241,6 +2312,9 @@ bool AppState::poll_agent_events() {
                         turn.text = ev.text;
                         rt->turns.push_back(std::move(turn));
                     }
+                    // A PR wake stays in the durable queue until this commit;
+                    // now remove only its matching marker, never user prompts.
+                    (void)pr_watch_desktop_user_message_committed(*this, sid, ev.text);
                     break;
                 }
                 case Event::Kind::SessionSwitch: {
@@ -2313,18 +2387,36 @@ bool AppState::poll_agent_events() {
                             tab.provider_hint = shell::provider_of_model(fresh->model);
                         }
                     }
-                    // Follow-up work: a completed (not cancelled) turn drains
-                    // the real user queue first, then an armed goal. Cancelled
-                    // turns leave both queues intact for the user to review,
-                    // and only the focused thread auto-sends (a background
-                    // switch must not fire queued work on its own).
-                    if (ev.text != "cancelled" && sid == active_session_id) {
+                    // A durable PR marker is handled only on its addressed
+                    // runtime, including in the background. It never falls
+                    // through to the ordinary pop path or an active wrong thread.
+                    const bool pr_wake_handled =
+                        pr_watch_desktop_done(*this, sid, rt, ev.text, now);
+                    // Otherwise a completed (not cancelled) turn drains the real
+                    // user queue first, then an armed goal. Cancelled turns leave
+                    // both queues intact for the user to review, and only the
+                    // focused thread auto-sends ordinary work (a background
+                    // switch must not fire queued user/Goal work on its own).
+                    if (!pr_wake_handled && ev.text != "cancelled" && sid == active_session_id) {
+                        // Defense in depth: even if a commit/cleanup hook exposes
+                        // a new marker after pr_watch_desktop_done returned, the
+                        // ordinary user/Goal drain must never pop that marker.
+                        auto block_marker_front = [&]() {
+                            const auto queued = rt->agent->queued_turns();
+                            if (queued.empty() || !pr_watch_desktop_wake_event_id(queued.front()))
+                                return false;
+                            push_toast("PR wake stays queued",
+                                       sid + ": the ordinary queue send was blocked; "
+                                       "the marker remains on its addressed PR wake path",
+                                       true);
+                            return true;
+                        };
+                        bool queue_blocked = block_marker_front();
                         // A draft can drain local commands in memory, but the
                         // first real queued prompt must be promoted create-only
                         // before pop/send. Local slash commands never promote.
                         const bool draft_turn = is_ephemeral_draft(sid);
-                        bool queue_blocked = false;
-                        if (draft_turn) {
+                        if (draft_turn && !queue_blocked) {
                             const auto queued = rt->agent->queued_turns();
                             if (!queued.empty() && !AgentSession::is_slash_command(queued.front())) {
                                 auto saved = persist_ephemeral_draft(sid);
@@ -2336,6 +2428,7 @@ bool AppState::poll_agent_events() {
                                 }
                             }
                         }
+                        if (!queue_blocked) queue_blocked = block_marker_front();
                         if (!queue_blocked) {
                             // Order is intentional: real user work, create-only
                             // first-send promotion above, then armed Goal work.

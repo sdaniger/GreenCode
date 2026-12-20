@@ -10,6 +10,7 @@
 #include "greencode/core/session.hpp"
 #include "greencode/ui/app.hpp"
 #include "greencode/ui/engine.hpp"
+#include "greencode/ui/pr_watch_desktop.hpp"
 
 namespace {
 
@@ -446,6 +447,13 @@ int main(int argc, char* argv[]) {
     state.reload_sessions();  // rebuild derived projects so the Finder-launch cwd "/" doesn't linger
     // Do not call add_project(cwd) here: launching is implicit and must not
     // persist a new config entry. Explicit Open folder registers on intent.
+
+    // Durable PR watches are swept on a worker; AppState::poll_agent_events()
+    // consumes mirrored events and routes wakes on the UI thread. Starting is
+    // explicit so AppState-only harnesses never invoke gh implicitly.
+    if (!start_pr_watch_desktop(state)) {
+        state.push_toast("PR watch scheduler disabled", "Could not start the background worker", true);
+    }
 
     // Apply theme from config.
     if (state.cfg.theme == "light") {

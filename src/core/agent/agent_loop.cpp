@@ -512,6 +512,70 @@ bool AgentSession::goal_armed() const {
     return goal_armed_locked();
 }
 
+Result<SessionMeta> AgentSession::mutate_queue(const QueueUpdate& update) {
+    // Fail closed before apply_pending_queue_commands: even that read path can
+    // create command/lock sidecars for an untouched desktop draft.
+    if (is_ephemeral())
+        return Result<SessionMeta>::failure("queue mutation requires a persisted thread");
+    apply_pending_queue_commands();
+
+    std::unique_lock<std::mutex> state_lock(state_mu_);
+    if (is_ephemeral())
+        return Result<SessionMeta>::failure("queue mutation requires a persisted thread");
+    if (!store_ || meta_.id.empty())
+        return Result<SessionMeta>::failure("no session store or session id");
+    const std::string id = meta_.id;
+
+    // Never reverse this order. In particular, callers must not hold a store
+    // mutation guard and then call queued_turns/enqueue_turn/remove_queued_turn.
+    auto mutation = SessionStore::lock_mutation(id);
+    if (!mutation.ok()) return Result<SessionMeta>::failure(mutation.error());
+    auto loaded = store_->load_meta(id);
+    if (!loaded) return Result<SessionMeta>::failure(loaded.err);
+    SessionMeta latest = std::move(loaded.value());
+    if (latest.id != id)
+        return Result<SessionMeta>::failure("session identity changed during queue mutation");
+
+    auto next = latest.queue;
+    auto updated = update(next, latest);
+    if (!updated) return Result<SessionMeta>::failure(updated.err);
+
+    const SessionMeta before = meta_;
+    auto commit = [&](const SessionMeta& committed) {
+        if (!same_goal_state(before.goal, committed.goal)) {
+            // A queue writer must never leave a synthetic continuation armed
+            // against a goal generation it did not knowingly preserve.
+            goal_continuation_pending_ = false;
+            goal_continuation_count_ = 0;
+            goal_turn_active_ = false;
+        }
+        meta_.queue = committed.queue;
+        meta_.goal = committed.goal;
+        meta_.updated = committed.updated;
+        std::error_code ec;
+        const auto stamp = std::filesystem::last_write_time(session_meta_path(id), ec);
+        if (ec)
+            queue_sync_stamp_.reset();
+        else
+            queue_sync_stamp_ = stamp;
+    };
+
+    if (next == latest.queue) {
+        // A duplicate/already-committed check is often a no-op. Adopt the disk
+        // generation without an unnecessary rewrite, but still return it only
+        // while both guards prove that it is current.
+        commit(latest);
+        return Result<SessionMeta>::success(std::move(latest));
+    }
+
+    latest.queue = std::move(next);
+    latest.updated = unix_time_ms();
+    auto saved = store_->save_meta(latest);
+    if (!saved) return Result<SessionMeta>::failure(saved.err);
+    commit(latest);
+    return Result<SessionMeta>::success(std::move(latest));
+}
+
 Result<SessionMeta> AgentSession::mutate_meta_locked(const MetaUpdate& update,
                                                       const MetaCommit& commit,
                                                       bool allow_create) const {

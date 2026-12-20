@@ -8,6 +8,10 @@
  */
 
 #include <sys/types.h>  // pid_t for inspector/internal.hpp
+#include <sys/resource.h>  // RLIMIT_FSIZE mid-write fault injection
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <chrono>
@@ -7689,6 +7693,334 @@ TEST(agent_ephemeral_goal_rejected_without_disk_provider_or_autonomy) {
     ASSERT_EQ(session_artifact_snapshot(), artifacts_before);
     ASSERT_EQ(read_file(Config::config_path()), config_before);
     assert_no_session_artifacts(meta.id);
+}
+
+TEST(agent_mutate_queue_locking_latest_generation_and_noop) {
+    TestHomeGuard home("gc_agent_mutate_queue_locking");
+    auto store = std::make_shared<SessionStore>(2);
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    meta.queue = {"user"};
+    meta.title = "original title";
+    meta.draft = "original draft";
+    ASSERT_OK(store->save_meta(meta));
+    AgentSession session(draft_test_config(), meta, store);
+
+    // A separate store represents another process. The RMW must start from this
+    // latest generation, not the AgentSession's older in-memory metadata.
+    SessionStore external_store;
+    auto external = external_store.load_meta(meta.id);
+    ASSERT_OK(external);
+    external.value().queue = {"user", "external"};
+    external.value().title = "external title";
+    external.value().draft = "external draft";
+    external.value().pinned = true;
+    ASSERT_OK(external_store.save_meta(external.value()));
+
+    std::thread observer;
+    std::atomic<bool> observer_started{false};
+    std::atomic<bool> observer_returned{false};
+    bool observer_blocked = false;
+    bool mutation_probe_contended = false;
+    bool nested_mutation_ok = false;
+    bool nested_read_ok = false;
+    bool latest_verified = false;
+    auto mutated = session.mutate_queue(
+        [&](std::vector<std::string>& queue, const SessionMeta& latest) -> Result<void> {
+            latest_verified = latest.queue == std::vector<std::string>{"user", "external"} &&
+                              latest.title == "external title" &&
+                              latest.draft == "external draft" && latest.pinned;
+            observer = std::thread([&]() {
+                observer_started.store(true, std::memory_order_release);
+                (void)session.meta();
+                observer_returned.store(true, std::memory_order_release);
+            });
+            const auto observer_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+            while (!observer_started.load(std::memory_order_acquire) &&
+                   std::chrono::steady_clock::now() < observer_deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            observer_blocked = observer_started.load(std::memory_order_acquire) &&
+                               !observer_returned.load(std::memory_order_acquire);
+
+            // A separate open file description must contend with the mutation
+            // guard already held by this callback. Same-thread reentry below is
+            // checked separately and is not used as proof of guard ownership.
+            std::thread mutation_probe([&]() {
+                const fs::path lock_path = SessionStore::sessions_dir() / (meta.id + ".mutation.lock");
+                const int fd = ::open(lock_path.c_str(), O_RDWR | O_CLOEXEC);
+                if (fd < 0) return;
+                const int result = ::flock(fd, LOCK_EX | LOCK_NB);
+                const int error = errno;
+                if (result != 0 && (error == EWOULDBLOCK || error == EAGAIN)) {
+                    mutation_probe_contended = true;
+                } else if (result == 0) {
+                    ::flock(fd, LOCK_UN);
+                }
+                ::close(fd);
+            });
+            mutation_probe.join();
+
+            auto nested = SessionStore::lock_mutation(meta.id);
+            nested_mutation_ok = nested.ok();
+            auto nested_read = store->load_meta(meta.id);
+            nested_read_ok = nested_read.ok;
+            queue.push_back("pr");
+            return Result<void>::success();
+        });
+    if (observer.joinable()) observer.join();
+    ASSERT_TRUE(observer_started.load(std::memory_order_acquire));
+    ASSERT_TRUE(observer_blocked);  // state_mu_ is held across the callback
+    ASSERT_TRUE(observer_returned.load(std::memory_order_acquire));
+    ASSERT_TRUE(mutation_probe_contended);
+    ASSERT_TRUE(nested_mutation_ok);
+    ASSERT_TRUE(nested_read_ok);
+    ASSERT_TRUE(latest_verified);
+    ASSERT_OK(mutated);
+    ASSERT_EQ(mutated.value().title, std::string("external title"));
+    ASSERT_EQ(session.meta().queue,
+              (std::vector<std::string>{"user", "external", "pr"}));
+    auto disk = store->load_meta(meta.id);
+    ASSERT_OK(disk);
+    ASSERT_EQ(disk.value().queue,
+              (std::vector<std::string>{"user", "external", "pr"}));
+    ASSERT_EQ(disk.value().title, std::string("external title"));
+    ASSERT_EQ(disk.value().draft, std::string("external draft"));
+    ASSERT_TRUE(disk.value().pinned);
+
+    // A duplicate/already-committed check commonly changes nothing. It must not
+    // rewrite the meta file or advance updated merely to prove durability.
+    const fs::path meta_path = session_meta_path(meta.id);
+    std::error_code ec;
+    const auto old_stamp = fs::file_time_type::clock::now() - std::chrono::hours(2);
+    fs::last_write_time(meta_path, old_stamp, ec);
+    ASSERT_FALSE(ec);
+    const auto before_stamp = fs::last_write_time(meta_path, ec);
+    ASSERT_FALSE(ec);
+    const uint64_t before_updated = session.meta().updated;
+    auto noop = session.mutate_queue(
+        [](std::vector<std::string>&, const SessionMeta&) -> Result<void> {
+            return Result<void>::success();
+        });
+    ASSERT_OK(noop);
+    const auto after_stamp = fs::last_write_time(meta_path, ec);
+    ASSERT_FALSE(ec);
+    ASSERT_EQ(after_stamp, before_stamp);
+    ASSERT_EQ(session.meta().updated, before_updated);
+
+    // Callback failure discards its mutable queue copy and leaves both copies
+    // untouched, even when the callback appended before returning the error.
+    const std::string before_bytes = read_file(meta_path);
+    const auto before_queue = session.meta().queue;
+    auto rejected = session.mutate_queue(
+        [](std::vector<std::string>& queue, const SessionMeta&) -> Result<void> {
+            queue.push_back("must be discarded");
+            return Result<void>::failure("injected callback failure");
+        });
+    ASSERT_FALSE(rejected.ok);
+    ASSERT_EQ(session.meta().queue, before_queue);
+    ASSERT_EQ(read_file(meta_path), before_bytes);
+}
+
+TEST(agent_mutate_queue_save_failure_is_atomic) {
+    TestHomeGuard home("gc_agent_mutate_queue_save_failure");
+    auto store = std::make_shared<SessionStore>(2);
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    meta.queue = {"durable user"};
+    ASSERT_OK(store->save_meta(meta));
+    AgentSession session(draft_test_config(), meta, store);
+
+    // Let mutate_queue load the latest meta and enter its callback, then make
+    // the following save fail by replacing the sessions directory with a file.
+    // This distinguishes save-failure atomicity from an earlier load failure.
+    const fs::path sessions = SessionStore::sessions_dir();
+    const fs::path backup = home.dir / "sessions-backup";
+    bool injected = false;
+    auto failed = session.mutate_queue(
+        [&](std::vector<std::string>& queue, const SessionMeta&) -> Result<void> {
+            std::error_code ec;
+            fs::rename(sessions, backup, ec);
+            if (ec) return Result<void>::failure("inject rename: " + ec.message());
+            write_file(sessions, "not a directory");
+            if (!fs::is_regular_file(sessions))
+                return Result<void>::failure("inject save failure setup");
+            queue.push_back("must not become visible");
+            injected = true;
+            return Result<void>::success();
+        });
+    std::error_code ec;
+    fs::remove(sessions, ec);
+    fs::rename(backup, sessions, ec);
+    ASSERT_FALSE(ec);
+    ASSERT_TRUE(injected);
+    ASSERT_FALSE(failed.ok);
+    ASSERT_FALSE(failed.err.empty());
+    ASSERT_EQ(session.meta().queue, std::vector<std::string>{"durable user"});
+    auto disk = store->load_meta(meta.id);
+    ASSERT_OK(disk);
+    ASSERT_EQ(disk.value().queue, std::vector<std::string>{"durable user"});
+}
+
+TEST(agent_mutate_queue_mid_write_failure_preserves_previous_generation) {
+    TestHomeGuard home("gc_agent_mutate_queue_mid_write");
+    auto store = std::make_shared<SessionStore>(2);
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    meta.queue = {"durable user"};
+    ASSERT_OK(store->save_meta(meta));
+    AgentSession session(draft_test_config(), meta, store);
+    const fs::path meta_path = session_meta_path(meta.id);
+    const std::string before_bytes = read_file(meta_path);
+    struct stat status {};
+    ASSERT_EQ(::stat(meta_path.c_str(), &status), 0);
+    ASSERT_EQ(status.st_mode & 0777, 0600);
+
+    struct rlimit previous_limit {};
+    ASSERT_EQ(::getrlimit(RLIMIT_FSIZE, &previous_limit), 0);
+    struct rlimit limited = previous_limit;
+    limited.rlim_cur = (previous_limit.rlim_max == RLIM_INFINITY || previous_limit.rlim_max > 1024)
+                           ? 1024
+                           : previous_limit.rlim_max;
+    struct sigaction ignore {};
+    ignore.sa_handler = SIG_IGN;
+    sigemptyset(&ignore.sa_mask);
+    struct sigaction previous_signal {};
+    const int limit_result = ::setrlimit(RLIMIT_FSIZE, &limited);
+    const int signal_result = ::sigaction(SIGXFSZ, &ignore, &previous_signal);
+
+    bool called = false;
+    Result<SessionMeta> failed;
+    if (limit_result == 0 && signal_result == 0) {
+        failed = session.mutate_queue(
+            [&](std::vector<std::string>& queue, const SessionMeta&) -> Result<void> {
+                called = true;
+                queue.push_back(std::string(128 * 1024, 'x'));
+                return Result<void>::success();
+            });
+    }
+    const int restore_limit_result = ::setrlimit(RLIMIT_FSIZE, &previous_limit);
+    const int restore_signal_result = ::sigaction(SIGXFSZ, &previous_signal, nullptr);
+    ASSERT_EQ(limit_result, 0);
+    ASSERT_EQ(signal_result, 0);
+    ASSERT_EQ(restore_limit_result, 0);
+    ASSERT_EQ(restore_signal_result, 0);
+    ASSERT_TRUE(called);
+    ASSERT_FALSE(failed.ok);
+    ASSERT_FALSE(failed.err.empty());
+    ASSERT_EQ(session.meta().queue, std::vector<std::string>{"durable user"});
+    ASSERT_EQ(read_file(meta_path), before_bytes);
+    ASSERT_EQ(::stat(meta_path.c_str(), &status), 0);
+    ASSERT_EQ(status.st_mode & 0777, 0600);
+    for (const auto& entry : fs::directory_iterator(SessionStore::sessions_dir())) {
+        ASSERT_EQ(entry.path().filename().string().find(".tmp-"), std::string::npos);
+    }
+}
+
+TEST(agent_mutate_queue_preserves_mode_and_read_only_failure) {
+    TestHomeGuard home("gc_agent_mutate_queue_modes");
+    auto store = std::make_shared<SessionStore>(2);
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    meta.queue = {"durable user"};
+    ASSERT_OK(store->save_meta(meta));
+    AgentSession session(draft_test_config(), meta, store);
+    const fs::path path = session_meta_path(meta.id);
+
+    std::error_code ec;
+    fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write | fs::perms::group_read,
+                    fs::perm_options::replace, ec);
+    ASSERT_FALSE(ec);
+    auto writable = session.mutate_queue(
+        [](std::vector<std::string>& queue, const SessionMeta&) -> Result<void> {
+            queue.push_back("writable update");
+            return Result<void>::success();
+        });
+    ASSERT_OK(writable);
+    struct stat status {};
+    ASSERT_EQ(::stat(path.c_str(), &status), 0);
+    ASSERT_EQ(status.st_mode & 0777, 0640);
+    ASSERT_EQ(session.meta().queue,
+              (std::vector<std::string>{"durable user", "writable update"}));
+
+    const std::string before_read_only = read_file(path);
+    fs::permissions(path, fs::perms::owner_read, fs::perm_options::replace, ec);
+    ASSERT_FALSE(ec);
+    auto rejected = session.mutate_queue(
+        [](std::vector<std::string>& queue, const SessionMeta&) -> Result<void> {
+            queue.push_back("must not replace read-only meta");
+            return Result<void>::success();
+        });
+    ASSERT_EQ(::stat(path.c_str(), &status), 0);
+    const auto mode_after_failure = status.st_mode & 0777;
+    fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write,
+                    fs::perm_options::replace, ec);
+    ASSERT_FALSE(ec);
+    ASSERT_FALSE(rejected.ok);
+    ASSERT_EQ(mode_after_failure, 0400);
+    ASSERT_EQ(session.meta().queue,
+              (std::vector<std::string>{"durable user", "writable update"}));
+    ASSERT_EQ(read_file(path), before_read_only);
+}
+
+TEST(agent_mutate_queue_ephemeral_fail_closed) {
+    TestHomeGuard home("gc_agent_mutate_queue_ephemeral");
+    auto store = std::make_shared<SessionStore>(2);
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    AgentSession agent(draft_test_config(), meta, store, true);
+    const auto artifacts_before = session_artifact_snapshot();
+    const std::string config_before = read_file(Config::config_path());
+    bool called = false;
+    auto rejected = agent.mutate_queue(
+        [&](std::vector<std::string>& queue, const SessionMeta&) -> Result<void> {
+            called = true;
+            queue.push_back("must never persist");
+            return Result<void>::success();
+        });
+    ASSERT_FALSE(rejected.ok);
+    ASSERT_FALSE(called);
+    ASSERT_TRUE(agent.is_ephemeral());
+    ASSERT_TRUE(agent.queued_turns().empty());
+    ASSERT_FALSE(agent.is_running());
+    ASSERT_FALSE(agent.goal_armed());
+    ASSERT_TRUE(agent.events().drain().empty());
+    ASSERT_EQ(session_artifact_snapshot(), artifacts_before);
+    ASSERT_EQ(read_file(Config::config_path()), config_before);
+    assert_no_session_artifacts(meta.id);
+}
+
+TEST(agent_mutate_queue_goal_generation_disarms) {
+    TestHomeGuard home("gc_agent_mutate_queue_goal_generation");
+    auto store = std::make_shared<SessionStore>(2);
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    meta.queue = {"user first"};
+    ASSERT_OK(store->save_meta(meta));
+    AgentSession session(draft_test_config(), meta, store);
+    auto started = session.send_prompt("/goal original generation");
+    ASSERT_OK(started);
+    session.wait_idle();
+    (void)session.events().drain();
+    ASSERT_TRUE(session.goal_armed());
+
+    SessionStore external_store;
+    auto external = external_store.load_meta(meta.id);
+    ASSERT_OK(external);
+    ASSERT_TRUE(external.value().goal.has_value());
+    external.value().goal->criteria = "external replacement generation";
+    external.value().goal->updated += 1;
+    ASSERT_OK(external_store.save_meta(external.value()));
+
+    auto mutated = session.mutate_queue(
+        [](std::vector<std::string>&, const SessionMeta&) -> Result<void> {
+            return Result<void>::success();
+        });
+    ASSERT_OK(mutated);
+    ASSERT_TRUE(mutated.value().goal.has_value());
+    ASSERT_EQ(mutated.value().goal->criteria,
+              std::string("external replacement generation"));
+    ASSERT_TRUE(session.meta().goal.has_value());
+    ASSERT_EQ(session.meta().goal->criteria,
+              std::string("external replacement generation"));
+    ASSERT_FALSE(session.goal_armed());
+    ASSERT_EQ(session.pop_next_goal_continuation(), std::nullopt);
+    ASSERT_EQ(session.meta().queue, std::vector<std::string>{"user first"});
 }
 
 TEST(shell_desktop_draft_goal_promotion_rejected_without_runtime) {

@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -108,6 +109,20 @@ public:
     bool set_queued_turn(size_t index, std::string text);
     void clear_queued_turns();
     std::optional<std::string> pop_next_queued_turn();
+
+    // Atomically reload and modify the durable queue of an already-persisted
+    // thread. The callback runs with state_mu_ and the cross-process mutation
+    // guard held, in that order, and receives the latest metadata plus a mutable
+    // copy of its queue. It may perform read/cache-invalidating calls on the same
+    // SessionStore (the mutation guard is reentrant), but must not write session
+    // state or call back into any AgentSession method. Only the queue and its
+    // updated timestamp are written; unrelated latest metadata is preserved.
+    // Memory is changed only after a required save succeeds. Ephemeral drafts
+    // fail before command-file, lock, metadata, or transcript side effects.
+    using QueueUpdate = std::function<Result<void>(std::vector<std::string>& queue,
+                                                   const SessionMeta& latest)>;
+    Result<SessionMeta> mutate_queue(const QueueUpdate& update);
+
     // Maximum number of automatic goal turns per activation. Set/resume arm
     // the first one; reaching the cap pauses instead of looping forever.
     static constexpr uint32_t kGoalContinuationCap = 8;
