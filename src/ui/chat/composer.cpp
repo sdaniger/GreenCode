@@ -16,9 +16,13 @@ constexpr float kProjectContextH = 28.f;  // minimal-draft computer/project/bran
 constexpr float kProjectContextGap = 6.f;
 constexpr float kControlPadX = 8.f;       // control bar horizontal padding
 constexpr float kInnerPadX = 12.f;        // inner composer surface horizontal padding
-constexpr float kInnerPadY = 10.f;        // inner composer surface vertical padding
+constexpr float kInnerPadY = 11.f;        // inner composer surface vertical padding
 constexpr float kBottomRowH = 30.f;       // send/mic/attach button size
-constexpr float kBottomRowGap = 8.f;
+// Synara single-row composer: [+] text ... [mic][send] share one line.
+constexpr float kLeadW = kBottomRowH + 6.f;               // attach button
+constexpr float kPanelsW = kBottomRowH + 2.f;             // Plan panel button (only with a plan)
+constexpr float kTasksChipH = 26.f;
+constexpr float kTrailW = 2.f * kBottomRowH + 4.f + 6.f;  // mic + send column
 constexpr float kMaxVisualLines = 7.f;
 constexpr float kBannerH = 44.f;
 constexpr float kGap = 8.f;
@@ -1127,8 +1131,12 @@ void layout_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     const float inner_w = tray_w - 2.f * kTrayPad;
     const float inner_x = tray_x + kTrayPad;
 
+    const WorkLogEntry* plan = rt ? latest_plan_entry(*rt) : nullptr;
+    ctx.has_plan = plan != nullptr;
+    const float lead_w = kLeadW + (ctx.has_plan ? kPanelsW : 0.f);
+
     // Text layout cache (also used by handle_event, which has no renderer).
-    const float new_text_w = inner_w - 2.f * kInnerPadX;
+    const float new_text_w = std::max(40.f, inner_w - 2.f * kInnerPadX - lead_w - kTrailW);
     const float new_line_h = nat_line_h(r, metrics::TEXT_CHAT, FontStyle::Ui) + 4.f;
     static std::string s_last_layout_text;
     static float s_last_layout_w = -1.f;
@@ -1190,8 +1198,9 @@ void layout_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     c.chips_h = c.images.empty() ? 0.f : kImageChipH;
     const float chips_block = c.chips_h > 0.f ? kImageChipGap + c.chips_h : 0.f;
 
-    // Inner composer surface height: pad + text + chips + gap + bottom row + pad.
-    const float inner_h = kInnerPadY + c.view_h + chips_block + kBottomRowGap + kBottomRowH + kInnerPadY;
+    // Inner composer surface height: pad + max(text, button row) + chips + pad.
+    const float row_block = std::max(c.view_h, kBottomRowH);
+    const float inner_h = kInnerPadY + row_block + chips_block + kInnerPadY;
 
     // Minimal drafts gain a Synara computer/project/branch row above the
     // input. The tray grows upward; the input/control geometry stays exactly
@@ -1213,9 +1222,9 @@ void layout_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     // Inner surface sits below the optional context row (after tray padding).
     Rect inner{inner_x, tray_y + kTrayPad + context_block, inner_w, inner_h};
     ctx.composer_rect = inner;
-    c.text_x = inner.x + kInnerPadX;
-    c.text_y = inner.y + kInnerPadY;
-    c.chips_y = c.text_y + c.view_h + kImageChipGap;
+    c.text_x = inner.x + kInnerPadX + lead_w;
+    c.text_y = inner.y + kInnerPadY + (row_block - c.view_h) * 0.5f;
+    c.chips_y = inner.y + kInnerPadY + row_block + kImageChipGap;
 
     // Control bar sits below the inner surface, inside the tray.
     Rect control{inner_x, inner.y + inner_h, inner_w, kControlH};
@@ -1249,6 +1258,20 @@ void layout_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
         Rect strip{tray_x, ctx.composer_block_top - kGap - strip_h, tray_w, strip_h};
         ctx.queued_strip_rect = strip;
         ctx.composer_block_top = strip.y;
+    }
+
+    // Synara "⟳ 0/3 tasks" chip while the agent works through a plan.
+    ctx.tasks_chip_rect = Rect{};
+    if (plan && rt->running) {
+        const std::vector<PlanStep> steps = plan_steps(*plan);
+        size_t done = 0;
+        for (const PlanStep& s : steps) done += s.state == PlanStep::State::Done ? 1 : 0;
+        if (done < steps.size()) {
+            ctx.tasks_chip_label = std::to_string(done) + "/" + std::to_string(steps.size()) + " tasks";
+            const float w = 10.f + 12.f + 7.f + text_width(r, ctx.tasks_chip_label, metrics::TEXT_UI_SM, FontStyle::Ui) + 12.f;
+            ctx.tasks_chip_rect = Rect{tray_x + 2.f, ctx.composer_block_top - kGap - kTasksChipH, w, kTasksChipH};
+            ctx.composer_block_top = ctx.tasks_chip_rect.y;
+        }
     }
 }
 
@@ -1579,19 +1602,24 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
         }
     }
 
-    // Ghost placeholder + Tab pill badge.
+    // Ghost placeholder (+ Tab pill on a fresh thread).
     if (c.text.empty() && !c.ime_active) {
-        const char* kPlaceholder = "Ask anything, @ to mention files, / for commands";
+        // Synara: a started thread asks for follow-ups; a fresh one explains @ and /.
+        const bool started = rt && !rt->turns.empty();
+        const char* kPlaceholder = started ? "Ask for follow-up changes"
+                                           : "Ask anything, @ to mention files, / for commands";
         draw_text(r, kPlaceholder, c.text_x, c.text_y + (c.line_h - nat) * 0.5f, metrics::TEXT_CHAT,
                   tk.text_tertiary, FontStyle::Ui);
         const float ph_w = text_width(r, kPlaceholder, metrics::TEXT_CHAT, FontStyle::Ui);
         const float tab_size = 10.5f;
         const float tab_w = text_width(r, "Tab", tab_size, FontStyle::UiMedium) + 12.f;
-        Rect tab_pill{c.text_x + ph_w + 10.f, c.text_y + (c.line_h - 18.f) * 0.5f, tab_w, 18.f};
-        r.push_quad(tab_pill, ct.tab_pill_bg, 4.f);
-        draw_text(r, "Tab", tab_pill.x + 6.f,
-                  tab_pill.y + (18.f - nat_line_h(r, tab_size, FontStyle::UiMedium)) * 0.5f, tab_size,
-                  tk.text_tertiary, FontStyle::UiMedium);
+        if (!started && ph_w + 10.f + tab_w <= c.text_w) {
+            Rect tab_pill{c.text_x + ph_w + 10.f, c.text_y + (c.line_h - 18.f) * 0.5f, tab_w, 18.f};
+            r.push_quad(tab_pill, ct.tab_pill_bg, 4.f);
+            draw_text(r, "Tab", tab_pill.x + 6.f,
+                      tab_pill.y + (18.f - nat_line_h(r, tab_size, FontStyle::UiMedium)) * 0.5f,
+                      tab_size, tk.text_tertiary, FontStyle::UiMedium);
+        }
     }
 
     // --- Attached-image chips row (between text area and bottom row) ---
@@ -1599,12 +1627,18 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
         render_image_chips(r, ctx);
     }
 
-    // --- Bottom row inside inner card: attach (left), mic + send/stop (right) ---
-    const float row_y = card.y + kInnerPadY + c.view_h +
-                        (c.chips_h > 0.f ? kImageChipGap + c.chips_h : 0.f) + kBottomRowGap;
+    // --- Same row as the text: attach (left), mic + send/stop (right), bottom-aligned ---
+    const float row_y = card.y + kInnerPadY + std::max(c.view_h, kBottomRowH) - kBottomRowH;
     Rect attach_btn{card.x + kInnerPadX - 4.f, row_y, kBottomRowH, kBottomRowH};
-    r.draw_icon(IconId::Plus, attach_btn.inset(8.f), tk.text_tertiary);
+    r.push_quad(attach_btn, tk.foreground.with_alpha(0.06f), kBottomRowH * 0.5f);
+    r.draw_icon(IconId::Plus, attach_btn.inset(8.5f), tk.foreground.with_alpha(0.85f));
     ctx.add_hit(attach_btn, HitKind::ComposerAttach);
+    if (ctx.has_plan) {
+        Rect panels_btn{attach_btn.right() + 2.f, row_y, kBottomRowH, kBottomRowH};
+        const bool plan_open = ctx.state.right_dock_open && ctx.state.right_tab == RightTab::Plan;
+        r.draw_icon(IconId::Layout, panels_btn.inset(8.f), plan_open ? tk.foreground : tk.text_secondary);
+        ctx.add_hit(panels_btn, HitKind::ComposerPanels);
+    }
 
     const bool running = rt && rt->running;
     Rect send_btn{card.x + card.w - kInnerPadX - kBottomRowH, row_y, kBottomRowH, kBottomRowH};
@@ -1632,6 +1666,16 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
 
     // --- Queued follow-up strip (docked above the banner / tray) ---
     render_queued_strip(r, ctx);
+    if (!ctx.tasks_chip_rect.empty()) {
+        const Rect chip = ctx.tasks_chip_rect;
+        r.push_quad(chip, tk.foreground.with_alpha(0.05f), chip.h * 0.5f);
+        r.draw_icon(IconId::Spinner, Rect{chip.x + 10.f, chip.y + (chip.h - 12.f) * 0.5f, 12.f, 12.f},
+                    tk.text_secondary, ctx.anim_t * 7.f);
+        draw_text(r, ctx.tasks_chip_label, chip.x + 29.f,
+                  chip.y + (chip.h - nat_line_h(r, metrics::TEXT_UI_SM, FontStyle::Ui)) * 0.5f,
+                  metrics::TEXT_UI_SM, tk.foreground, FontStyle::Ui);
+        ctx.add_hit(chip, HitKind::ComposerTasks);
+    }
 
     // --- Permission banner (docked above the tray) ---
     if (!ctx.banner_rect.empty() && rt && rt->pending_permission.has_value()) {

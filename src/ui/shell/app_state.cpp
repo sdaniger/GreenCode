@@ -2732,6 +2732,48 @@ void AppState::close_tab(const std::string& session_id) {
     greencode::release_unused_memory();
 }
 
+std::vector<PlanStep> plan_steps(const WorkLogEntry& e) {
+    std::vector<PlanStep> steps;
+    const bool acp = e.tool_name == "Plan";
+    if (e.note || e.is_error || (!acp && e.tool_name != "todo_write")) return steps;
+    size_t pos = 0;
+    while (pos < e.output.size()) {
+        size_t nl = e.output.find('\n', pos);
+        if (nl == std::string::npos) nl = e.output.size();
+        const std::string_view line(e.output.data() + pos, nl - pos);
+        pos = nl + 1;
+        PlanStep step;
+        std::string_view status;
+        if (acp) {
+            // "[x] text" / "[~] text" / "[ ] text"
+            if (line.size() < 4 || line[0] != '[' || line[2] != ']') continue;
+            status = line.substr(1, 1);
+            step.text = std::string(line.substr(4));
+        } else {
+            // todo_write: "<id> [<status>] <content>" after a "Saved N todo items" header.
+            const size_t open = line.find(" [");
+            const size_t close = open == std::string_view::npos ? open : line.find("] ", open);
+            if (close == std::string_view::npos) continue;
+            status = line.substr(open + 2, close - open - 2);
+            step.text = std::string(line.substr(close + 2));
+        }
+        if (status == "x" || status == "completed" || status == "cancelled") {
+            step.state = PlanStep::State::Done;
+        } else if (status == "~" || status == "in_progress") {
+            step.state = PlanStep::State::Active;
+        }
+        steps.push_back(std::move(step));
+    }
+    return steps;
+}
+
+const WorkLogEntry* latest_plan_entry(const ThreadRuntime& rt) {
+    for (auto t = rt.turns.rbegin(); t != rt.turns.rend(); ++t)
+        for (auto w = t->work_logs.rbegin(); w != t->work_logs.rend(); ++w)
+            if (!plan_steps(*w).empty()) return &*w;
+    return nullptr;
+}
+
 std::shared_ptr<ThreadRuntime> AppState::active_runtime() {
     if (active_session_id.empty()) return nullptr;
     auto it = runtimes.find(active_session_id);
@@ -3659,8 +3701,28 @@ bool AppState::poll_agent_events() {
                     active_assistant_turn(*rt).thinking += ev.text;
                     break;
                 }
+                case Event::Kind::PlanUpdate: {
+                    auto& turn = active_assistant_turn(*rt);
+                    auto it = std::find_if(turn.work_logs.begin(), turn.work_logs.end(),
+                                           [&](const WorkLogEntry& w) { return w.id == ev.id; });
+                    if (it == turn.work_logs.end()) {
+                        fold_narration(turn);
+                        WorkLogEntry entry;
+                        entry.id = ev.id;
+                        entry.tool_name = ev.name;
+                        entry.started_ms = now;
+                        turn.work_logs.push_back(std::move(entry));
+                        it = std::prev(turn.work_logs.end());
+                    }
+                    it->output = ev.text;
+                    break;
+                }
                 case Event::Kind::ToolStart: {
                     auto& turn = active_assistant_turn(*rt);
+                    // The final ACP plan reuses the id its live PlanUpdate entry already has.
+                    if (std::any_of(turn.work_logs.begin(), turn.work_logs.end(),
+                                    [&](const WorkLogEntry& w) { return w.id == ev.id && w.running; }))
+                        break;
                     fold_narration(turn);
                     WorkLogEntry entry;
                     entry.id = ev.id;
@@ -3822,6 +3884,7 @@ bool AppState::poll_agent_events() {
                             m.cwd = fresh->cwd;
                             m.total_usage = fresh->total_usage;
                             m.updated = fresh->updated;
+                            m.goal = fresh->goal;
                             break;
                         }
                         if (is_ephemeral_draft(sid)) {

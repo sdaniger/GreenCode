@@ -251,6 +251,10 @@ struct Event {
         // show after the switch. Frontends swap their session object / view;
         // the emitting agent is done (Done follows).
         SessionSwitch,
+        // Live plan snapshot (ACP `plan`): `id` names the plan entry, `text` is
+        // "[x] "/"[~] "/"[ ] " lines. Display only; the final plan still ends as a
+        // ToolStart/ToolEnd pair with the same id so history records it once.
+        PlanUpdate,
     };
 
     Kind kind = Kind::Notify;

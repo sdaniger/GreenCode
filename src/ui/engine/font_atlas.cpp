@@ -528,6 +528,7 @@ struct FontAtlas::Impl {
         CGContextSetTextMatrix(scratch_context, CGAffineTransformIdentity);
         CGContextSetGrayFillColor(scratch_context, 1.f, 1.f);
         CGContextSetShouldAntialias(scratch_context, true);
+        CGContextSetShouldSmoothFonts(scratch_context, false);  // no stem dilation
         CTFontDrawGlyphs(font, &glyph, &draw_position, 1, scratch_context);
 
         uint32_t atlas_x = 0;

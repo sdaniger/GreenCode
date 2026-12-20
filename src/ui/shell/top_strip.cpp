@@ -1642,8 +1642,10 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
             {IconId::Folder, "Explorer", RightTab::Explorer},
             {IconId::Diff, "Diff", RightTab::Diff},
             {IconId::Terminal, "Terminal", RightTab::Terminal},
+            {IconId::Layout, "Plan", RightTab::Plan},
         };
-        Rect* hits_arr[] = {&H.dock_tab_explorer, &H.dock_tab_diff, &H.dock_tab_terminal};
+        Rect plan_tab_hit{};  // active-only tab; nothing to switch to
+        Rect* hits_arr[] = {&H.dock_tab_explorer, &H.dock_tab_diff, &H.dock_tab_terminal, &plan_tab_hit};
 
         // Reserve trailing buttons: ChevronDown overflow + Close dock.
         const float close_w = shell::kTopButtonSize;
@@ -1651,7 +1653,7 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
         const float trailing_w = overflow_w + 2.f + close_w + 8.f;
         const float tabs_max_x = strip.right() - metrics::INSET_GAP - trailing_w;
 
-        for (size_t i = 0; i < 3; ++i) {
+        for (size_t i = 0; i < 4; ++i) {
             // Diff/Terminal live in the toolbar; only show them here while active
             // so file tabs get the room (Synara shows Explorer + file tabs).
             if (i > 0 && st.right_tab != defs[i].tab) continue;

@@ -1492,6 +1492,7 @@ void process_events(TuiState& st) {
                 st.usage = ev.usage;
                 break;
             case Event::Kind::UsageAux:
+            case Event::Kind::PlanUpdate:  // desktop-only live plan
                 break;
             case Event::Kind::Notify:
                 push_line(st, LineKind::Info, ev.text);

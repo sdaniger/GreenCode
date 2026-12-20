@@ -67,8 +67,45 @@ std::vector<std::pair<std::string, bool>> build_breadcrumb(const AppState& state
             }
             segments.emplace_back(repo_name, true);
             break;
+        case RightTab::Plan:
+            segments.emplace_back("Plan", true);
+            break;
     }
     return segments;
+}
+
+// Synara Plan panel: a "Steps" heading over the newest plan's numbered steps.
+void render_plan(IRenderer& r, AppState& state, Rect area) {
+    const Theme& th = r.theme();
+    auto rt = state.active_runtime();
+    const WorkLogEntry* plan = rt ? latest_plan_entry(*rt) : nullptr;
+    const float x = area.x + 20.f;
+    float y = area.y + 18.f;
+    if (!plan) {
+        r.push_text("No plan yet", {x, y}, metrics::TEXT_UI, th.text_tertiary, FontStyle::Ui);
+        return;
+    }
+    r.push_text("Steps", {x, y}, metrics::TEXT_UI, th.text_secondary, FontStyle::Ui);
+    y += 34.f;
+    const std::vector<PlanStep> steps = plan_steps(*plan);
+    const float row_h = 32.f;
+    for (size_t i = 0; i < steps.size(); ++i, y += row_h) {
+        const PlanStep& s = steps[i];
+        const Rect icon{x, y + 1.f, 13.f, 13.f};
+        if (s.state == PlanStep::State::Active)
+            r.draw_icon(IconId::Spinner, icon, th.text_secondary, r.animation_time() * 7.f);
+        else if (s.state == PlanStep::State::Done)
+            r.draw_icon(IconId::Check, icon, th.text_tertiary);
+        else
+            r.draw_icon(IconId::CircleDashed, icon, th.text_tertiary);
+        r.push_text(std::to_string(i + 1) + ".", {x + 21.f, y + 1.f}, metrics::TEXT_UI_SM, th.text_tertiary,
+                    FontStyle::Ui);
+        const float tx = x + 41.f;
+        const std::string text = shell::ellipsize(r, s.text, std::max(20.f, area.right() - 16.f - tx),
+                                                  metrics::TEXT_UI, FontStyle::Ui);
+        r.push_text(text, {tx, y}, metrics::TEXT_UI,
+                    s.state == PlanStep::State::Done ? th.text_tertiary : th.foreground, FontStyle::Ui);
+    }
 }
 
 }  // namespace
@@ -130,6 +167,8 @@ struct InspectorDock::Impl {
                 break;
             case RightTab::Preview:
                 if (state.preview_file) file_preview.open_file(*state.preview_file);
+                break;
+            case RightTab::Plan:
                 break;
         }
     }
@@ -260,66 +299,71 @@ void InspectorDock::render(IRenderer& r, Rect bounds) {
         }
     }
 
-    // Right side: action buttons (right-aligned with 10px margin).
-    float rx = bounds.right() - kRightMargin;
+    // The Plan pane has no file actions; the dock's tab-strip × closes it.
+    if (state.right_tab == RightTab::Plan) {
+        impl.hit_refresh = impl.hit_ellipsis = impl.hit_open_left = impl.hit_open_chevron = Rect{};
+    } else {
+        // Right side: action buttons (right-aligned with 10px margin).
+        float rx = bounds.right() - kRightMargin;
 
-    // Open split pill button [📁 Open | ▾] (icon-only when compact).
-    Rect open_pill = {rx - open_pill_w,
-                      header.y + (kSubHeaderHeight - kOpenPillHeight) * 0.5f,
-                      open_pill_w, kOpenPillHeight};
-    r.push_quad(open_pill, th.open_btn_bg, kOpenPillRadius, 1.f, th.open_btn_border);
+        // Open split pill button [📁 Open | ▾] (icon-only when compact).
+        Rect open_pill = {rx - open_pill_w,
+                          header.y + (kSubHeaderHeight - kOpenPillHeight) * 0.5f,
+                          open_pill_w, kOpenPillHeight};
+        r.push_quad(open_pill, th.open_btn_bg, kOpenPillRadius, 1.f, th.open_btn_border);
 
-    // Left portion: folder icon (+ "Open" label when not compact).
-    Rect open_left = {open_pill.x, open_pill.y, open_pill.w - 24.f, open_pill.h};
-    r.draw_icon(IconId::FolderOpen,
-                {open_left.x + 8.f, open_left.y + (open_left.h - 13.f) * 0.5f, 13.f, 13.f},
-                th.foreground);
-    if (!compact_header) {
-        r.push_clipped_text("Open",
-                            {open_left.x + 25.f, open_left.y, open_left.w - 27.f, open_left.h},
-                            metrics::TEXT_UI_SM, th.foreground, FontStyle::UiMedium, true);
-        // Faint vertical divider inside the pill.
-        Rect pill_divider = {open_pill.right() - 24.f, open_pill.y + 6.f, 1.f,
-                             open_pill.h - 12.f};
-        r.push_quad(pill_divider, th.surface_divider);
-    }
+        // Left portion: folder icon (+ "Open" label when not compact).
+        Rect open_left = {open_pill.x, open_pill.y, open_pill.w - 24.f, open_pill.h};
+        r.draw_icon(IconId::FolderOpen,
+                    {open_left.x + 8.f, open_left.y + (open_left.h - 13.f) * 0.5f, 13.f, 13.f},
+                    th.foreground);
+        if (!compact_header) {
+            r.push_clipped_text("Open",
+                                {open_left.x + 25.f, open_left.y, open_left.w - 27.f, open_left.h},
+                                metrics::TEXT_UI_SM, th.foreground, FontStyle::UiMedium, true);
+            // Faint vertical divider inside the pill.
+            Rect pill_divider = {open_pill.right() - 24.f, open_pill.y + 6.f, 1.f,
+                                 open_pill.h - 12.f};
+            r.push_quad(pill_divider, th.surface_divider);
+        }
 
-    // Right chevron.
-    Rect chevron_rect = {open_pill.right() - 22.f,
-                         open_pill.y + (open_pill.h - 12.f) * 0.5f, 12.f, 12.f};
-    r.draw_icon(IconId::ChevronDown, chevron_rect, th.text_secondary);
+        // Right chevron.
+        Rect chevron_rect = {open_pill.right() - 22.f,
+                             open_pill.y + (open_pill.h - 12.f) * 0.5f, 12.f, 12.f};
+        r.draw_icon(IconId::ChevronDown, chevron_rect, th.text_secondary);
 
-    impl.hit_open_left = open_left;
-    impl.hit_open_chevron = {open_pill.right() - 24.f, open_pill.y, 24.f, open_pill.h};
-    rx = open_pill.x - kButtonGap;
+        impl.hit_open_left = open_left;
+        impl.hit_open_chevron = {open_pill.right() - 24.f, open_pill.y, 24.f, open_pill.h};
+        rx = open_pill.x - kButtonGap;
 
-    // Ellipsis icon button (open cwd in Finder) — full header only; the Open
-    // chevron covers the same action on compact headers.
-    if (!compact_header) {
-        Rect ellipsis_btn = {rx - kIconButtonSize,
-                             header.y + (kSubHeaderHeight - kIconButtonSize) * 0.5f,
-                             kIconButtonSize, kIconButtonSize};
-        r.draw_icon(IconId::Ellipsis,
-                    {ellipsis_btn.x + (kIconButtonSize - kIconSize) * 0.5f,
-                     ellipsis_btn.y + (kIconButtonSize - kIconSize) * 0.5f,
+        // Ellipsis icon button (open cwd in Finder) — full header only; the Open
+        // chevron covers the same action on compact headers.
+        if (!compact_header) {
+            Rect ellipsis_btn = {rx - kIconButtonSize,
+                                 header.y + (kSubHeaderHeight - kIconButtonSize) * 0.5f,
+                                 kIconButtonSize, kIconButtonSize};
+            r.draw_icon(IconId::Ellipsis,
+                        {ellipsis_btn.x + (kIconButtonSize - kIconSize) * 0.5f,
+                         ellipsis_btn.y + (kIconButtonSize - kIconSize) * 0.5f,
+                         kIconSize, kIconSize},
+                        th.text_secondary);
+            impl.hit_ellipsis = ellipsis_btn;
+            rx = ellipsis_btn.x - kButtonGap;
+        } else {
+            impl.hit_ellipsis = Rect{};
+        }
+
+        // Refresh icon button.
+        Rect refresh_btn = {rx - kIconButtonSize,
+                            header.y + (kSubHeaderHeight - kIconButtonSize) * 0.5f,
+                            kIconButtonSize, kIconButtonSize};
+        r.draw_icon(IconId::Refresh,
+                    {refresh_btn.x + (kIconButtonSize - kIconSize) * 0.5f,
+                     refresh_btn.y + (kIconButtonSize - kIconSize) * 0.5f,
                      kIconSize, kIconSize},
                     th.text_secondary);
-        impl.hit_ellipsis = ellipsis_btn;
-        rx = ellipsis_btn.x - kButtonGap;
-    } else {
-        impl.hit_ellipsis = Rect{};
+        impl.hit_refresh = refresh_btn;
     }
-
-    // Refresh icon button.
-    Rect refresh_btn = {rx - kIconButtonSize,
-                        header.y + (kSubHeaderHeight - kIconButtonSize) * 0.5f,
-                        kIconButtonSize, kIconButtonSize};
-    r.draw_icon(IconId::Refresh,
-                {refresh_btn.x + (kIconButtonSize - kIconSize) * 0.5f,
-                 refresh_btn.y + (kIconButtonSize - kIconSize) * 0.5f,
-                 kIconSize, kIconSize},
-                th.text_secondary);
-    impl.hit_refresh = refresh_btn;
 
     // --- Active pane content below the sub-header ---
     Rect view_area = {bounds.x, header.bottom(), bounds.w,
@@ -334,6 +378,9 @@ void InspectorDock::render(IRenderer& r, Rect bounds) {
                 break;
             case RightTab::Terminal:
                 impl.terminal.render(r, view_area);
+                break;
+            case RightTab::Plan:
+                render_plan(r, state, view_area);
                 break;
             case RightTab::Preview:
                 impl.file_preview.render(r, view_area);
@@ -401,6 +448,8 @@ bool InspectorDock::handle_event(const InputEvent& ev, Rect bounds) {
                 return impl.terminal.handle_event(ev, view_area);
             case RightTab::Preview:
                 return impl.file_preview.handle_event(ev, view_area);
+            case RightTab::Plan:
+                return true;
         }
     }
 

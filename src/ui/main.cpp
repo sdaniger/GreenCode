@@ -737,6 +737,7 @@ int main(int argc, char* argv[]) {
         cwd = chosen.empty() ? user_home_dir() : chosen;
     }
     state.active_cwd = cwd;
+    state.right_dock_open = false;  // Synara starts with the right panel closed
     state.reload_sessions();  // rebuild derived projects so the Finder-launch cwd "/" doesn't linger
     // Do not call add_project(cwd) here: launching is implicit and must not
     // persist a new config entry. Explicit Open folder registers on intent.

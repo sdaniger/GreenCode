@@ -42,6 +42,7 @@ enum class RightTab : uint8_t {
     Diff,
     Terminal,
     Preview,
+    Plan,
 };
 
 enum class SettingsTab : uint8_t {
@@ -109,6 +110,17 @@ struct ThreadRuntime {
     Usage usage;
     bool running = false;
 };
+
+// One step of an agent plan (ACP `plan` updates or the native todo_write tool).
+struct PlanStep {
+    enum class State : uint8_t { Pending, Active, Done };
+    std::string text;
+    State state = State::Pending;
+};
+// Steps recorded by a plan work-log entry; empty when the entry is not a plan.
+std::vector<PlanStep> plan_steps(const WorkLogEntry& entry);
+// Newest plan entry in the thread, or nullptr.
+const WorkLogEntry* latest_plan_entry(const ThreadRuntime& rt);
 
 // A completed, core-validated side-chat answer waiting for one explicit
 // delivery into the parent composer. The request is consumed at most once.

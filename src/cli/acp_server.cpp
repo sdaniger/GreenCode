@@ -162,6 +162,7 @@ void handle_session_event(AcpServer& srv, const std::string& session_id, AcpSess
             break;
         case Event::Kind::UsageUpdate:
         case Event::Kind::UsageAux:
+        case Event::Kind::PlanUpdate:  // desktop-only live plan
         case Event::Kind::Notify:
         case Event::Kind::CommandResult:
         case Event::Kind::SessionSwitch:

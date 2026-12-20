@@ -12784,3 +12784,34 @@ int main(int argc, char** argv) {
 
     return failed > 0 ? 1 : 0;
 }
+
+TEST(ui_plan_steps_parse_acp_and_todo_write) {
+    using namespace greencode::ui;
+    WorkLogEntry acp;
+    acp.tool_name = "Plan";
+    acp.output = "[x] one\n[~] two\n[ ] three";
+    auto steps = plan_steps(acp);
+    ASSERT_EQ(steps.size(), size_t(3));
+    ASSERT_TRUE(steps[0].state == PlanStep::State::Done);
+    ASSERT_TRUE(steps[1].state == PlanStep::State::Active);
+    ASSERT_TRUE(steps[2].state == PlanStep::State::Pending);
+    ASSERT_EQ(steps[2].text, std::string("three"));
+
+    WorkLogEntry todo;
+    todo.tool_name = "todo_write";
+    todo.output = "Saved 2 todo items for s1.\n1 [in_progress] write [docs]\n2 [pending] ship\n";
+    steps = plan_steps(todo);
+    ASSERT_EQ(steps.size(), size_t(2));
+    ASSERT_TRUE(steps[0].state == PlanStep::State::Active);
+    ASSERT_EQ(steps[0].text, std::string("write [docs]"));
+
+    WorkLogEntry other;
+    other.tool_name = "bash";
+    other.output = "[x] not a plan";
+    ASSERT_TRUE(plan_steps(other).empty());
+
+    ThreadRuntime rt;
+    rt.turns.emplace_back().work_logs = {acp, other};
+    rt.turns.emplace_back().work_logs = {todo};
+    ASSERT_TRUE(latest_plan_entry(rt) == &rt.turns[1].work_logs[0]);
+}

@@ -74,6 +74,15 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
         case HitKind::ComposerImageRemove:
             chat::composer_remove_image(ctx, hit.a);
             return true;
+        case HitKind::ComposerPanels:  // Synara: the button next to + toggles the Plan panel
+        case HitKind::ComposerTasks:
+            if (st.right_dock_open && st.right_tab == RightTab::Plan && hit.kind == HitKind::ComposerPanels) {
+                st.right_dock_open = false;
+            } else {
+                st.right_tab = RightTab::Plan;
+                st.right_dock_open = true;
+            }
+            return true;
         case HitKind::ComposerMic:
             st.push_toast("Microphone", "Voice input is not wired up in this build");
             return true;

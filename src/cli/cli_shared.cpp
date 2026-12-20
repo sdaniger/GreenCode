@@ -130,6 +130,7 @@ void log_event_stderr(const Event& ev, bool include_text_deltas) {
             break;
         case Event::Kind::UsageUpdate:
         case Event::Kind::UsageAux:
+        case Event::Kind::PlanUpdate:  // desktop-only live plan
         case Event::Kind::UserMessageCommitted:
         case Event::Kind::Done:
             break;

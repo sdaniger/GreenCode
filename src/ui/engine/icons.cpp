@@ -216,6 +216,24 @@ void draw_icon(IRenderer& renderer, IconId id, Rect bounds, Color color, float p
             pen.line(0.67f, 0.19f, 0.67f, 0.81f, 0.85f);
             pen.fill_rect(0.73f, 0.26f, 0.08f, 0.48f, 0.020f);
             break;
+        case IconId::Layout:
+            pen.outline_rect(0.16f, 0.16f, 0.68f, 0.68f, 0.12f, 0.85f);
+            pen.line(0.42f, 0.17f, 0.42f, 0.83f, 0.85f);
+            pen.line(0.43f, 0.5f, 0.83f, 0.5f, 0.85f);
+            break;
+        case IconId::CircleDashed:
+            for (int i = 0; i < 8; ++i) {
+                const float a0 = static_cast<float>(i) * 0.78539816f;
+                const float a1 = a0 + 0.42f;
+                pen.line(0.5f + std::cos(a0) * 0.34f, 0.5f + std::sin(a0) * 0.34f,
+                         0.5f + std::cos(a1) * 0.34f, 0.5f + std::sin(a1) * 0.34f, 0.85f);
+            }
+            break;
+        case IconId::Stack:
+            pen.polyline({{0.50f, 0.18f}, {0.84f, 0.36f}, {0.50f, 0.54f}, {0.16f, 0.36f}, {0.50f, 0.18f}}, 0.85f);
+            pen.polyline({{0.16f, 0.52f}, {0.50f, 0.70f}, {0.84f, 0.52f}}, 0.85f);
+            pen.polyline({{0.16f, 0.68f}, {0.50f, 0.86f}, {0.84f, 0.68f}}, 0.85f);
+            break;
         case IconId::ChevronLeft:
             draw_chevron(pen, -1.f);
             break;

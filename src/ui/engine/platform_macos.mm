@@ -242,7 +242,11 @@ fragment float4 glyph_fragment(
     texture2d<float> atlas [[texture(0)]],
     sampler atlas_sampler [[sampler(0)]]) {
     if (outside_clip(in.point, in.clip)) discard_fragment();
-    const float alpha = atlas.sample(atlas_sampler, in.uv).r * in.color.a;
+    float coverage = atlas.sample(atlas_sampler, in.uv).r;
+    // Gamma-space blending bloats light-on-dark glyphs; thin them like AppKit text does.
+    const float luma = dot(in.color.rgb, float3(0.2126, 0.7152, 0.0722));
+    coverage = pow(coverage, mix(1.0, 1.45, smoothstep(0.35, 0.85, luma)));
+    const float alpha = coverage * in.color.a;
     return float4(in.color.rgb * alpha, alpha);
 }
 )MSL";

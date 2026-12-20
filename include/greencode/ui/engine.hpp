@@ -348,6 +348,9 @@ enum class IconId : uint16_t {
     ArrowRight,
     ChevronUp,
     SplitPane,
+    Layout,        // composer side-panel toggle (Synara)
+    CircleDashed,  // pending plan step
+    Stack,         // grouped tool calls
     Globe,
     CodeReview,
     HelpCircle,

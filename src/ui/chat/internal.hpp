@@ -286,6 +286,8 @@ enum class HitKind : uint8_t {
     ErrorCopy,         // "Copy error": a = error turn index, payload = error text (stale guard)
     ErrorRetry,        // "Retry": a = error turn index, payload = failed prompt (stale guard)
     ProjectButton,     // hero/composer project chip: opens the shared project picker
+    ComposerPanels,    // open/close the Plan side panel (Synara)
+    ComposerTasks,     // "0/3 tasks" chip above the composer: opens the Plan panel
 };
 
 struct HitRegion {
@@ -583,6 +585,9 @@ struct ChatCtx {
     // Independent composer trays (including a project picker) can remain
     // visible/anchored without inferring promotion from transcript contents.
     bool minimal_draft_chrome = false;
+    bool has_plan = false;      // the thread has a plan: show the Plan panel button
+    Rect tasks_chip_rect;       // "N/M tasks" chip while a plan is in progress
+    std::string tasks_chip_label;
 
     // Queued follow-up strip (synara-style per-message Steer/Edit/Delete),
     // docked above the permission banner / composer tray. The queue is polled

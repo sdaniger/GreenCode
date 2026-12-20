@@ -511,6 +511,7 @@ struct ShellHits {
     Rect sidebar_filter{};
     Rect sidebar_header_chevron{};
     std::vector<KeyedHit> sidebar_projects{};
+    std::vector<KeyedHit> sidebar_project_new{};  // hover button, key = project path
     std::vector<KeyedHit> sidebar_threads{};  // key = session id
     std::vector<KeyedHit> sidebar_thread_pin{};
     std::vector<KeyedHit> sidebar_thread_archive{};
@@ -544,6 +545,7 @@ struct ShellHits {
     Rect thread_menu_custom_field{};            // custom snooze duration input
     std::vector<KeyedHit> sidebar_show_more{};
     Rect sidebar_chats_header{};
+    Rect sidebar_chats_list{};  // scrollable rows inside the pinned Chats footer
     Rect settings_back{};
     struct SettingsHit {
         Rect rect{};
@@ -1313,6 +1315,7 @@ struct ShellView::Impl {
 
     // Sidebar scroll offset (px).
     float sidebar_scroll = 0.f;
+    float chats_scroll = 0.f;  // pinned Chats footer list
 
     // Command palette state.
     std::string palette_query;

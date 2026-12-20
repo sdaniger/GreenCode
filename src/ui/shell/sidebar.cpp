@@ -616,6 +616,31 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
     hide_empty_drafts(snoozed_ptrs);
     group_sessions(st, active_ptrs, groups, unassigned);
 
+    // Chats footer, pinned to the sidebar bottom like Synara. Measured first so
+    // the scrolling sections above are clipped to end where it starts.
+    std::vector<const SessionMeta*> visible_chats;
+    for (const SessionMeta* meta : unassigned) {
+        if (thread_visible(*meta)) visible_chats.push_back(meta);
+    }
+    const Rect panel = layout.sidebar;
+    const bool show_chats = !visible_chats.empty() || st.sidebar_filter.empty();
+    const bool chats_open = !st.collapsed_projects[kChatsKey];  // open by default
+    const bool chats_all = st.expanded_projects[kChatsKey];
+    const size_t chat_rows =
+        !chats_open ? 0
+        : chats_all ? visible_chats.size()
+                    : std::min(shell::kSidebarThreadPreview, visible_chats.size());
+    float footer_h = 0.f;
+    if (show_chats) {
+        footer_h = 6.f + shell::kSidebarRowHeight + 8.f +
+                   static_cast<float>(chat_rows) * shell::kSidebarThreadRowHeight +
+                   (chats_open && visible_chats.size() > shell::kSidebarThreadPreview ? 24.f : 0.f);
+        // A long Chats list scrolls inside the footer, capped at 45% of the panel.
+        footer_h = std::min(footer_h, panel.h * 0.45f);
+    }
+    const Rect footer{panel.x, panel.bottom() - footer_h, panel.w, footer_h};
+    r.push_clip({panel.x, panel.y, panel.w, std::max(0.f, panel.h - footer_h)});
+
     // Projects section.
     render_section_header("Projects");
     for (auto& g : groups) {
@@ -638,10 +663,19 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
                         {row.x + 4.f, row.y + (row.h - 15.f) * 0.5f, 15.f, 15.f},
                         hovered ? tk.text_secondary : tk.text_tertiary);
             const std::string name = shell::path_basename(g.path);
+            const float name_w = hovered ? w - 56.f : w - 32.f;  // room for the hover button
             r.push_clipped_text(
-                shell::ellipsize(r, name, w - 32.f, metrics::TEXT_UI, FontStyle::UiMedium),
-                {row.x + 24.f, row.y, w - 28.f, row.h}, metrics::TEXT_UI, tk.text_secondary,
+                shell::ellipsize(r, name, name_w, metrics::TEXT_UI, FontStyle::UiMedium),
+                {row.x + 24.f, row.y, name_w + 4.f, row.h}, metrics::TEXT_UI, tk.text_secondary,
                 FontStyle::UiMedium, true);
+            if (hovered) {
+                // Synara: hovering a project offers "new thread in this project".
+                const Rect btn{row.right() - 26.f, row.y + (row.h - 22.f) * 0.5f, 22.f, 22.f};
+                if (btn.contains(mp)) r.push_quad(btn, tk.list_hover, metrics::RADIUS_SM);
+                r.draw_icon(IconId::NewThread, btn.inset(4.f),
+                            btn.contains(mp) ? tk.foreground : tk.text_tertiary);
+                H.sidebar_project_new.push_back({btn, g.path.string()});
+            }
             H.sidebar_projects.push_back({row, g.key});
             y += row.h;
         }
@@ -662,36 +696,6 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
         if (visible_threads.size() > shell::kSidebarThreadPreview) {
             render_show_more(x + shell::kSidebarThreadIndent, w - shell::kSidebarThreadIndent,
                              g.key, expanded);
-        }
-        y += 4.f;
-    }
-
-    // ── Chats section: threads outside every listed project ────────────────
-    std::vector<const SessionMeta*> visible_chats;
-    for (const SessionMeta* meta : unassigned) {
-        if (thread_visible(*meta)) visible_chats.push_back(meta);
-    }
-    if (!visible_chats.empty() || st.sidebar_filter.empty()) {
-        const Rect header{x, y, w, shell::kSidebarRowHeight};
-        const bool hovered = header.contains(mp);
-        if (hovered) r.push_quad(header, tk.list_hover, metrics::RADIUS_SM);
-        r.push_clipped_text("Chats", {header.x + 4.f, header.y, w - 40.f, header.h},
-                            metrics::TEXT_UI_SM, tk.text_tertiary, FontStyle::UiSemiBold, true);
-        r.draw_icon(IconId::ChevronRightSm,
-                    {header.right() - 20.f, header.y + (header.h - 12.f) * 0.5f, 12.f, 12.f},
-                    tk.text_tertiary);
-        H.sidebar_chats_header = header;
-        y += header.h;
-
-        const bool expanded = st.expanded_projects[kChatsKey];
-        const size_t limit =
-            expanded ? visible_chats.size()
-                     : std::min(shell::kSidebarThreadPreview, visible_chats.size());
-        for (size_t i = 0; i < limit; ++i) {
-            render_thread_row(x + 4.f, w - 4.f, *visible_chats[i]);
-        }
-        if (visible_chats.size() > shell::kSidebarThreadPreview) {
-            render_show_more(x + 4.f, w - 4.f, kChatsKey, expanded);
         }
         y += 4.f;
     }
@@ -1135,6 +1139,71 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
         }
         y += 4.f;
     }
+
+    const float content_end = y;
+    r.pop_clip();  // end clip above the pinned Chats footer
+    if (!show_chats) {
+        H.sidebar_chats_header = Rect{};
+        H.sidebar_chats_list = Rect{};
+        return;
+    }
+
+    // ── Pinned Chats footer: threads outside every listed project ──────────
+    r.push_clip(footer);
+    y = footer.y + 6.f;
+    {
+        const float label_w = r.measure_text("Chats", metrics::TEXT_UI, FontStyle::Ui).w;
+        const Rect header{x, y, std::min(w, label_w + 34.f), shell::kSidebarRowHeight};
+        const bool hovered = header.contains(mp);
+        if (hovered) r.push_quad(header, tk.list_hover, metrics::RADIUS_SM);
+        const Color fg = hovered ? tk.text_secondary : tk.text_tertiary;
+        r.push_clipped_text("Chats", {header.x + 4.f, header.y, label_w + 2.f, header.h},
+                            metrics::TEXT_UI, fg, FontStyle::Ui, true);
+        r.draw_icon(chats_open ? IconId::ChevronDown : IconId::ChevronRightSm,
+                    {header.x + 4.f + label_w + 6.f, header.y + (header.h - 12.f) * 0.5f, 12.f,
+                     12.f},
+                    fg);
+        H.sidebar_chats_header = header;
+        y += header.h;
+    }
+    const Rect list{footer.x, y, footer.w, std::max(0.f, footer.bottom() - y)};
+    const float list_h = static_cast<float>(chat_rows) * shell::kSidebarThreadRowHeight +
+                         (chats_open && visible_chats.size() > shell::kSidebarThreadPreview ? 24.f
+                                                                                            : 0.f);
+    chats_scroll = std::clamp(chats_scroll, 0.f, std::max(0.f, list_h + 8.f - list.h));
+    H.sidebar_chats_list = list;
+    r.push_clip(list);
+    const size_t first_hit = H.sidebar_threads.size();
+    const size_t first_more = H.sidebar_show_more.size();
+    const size_t first_pin = H.sidebar_thread_pin.size();
+    const size_t first_archive = H.sidebar_thread_archive.size();
+    y -= chats_scroll;
+    for (size_t i = 0; i < chat_rows; ++i) {
+        render_thread_row(x + 4.f, w - 4.f, *visible_chats[i]);
+    }
+    if (chats_open && visible_chats.size() > shell::kSidebarThreadPreview) {
+        render_show_more(x + 4.f, w - 4.f, kChatsKey, chats_all);
+    }
+    r.pop_clip();
+    // Trim row hits to the visible list so rows under the Chats header can't take its clicks.
+    auto trim = [&](std::vector<shell::ShellHits::KeyedHit>& v, size_t from) {
+        for (size_t i = from; i < v.size(); ++i) {
+            Rect& rc = v[i].rect;
+            const float top = std::max(rc.y, list.y);
+            const float bottom = std::min(rc.bottom(), list.bottom());
+            rc.y = top;
+            rc.h = bottom - top;
+        }
+        v.erase(std::remove_if(v.begin() + static_cast<std::ptrdiff_t>(from), v.end(),
+                               [](const auto& h) { return h.rect.h <= 0.f; }),
+                v.end());
+    };
+    trim(H.sidebar_threads, first_hit);
+    trim(H.sidebar_show_more, first_more);
+    trim(H.sidebar_thread_pin, first_pin);
+    trim(H.sidebar_thread_archive, first_archive);
+    r.pop_clip();
+    y = content_end + footer_h;  // scroll range keeps the pinned footer out of the list
 }
 
 // ---------------------------------------------------------------------------
@@ -1268,6 +1337,12 @@ bool ShellView::Impl::event_sidebar(const InputEvent& ev) {
                 st.search_focused = true;
                 return true;
             }
+            for (const auto& h : H.sidebar_project_new) {
+                if (h.rect.contains(p)) {
+                    (void)st.create_new_thread(std::filesystem::path(h.key));
+                    return true;
+                }
+            }
             for (const auto& h : H.sidebar_projects) {
                 if (h.rect.contains(p)) {
                     st.collapsed_projects[h.key] = !st.collapsed_projects[h.key];
@@ -1308,7 +1383,7 @@ bool ShellView::Impl::event_sidebar(const InputEvent& ev) {
                 return true;
             }
             if (H.sidebar_chats_header.contains(p)) {
-                st.expanded_projects[kChatsKey] = !st.expanded_projects[kChatsKey];
+                st.collapsed_projects[kChatsKey] = !st.collapsed_projects[kChatsKey];
                 return true;
             }
             if (H.sidebar_snoozed_header.contains(p)) {
@@ -1414,6 +1489,10 @@ bool ShellView::Impl::event_sidebar(const InputEvent& ev) {
             }
             return false;
         case InputEvent::Type::Scroll:
+            if (H.sidebar_chats_list.contains(ev.pos)) {
+                chats_scroll = std::max(0.f, chats_scroll - ev.delta.y);  // clamped at render
+                return true;
+            }
             if (H.sidebar_panel.contains(ev.pos)) {
                 const float max_scroll =
                     std::max(0.f, H.sidebar_content_height - H.sidebar_panel.h);

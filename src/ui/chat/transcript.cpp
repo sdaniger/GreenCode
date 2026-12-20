@@ -56,7 +56,9 @@ uint64_t turn_content_hash(ChatCtx& ctx, const TranscriptTurn& t, size_t idx, bo
         fnv1a_mix(h, e.output);
         h ^= static_cast<uint64_t>(e.running) << 16;
         h ^= static_cast<uint64_t>(e.is_error) << 17;
-        h ^= static_cast<uint64_t>(ctx.expanded_outputs.count(e.id) != 0) << 18;
+        // Mixed (not XOR'd into one bit) so two toggled rows can't cancel out.
+        fnv1a_mix(h, ctx.expanded_outputs.count(e.id) != 0 ? "o1" : "o0");
+        fnv1a_mix(h, ctx.expanded_outputs.count("grp:" + e.id) != 0 ? "g1" : "g0");  // work_log group rows
         h ^= e.started_ms;
         h ^= e.finished_ms * 0x100000001B3ull;
     }

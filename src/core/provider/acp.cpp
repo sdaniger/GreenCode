@@ -342,6 +342,7 @@ private:
     std::map<std::string, Json> tool_calls_;  // first update of each, for permission prompts that omit fields
     std::set<std::string> open_tools_;
     std::string plan_;
+    std::string plan_id_;  // stable per turn so live updates and the final entry match
 
     std::mutex steer_mu_;
     std::vector<std::string> steer_queue_;
@@ -832,8 +833,17 @@ private:
         } else if (type == "tool_call" || type == "tool_call_update") {
             on_tool(update);
         } else if (type == "plan") {
-            std::lock_guard<std::mutex> lk(state_mu_);
-            plan_ = plan_text(update["entries"]);
+            Event ev;
+            ev.kind = Event::Kind::PlanUpdate;
+            ev.name = "Plan";
+            {
+                std::lock_guard<std::mutex> lk(state_mu_);
+                plan_ = plan_text(update["entries"]);
+                if (plan_id_.empty()) plan_id_ = "acp-plan-" + std::to_string(next_id_);
+                ev.id = plan_id_;
+                ev.text = plan_;
+            }
+            emit(std::move(ev));
         } else if (type == "current_mode_update") {
             std::lock_guard<std::mutex> lk(state_mu_);
             modes_.current = update.get_str("currentModeId");
@@ -893,12 +903,14 @@ private:
         std::set<std::string> open;
         std::map<std::string, std::string> titles;
         std::string plan;
+        std::string plan_id;
         {
             std::lock_guard<std::mutex> lk(state_mu_);
             open.swap(open_tools_);
             titles.swap(tool_titles_);
             tool_calls_.clear();
             plan.swap(plan_);
+            plan_id.swap(plan_id_);
         }
         for (const std::string& id : open) {
             Event ev;
@@ -910,7 +922,7 @@ private:
             emit(std::move(ev));
         }
         if (plan.empty()) return;
-        const std::string id = "acp-plan-" + std::to_string(next_id_);
+        const std::string id = plan_id.empty() ? "acp-plan-" + std::to_string(next_id_) : std::move(plan_id);
         Event start;
         start.kind = Event::Kind::ToolStart;
         start.id = id;
