@@ -12815,3 +12815,119 @@ TEST(ui_plan_steps_parse_acp_and_todo_write) {
     rt.turns.emplace_back().work_logs = {todo};
     ASSERT_TRUE(latest_plan_entry(rt) == &rt.turns[1].work_logs[0]);
 }
+
+TEST(backend_commands_save_and_load_roundtrip) {
+    TestHomeGuard home("gc_backend_commands_roundtrip");
+    std::vector<BackendCommand> cmds = {
+        {"goal", "/goal <criteria>", "Run until done"},
+        {"swarm", "/swarm <task>", "Launch parallel agents"},
+    };
+    save_backend_commands("antigravity", cmds);
+    auto loaded = load_backend_commands();
+    ASSERT_TRUE(loaded.count("antigravity") == 1u);
+    ASSERT_EQ(loaded["antigravity"].size(), size_t(2));
+    ASSERT_EQ(loaded["antigravity"][0].name, std::string("goal"));
+    ASSERT_EQ(loaded["antigravity"][1].usage, std::string("/swarm <task>"));
+    ASSERT_EQ(loaded["antigravity"][1].description, std::string("Launch parallel agents"));
+}
+
+TEST(desktop_start_goal_turn_from_draft_promotes_and_arms) {
+    TestHomeGuard home("gc_desktop_start_goal_draft");
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(draft_test_config(), store, nullptr);
+    state.active_cwd = home.dir;
+    state.reload_sessions();
+
+    // Create an unsaved ephemeral draft and start a goal through the UI helper.
+    const std::string draft_id = state.create_new_thread(home.dir);
+    ASSERT_TRUE(!draft_id.empty());
+    ASSERT_TRUE(state.is_ephemeral_draft(draft_id));
+    ASSERT_FALSE(state.start_goal_turn("   "));  // blank rejected
+    ASSERT_TRUE(state.is_ephemeral_draft(draft_id));
+
+    ASSERT_TRUE(state.start_goal_turn("finish all checks"));
+    ASSERT_FALSE(state.is_ephemeral_draft(draft_id));
+    auto rt = state.active_runtime();
+    ASSERT_TRUE(rt != nullptr && rt->agent != nullptr);
+    rt->agent->wait_idle();
+    ASSERT_TRUE(rt->agent->goal_armed());
+    auto persisted = store->load_meta(draft_id);
+    ASSERT_OK(persisted);
+    ASSERT_TRUE(persisted.value().goal.has_value());
+    ASSERT_EQ(persisted.value().goal->criteria, std::string("finish all checks"));
+
+    // Drain Done: immediately dispatches the first autonomous goal turn.
+    state.poll_agent_events();
+    ASSERT_TRUE(rt->running);
+    rt->agent->wait_idle();
+    state.poll_agent_events();
+    ASSERT_FALSE(rt->running);
+    auto paused = store->load_meta(draft_id);
+    ASSERT_OK(paused);
+    ASSERT_TRUE(paused.value().goal.has_value());
+    ASSERT_TRUE(paused.value().goal->paused);  // unknown provider fails closed
+}
+
+TEST(desktop_composer_slash_allows_external_backend_and_skills) {
+    TestHomeGuard home("gc_composer_slash_ext_skill");
+    const fs::path skill_dir = home.dir / ".greencode" / "skills" / "my-review";
+    fs::create_directories(skill_dir);
+    {
+        std::ofstream f(skill_dir / "SKILL.md");
+        f << "---\nname: my-review\ndescription: Review diffs\n---\nCheck edge cases.\n";
+    }
+    auto store = std::make_shared<SessionStore>(2);
+    Config cfg = draft_test_config();
+    BackendCfg ext;
+    ext.name = "antigravity";
+    ext.command = {"nonexistent-agy-bin"};
+    ext.available = true;
+    ext.enabled = true;
+    cfg.backends.push_back(ext);
+    ui::AppState state(cfg, store, nullptr);
+    state.active_cwd = home.dir;
+    state.reload_sessions();
+
+    ui::chat::ChatCtx ctx(state);
+    // 1. Native blocks unknown slash commands without clearing the draft.
+    ctx.composer.text = "/boguscmd";
+    ui::chat::composer_send(ctx);
+    ASSERT_EQ(ctx.composer.text, std::string("/boguscmd"));
+    ASSERT_TRUE(!state.toasts.empty());
+    ASSERT_TRUE(state.toasts.back().is_error);
+
+    // 2. Local skill resolves and is sent (with instructions expanded) on native.
+    ctx.composer.text = "/my-review check parser";
+    ui::chat::composer_send(ctx);
+    ASSERT_TRUE(ctx.composer.text.empty());
+    auto rt = state.active_runtime();
+    ASSERT_TRUE(rt != nullptr);
+    rt->agent->wait_idle();
+    state.poll_agent_events();
+    auto full = store->load_full(state.active_session_id);
+    ASSERT_OK(full);
+    ASSERT_TRUE(!full.value().messages.empty());
+    std::string sent_text;
+    for (const auto& b : full.value().messages.front().content)
+        if (b.kind == Block::Kind::Text) sent_text += b.text;
+    ASSERT_TRUE(sent_text.find("Check edge cases.") != std::string::npos);
+    ASSERT_TRUE(sent_text.find("check parser") != std::string::npos);
+
+    // 3. External backend allows arbitrary slash commands like /swarm verbatim.
+    state.open_thread(state.create_new_thread(home.dir));
+    state.set_active_model("antigravity");
+    ctx.composer.text = "/swarm audit codebase";
+    ui::chat::composer_send(ctx);
+    ASSERT_TRUE(ctx.composer.text.empty());
+    auto ert = state.active_runtime();
+    ASSERT_TRUE(ert != nullptr);
+    ert->agent->wait_idle();
+    state.poll_agent_events();
+    auto efull = store->load_full(state.active_session_id);
+    ASSERT_OK(efull);
+    ASSERT_TRUE(!efull.value().messages.empty());
+    std::string esent;
+    for (const auto& b : efull.value().messages.front().content)
+        if (b.kind == Block::Kind::Text) esent += b.text;
+    ASSERT_EQ(esent, std::string("/swarm audit codebase"));
+}

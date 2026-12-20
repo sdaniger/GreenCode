@@ -343,7 +343,8 @@ std::vector<AccessibilityNode> make_live_accessibility_nodes_from_snapshots(
                                                 hub_confirm_open;
     const bool overlay_active = state.command_palette_open ||
         state.shortcuts_modal_open || state.model_picker_open ||
-        state.access_picker_open || project_picker_open || hub_confirm_open ||
+        state.access_picker_open || state.plus_menu_open || project_picker_open ||
+        hub_confirm_open ||
         !state.toasts.empty() ||
         !shell.menu_thread_id.empty() ||
         !shell.open_usage_provider.empty() || !shell.renaming_id.empty() ||
@@ -858,7 +859,7 @@ int main(int argc, char* argv[]) {
                                                : InspectorDock::MediaView{};
             if (state.command_palette_open || state.shortcuts_modal_open ||
                 state.model_picker_open || state.access_picker_open ||
-                project_picker_is_open(state)) {
+                state.plus_menu_open || project_picker_is_open(state)) {
                 media = {};
             }
             window->show_media(media.path, media.rect, media.video);
@@ -887,11 +888,12 @@ int main(int argc, char* argv[]) {
                 }
             }
 
-            // 2. Chat overlays (model picker, access picker).
+            // 2. Chat overlays (model picker, access picker, plus menu).
             if (!handled &&
                 (state.route == RouteKind::Home ||
                  state.route == RouteKind::Thread) &&
-                (state.model_picker_open || state.access_picker_open)) {
+                (state.model_picker_open || state.access_picker_open ||
+                 state.plus_menu_open)) {
                 handled = chat.handle_event(ev, layout->main_rect);
                 if (handled) {
                     window->request_redraw();

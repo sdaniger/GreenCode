@@ -832,6 +832,66 @@ void save_backend_models(const std::string& backend, const std::vector<std::stri
     if (ec) std::filesystem::remove(tmp, ec);
 }
 
+namespace {
+std::filesystem::path backend_commands_path() { return home_dir() / "backend-commands.json"; }
+
+Json read_backend_commands_json() {
+    std::ifstream in(backend_commands_path(), std::ios::binary);
+    if (!in) return Json::object();
+    std::stringstream ss;
+    ss << in.rdbuf();
+    auto parsed = Json::parse(ss.str());
+    return parsed && parsed->is_object() ? std::move(*parsed) : Json::object();
+}
+}  // namespace
+
+std::map<std::string, std::vector<BackendCommand>> load_backend_commands() {
+    std::map<std::string, std::vector<BackendCommand>> out;
+    const Json root = read_backend_commands_json();
+    for (const auto& [backend, list] : root.as_object()) {
+        if (!list.is_array()) continue;
+        auto& cmds = out[backend];
+        for (const Json& entry : list.as_array()) {
+            if (!entry.is_object()) continue;
+            BackendCommand cmd;
+            cmd.name = entry.get_str("name");
+            if (cmd.name.empty()) continue;
+            cmd.usage = entry.get_str("usage");
+            cmd.description = entry.get_str("description");
+            cmds.push_back(std::move(cmd));
+        }
+    }
+    return out;
+}
+
+void save_backend_commands(std::string_view backend, const std::vector<BackendCommand>& commands) {
+    if (backend.empty()) return;
+    Json root = read_backend_commands_json();
+    Json arr = Json::array();
+    for (const BackendCommand& cmd : commands) {
+        if (cmd.name.empty()) continue;
+        Json obj = Json::object();
+        obj["name"] = cmd.name;
+        if (!cmd.usage.empty()) obj["usage"] = cmd.usage;
+        if (!cmd.description.empty()) obj["description"] = cmd.description;
+        arr.push_back(std::move(obj));
+    }
+    root[std::string(backend)] = std::move(arr);
+
+    const auto path = backend_commands_path();
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    const auto tmp =
+        path.parent_path() / ("backend-commands." + std::to_string(getpid()) + ".tmp");
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) return;
+        out << root.dump();
+    }
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) std::filesystem::remove(tmp, ec);
+}
+
 std::optional<std::pair<std::string, std::string>> Config::backend_spec(std::string_view spec) const {
     for (const auto& b : backends) {
         if (spec == b.name) return std::pair{b.name, std::string()};

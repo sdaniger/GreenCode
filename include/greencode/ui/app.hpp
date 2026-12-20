@@ -164,6 +164,7 @@ public:
     bool shortcuts_modal_open = false;
     bool model_picker_open = false;
     bool access_picker_open = false;
+    bool plus_menu_open = false;
     bool search_focused = false;
     std::string sidebar_filter;
 
@@ -238,6 +239,8 @@ public:
     std::optional<std::string> recall_last_queued();
     void cancel_active_turn();
     void answer_permission(Decision d);
+    bool start_goal_turn(const std::string& criteria);
+    bool control_active_goal(std::string_view action);
 
     void set_active_model(const std::string& model_spec);
     void set_active_mode(PermissionMode mode);

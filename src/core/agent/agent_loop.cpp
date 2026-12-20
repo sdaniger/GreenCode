@@ -533,6 +533,11 @@ bool AgentSession::goal_armed() const {
     return goal_armed_locked();
 }
 
+uint32_t AgentSession::goal_continuation_count() const {
+    std::lock_guard<std::mutex> lock(state_mu_);
+    return goal_continuation_count_;
+}
+
 Result<SessionMeta> AgentSession::mutate_queue(const QueueUpdate& update) {
     // Fail closed before apply_pending_queue_commands: even that read path can
     // create command/lock sidecars for an untouched desktop draft.

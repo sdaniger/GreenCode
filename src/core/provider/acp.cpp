@@ -844,6 +844,22 @@ private:
                 ev.text = plan_;
             }
             emit(std::move(ev));
+        } else if (type == "available_commands_update") {
+            std::vector<BackendCommand> cmds;
+            for (const Json& entry : update["availableCommands"].as_array()) {
+                std::string cmd_name = entry.get_str("name");
+                if (cmd_name.empty()) continue;
+                BackendCommand cmd;
+                cmd.name = cmd_name;
+                cmd.description = entry.get_str("description");
+                std::string hint;
+                if (entry.contains("input") && entry["input"].is_object()) {
+                    hint = entry["input"].get_str("hint");
+                }
+                cmd.usage = "/" + cmd_name + (hint.empty() ? "" : " " + hint);
+                cmds.push_back(std::move(cmd));
+            }
+            if (!cmds.empty()) save_backend_commands(name(), cmds);
         } else if (type == "current_mode_update") {
             std::lock_guard<std::mutex> lk(state_mu_);
             modes_.current = update.get_str("currentModeId");

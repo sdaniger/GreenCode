@@ -3,6 +3,8 @@
 #include <cctype>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 
 namespace greencode::ui::chat {
 namespace {
@@ -22,6 +24,11 @@ constexpr float kBottomRowH = 30.f;       // send/mic/attach button size
 constexpr float kLeadW = kBottomRowH + 6.f;               // attach button
 constexpr float kPanelsW = kBottomRowH + 2.f;             // Plan panel button (only with a plan)
 constexpr float kTasksChipH = 26.f;
+constexpr float kGoalBarH = 34.f;
+constexpr float kPlusMenuW = 248.f;
+constexpr float kPlusMenuRowH = 30.f;
+constexpr float kPlusMenuPad = 6.f;
+constexpr size_t kSlashPopMaxRows = 10;
 constexpr float kTrailW = 2.f * kBottomRowH + 4.f + 6.f;  // mic + send column
 constexpr float kMaxVisualLines = 7.f;
 constexpr float kBannerH = 44.f;
@@ -54,21 +61,52 @@ constexpr const char* kEffortValues[4] = {"low", "medium", "high", "max"};
 struct SlashCmd {
     const char* name;
     const char* desc;
+    bool insert_only;
 };
 
 const SlashCmd kSlashCmds[] = {
-    {"help", "Show keyboard shortcuts"},
-    {"clear", "Start a fresh thread"},
-    {"compact", "Compact the conversation context"},
-    {"plan", "Switch to plan mode"},
-    {"full", "Switch to full access"},
-    {"ask", "Ask before edits"},
-    {"readonly", "Switch to read-only mode"},
-    {"model", "Open the model picker"},
-    {"new", "Start a new thread"},
-    {"fork", "Fork this thread"},
+    {"goal", "Run autonomously until criteria are met", true},
+    {"side", "Ask a side question without context pollution", true},
+    {"plan", "Switch to plan mode", false},
+    {"full", "Switch to full access", false},
+    {"ask", "Ask before edits", false},
+    {"readonly", "Switch to read-only mode", false},
+    {"model", "Open the model picker", false},
+    {"compact", "Compact the conversation context", false},
+    {"clear", "Start a fresh thread", false},
+    {"new", "Start a new thread", false},
+    {"fork", "Fork this thread", false},
+    {"usage", "Show session token usage", true},
+    {"export", "Export transcript to Markdown/HTML", true},
+    {"help", "Show keyboard shortcuts", false},
 };
 constexpr size_t kSlashCmdCount = sizeof(kSlashCmds) / sizeof(kSlashCmds[0]);
+
+// Cached skill discovery (5s per cwd) and external backend command cache (2s).
+const std::vector<Skill>& cached_workspace_skills(const std::filesystem::path& cwd) {
+    static std::string s_skill_cwd;
+    static uint64_t s_skill_ms = 0;
+    static std::vector<Skill> s_skills;
+    const uint64_t now = unix_time_ms();
+    const std::string key = cwd.string();
+    if (key != s_skill_cwd || now - s_skill_ms > 5000) {
+        s_skill_cwd = key;
+        s_skill_ms = now;
+        s_skills = key.empty() ? std::vector<Skill>{} : discover_skills(cwd);
+    }
+    return s_skills;
+}
+
+const std::map<std::string, std::vector<BackendCommand>>& cached_ext_backend_commands() {
+    static uint64_t s_cmd_ms = 0;
+    static std::map<std::string, std::vector<BackendCommand>> s_cmds;
+    const uint64_t now = unix_time_ms();
+    if (s_cmd_ms == 0 || now - s_cmd_ms > 2000) {
+        s_cmd_ms = now;
+        s_cmds = load_backend_commands();
+    }
+    return s_cmds;
+}
 
 std::string lower_copy(std::string_view s) {
     std::string out(s);
@@ -76,21 +114,68 @@ std::string lower_copy(std::string_view s) {
     return out;
 }
 
+void rebuild_slash_items(ChatCtx& ctx) {
+    ComposerState& c = ctx.composer;
+    c.slash_items.clear();
+    std::set<std::string> seen;
+    auto push_unique = [&](ComposerState::SlashPopupItem item) {
+        const std::string lk = lower_copy(item.name);
+        if (lk.empty() || !seen.insert(lk).second) return;
+        c.slash_items.push_back(std::move(item));
+    };
+    for (size_t k = 0; k < kSlashCmdCount; ++k) {
+        push_unique({kSlashCmds[k].name, kSlashCmds[k].desc, "", kSlashCmds[k].insert_only, false, {}});
+    }
+    for (const Skill& sk : cached_workspace_skills(ctx.state.active_cwd)) {
+        push_unique({sk.name, sk.description.empty() ? "Skill" : sk.description, "skill", true,
+                     true, sk.path});
+    }
+    const std::string backend = current_backend(ctx);
+    if (!backend.empty() && backend != "native") {
+        const auto& all_cmds = cached_ext_backend_commands();
+        if (auto it = all_cmds.find(backend); it != all_cmds.end()) {
+            for (const BackendCommand& bc : it->second) {
+                push_unique({bc.name, bc.description.empty() ? bc.usage : bc.description, backend,
+                             true, false, {}});
+            }
+        }
+    }
+}
+
+std::optional<Skill> find_local_skill(const std::filesystem::path& cwd, std::string_view cmd_lower) {
+    for (const Skill& sk : cached_workspace_skills(cwd)) {
+        if (lower_copy(sk.name) == cmd_lower) return sk;
+    }
+    return std::nullopt;
+}
+
+std::string expand_local_skill_prompt(const Skill& sk, const std::string& trailing) {
+    constexpr size_t kSkillMaxBytes = 16 * 1024;
+    std::string body;
+    std::ifstream in(sk.path, std::ios::binary);
+    if (in) {
+        body.resize(kSkillMaxBytes);
+        in.read(body.data(), static_cast<std::streamsize>(body.size()));
+        body.resize(static_cast<size_t>(in.gcount()));
+    }
+    std::string out = "Apply skill \"" + sk.name + "\"";
+    if (!sk.path.empty()) out += " (" + sk.path.generic_string() + ")";
+    if (!body.empty()) {
+        out += ":\n\n" + body;
+        if (body.size() == kSkillMaxBytes) out += "\n[...truncated]";
+    }
+    if (!trailing.empty()) out += "\n\nUser request:\n" + trailing;
+    return out;
+}
+
 // Recognition test for the composer_send() slash guard (expects a lowercased
-// name without the leading '/'). Covers only the commands run_slash_command()
-// dispatches in the UI: a name is recognized if it is listed in the popup
-// table (kSlashCmds) or handled by that dispatcher's if-chain. Keep
-// kDispatchedCmds in sync with the if-chain so a dispatcher-only command is
-// never mistaken for unknown text. The core's own local commands
-// (AgentSession::is_slash_command) are checked separately in composer_send().
+// name without the leading '/'). Covers UI-dispatched commands (those where
+// insert_only is false).
 bool slash_command_recognized(std::string_view name) {
     static const char* kDispatchedCmds[] = {"help", "new", "clear", "fork", "plan",
                                             "full", "ask", "readonly", "model", "compact"};
     for (const char* d : kDispatchedCmds) {
         if (name == d) return true;
-    }
-    for (size_t k = 0; k < kSlashCmdCount; ++k) {
-        if (name == kSlashCmds[k].name) return true;
     }
     return false;
 }
@@ -633,10 +718,18 @@ void update_popups(ChatCtx& ctx) {
             c.slash_index = 0;
         }
         c.slash_token_start = i;
+        rebuild_slash_items(ctx);
         c.slash_matches.clear();
-        for (size_t k = 0; k < kSlashCmdCount; ++k) {
-            std::string name = lower_copy(kSlashCmds[k].name);
+        for (size_t k = 0; k < c.slash_items.size(); ++k) {
+            const std::string name = lower_copy(c.slash_items[k].name);
             if (q.empty() || name.rfind(q, 0) == 0) c.slash_matches.push_back(k);
+        }
+        // Fallback substring match when no prefix matches exist.
+        if (c.slash_matches.empty() && !q.empty()) {
+            for (size_t k = 0; k < c.slash_items.size(); ++k) {
+                const std::string name = lower_copy(c.slash_items[k].name);
+                if (name.find(q) != std::string::npos) c.slash_matches.push_back(k);
+            }
         }
         c.slash_open = !c.slash_matches.empty();
         if (c.slash_index >= c.slash_matches.size()) c.slash_index = 0;
@@ -663,18 +756,29 @@ void accept_at_candidate(ChatCtx& ctx, const std::string& path) {
 void accept_slash(ChatCtx& ctx, size_t match_pos) {
     ComposerState& c = ctx.composer;
     if (match_pos >= c.slash_matches.size()) return;
+    const size_t idx = c.slash_matches[match_pos];
+    if (idx >= c.slash_items.size()) return;
     preserve_live_draft_for_edit(ctx);
-    std::string name = kSlashCmds[c.slash_matches[match_pos]].name;
+    const ComposerState::SlashPopupItem item = c.slash_items[idx];
     size_t start = c.slash_token_start;
     size_t end = c.cursor;
+    c.slash_open = false;
+    c.clear_selection();
+    c.clear_history_recall();
+    if (item.insert_only) {
+        const std::string insert = "/" + item.name + " ";
+        if (start <= end && end <= c.text.size()) {
+            c.text.replace(start, end - start, insert);
+            c.cursor = start + insert.size();
+        }
+        update_popups(ctx);
+        return;
+    }
     if (start <= end && end <= c.text.size()) {
         c.text.erase(start, end - start);
         c.cursor = start;
     }
-    c.slash_open = false;
-    c.clear_selection();
-    c.clear_history_recall();
-    run_slash_command(ctx, name);
+    run_slash_command(ctx, item.name);
     update_popups(ctx);
 }
 
@@ -924,31 +1028,197 @@ void render_slash_popup(IRenderer& r, ChatCtx& ctx) {
     Rect tray = ctx.tray_rect;
     if (tray.empty()) return;
 
-    const float w = std::min(360.f, tray.w - 28.f);
+    const size_t total = c.slash_matches.size();
+    const size_t rows = std::min(total, kSlashPopMaxRows);
+    if (rows == 0) return;
+    size_t first = 0;
+    if (c.slash_index >= rows) first = std::min(total - rows, c.slash_index - rows + 1);
+
+    const float w = std::min(440.f, tray.w - 28.f);
     const float x = tray.x + 14.f;
     const float row_h = 26.f;
-    const size_t rows = c.slash_matches.size();
     const float h = static_cast<float>(rows) * row_h + 8.f;
-    Rect pop{x, tray.y - kGap - h, w, h};
+    Rect pop{x, ctx.composer_block_top - kGap - h, w, h};
 
     r.push_quad(pop, tk.popover_bg, 12.f, 1.f, tk.popover_border, 16.f);
     r.push_clip(pop.inset(1.f));
     const float nat = nat_line_h(r, metrics::TEXT_UI_SM, FontStyle::Ui);
-    for (size_t i = 0; i < rows; ++i) {
-        const SlashCmd& cmd = kSlashCmds[c.slash_matches[i]];
-        Rect row{pop.x + 4.f, pop.y + 4.f + static_cast<float>(i) * row_h, w - 8.f, row_h};
+    for (size_t vi = 0; vi < rows; ++vi) {
+        const size_t i = first + vi;
+        const size_t idx = c.slash_matches[i];
+        if (idx >= c.slash_items.size()) continue;
+        const ComposerState::SlashPopupItem& cmd = c.slash_items[idx];
+        Rect row{pop.x + 4.f, pop.y + 4.f + static_cast<float>(vi) * row_h, w - 8.f, row_h};
         const bool sel = (i == c.slash_index);
         if (sel) r.push_quad(row, tk.list_active, 6.f);
-        std::string name = "/";
-        name += cmd.name;
+        std::string name = "/" + cmd.name;
         draw_text(r, name, row.x + 8.f, row.y + (row_h - nat) * 0.5f, metrics::TEXT_UI_SM,
                   sel ? tk.foreground : tk.text_secondary, FontStyle::Mono);
         float nw = text_width(r, name, metrics::TEXT_UI_SM, FontStyle::Mono);
-        draw_text(r, cmd.desc, row.x + 8.f + nw + 12.f, row.y + (row_h - nat) * 0.5f,
-                  metrics::TEXT_UI_SM, tk.text_tertiary, FontStyle::Ui);
+        float badge_reserve = 0.f;
+        if (!cmd.badge.empty()) {
+            const float bw = text_width(r, cmd.badge, metrics::TEXT_UI_XS, FontStyle::UiMedium) + 10.f;
+            const Rect br{row.right() - 6.f - bw, row.y + (row_h - 16.f) * 0.5f, bw, 16.f};
+            r.push_quad(br, tk.foreground.with_alpha(0.08f), 4.f);
+            draw_text(r, cmd.badge, br.x + 5.f,
+                      br.y + (br.h - nat_line_h(r, metrics::TEXT_UI_XS, FontStyle::UiMedium)) * 0.5f,
+                      metrics::TEXT_UI_XS, tk.text_tertiary, FontStyle::UiMedium);
+            badge_reserve = bw + 12.f;
+        }
+        const float desc_x = row.x + 8.f + nw + 12.f;
+        const float desc_w = std::max(0.f, row.right() - 8.f - badge_reserve - desc_x);
+        if (desc_w > 20.f && !cmd.desc.empty()) {
+            draw_text(r, truncate_to_width(r, cmd.desc, metrics::TEXT_UI_SM, FontStyle::Ui, desc_w),
+                      desc_x, row.y + (row_h - nat) * 0.5f, metrics::TEXT_UI_SM, tk.text_tertiary,
+                      FontStyle::Ui);
+        }
         ctx.add_hit(row, HitKind::SlashSelect, static_cast<uint32_t>(i), cmd.name);
     }
     r.pop_clip();
+}
+
+void render_plus_menu(IRenderer& r, ChatCtx& ctx, Rect bounds) {
+    const Theme& tk = r.theme();
+    struct PlusMenuItem {
+        IconId icon;
+        const char* label;
+        const char* hint;
+        HitKind kind;
+        bool checked;
+    };
+    const PermissionMode mode = current_mode(ctx);
+    bool goal_on = ctx.composer.pending_goal_mode;
+    if (!goal_on && ctx.state.route == RouteKind::Thread) {
+        for (const auto& m : ctx.state.sessions) {
+            if (m.id == ctx.state.active_session_id && m.goal && !m.goal->paused) {
+                goal_on = true;
+                break;
+            }
+        }
+    }
+    const PlusMenuItem items[] = {
+        {IconId::File, "Add files & images\u2026", "", HitKind::PlusMenuFiles, false},
+        {IconId::Sparkles, "Goal", "Auto-loop", HitKind::PlusMenuGoal, goal_on},
+        {IconId::Layout, "Plan mode", "Read-only", HitKind::PlusMenuPlan,
+         mode == PermissionMode::Plan},
+        {IconId::Shield, "Full access", "Auto-approve", HitKind::PlusMenuFullAccess,
+         mode == PermissionMode::Full},
+        {IconId::Workflows, "Side chat", "/side", HitKind::PlusMenuSideChat, false},
+        {IconId::GitBranch, "New worktree thread", "", HitKind::PlusMenuWorktree, false},
+    };
+    constexpr size_t kItemCount = sizeof(items) / sizeof(items[0]);
+    const float h = 2.f * kPlusMenuPad + static_cast<float>(kItemCount) * kPlusMenuRowH;
+    const Rect anchor = ctx.plus_btn_rect.empty() ? ctx.composer_rect : ctx.plus_btn_rect;
+    float x = clampf(anchor.x, bounds.x + 8.f, std::max(bounds.x + 8.f, bounds.right() - kPlusMenuW - 8.f));
+    float y = anchor.y - 8.f - h;
+    if (y < bounds.y + 8.f) y = bounds.y + 8.f;
+    Rect pop{x, y, kPlusMenuW, h};
+    ctx.plus_menu_rect = pop;
+
+    r.push_quad(pop, tk.popover_bg, 12.f, 1.f, tk.popover_border, 20.f);
+    const float sz = metrics::TEXT_UI_SM;
+    const float nat = nat_line_h(r, sz, FontStyle::Ui);
+    float ry = pop.y + kPlusMenuPad;
+    for (size_t i = 0; i < kItemCount; ++i, ry += kPlusMenuRowH) {
+        const auto& it = items[i];
+        Rect row{pop.x + 5.f, ry, kPlusMenuW - 10.f, kPlusMenuRowH};
+        if (it.checked) r.push_quad(row, tk.list_active, 7.f);
+        const float cy = row.y + row.h * 0.5f;
+        r.draw_icon(it.icon, Rect{row.x + 8.f, cy - 6.5f, 13.f, 13.f},
+                    it.checked ? tk.accent : tk.text_secondary);
+        draw_text(r, it.label, row.x + 28.f, cy - nat * 0.5f, sz,
+                  it.checked ? tk.foreground : tk.text_secondary, FontStyle::Ui);
+        if (it.checked) {
+            r.draw_icon(IconId::Check, Rect{row.right() - 20.f, cy - 6.f, 12.f, 12.f}, tk.accent);
+        } else if (it.hint[0] != '\0') {
+            const float hw = text_width(r, it.hint, metrics::TEXT_UI_XS, FontStyle::Ui);
+            draw_text(r, it.hint, row.right() - 8.f - hw,
+                      cy - nat_line_h(r, metrics::TEXT_UI_XS, FontStyle::Ui) * 0.5f,
+                      metrics::TEXT_UI_XS, tk.text_tertiary, FontStyle::Ui);
+        }
+        ctx.add_hit(row, it.kind);
+    }
+}
+
+void render_goal_bar(IRenderer& r, ChatCtx& ctx) {
+    const Rect bar = ctx.goal_bar_rect;
+    if (bar.empty()) return;
+    const Theme& tk = r.theme();
+    const ComposerState& c = ctx.composer;
+    const float cy = bar.y + bar.h * 0.5f;
+    const float sz = metrics::TEXT_UI_SM;
+
+    if (c.pending_goal_mode) {
+        r.push_quad(bar, Color::mix(tk.card_bg, tk.accent, 0.08f), 10.f, 1.f,
+                    Color::mix(tk.border, tk.accent, 0.40f));
+        r.draw_icon(IconId::Sparkles, Rect{bar.x + 10.f, cy - 6.5f, 13.f, 13.f}, tk.accent);
+        const std::string msg = "Goal mode \u00b7 next message runs autonomously until met";
+        const Rect close_rc{bar.right() - 28.f, cy - 11.f, 22.f, 22.f};
+        draw_text(r, truncate_to_width(r, msg, sz, FontStyle::UiMedium, close_rc.x - (bar.x + 30.f)),
+                  bar.x + 29.f, cy - nat_line_h(r, sz, FontStyle::UiMedium) * 0.5f, sz,
+                  tk.foreground, FontStyle::UiMedium);
+        r.draw_icon(IconId::Close, close_rc.inset(5.f), tk.text_tertiary);
+        ctx.add_hit(close_rc, HitKind::GoalClear);
+        return;
+    }
+
+    std::optional<GoalState> goal;
+    for (const auto& m : ctx.state.sessions) {
+        if (m.id == ctx.state.active_session_id) {
+            goal = m.goal;
+            break;
+        }
+    }
+    if (!goal) return;
+
+    auto rt = ctx.state.active_runtime();
+    const bool armed = rt && rt->agent && rt->agent->goal_armed();
+    const uint32_t count = (rt && rt->agent) ? rt->agent->goal_continuation_count() : 0;
+    const bool paused = goal->paused;
+    const bool active_loop = !paused && armed;
+    const Color accent_col = active_loop ? tk.accent : (paused ? tk.text_tertiary : tk.warning);
+    const std::string status_label =
+        active_loop ? (count > 0 ? "Goal " + std::to_string(count) + "/" +
+                                       std::to_string(AgentSession::kGoalContinuationCap)
+                                 : "Goal")
+                    : (paused ? "Goal \u00b7 paused" : "Goal \u00b7 waiting");
+
+    r.push_quad(bar, Color::mix(tk.card_bg, accent_col, 0.06f), 10.f, 1.f,
+                Color::mix(tk.border, accent_col, 0.35f));
+
+    // Right-side action pills: [Pause|Resume] [Clear]
+    const float pill_h = 22.f;
+    const float clear_w = text_width(r, "Clear", metrics::TEXT_UI_XS, FontStyle::UiMedium) + 14.f;
+    const Rect clear_rc{bar.right() - 8.f - clear_w, cy - pill_h * 0.5f, clear_w, pill_h};
+    const char* toggle_lbl = active_loop ? "Pause" : "Resume";
+    const float toggle_w =
+        text_width(r, toggle_lbl, metrics::TEXT_UI_XS, FontStyle::UiMedium) + 14.f;
+    const Rect toggle_rc{clear_rc.x - 6.f - toggle_w, cy - pill_h * 0.5f, toggle_w, pill_h};
+
+    auto draw_goal_pill = [&](Rect rc, const char* lbl, HitKind kind, Color fg) {
+        r.push_quad(rc, tk.btn_secondary_bg, 6.f);
+        const float tw = text_width(r, lbl, metrics::TEXT_UI_XS, FontStyle::UiMedium);
+        draw_text(r, lbl, rc.x + (rc.w - tw) * 0.5f,
+                  rc.y + (rc.h - nat_line_h(r, metrics::TEXT_UI_XS, FontStyle::UiMedium)) * 0.5f,
+                  metrics::TEXT_UI_XS, fg, FontStyle::UiMedium);
+        ctx.add_hit(rc, kind);
+    };
+    draw_goal_pill(toggle_rc, toggle_lbl, active_loop ? HitKind::GoalPause : HitKind::GoalResume,
+                   tk.foreground);
+    draw_goal_pill(clear_rc, "Clear", HitKind::GoalClear, tk.text_secondary);
+
+    float gx = bar.x + 10.f;
+    r.push_quad(Rect{gx, cy - 3.5f, 7.f, 7.f}, accent_col, 3.5f);
+    gx += 13.f;
+    draw_text(r, status_label, gx, cy - nat_line_h(r, sz, FontStyle::UiSemiBold) * 0.5f, sz,
+              accent_col, FontStyle::UiSemiBold);
+    gx += text_width(r, status_label, sz, FontStyle::UiSemiBold) + 10.f;
+    const float avail = toggle_rc.x - 10.f - gx;
+    if (avail > 20.f && !goal->criteria.empty()) {
+        draw_text(r, truncate_to_width(r, goal->criteria, sz, FontStyle::Ui, avail), gx,
+                  cy - nat_line_h(r, sz, FontStyle::Ui) * 0.5f, sz, tk.text_secondary,
+                  FontStyle::Ui);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1230,14 +1500,33 @@ void layout_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     Rect control{inner_x, inner.y + inner_h, inner_w, kControlH};
     ctx.control_rect = control;
 
-    // Permission banner docks directly above the tray.
+    // Goal bar docks directly above the tray when Goal mode is armed for the
+    // next send or the active persisted thread carries a GoalState.
+    ctx.goal_bar_rect = Rect{};
+    ctx.composer_block_top = tray_y;
+    bool show_goal_bar = c.pending_goal_mode;
+    if (!show_goal_bar && ctx.state.route == RouteKind::Thread &&
+        !ctx.state.active_session_id.empty() &&
+        !ctx.state.is_ephemeral_draft(ctx.state.active_session_id)) {
+        for (const auto& m : ctx.state.sessions) {
+            if (m.id == ctx.state.active_session_id && m.goal.has_value()) {
+                show_goal_bar = true;
+                break;
+            }
+        }
+    }
+    if (show_goal_bar) {
+        ctx.goal_bar_rect = Rect{tray_x, ctx.composer_block_top - kGap - kGoalBarH, tray_w, kGoalBarH};
+        ctx.composer_block_top = ctx.goal_bar_rect.y;
+    }
+
+    // Permission banner docks above the goal bar / tray.
     if (rt && rt->pending_permission.has_value()) {
-        Rect banner{tray_x, tray_y - kGap - kBannerH, tray_w, kBannerH};
+        Rect banner{tray_x, ctx.composer_block_top - kGap - kBannerH, tray_w, kBannerH};
         ctx.banner_rect = banner;
         ctx.composer_block_top = banner.y;
     } else {
         ctx.banner_rect = Rect{};
-        ctx.composer_block_top = tray_y;
     }
 
     // Queued follow-up strip: poll the live queue every frame (all queue
@@ -1630,8 +1919,12 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     // --- Same row as the text: attach (left), mic + send/stop (right), bottom-aligned ---
     const float row_y = card.y + kInnerPadY + std::max(c.view_h, kBottomRowH) - kBottomRowH;
     Rect attach_btn{card.x + kInnerPadX - 4.f, row_y, kBottomRowH, kBottomRowH};
-    r.push_quad(attach_btn, tk.foreground.with_alpha(0.06f), kBottomRowH * 0.5f);
-    r.draw_icon(IconId::Plus, attach_btn.inset(8.5f), tk.foreground.with_alpha(0.85f));
+    ctx.plus_btn_rect = attach_btn;
+    r.push_quad(attach_btn,
+                ctx.state.plus_menu_open ? tk.list_active : tk.foreground.with_alpha(0.06f),
+                kBottomRowH * 0.5f);
+    r.draw_icon(IconId::Plus, attach_btn.inset(8.5f),
+                ctx.state.plus_menu_open ? tk.foreground : tk.foreground.with_alpha(0.85f));
     ctx.add_hit(attach_btn, HitKind::ComposerAttach);
     if (ctx.has_plan) {
         Rect panels_btn{attach_btn.right() + 2.f, row_y, kBottomRowH, kBottomRowH};
@@ -1677,7 +1970,10 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
         ctx.add_hit(chip, HitKind::ComposerTasks);
     }
 
-    // --- Permission banner (docked above the tray) ---
+    // --- Goal bar (docked above the tray) ---
+    render_goal_bar(r, ctx);
+
+    // --- Permission banner (docked above the tray / goal bar) ---
     if (!ctx.banner_rect.empty() && rt && rt->pending_permission.has_value()) {
         render_permission_banner(r, ctx, *rt->pending_permission);
     }
@@ -1687,8 +1983,10 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
 }
 
 void render_composer_overlays(IRenderer& r, ChatCtx& ctx, Rect bounds) {
-    (void)bounds;
     ComposerState& c = ctx.composer;
+    if (ctx.state.plus_menu_open) {
+        render_plus_menu(r, ctx, bounds);
+    }
     if (c.at_open && !c.at_candidates.empty()) {
         render_at_popup(r, ctx);
     } else if (c.slash_open && !c.slash_matches.empty()) {
@@ -2097,17 +2395,46 @@ void composer_send(ChatCtx& ctx, FollowUp follow_up) {
     std::string text = trim_copy(c.text);
     if (text.empty() && c.images.empty()) return;
     const bool side_chat_command = side_chat_command_prompt(text).has_value();
+    const std::string active_backend = current_backend(ctx);
+    const bool is_native_backend = active_backend.empty() || active_backend == "native";
+    std::string send_text = text;
+    bool goal_start_request = false;
+    std::string goal_criteria;
     // The snapshot above owns the pre-recall draft. History hydration is
     // deliberately deferred until after every rejection guard below, so an
     // early return cannot clear the only in-memory copy of that draft.
 
+    // Goal mode selected from the '+' menu turns the next normal message into
+    // a persistent Goal turn (promoting drafts first via start_goal_turn).
+    if (c.pending_goal_mode && !side_chat_command && !text.empty() && text.front() != '/') {
+        goal_start_request = true;
+        goal_criteria = text;
+    }
+
     // Slash-command guard: text starting with '/' is a command invocation
-    // attempt and must never be silently sent as a chat message.
-    if (!side_chat_command && !text.empty() && text.front() == '/') {
+    // attempt and must never be silently sent as a chat message on native.
+    if (!goal_start_request && !side_chat_command && !text.empty() && text.front() == '/') {
         const size_t tok_end = text.find_first_of(" \t\n");
         const std::string cmd =
             lower_copy(text.substr(1, tok_end == std::string::npos ? std::string::npos : tok_end - 1));
-        if (slash_command_recognized(cmd)) {
+        const std::string trailing =
+            tok_end == std::string::npos ? std::string() : trim_copy(text.substr(tok_end + 1));
+
+        if (cmd == "goal") {
+            if (trailing.empty()) {
+                send_text = "/goal show";
+            } else {
+                const bool is_sub = trailing == "show" || trailing == "pause" ||
+                                    trailing == "resume" || trailing == "clear";
+                const bool on_draft = ctx.state.route != RouteKind::Thread ||
+                                      ctx.state.active_session_id.empty() ||
+                                      ctx.state.is_ephemeral_draft(ctx.state.active_session_id);
+                if (!is_sub && on_draft) {
+                    goal_start_request = true;
+                    goal_criteria = trailing;
+                }
+            }
+        } else if (slash_command_recognized(cmd)) {
             if (tok_end == std::string::npos) {
                 // The entire trimmed text is exactly one "/cmd" token: execute
                 // it instead of sending, mirroring accept_slash() (popup pick).
@@ -2129,12 +2456,19 @@ void composer_send(ChatCtx& ctx, FollowUp follow_up) {
             }
             // Recognized command + trailing text: fall through, send as a message.
         } else if (!AgentSession::is_slash_command(text)) {
-            // Unknown to both the UI dispatcher and the core's own local command
-            // set: do not send (it would burn a turn). The draft (and any
-            // attachments) stay untouched so the user can edit them.
-            ctx.state.push_toast("Unknown command '/" + cmd + "'",
-                                 "Pick a command from the slash popup, or type /help", true);
-            return;
+            if (auto skill = find_local_skill(ctx.state.active_cwd, cmd)) {
+                if (is_native_backend) {
+                    send_text = expand_local_skill_prompt(*skill, trailing);
+                }
+                // External backends receive "/<skill> ..." verbatim.
+            } else if (is_native_backend) {
+                // Unknown to UI, core, and local skills on native: do not send
+                // (it would burn a turn). Draft and attachments stay untouched.
+                ctx.state.push_toast("Unknown command '/" + cmd + "'",
+                                     "Pick a command from the slash popup, or type /help", true);
+                return;
+            }
+            // Non-native (ACP / external CLI): pass slash commands through verbatim.
         }
         // Core-local commands (AgentSession::is_slash_command — /usage, /models,
         // /mode, /thinking, /export, /resume, ...) fall through: send_user_prompt
@@ -2160,14 +2494,15 @@ void composer_send(ChatCtx& ctx, FollowUp follow_up) {
         st.set_active_model(ctx.model_picker.pending);
     }
     // Pass a copy: c.text, c.images, selection and history-recall state stay
-    // intact unless the submission is actually accepted. In particular an
-    // initial metadata-save failure must not clear attachments or run the
-    // send-and-next history path as though a provider handoff occurred.
-    const bool accepted = st.send_user_prompt(text, c.images, follow_up);
+    // intact unless the submission is actually accepted.
+    const bool accepted = goal_start_request
+                              ? st.start_goal_turn(goal_criteria)
+                              : st.send_user_prompt(send_text, c.images, follow_up);
     if (!accepted) {
         update_popups(ctx);
         return;
     }
+    if (goal_start_request) c.pending_goal_mode = false;
 
     ctx.model_picker.pending.clear();
     ensure_prompt_history(ctx, false);

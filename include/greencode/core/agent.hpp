@@ -153,6 +153,8 @@ public:
     // active persisted goal loads waiting/unarmed on construction and needs
     // explicit /goal resume before any autonomous launch.
     bool goal_armed() const;
+    // Number of automatic goal turns dispatched in the current activation.
+    uint32_t goal_continuation_count() const;
     // Queues a steering instruction while a turn is running.
     void steer(std::string text);
     // Steering instructions not yet consumed by a running turn (test/inspection hook).

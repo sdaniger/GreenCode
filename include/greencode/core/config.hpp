@@ -164,6 +164,16 @@ const std::vector<ApiProviderDef>& api_provider_defs();
 // Model ids each external backend advertised, cached in ~/.greencode/backend-models.json.
 std::map<std::string, std::vector<std::string>> load_backend_models();
 void save_backend_models(const std::string& backend, const std::vector<std::string>& models);
+
+// Slash commands advertised by external ACP backends, cached in ~/.greencode/backend-commands.json.
+struct BackendCommand {
+    std::string name;
+    std::string usage;
+    std::string description;
+};
+std::map<std::string, std::vector<BackendCommand>> load_backend_commands();
+void save_backend_commands(std::string_view backend, const std::vector<BackendCommand>& commands);
+
 const ApiProviderDef* find_api_provider(std::string_view name);
 
 // ---------------------------------------------------------------------------

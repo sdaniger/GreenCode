@@ -62,6 +62,15 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             st.cancel_active_turn();
             return true;
         case HitKind::ComposerAttach: {
+            st.plus_menu_open = !st.plus_menu_open;
+            if (st.plus_menu_open) {
+                st.model_picker_open = false;
+                st.access_picker_open = false;
+            }
+            return true;
+        }
+        case HitKind::PlusMenuFiles: {
+            st.plus_menu_open = false;
             ctx.composer.focused = true;
             if (st.window) {
                 std::optional<std::string> picked = st.window->open_file_dialog();
@@ -71,6 +80,50 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             }
             return true;
         }
+        case HitKind::PlusMenuGoal: {
+            st.plus_menu_open = false;
+            ctx.composer.pending_goal_mode = !ctx.composer.pending_goal_mode;
+            ctx.composer.focused = true;
+            return true;
+        }
+        case HitKind::PlusMenuPlan: {
+            st.plus_menu_open = false;
+            const PermissionMode cur = chat::current_mode(ctx);
+            st.set_active_mode(cur == PermissionMode::Plan ? PermissionMode::Ask
+                                                           : PermissionMode::Plan);
+            return true;
+        }
+        case HitKind::PlusMenuFullAccess: {
+            st.plus_menu_open = false;
+            const PermissionMode cur = chat::current_mode(ctx);
+            st.set_active_mode(cur == PermissionMode::Full ? PermissionMode::Ask
+                                                           : PermissionMode::Full);
+            return true;
+        }
+        case HitKind::PlusMenuSideChat: {
+            st.plus_menu_open = false;
+            ctx.composer.focused = true;
+            chat::composer_insert_text(ctx, "/side ");
+            return true;
+        }
+        case HitKind::PlusMenuWorktree: {
+            st.plus_menu_open = false;
+            (void)st.create_worktree_thread(st.active_cwd);
+            return true;
+        }
+        case HitKind::GoalPause:
+            (void)st.control_active_goal("pause");
+            return true;
+        case HitKind::GoalResume:
+            (void)st.control_active_goal("resume");
+            return true;
+        case HitKind::GoalClear:
+            if (ctx.composer.pending_goal_mode) {
+                ctx.composer.pending_goal_mode = false;
+                return true;
+            }
+            (void)st.control_active_goal("clear");
+            return true;
         case HitKind::ComposerImageRemove:
             chat::composer_remove_image(ctx, hit.a);
             return true;
@@ -97,7 +150,10 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             return true;
         case HitKind::ModeButton:
             st.access_picker_open = !st.access_picker_open;
-            if (st.access_picker_open) st.model_picker_open = false;
+            if (st.access_picker_open) {
+                st.model_picker_open = false;
+                st.plus_menu_open = false;
+            }
             return true;
         case HitKind::ModeSelect: {
             if (!st.access_picker_open) return false;
@@ -115,6 +171,7 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             st.model_picker_open = !st.model_picker_open;
             if (st.model_picker_open) {
                 st.access_picker_open = false;
+                st.plus_menu_open = false;
                 chat::model_picker_select_tab(ctx, "");  // reopen on the active model's tab
                 ctx.model_picker.sync->dirty = true;     // pick up models cached by recent runs
             }
@@ -451,6 +508,10 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
                 ctx.state.access_picker_open = false;
                 return true;
             }
+            if (ctx.state.plus_menu_open && !ctx.plus_menu_rect.contains(ev.pos)) {
+                ctx.state.plus_menu_open = false;
+                return true;
+            }
             if (ctx.composer.at_open || ctx.composer.slash_open) {
                 ctx.composer.at_open = false;
                 ctx.composer.slash_open = false;
@@ -484,6 +545,10 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
         case InputEvent::Type::KeyDown: {
             if (ctx.state.model_picker_open) return chat::model_picker_handle_key(ctx, ev);
             if (ev.key == KeyCode::Escape) {
+                if (ctx.state.plus_menu_open) {
+                    ctx.state.plus_menu_open = false;
+                    return true;
+                }
                 if (ctx.state.access_picker_open) {
                     ctx.state.access_picker_open = false;
                     return true;

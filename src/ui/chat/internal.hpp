@@ -288,6 +288,15 @@ enum class HitKind : uint8_t {
     ProjectButton,     // hero/composer project chip: opens the shared project picker
     ComposerPanels,    // open/close the Plan side panel (Synara)
     ComposerTasks,     // "0/3 tasks" chip above the composer: opens the Plan panel
+    PlusMenuFiles,
+    PlusMenuGoal,
+    PlusMenuPlan,
+    PlusMenuFullAccess,
+    PlusMenuSideChat,
+    PlusMenuWorktree,
+    GoalPause,
+    GoalResume,
+    GoalClear,
 };
 
 struct HitRegion {
@@ -357,11 +366,21 @@ struct ComposerState {
     std::string at_scan_query;
 
     // "/slash" command popup
+    struct SlashPopupItem {
+        std::string name;
+        std::string desc;
+        std::string badge;
+        bool insert_only = false;
+        bool is_skill = false;
+        std::filesystem::path skill_path;
+    };
     bool slash_open = false;
     size_t slash_token_start = 0;
     std::string slash_query;
-    std::vector<size_t> slash_matches;  // indices into the static command table
+    std::vector<SlashPopupItem> slash_items;
+    std::vector<size_t> slash_matches;  // indices into slash_items
     size_t slash_index = 0;
+    bool pending_goal_mode = false;
 
     // Cached visual layout, rebuilt every frame by layout_composer(). Byte
     // ranges reference `text`. Used by handle_event (which has no IRenderer).
@@ -588,6 +607,9 @@ struct ChatCtx {
     bool has_plan = false;      // the thread has a plan: show the Plan panel button
     Rect tasks_chip_rect;       // "N/M tasks" chip while a plan is in progress
     std::string tasks_chip_label;
+    Rect plus_btn_rect;         // composer '+' trigger rect for anchoring the menu
+    Rect plus_menu_rect;        // open '+' menu popover bounds
+    Rect goal_bar_rect;         // persistent goal / pending goal mode strip above tray
 
     // Queued follow-up strip (synara-style per-message Steer/Edit/Delete),
     // docked above the permission banner / composer tray. The queue is polled

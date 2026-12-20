@@ -3401,6 +3401,53 @@ void AppState::cancel_active_turn() {
     rt->agent->cancel();
 }
 
+bool AppState::start_goal_turn(const std::string& criteria) {
+    const size_t first = criteria.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) {
+        push_toast("Goal needs criteria", "Describe what should be true when done", true);
+        return false;
+    }
+    const size_t last = criteria.find_last_not_of(" \t\r\n");
+    const std::string trimmed = criteria.substr(first, last - first + 1);
+    if (route != RouteKind::Thread || active_session_id.empty()) {
+        if (create_new_thread(active_cwd).empty()) return false;
+    }
+    const std::string sid = active_session_id;
+    if (is_ephemeral_draft(sid)) {
+        // Promotion must succeed with meta.goal still unset so draft-goal
+        // creation invariants remain strict.
+        auto saved = persist_ephemeral_draft(sid);
+        if (!saved) {
+            push_toast("Unable to save thread", saved.err, true);
+            return false;
+        }
+    }
+    return send_user_prompt("/goal " + trimmed);
+}
+
+bool AppState::control_active_goal(std::string_view action) {
+    if (route != RouteKind::Thread || active_session_id.empty() ||
+        is_ephemeral_draft(active_session_id)) {
+        push_toast("No active goal", "Open a saved thread first", true);
+        return false;
+    }
+    auto rt = active_runtime();
+    if (!rt || !rt->agent) {
+        push_toast("No active goal", "The thread is not loaded", true);
+        return false;
+    }
+    if (action == "pause" && rt->running) {
+        cancel_active_turn();
+        return true;
+    }
+    if (action == "clear" && rt->running) {
+        cancel_active_turn();
+        push_toast("Stopping turn", "Click Clear again once stopped to remove the goal", false);
+        return true;
+    }
+    return send_user_prompt("/goal " + std::string(action));
+}
+
 void AppState::answer_permission(Decision d) {
     if (auto rt = active_runtime(); rt && rt->pending_permission) {
         answer_pending_permission(*rt, d);
@@ -3790,9 +3837,27 @@ bool AppState::poll_agent_events() {
                 case Event::Kind::UsageAux:
                     break;
                 case Event::Kind::Notify:
+                    if (ev.name == "goal" && rt->agent) {
+                        const auto latest_goal = rt->agent->meta().goal;
+                        for (auto& m : sessions) {
+                            if (m.id == sid) {
+                                m.goal = latest_goal;
+                                break;
+                            }
+                        }
+                    }
                     push_toast("Notice", ev.text, false);
                     break;
                 case Event::Kind::CommandResult: {
+                    if (ev.name == "goal" && rt->agent) {
+                        const auto latest_goal = rt->agent->meta().goal;
+                        for (auto& m : sessions) {
+                            if (m.id == sid) {
+                                m.goal = latest_goal;
+                                break;
+                            }
+                        }
+                    }
                     // Core slash-command output belongs in the transcript, not
                     // just a transient toast, so it stays readable afterwards.
                     TranscriptTurn turn;
