@@ -297,6 +297,11 @@ enum class HitKind : uint8_t {
     GoalPause,
     GoalResume,
     GoalClear,
+    DraftWorktreeToggle,
+    ErrorContinue,
+    ErrorChangeModel,
+    QuestionOption,
+    QuestionDismiss,
 };
 
 struct HitRegion {
@@ -381,6 +386,7 @@ struct ComposerState {
     std::vector<size_t> slash_matches;  // indices into slash_items
     size_t slash_index = 0;
     bool pending_goal_mode = false;
+    bool draft_use_worktree = false;
 
     // Cached visual layout, rebuilt every frame by layout_composer(). Byte
     // ranges reference `text`. Used by handle_event (which has no IRenderer).
@@ -453,6 +459,7 @@ struct ModelPickerState {
     size_t active = 0;   // keyboard-highlighted row
     std::string pending;  // choice made outside a thread; composer_send applies it to the new one
     bool reveal_active = false;
+    bool handoff_on_select = false;  // opened from error-card "Change model"
     // t3code "same prompt, multiple models": picker payloads toggled into the
     // fan-out selection by shift-click (or Shift+Enter). A plain click still
     // switches the active model; the selection never does. Cleared on launch.
@@ -610,6 +617,7 @@ struct ChatCtx {
     Rect plus_btn_rect;         // composer '+' trigger rect for anchoring the menu
     Rect plus_menu_rect;        // open '+' menu popover bounds
     Rect goal_bar_rect;         // persistent goal / pending goal mode strip above tray
+    Rect question_rect;         // ask_user interactive question card above tray
 
     // Queued follow-up strip (synara-style per-message Steer/Edit/Delete),
     // docked above the permission banner / composer tray. The queue is polled
@@ -619,12 +627,11 @@ struct ChatCtx {
     int hovered_queue_action = -1;  // row hover: index*3 + {0 steer, 1 edit, 2 delete};
                                     // kQueueHoverResume = header Resume button
 
-    // Last-error-annotation recovery buttons (hover-revealed): the turn index
-    // whose error box the pointer is over (-1 = none) and the hot button
-    // (turn*3 + {0 recall, 1 copy, 2 retry}, -1 = box body / none). Set by
-    // ChatView::handle_event's MouseMove scan; render reads them.
+    // Last-error-annotation recovery buttons (always visible on the last error):
+    // turn whose error box the pointer is over (-1 = none) and hot button
+    // (turn*5 + {0 recall, 1 copy, 2 retry, 3 continue, 4 change_model}).
     int hovered_error_turn = -1;
-    int hovered_error_action = -1;  // turn*3 + {0 recall, 1 copy, 2 retry}; -1 = box body / none
+    int hovered_error_action = -1;
 
     // Expansion state (stable keys)
     std::set<std::string> expanded_outputs;  // WorkLogEntry.id

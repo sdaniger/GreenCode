@@ -134,6 +134,13 @@ void log_event_stderr(const Event& ev, bool include_text_deltas) {
         case Event::Kind::UserMessageCommitted:
         case Event::Kind::Done:
             break;
+        case Event::Kind::QuestionRequest:
+            if (ev.question_reply) {
+                try {
+                    ev.question_reply->set_value("");
+                } catch (const std::future_error&) {}
+            }
+            break;
     }
 }
 

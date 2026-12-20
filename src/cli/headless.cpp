@@ -51,6 +51,7 @@ void emit_json_event(const Event& ev, const std::string& decision) {
             break;
         case Event::Kind::UsageAux:
         case Event::Kind::PlanUpdate:  // desktop-only live plan
+        case Event::Kind::QuestionRequest:
             return;
         case Event::Kind::Notify:
             j = json_obj({{"type", "notify"}, {"text", ev.text}});
@@ -178,6 +179,13 @@ void handle_event(const CliOptions& opts, const Config& cfg, const Event& ev, Tu
             if (opts.json) emit_json_event(ev, "");
             break;
         case Event::Kind::PlanUpdate:  // desktop-only live plan
+            break;
+        case Event::Kind::QuestionRequest:
+            if (ev.question_reply) {
+                try {
+                    ev.question_reply->set_value("");
+                } catch (const std::future_error&) {}
+            }
             break;
         case Event::Kind::UserMessageCommitted:
             if (opts.json) emit_json_event(ev, "");

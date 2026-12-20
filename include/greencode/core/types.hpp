@@ -255,6 +255,10 @@ struct Event {
         // "[x] "/"[~] "/"[ ] " lines. Display only; the final plan still ends as a
         // ToolStart/ToolEnd pair with the same id so history records it once.
         PlanUpdate,
+        // Interactive clarifying question (`ask_user` tool): `text` is the
+        // question, `input` is {"options": [...], "allow_custom": bool}, and
+        // `question_reply` receives the user's answer ("" when dismissed).
+        QuestionRequest,
     };
 
     Kind kind = Kind::Notify;
@@ -265,6 +269,7 @@ struct Event {
     bool is_error = false;
     Usage usage;
     std::shared_ptr<std::promise<Decision>> permission_reply;
+    std::shared_ptr<std::promise<std::string>> question_reply;
 };
 
 class EventQueue {

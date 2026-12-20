@@ -1171,7 +1171,102 @@ void ShellView::render_overlays(IRenderer& r, Size viewport) {
         impl.hits.hub_confirm_remove = Rect{};
         impl.hits.hub_confirm_cancel = Rect{};
     }
+    if (!impl.state.right_dock_open) impl.dock_switcher_open = false;
+    if (impl.dock_switcher_open) {
+        impl.render_dock_switcher(r);
+    } else {
+        impl.hits.dock_switcher_card = Rect{};
+        impl.hits.dock_switcher_rows.clear();
+    }
     impl.render_tooltip(r);
+}
+
+void ShellView::Impl::render_dock_switcher(IRenderer& r) {
+    struct SwitcherItem {
+        const char* id;
+        const char* label;
+        IconId icon;
+        RightTab tab;
+    };
+    static const SwitcherItem kItems[] = {
+        {"review", "Review", IconId::Diff, RightTab::Diff},
+        {"files", "Files", IconId::Folder, RightTab::Explorer},
+        {"terminal", "Terminal", IconId::Terminal, RightTab::Terminal},
+        {"plan", "Plan", IconId::Layout, RightTab::Plan},
+        {"side_chat", "Side chats", IconId::Sparkles, RightTab::SideChat},
+    };
+    const Theme& tk = r.theme();
+    const Size vp = layout.viewport;
+    constexpr float kDockSwitcherW = 196.f;
+    constexpr float kDockSwitcherRowH = 30.f;
+    constexpr float kDockSwitcherPad = 5.f;
+    const float h = 2.f * kDockSwitcherPad + 5.f * kDockSwitcherRowH;
+
+    const Rect anchor = hits.dock_overflow.empty()
+                            ? Rect{vp.w - 48.f, metrics::TOP_BAR_HEIGHT - 4.f, 24.f, 24.f}
+                            : hits.dock_overflow;
+    float x = anchor.right() - kDockSwitcherW;
+    if (x < 8.f) x = 8.f;
+    if (x + kDockSwitcherW > vp.w - 8.f) x = std::max(8.f, vp.w - kDockSwitcherW - 8.f);
+    float y = anchor.bottom() + 6.f;
+    if (y + h > vp.h - 8.f) y = std::max(8.f, anchor.y - h - 6.f);
+
+    const Rect card{x, y, kDockSwitcherW, h};
+    hits.dock_switcher_card = card;
+    hits.dock_switcher_rows.clear();
+
+    r.push_quad(card, tk.popover_bg, 10.f, 1.f, tk.popover_border, 18.f);
+    for (size_t i = 0; i < 5; ++i) {
+        const Rect row{card.x + kDockSwitcherPad,
+                       card.y + kDockSwitcherPad + static_cast<float>(i) * kDockSwitcherRowH,
+                       card.w - 2.f * kDockSwitcherPad, kDockSwitcherRowH};
+        const bool active = state.right_dock_open && state.right_tab == kItems[i].tab;
+        const bool hovered = row.contains(mouse);
+        if (active) {
+            r.push_quad(row, tk.list_active, 6.f);
+        } else if (hovered) {
+            r.push_quad(row, tk.list_hover, 6.f);
+        }
+        const Color fg = active || hovered ? tk.foreground : tk.text_secondary;
+        r.draw_icon(kItems[i].icon, {row.x + 8.f, row.y + (row.h - 14.f) * 0.5f, 14.f, 14.f}, fg);
+        r.push_clipped_text(kItems[i].label, {row.x + 29.f, row.y, row.w - 50.f, row.h},
+                            metrics::TEXT_UI_SM, fg, active ? FontStyle::UiMedium : FontStyle::Ui,
+                            true);
+        if (active) {
+            r.draw_icon(IconId::Check, {row.right() - 20.f, row.y + (row.h - 12.f) * 0.5f, 12.f, 12.f},
+                        tk.success);
+        }
+        hits.dock_switcher_rows.push_back({row, kItems[i].id});
+    }
+}
+
+bool ShellView::Impl::event_dock_switcher(const InputEvent& ev) {
+    if (ev.type == InputEvent::Type::KeyDown && ev.key == KeyCode::Escape) {
+        dock_switcher_open = false;
+        return true;
+    }
+    if (ev.type == InputEvent::Type::MouseDown && ev.button == 0) {
+        if (const auto* key = shell::hit_key(hits.dock_switcher_rows, ev.pos)) {
+            if (*key == "review") state.right_tab = RightTab::Diff;
+            else if (*key == "files") state.right_tab = RightTab::Explorer;
+            else if (*key == "terminal") state.right_tab = RightTab::Terminal;
+            else if (*key == "plan") state.right_tab = RightTab::Plan;
+            else if (*key == "side_chat") state.right_tab = RightTab::SideChat;
+            state.right_dock_open = true;
+            dock_switcher_open = false;
+            return true;
+        }
+        if (hits.dock_overflow.contains(ev.pos)) {
+            dock_switcher_open = false;
+            return true;
+        }
+        if (!hits.dock_switcher_card.contains(ev.pos)) {
+            dock_switcher_open = false;
+            return true;
+        }
+        return true;
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -1184,7 +1279,7 @@ void ShellView::Impl::render_tooltip(IRenderer& r) {
     AppState& st = state;
     // Never over modal overlays or open menus/popovers.
     if (st.command_palette_open || st.shortcuts_modal_open || !menu_thread_id.empty() ||
-        !open_usage_provider.empty() || !hub_confirm_remove_id.empty()) {
+        !open_usage_provider.empty() || !hub_confirm_remove_id.empty() || dock_switcher_open) {
         return;
     }
     const Theme& tk = r.theme();
@@ -1310,6 +1405,11 @@ bool ShellView::handle_event(const InputEvent& ev, Size viewport) {
         impl.update_cursor();
         return true;
     }
+    // Right-panel switcher popover (dismisses on Escape or outside click).
+    if (impl.dock_switcher_open && impl.event_dock_switcher(ev)) {
+        impl.update_cursor();
+        return true;
+    }
 
     // Global keyboard shortcuts.
     if (ev.type == InputEvent::Type::KeyDown) {
@@ -1326,6 +1426,7 @@ bool ShellView::handle_event(const InputEvent& ev, Size viewport) {
         }
         if (shell::is_cmd_key(ev, 'k') || shell::is_cmd_key(ev, 'p')) {
             impl.open_usage_provider.clear();
+            impl.dock_switcher_open = false;
             project_picker_set_open(st, false);
             st.command_palette_open = !st.command_palette_open;
             return true;
@@ -1339,11 +1440,13 @@ bool ShellView::handle_event(const InputEvent& ev, Size viewport) {
             return true;
         }
         if (shell::is_cmd_key(ev, 'j')) {
+            impl.dock_switcher_open = false;
             st.right_dock_open = !st.right_dock_open;
             return true;
         }
         if (shell::is_cmd_key(ev, '/')) {
             impl.open_usage_provider.clear();
+            impl.dock_switcher_open = false;
             st.shortcuts_modal_open = !st.shortcuts_modal_open;
             return true;
         }
@@ -1446,6 +1549,7 @@ bool ShellView::Impl::over_shell_button(Point p) const {
         H.dock_tab_explorer.contains(p) || H.dock_tab_diff.contains(p) ||
         H.dock_tab_terminal.contains(p) || shell::hit_key(H.dock_file_tabs, p) ||
         H.dock_close.contains(p) || H.dock_overflow.contains(p) || H.top_help.contains(p) ||
+        shell::hit_key(H.dock_switcher_rows, p) ||
         H.rail_help.contains(p) || H.rail_account.contains(p) || H.rail_palette.contains(p) ||
         H.sidebar_search.contains(p) || H.sidebar_add_folder.contains(p) ||
         H.sidebar_new_thread.contains(p) || H.sidebar_chats_header.contains(p) ||
@@ -1643,9 +1747,12 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
             {IconId::Diff, "Diff", RightTab::Diff},
             {IconId::Terminal, "Terminal", RightTab::Terminal},
             {IconId::Layout, "Plan", RightTab::Plan},
+            {IconId::Sparkles, "Side chats", RightTab::SideChat},
         };
-        Rect plan_tab_hit{};  // active-only tab; nothing to switch to
-        Rect* hits_arr[] = {&H.dock_tab_explorer, &H.dock_tab_diff, &H.dock_tab_terminal, &plan_tab_hit};
+        Rect plan_tab_hit{};       // active-only tab; nothing to switch to
+        Rect side_chat_tab_hit{};  // active-only tab; nothing to switch to
+        Rect* hits_arr[] = {&H.dock_tab_explorer, &H.dock_tab_diff, &H.dock_tab_terminal,
+                            &plan_tab_hit, &side_chat_tab_hit};
 
         // Reserve trailing buttons: ChevronDown overflow + Close dock.
         const float close_w = shell::kTopButtonSize;
@@ -1653,7 +1760,7 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
         const float trailing_w = overflow_w + 2.f + close_w + 8.f;
         const float tabs_max_x = strip.right() - metrics::INSET_GAP - trailing_w;
 
-        for (size_t i = 0; i < 4; ++i) {
+        for (size_t i = 0; i < 5; ++i) {
             // Diff/Terminal live in the toolbar; only show them here while active
             // so file tabs get the room (Synara shows Explorer + file tabs).
             if (i > 0 && st.right_tab != defs[i].tab) continue;
@@ -2057,7 +2164,9 @@ bool ShellView::Impl::event_top_strip(const InputEvent& ev) {
             return true;
         }
         if (H.dock_overflow.contains(p)) {
-            st.command_palette_open = true;
+            open_usage_provider.clear();
+            project_picker_set_open(st, false);
+            dock_switcher_open = !dock_switcher_open;
             return true;
         }
         if (H.top_help.contains(p)) {

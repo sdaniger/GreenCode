@@ -21,7 +21,27 @@ constexpr float kErrorPad = 10.f;
 constexpr float kErrorBtnH = 20.f;
 constexpr float kErrorBtnPadX = 8.f;
 constexpr float kErrorBtnGap = 6.f;
-constexpr float kErrorActionsH = kErrorBtnH + 8.f;
+
+float error_actions_height(IRenderer& r, float inner_w, bool can_recall) {
+    const char* labels_with_recall[] = {"Copy error", "Edit & resend", "Retry",
+                                        "Change model", "Continue task"};
+    const char* labels_no_recall[] = {"Copy error", "Change model", "Continue task"};
+    const char** labels = can_recall ? labels_with_recall : labels_no_recall;
+    const size_t count = can_recall ? 5 : 3;
+    float x = 0.f;
+    int rows = 1;
+    for (size_t i = 0; i < count; ++i) {
+        const float w = text_width(r, labels[i], metrics::TEXT_UI_XS, FontStyle::UiMedium) +
+                        2.f * kErrorBtnPadX;
+        if (x > 0.f && x + w > inner_w) {
+            ++rows;
+            x = 0.f;
+        }
+        x += w + kErrorBtnGap;
+    }
+    return static_cast<float>(rows) * kErrorBtnH +
+           static_cast<float>(std::max(0, rows - 1)) * 4.f + 8.f;
+}
 
 // Label + width of the "N images" chip shown on user turns with attachments.
 std::string image_chip_label(uint32_t count) {
@@ -36,7 +56,7 @@ float image_chip_width(IRenderer& r, uint32_t count) {
 // Hash of everything that affects a turn's layout, so cached layouts are
 // rebuilt only when the underlying content actually changed.
 uint64_t turn_content_hash(ChatCtx& ctx, const TranscriptTurn& t, size_t idx, bool running, bool last,
-                           bool is_last_error) {
+                           bool is_last_error, bool can_recall) {
     uint64_t h = fnv1a(t.text);
     fnv1a_mix(h, t.thinking);
     fnv1a_mix(h, t.error);
@@ -47,6 +67,7 @@ uint64_t turn_content_hash(ChatCtx& ctx, const TranscriptTurn& t, size_t idx, bo
     h ^= static_cast<uint64_t>(ctx.expanded_thinking.count(idx) != 0) << 10;
     h ^= static_cast<uint64_t>(running && last && t.text.empty()) << 11;
     h ^= static_cast<uint64_t>(is_last_error) << 12;  // recovery strip reserved
+    h ^= static_cast<uint64_t>(can_recall) << 13;
     h ^= static_cast<uint64_t>(t.image_count) * 0x9E3779B97F4A7C15ull;
     if (turn_any_running(t)) h ^= unix_time_ms() / 1000;  // live duration ticks once a second
     for (const WorkLogEntry& e : t.work_logs) {
@@ -65,7 +86,8 @@ uint64_t turn_content_hash(ChatCtx& ctx, const TranscriptTurn& t, size_t idx, bo
     return h;
 }
 
-void ensure_turn_layout(IRenderer& r, ChatCtx& ctx, size_t idx, float col_w, bool is_last_error) {
+void ensure_turn_layout(IRenderer& r, ChatCtx& ctx, size_t idx, float col_w,
+                        bool is_last_error, bool can_recall) {
     auto rt = ctx.state.active_runtime();
     if (!rt || idx >= rt->turns.size()) return;
     if (ctx.turn_layouts.size() <= idx) ctx.turn_layouts.resize(idx + 1);
@@ -73,7 +95,7 @@ void ensure_turn_layout(IRenderer& r, ChatCtx& ctx, size_t idx, float col_w, boo
     const TranscriptTurn& t = rt->turns[idx];
     const bool running = rt->running;
     const bool last = (idx + 1 == rt->turns.size());
-    uint64_t h = turn_content_hash(ctx, t, idx, running, last, is_last_error);
+    uint64_t h = turn_content_hash(ctx, t, idx, running, last, is_last_error, can_recall);
     if (L.valid && L.hash == h && L.width == col_w) return;
 
     L = TurnLayout{};
@@ -157,7 +179,10 @@ void ensure_turn_layout(IRenderer& r, ChatCtx& ctx, size_t idx, float col_w, boo
         // The LAST error annotation reserves a recovery-button strip at the
         // bottom (hover-revealed "Edit & resend" / "Copy error"); older error
         // annotations keep their exact current geometry.
-        if (is_last_error) L.error_h += kErrorActionsH;
+        if (is_last_error) {
+            const float inner_w = std::max(60.f, col_w - 2.f * kErrorPad);
+            L.error_h += error_actions_height(r, inner_w, can_recall);
+        }
         y += L.error_h;
     }
     if (!L.worklog_live && !t.text.empty()) {
@@ -270,45 +295,60 @@ void render_turn(IRenderer& r, ChatCtx& ctx, size_t idx, Point origin, float col
             draw_text(r, std::string_view(t.error).substr(ln.start, ln.end - ln.start), box.x + kErrorPad + 18.f,
                       sy + (ln.h - nat) * 0.5f, metrics::TEXT_CHAT_SM, tk.foreground, FontStyle::Ui);
         }
-        // Recovery affordances on the LAST error annotation only: a hover
-        // probe over the whole box (never consumes clicks, so the box body
-        // keeps its click-through behavior) plus, while hovered, recovery
-        // buttons in the strip the layout reserved. "Copy error" is always
-        // available; "Retry" and "Edit & resend" require a valid real-prompt
-        // anchor. Older error annotations register nothing and stay clean.
+        // Always show recovery actions on the LAST error annotation so the
+        // user can immediately resume, swap models, retry, recall, or copy.
         if (recovery.error_turn == idx) {
             ctx.add_hit_clipped(box, view, HitKind::ErrorBoxHover, static_cast<uint32_t>(idx));
-            if (ctx.hovered_error_turn == static_cast<int>(idx)) {
-                const bool can_recall = recovery.anchor_valid &&
-                                        recovery.user_turn != std::string::npos &&
-                                        recovery.user_turn < rt->turns.size();
-                const float btn_size = metrics::TEXT_UI_XS;
-                const float strip_y = box.y + box.h - 8.f - kErrorBtnH;
-                float right = box.x + box.w - kErrorPad;
-                // Right-aligned, placed right-to-left: [Retry] [Edit & resend]
-                // [Copy error]. "Retry" is drawn last so it lands leftmost and
-                // the two pre-existing buttons keep their exact geometry.
-                auto draw_btn = [&](const char* label, HitKind kind, const std::string& payload, int slot) {
-                    const float w = text_width(r, label, btn_size, FontStyle::UiMedium) + 2.f * kErrorBtnPadX;
-                    right -= w;
-                    const Rect btn{right, strip_y, w, kErrorBtnH};
-                    right -= kErrorBtnGap;
-                    const bool hot = ctx.hovered_error_action == static_cast<int>(idx) * 3 + slot;
-                    if (hot) r.push_quad(btn, tk.list_hover, metrics::RADIUS_SM);
-                    const float tw = text_width(r, label, btn_size, FontStyle::UiMedium);
-                    draw_text(r, label, btn.x + (btn.w - tw) * 0.5f,
-                              btn.y + (btn.h - nat_line_h(r, btn_size, FontStyle::UiMedium)) * 0.5f,
-                              btn_size, hot ? tk.foreground : tk.text_secondary, FontStyle::UiMedium);
-                    ctx.add_hit_clipped(btn, view, kind, static_cast<uint32_t>(idx), payload);
-                };
-                draw_btn("Copy error", HitKind::ErrorCopy, t.error, 1);
-                if (can_recall) {
-                    draw_btn("Edit & resend", HitKind::ErrorRecall, rt->turns[recovery.user_turn].text, 0);
-                    // True retry (rewind + resend via retry_failed_turn) needs
-                    // the failed prompt too, so it shows under the same
-                    // condition as "Edit & resend".
-                    draw_btn("Retry", HitKind::ErrorRetry, rt->turns[recovery.user_turn].text, 2);
+            const bool can_recall = recovery.anchor_valid &&
+                                    recovery.user_turn != std::string::npos &&
+                                    recovery.user_turn < rt->turns.size();
+            const float btn_size = metrics::TEXT_UI_XS;
+            struct ErrBtn {
+                const char* label;
+                HitKind kind;
+                std::string payload;
+                int slot;
+                bool primary;
+            };
+            std::vector<ErrBtn> btns;
+            btns.push_back({"Copy error", HitKind::ErrorCopy, t.error, 1, false});
+            if (can_recall) {
+                btns.push_back({"Edit & resend", HitKind::ErrorRecall, rt->turns[recovery.user_turn].text, 0, false});
+                btns.push_back({"Retry", HitKind::ErrorRetry, rt->turns[recovery.user_turn].text, 2, false});
+            }
+            btns.push_back({"Change model", HitKind::ErrorChangeModel, "", 4, false});
+            btns.push_back({"Continue task", HitKind::ErrorContinue, "", 3, true});
+
+            // Pack right-to-left, wrapping upward if the card is narrow.
+            float x = box.x + box.w - kErrorPad;
+            float row_y = box.y + box.h - 8.f - kErrorBtnH;
+            const float min_x = box.x + kErrorPad;
+            for (const ErrBtn& eb : btns) {
+                const float tw = text_width(r, eb.label, btn_size, FontStyle::UiMedium);
+                const float w = tw + 2.f * kErrorBtnPadX;
+                if (x < box.x + box.w - kErrorPad && x - w < min_x) {
+                    x = box.x + box.w - kErrorPad;
+                    row_y -= (kErrorBtnH + 4.f);
                 }
+                x -= w;
+                const Rect btn{x, row_y, w, kErrorBtnH};
+                x -= kErrorBtnGap;
+                const bool hot = ctx.hovered_error_action == static_cast<int>(idx) * 5 + eb.slot;
+                if (eb.primary) {
+                    r.push_quad(btn,
+                                hot ? tk.blue.with_alpha(0.24f) : tk.blue.with_alpha(0.14f),
+                                metrics::RADIUS_SM, 0.5f, tk.blue.with_alpha(0.5f));
+                } else if (hot) {
+                    r.push_quad(btn, tk.list_hover, metrics::RADIUS_SM, 0.5f, tk.border);
+                } else {
+                    r.push_quad(btn, tk.foreground.with_alpha(0.04f), metrics::RADIUS_SM);
+                }
+                draw_text(r, eb.label, btn.x + (btn.w - tw) * 0.5f,
+                          btn.y + (btn.h - nat_line_h(r, btn_size, FontStyle::UiMedium)) * 0.5f,
+                          btn_size,
+                          eb.primary ? tk.blue : (hot ? tk.foreground : tk.text_secondary),
+                          FontStyle::UiMedium);
+                ctx.add_hit_clipped(btn, view, eb.kind, static_cast<uint32_t>(idx), eb.payload);
             }
         }
     }
@@ -461,8 +501,11 @@ void render_transcript(IRenderer& r, ChatCtx& ctx, Rect area) {
     // Recovery target computed once per frame: only the LAST error annotation
     // reserves the button strip and registers the hover probe / buttons.
     const ErrorRecoveryTarget recovery = find_last_error_recovery(ctx.state);
+    const bool recovery_can_recall = recovery.anchor_valid &&
+                                     recovery.user_turn != std::string::npos &&
+                                     recovery.user_turn < n;
     for (size_t i = 0; i < n; ++i) {
-        ensure_turn_layout(r, ctx, i, col_w, recovery.error_turn == i);
+        ensure_turn_layout(r, ctx, i, col_w, recovery.error_turn == i, recovery_can_recall);
     }
     if (ctx.turn_layouts.size() > n) ctx.turn_layouts.resize(n);
 

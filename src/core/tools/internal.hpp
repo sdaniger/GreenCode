@@ -276,6 +276,7 @@ std::unique_ptr<ITool> make_grep_tool();
 std::unique_ptr<ITool> make_git_status_tool();
 std::unique_ptr<ITool> make_git_diff_tool();
 std::unique_ptr<ITool> make_todo_write_tool();
+std::unique_ptr<ITool> make_ask_user_tool();
 std::unique_ptr<ITool> make_web_fetch_tool();
 
 }  // namespace greencode::tools_internal

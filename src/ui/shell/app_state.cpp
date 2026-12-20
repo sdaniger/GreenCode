@@ -319,9 +319,24 @@ void answer_pending_permission(ThreadRuntime& rt, Decision d) {
     rt.pending_permission.reset();
 }
 
+void answer_pending_question(ThreadRuntime& rt, std::string answer) {
+    if (!rt.pending_question) return;
+    if (rt.pending_question->reply) {
+        try {
+            rt.pending_question->reply->set_value(std::move(answer));
+        } catch (const std::future_error&) {
+            // Already answered; nothing to do.
+        }
+    }
+    rt.pending_question.reset();
+}
+
 void evict_runtime(AppState& st, const std::string& id) {
     auto it = st.runtimes.find(id);
     if (it == st.runtimes.end()) return;
+    if (it->second && it->second->pending_question) {
+        answer_pending_question(*it->second, "");
+    }
     st.runtimes.erase(it);
     if (st.store) st.store->evict_from_cache(id);
     greencode::release_unused_memory();
@@ -1656,6 +1671,7 @@ AppState::~AppState() {
     for (auto& [id, rt] : runtimes) {
         if (!rt) continue;
         if (rt->pending_permission) answer_pending_permission(*rt, Decision::Deny);
+        if (rt->pending_question) answer_pending_question(*rt, "");
         if (rt->running && rt->agent) rt->agent->cancel();
     }
     runtimes.clear();
@@ -2707,10 +2723,12 @@ void AppState::close_tab(const std::string& session_id) {
             // Cancel the live turn; the runtime stays until Done arrives and is
             // then evicted by poll_agent_events (no tab references it anymore).
             if (rt->pending_permission) answer_pending_permission(*rt, Decision::Deny);
+            if (rt->pending_question) answer_pending_question(*rt, "");
             rt->agent->cancel();
         } else {
             // Idle: detach the runtime and its cached transcript from memory.
             if (rt->pending_permission) answer_pending_permission(*rt, Decision::Deny);
+            if (rt->pending_question) answer_pending_question(*rt, "");
             evict_runtime(*this, session_id);
         }
     }
@@ -3398,6 +3416,7 @@ void AppState::cancel_active_turn() {
     auto rt = active_runtime();
     if (!rt || !rt->agent) return;
     if (rt->pending_permission) answer_pending_permission(*rt, Decision::Deny);
+    if (rt->pending_question) answer_pending_question(*rt, "");
     rt->agent->cancel();
 }
 
@@ -3456,6 +3475,19 @@ void AppState::answer_permission(Decision d) {
     for (auto& [id, rt] : runtimes) {
         if (rt && rt->pending_permission) {
             answer_pending_permission(*rt, d);
+            return;
+        }
+    }
+}
+
+void AppState::answer_question(std::string answer) {
+    if (auto rt = active_runtime(); rt && rt->pending_question) {
+        answer_pending_question(*rt, std::move(answer));
+        return;
+    }
+    for (auto& [id, rt] : runtimes) {
+        if (rt && rt->pending_question) {
+            answer_pending_question(*rt, std::move(answer));
             return;
         }
     }
@@ -3596,8 +3628,50 @@ void AppState::open_link(std::string_view url) {
     const std::string u(url);
     static const std::string kScheme = "greencode://";
     if (u.rfind(kScheme, 0) != 0) {
-        if ((u.rfind("http://", 0) == 0 || u.rfind("https://", 0) == 0) && window) {
-            window->open_url_external(u);
+        if (u.rfind("file://", 0) == 0) {
+            std::string raw = u.substr(7);
+            if (raw.rfind("localhost/", 0) == 0) raw.erase(0, 9);
+            const auto hash = raw.find('#');
+            if (hash != std::string::npos) raw.resize(hash);
+            raw = shell::url_decode(raw);
+            std::error_code ec;
+            const std::filesystem::path p(raw);
+            if (!raw.empty() && std::filesystem::is_regular_file(p, ec)) {
+                open_preview_file(p.lexically_normal());
+            }
+            return;
+        }
+        if (u.rfind("http://", 0) == 0 || u.rfind("https://", 0) == 0) {
+            if (window) window->open_url_external(u);
+            return;
+        }
+        // Local or repo-relative path link (optionally with #L... or :line[:col]).
+        std::string raw = u;
+        const auto hash = raw.find('#');
+        if (hash != std::string::npos) raw.resize(hash);
+        auto try_open = [&](const std::string& candidate) -> bool {
+            if (candidate.empty()) return false;
+            std::filesystem::path p(candidate);
+            if (p.is_relative() && !active_cwd.empty()) p = active_cwd / p;
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(p, ec)) {
+                open_preview_file(p.lexically_normal());
+                return true;
+            }
+            return false;
+        };
+        if (try_open(raw)) return;
+        // Strip trailing :digits (up to twice for :line:col).
+        for (int pass = 0; pass < 2; ++pass) {
+            const auto colon = raw.rfind(':');
+            if (colon == std::string::npos || colon == 0) break;
+            bool all_digits = colon + 1 < raw.size();
+            for (size_t i = colon + 1; i < raw.size() && all_digits; ++i) {
+                all_digits = std::isdigit(static_cast<unsigned char>(raw[i])) != 0;
+            }
+            if (!all_digits) break;
+            raw.resize(colon);
+            if (try_open(raw)) return;
         }
         return;
     }
@@ -3822,6 +3896,31 @@ bool AppState::poll_agent_events() {
                     rt->pending_permission = std::move(pending);
                     break;
                 }
+                case Event::Kind::QuestionRequest: {
+                    PendingQuestion pq;
+                    pq.question = ev.text;
+                    pq.allow_custom = ev.input["allow_custom"].is_bool()
+                                          ? ev.input["allow_custom"].as_bool()
+                                          : true;
+                    const Json& opts = ev.input["options"];
+                    if (opts.is_array()) {
+                        for (const auto& item : opts.as_array()) {
+                            if (item.is_string()) {
+                                if (!item.as_string().empty()) {
+                                    pq.choices.push_back({item.as_string(), ""});
+                                }
+                            } else if (item.is_object()) {
+                                const std::string label = item.get_str("label");
+                                if (!label.empty()) {
+                                    pq.choices.push_back({label, item.get_str("description")});
+                                }
+                            }
+                        }
+                    }
+                    pq.reply = ev.question_reply;
+                    rt->pending_question = std::move(pq);
+                    break;
+                }
                 case Event::Kind::UsageUpdate: {
                     rt->usage.add(ev.usage);
                     // Native turns already record usage inside the agent loop;
@@ -3910,6 +4009,7 @@ bool AppState::poll_agent_events() {
                     rt->running = false;
                     if (!rt->turns.empty()) settle_answer(rt->turns.back());
                     if (rt->pending_permission) answer_pending_permission(*rt, Decision::Deny);
+                    if (rt->pending_question) answer_pending_question(*rt, "");
 
                     const uint64_t started = book_take_turn_start(this, sid);
                     if (started != 0) {

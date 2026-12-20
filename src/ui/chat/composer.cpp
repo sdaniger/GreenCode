@@ -25,6 +25,10 @@ constexpr float kLeadW = kBottomRowH + 6.f;               // attach button
 constexpr float kPanelsW = kBottomRowH + 2.f;             // Plan panel button (only with a plan)
 constexpr float kTasksChipH = 26.f;
 constexpr float kGoalBarH = 34.f;
+constexpr float kQuestionCardPad = 12.f;
+constexpr float kQuestionPillH = 26.f;
+constexpr float kQuestionPillGap = 6.f;
+constexpr float kQuestionLineGap = 3.f;
 constexpr float kPlusMenuW = 248.f;
 constexpr float kPlusMenuRowH = 30.f;
 constexpr float kPlusMenuPad = 6.f;
@@ -786,6 +790,101 @@ void accept_slash(ChatCtx& ctx, size_t match_pos) {
 // Bottom-block rendering pieces
 // ---------------------------------------------------------------------------
 
+// Measures the dynamic height of the interactive ask_user question card.
+float measure_question_card_h(IRenderer& r, const PendingQuestion& pq, float card_w) {
+    const float inner_w = std::max(80.f, card_w - 2.f * kQuestionCardPad);
+    const float q_lh = nat_line_h(r, metrics::TEXT_UI_SM, FontStyle::UiMedium) + kQuestionLineGap;
+    std::vector<LineGeom> q_lines;
+    wrap_text_block(r, pq.question, std::max(60.f, inner_w - 22.f), metrics::TEXT_UI_SM,
+                    FontStyle::UiMedium, q_lh, 0.f, q_lines);
+    const float q_h = q_lines.empty() ? q_lh : q_lines.back().y + q_lh;
+
+    const float pill_size = metrics::TEXT_UI_XS;
+    const float pad_x = 12.f;
+    float x = 0.f;
+    int rows = 1;
+    for (const auto& ch : pq.choices) {
+        const float w = std::min(inner_w,
+                                 text_width(r, ch.label, pill_size, FontStyle::UiMedium) + 2.f * pad_x);
+        if (x > 0.f && x + w > inner_w) {
+            ++rows;
+            x = 0.f;
+        }
+        x += w + kQuestionPillGap;
+    }
+    const float dismiss_w = text_width(r, "Dismiss", pill_size, FontStyle::UiMedium) + 2.f * pad_x;
+    if (x > 0.f && x + dismiss_w > inner_w) {
+        ++rows;
+    }
+    const float pills_h = static_cast<float>(rows) * kQuestionPillH +
+                          static_cast<float>(std::max(0, rows - 1)) * kQuestionPillGap;
+    return kQuestionCardPad + q_h + 10.f + pills_h + kQuestionCardPad;
+}
+
+void render_question_card(IRenderer& r, ChatCtx& ctx, const PendingQuestion& pq) {
+    const Rect b = ctx.question_rect;
+    if (b.empty()) return;
+    const Theme& tk = r.theme();
+    r.push_quad(b, Color::mix(tk.card_bg, tk.blue, 0.08f), 12.f, 1.f,
+                Color::mix(tk.border, tk.blue, 0.45f));
+
+    const float x0 = b.x + kQuestionCardPad;
+    const float inner_w = std::max(80.f, b.w - 2.f * kQuestionCardPad);
+    float y = b.y + kQuestionCardPad;
+
+    r.draw_icon(IconId::HelpCircle, Rect{x0, y + 1.f, 15.f, 15.f}, tk.blue);
+    const float q_lh = nat_line_h(r, metrics::TEXT_UI_SM, FontStyle::UiMedium) + kQuestionLineGap;
+    const float q_nat = nat_line_h(r, metrics::TEXT_UI_SM, FontStyle::UiMedium);
+    std::vector<LineGeom> q_lines;
+    wrap_text_block(r, pq.question, std::max(60.f, inner_w - 22.f), metrics::TEXT_UI_SM,
+                    FontStyle::UiMedium, q_lh, 0.f, q_lines);
+    for (const LineGeom& ln : q_lines) {
+        draw_text(r, std::string_view(pq.question).substr(ln.start, ln.end - ln.start),
+                  x0 + 22.f, y + ln.y + (ln.h - q_nat) * 0.5f, metrics::TEXT_UI_SM,
+                  tk.foreground, FontStyle::UiMedium);
+    }
+    const float q_h = q_lines.empty() ? q_lh : q_lines.back().y + q_lh;
+    y += q_h + 10.f;
+
+    const float pill_size = metrics::TEXT_UI_XS;
+    const float pill_nat = nat_line_h(r, pill_size, FontStyle::UiMedium);
+    const float pad_x = 12.f;
+    float x = x0;
+    const float max_x = x0 + inner_w;
+    for (size_t i = 0; i < pq.choices.size(); ++i) {
+        const auto& ch = pq.choices[i];
+        const float raw_w = text_width(r, ch.label, pill_size, FontStyle::UiMedium) + 2.f * pad_x;
+        const float w = std::min(inner_w, raw_w);
+        if (x > x0 && x + w > max_x) {
+            x = x0;
+            y += kQuestionPillH + kQuestionPillGap;
+        }
+        const Rect pill{x, y, w, kQuestionPillH};
+        r.push_quad(pill, tk.btn_secondary_bg, kQuestionPillH * 0.5f, 1.f, tk.border);
+        const std::string shown = truncate_to_width(r, ch.label, pill_size, FontStyle::UiMedium,
+                                                    std::max(12.f, w - 2.f * pad_x));
+        const float tw = text_width(r, shown, pill_size, FontStyle::UiMedium);
+        draw_text(r, shown, pill.x + (pill.w - tw) * 0.5f,
+                  pill.y + (pill.h - pill_nat) * 0.5f, pill_size, tk.foreground,
+                  FontStyle::UiMedium);
+        ctx.add_hit(pill, HitKind::QuestionOption, static_cast<uint32_t>(i), ch.label);
+        x += w + kQuestionPillGap;
+    }
+    const float dismiss_w = text_width(r, "Dismiss", pill_size, FontStyle::UiMedium) + 2.f * pad_x;
+    if (x > x0 && x + dismiss_w > max_x) {
+        x = x0;
+        y += kQuestionPillH + kQuestionPillGap;
+    }
+    const Rect dismiss{x, y, dismiss_w, kQuestionPillH};
+    r.push_quad(dismiss, Color::mix(tk.card_bg, tk.foreground, 0.04f), kQuestionPillH * 0.5f,
+                1.f, tk.border_light);
+    const float dtw = text_width(r, "Dismiss", pill_size, FontStyle::UiMedium);
+    draw_text(r, "Dismiss", dismiss.x + (dismiss.w - dtw) * 0.5f,
+              dismiss.y + (dismiss.h - pill_nat) * 0.5f, pill_size, tk.text_secondary,
+              FontStyle::UiMedium);
+    ctx.add_hit(dismiss, HitKind::QuestionDismiss);
+}
+
 void render_permission_banner(IRenderer& r, ChatCtx& ctx, const PendingPermission& pp) {
     const Theme& tk = r.theme();
     Rect b = ctx.banner_rect;
@@ -1520,7 +1619,16 @@ void layout_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
         ctx.composer_block_top = ctx.goal_bar_rect.y;
     }
 
-    // Permission banner docks above the goal bar / tray.
+    // Question card (ask_user) docks above the goal bar / tray.
+    if (rt && rt->pending_question.has_value()) {
+        const float qh = measure_question_card_h(r, *rt->pending_question, tray_w);
+        ctx.question_rect = Rect{tray_x, ctx.composer_block_top - kGap - qh, tray_w, qh};
+        ctx.composer_block_top = ctx.question_rect.y;
+    } else {
+        ctx.question_rect = Rect{};
+    }
+
+    // Permission banner docks above the question card / goal bar / tray.
     if (rt && rt->pending_permission.has_value()) {
         Rect banner{tray_x, ctx.composer_block_top - kGap - kBannerH, tray_w, kBannerH};
         ctx.banner_rect = banner;
@@ -1708,17 +1816,23 @@ void render_project_context(IRenderer& r, ChatCtx& ctx) {
     const float gap = 6.f;
 
     // The computer label yields first at narrow widths; the project trigger is
-    // always preserved. The branch is read-only and yields before the project.
+    // always preserved. Worktree yields before branch; branch yields before project.
     const bool narrow = bounds.w < 430.f;
     float computer_w = narrow ? 28.f : text_width(r, "This computer", metrics::TEXT_UI_XS,
                                                   FontStyle::UiMedium) + 34.f;
     const std::string branch = current_branch_chip_text(ctx.state);
+    if (branch.empty()) ctx.composer.draft_use_worktree = false;
     float branch_w = branch.empty() ? 0.f
                                     : std::min(150.f, text_width(r, branch, metrics::TEXT_UI_XS,
                                                                  FontStyle::Ui) + 32.f);
+    float wt_w = branch.empty() ? 0.f
+                                : text_width(r, "Worktree", metrics::TEXT_UI_XS,
+                                             FontStyle::UiMedium) + 32.f;
     auto project_width = [&]() {
-        return bounds.w - computer_w - branch_w - (branch_w > 0.f ? 2.f * gap : gap);
+        const float gaps = gap * (1.f + (branch_w > 0.f ? 1.f : 0.f) + (wt_w > 0.f ? 1.f : 0.f));
+        return bounds.w - computer_w - branch_w - wt_w - gaps;
     };
+    if (wt_w > 0.f && project_width() < 76.f) wt_w = 0.f;
     if (branch_w > 0.f && project_width() < 76.f) branch_w = 0.f;
     if (project_width() < 76.f) computer_w = 28.f;
     const float project_w = std::max(40.f, project_width());
@@ -1772,6 +1886,21 @@ void render_project_context(IRenderer& r, ChatCtx& ctx) {
                               branch_chip.w - 29.f),
             {branch_chip.x + 25.f, branch_chip.y, branch_chip.w - 29.f, branch_chip.h},
             metrics::TEXT_UI_XS, tk.text_secondary, FontStyle::Ui, true);
+        if (wt_w > 0.f) {
+            const bool wt_on = ctx.composer.draft_use_worktree;
+            const Rect wt_chip{branch_chip.right() + gap, y, wt_w, chip_h};
+            r.push_quad(wt_chip, wt_on ? tk.accent.with_alpha(0.18f) : tk.card_bg,
+                        chip_h * 0.5f, wt_on ? 1.f : 0.5f, wt_on ? tk.accent : tk.border);
+            r.draw_icon(IconId::GitBranch,
+                        {wt_chip.x + 8.f, cy - 6.5f, 13.f, 13.f},
+                        wt_on ? tk.accent : tk.text_tertiary);
+            r.push_clipped_text(
+                "Worktree",
+                {wt_chip.x + 25.f, wt_chip.y, wt_chip.w - 29.f, wt_chip.h},
+                metrics::TEXT_UI_XS, wt_on ? tk.accent : tk.text_secondary,
+                FontStyle::UiMedium, true);
+            ctx.add_hit(wt_chip, HitKind::DraftWorktreeToggle);
+        }
     }
 }
 
@@ -1895,14 +2024,18 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     if (c.text.empty() && !c.ime_active) {
         // Synara: a started thread asks for follow-ups; a fresh one explains @ and /.
         const bool started = rt && !rt->turns.empty();
-        const char* kPlaceholder = started ? "Ask for follow-up changes"
-                                           : "Ask anything, @ to mention files, / for commands";
+        const bool answering_question = rt && rt->pending_question &&
+                                        rt->pending_question->allow_custom;
+        const char* kPlaceholder = answering_question
+                                       ? "Type a custom answer..."
+                                       : (started ? "Ask for follow-up changes"
+                                                  : "Ask anything, @ to mention files, / for commands");
         draw_text(r, kPlaceholder, c.text_x, c.text_y + (c.line_h - nat) * 0.5f, metrics::TEXT_CHAT,
                   tk.text_tertiary, FontStyle::Ui);
         const float ph_w = text_width(r, kPlaceholder, metrics::TEXT_CHAT, FontStyle::Ui);
         const float tab_size = 10.5f;
         const float tab_w = text_width(r, "Tab", tab_size, FontStyle::UiMedium) + 12.f;
-        if (!started && ph_w + 10.f + tab_w <= c.text_w) {
+        if (!started && !answering_question && ph_w + 10.f + tab_w <= c.text_w) {
             Rect tab_pill{c.text_x + ph_w + 10.f, c.text_y + (c.line_h - 18.f) * 0.5f, tab_w, 18.f};
             r.push_quad(tab_pill, ct.tab_pill_bg, 4.f);
             draw_text(r, "Tab", tab_pill.x + 6.f,
@@ -1973,7 +2106,12 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     // --- Goal bar (docked above the tray) ---
     render_goal_bar(r, ctx);
 
-    // --- Permission banner (docked above the tray / goal bar) ---
+    // --- Interactive question card (ask_user, docked above the goal bar / tray) ---
+    if (!ctx.question_rect.empty() && rt && rt->pending_question.has_value()) {
+        render_question_card(r, ctx, *rt->pending_question);
+    }
+
+    // --- Permission banner (docked above the question card / goal bar / tray) ---
     if (!ctx.banner_rect.empty() && rt && rt->pending_permission.has_value()) {
         render_permission_banner(r, ctx, *rt->pending_permission);
     }
@@ -2394,6 +2532,20 @@ void composer_send(ChatCtx& ctx, FollowUp follow_up) {
     const RecallDraftSnapshot saved_recall = snapshot_live_draft_recall(c);
     std::string text = trim_copy(c.text);
     if (text.empty() && c.images.empty()) return;
+    // If an interactive ask_user prompt allowing custom text is active, route
+    // submitted text straight to the waiting tool call instead of queueing a turn.
+    if (auto qrt = ctx.state.active_runtime();
+        qrt && qrt->pending_question && qrt->pending_question->allow_custom && !text.empty()) {
+        ctx.state.answer_question(text);
+        c.text.clear();
+        c.cursor = 0;
+        c.clear_selection();
+        c.marked.clear();
+        c.ime_active = false;
+        c.at_open = false;
+        c.slash_open = false;
+        return;
+    }
     const bool side_chat_command = side_chat_command_prompt(text).has_value();
     const std::string active_backend = current_backend(ctx);
     const bool is_native_backend = active_backend.empty() || active_backend == "native";
@@ -2485,6 +2637,22 @@ void composer_send(ChatCtx& ctx, FollowUp follow_up) {
         }
     }
     AppState& st = ctx.state;
+    const bool on_draft_send = st.route != RouteKind::Thread ||
+                               st.active_session_id.empty() ||
+                               st.is_ephemeral_draft(st.active_session_id);
+    if (c.draft_use_worktree && on_draft_send && !side_chat_command &&
+        (goal_start_request || !AgentSession::is_slash_command(send_text)) &&
+        !current_branch_chip_text(st).empty()) {
+        const std::string wt_id = st.create_worktree_thread(st.active_cwd);
+        if (wt_id.empty()) {
+            update_popups(ctx);
+            return;
+        }
+        c.draft_use_worktree = false;
+        if (!ctx.model_picker.pending.empty()) {
+            st.set_active_model(ctx.model_picker.pending);
+        }
+    }
     if (!side_chat_command && !ctx.model_picker.pending.empty() &&
         st.route != RouteKind::Thread) {
         // Model selection must be applied before the first-send promotion.

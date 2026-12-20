@@ -70,6 +70,9 @@ std::vector<std::pair<std::string, bool>> build_breadcrumb(const AppState& state
         case RightTab::Plan:
             segments.emplace_back("Plan", true);
             break;
+        case RightTab::SideChat:
+            segments.emplace_back("Side chats", true);
+            break;
     }
     return segments;
 }
@@ -132,6 +135,37 @@ struct InspectorDock::Impl {
     Rect hit_open_left{};
     Rect hit_open_chevron{};
 
+    // Side chats pane cache (1s TTL, scoped to active_session_id).
+    std::vector<SideChatRecord> side_chat_cache;
+    std::string side_chat_cache_parent;
+    uint64_t side_chat_cache_ms = 0;
+    std::vector<std::pair<Rect, std::string>> side_chat_bring_hits;
+    std::vector<std::pair<Rect, std::string>> side_chat_copy_hits;
+
+    void refresh_side_chats(bool force = false) {
+        const uint64_t now = unix_time_ms();
+        const std::string& parent = state.active_session_id;
+        if (!force && parent == side_chat_cache_parent && side_chat_cache_ms != 0 &&
+            now - side_chat_cache_ms < 1000) {
+            return;
+        }
+        side_chat_cache_parent = parent;
+        side_chat_cache_ms = now;
+        side_chat_cache.clear();
+        if (parent.empty()) return;
+        auto listed = list_side_chats();
+        if (!listed.ok) return;
+        for (auto& rec : listed.value()) {
+            if (rec.parent_id == parent) side_chat_cache.push_back(std::move(rec));
+        }
+        std::sort(side_chat_cache.begin(), side_chat_cache.end(),
+                  [](const SideChatRecord& a, const SideChatRecord& b) {
+                      const uint64_t ta = a.updated_at ? a.updated_at : a.created_at;
+                      const uint64_t tb = b.updated_at ? b.updated_at : b.created_at;
+                      return ta > tb;
+                  });
+    }
+
     explicit Impl(AppState& s)
         : state(s),
           explorer(s),
@@ -169,6 +203,9 @@ struct InspectorDock::Impl {
                 if (state.preview_file) file_preview.open_file(*state.preview_file);
                 break;
             case RightTab::Plan:
+                break;
+            case RightTab::SideChat:
+                refresh_side_chats(true);
                 break;
         }
     }
@@ -299,8 +336,8 @@ void InspectorDock::render(IRenderer& r, Rect bounds) {
         }
     }
 
-    // The Plan pane has no file actions; the dock's tab-strip × closes it.
-    if (state.right_tab == RightTab::Plan) {
+    // Plan and Side chats panes have no file actions; the dock's tab-strip × closes them.
+    if (state.right_tab == RightTab::Plan || state.right_tab == RightTab::SideChat) {
         impl.hit_refresh = impl.hit_ellipsis = impl.hit_open_left = impl.hit_open_chevron = Rect{};
     } else {
         // Right side: action buttons (right-aligned with 10px margin).
@@ -382,6 +419,125 @@ void InspectorDock::render(IRenderer& r, Rect bounds) {
             case RightTab::Plan:
                 render_plan(r, state, view_area);
                 break;
+            case RightTab::SideChat: {
+                impl.refresh_side_chats(false);
+                impl.side_chat_bring_hits.clear();
+                impl.side_chat_copy_hits.clear();
+                constexpr float kSideChatPanePad = 14.f;
+                constexpr float kSideChatCardPad = 10.f;
+                constexpr float kSideChatCardGap = 10.f;
+                constexpr float kSideChatBtnH = 24.f;
+
+                const float x = view_area.x + kSideChatPanePad;
+                const float w = std::max(60.f, view_area.w - 2.f * kSideChatPanePad);
+                float y = view_area.y + kSideChatPanePad;
+
+                const std::optional<SideChatStatusRow> active_sc = side_chat_status(state);
+                const bool has_active_for_parent =
+                    active_sc.has_value() && active_sc->parent_id == state.active_session_id;
+                if (!has_active_for_parent && impl.side_chat_cache.empty()) {
+                    const std::string empty_msg =
+                        "No side chats for this thread \xE2\x80\x94 type /side <question> "
+                        "in the composer to ask without polluting context.";
+                    const auto lines = r.wrap_text(empty_msg, w, metrics::TEXT_UI_SM, FontStyle::Ui);
+                    const float lh = r.line_height(metrics::TEXT_UI_SM, FontStyle::Ui) + 3.f;
+                    for (const auto& sp : lines) {
+                        r.push_text(std::string_view(empty_msg.data() + sp.start, sp.end - sp.start),
+                                    {x, y}, metrics::TEXT_UI_SM, th.text_tertiary, FontStyle::Ui);
+                        y += lh;
+                    }
+                    break;
+                }
+
+                auto draw_side_card = [&](const std::string& prompt,
+                                          const std::string& status,
+                                          const std::string& body,
+                                          bool is_error,
+                                          bool can_bring_back,
+                                          const std::string& op_id,
+                                          const std::string& quote_to_copy) {
+                    if (y > view_area.bottom() - 8.f) return;
+                    const float inner_w = std::max(40.f, w - 2.f * kSideChatCardPad);
+                    const float lh_sm = r.line_height(metrics::TEXT_UI_SM, FontStyle::Ui) + 2.f;
+                    const float lh_xs = r.line_height(metrics::TEXT_UI_XS, FontStyle::Ui);
+                    const std::string p_shown =
+                        shell::ellipsize(r, prompt, std::max(24.f, inner_w - 72.f),
+                                         metrics::TEXT_UI_SM, FontStyle::UiMedium);
+                    std::vector<ByteSpan> body_lines;
+                    if (!body.empty()) {
+                        body_lines = r.wrap_text(body, inner_w, metrics::TEXT_UI_XS, FontStyle::Ui);
+                        if (body_lines.size() > 6) body_lines.resize(6);
+                    }
+                    const bool has_btn = can_bring_back || !quote_to_copy.empty();
+                    const float card_h = kSideChatCardPad + lh_sm +
+                                         (body_lines.empty() ? 0.f : 6.f + static_cast<float>(body_lines.size()) * (lh_xs + 2.f)) +
+                                         (has_btn ? 8.f + kSideChatBtnH : 0.f) + kSideChatCardPad;
+                    const Rect card{x, y, w, card_h};
+                    r.push_quad(card, th.card_bg, metrics::RADIUS_MD, 1.f, th.border);
+                    float cy = y + kSideChatCardPad;
+                    r.push_text(p_shown, {x + kSideChatCardPad, cy}, metrics::TEXT_UI_SM,
+                                th.foreground, FontStyle::UiMedium);
+                    const Color st_col = is_error ? th.destructive
+                                                  : (status == "completed" ? th.success : th.warning);
+                    const float sw = r.measure_text(status, metrics::TEXT_UI_XS, FontStyle::UiMedium).w;
+                    r.push_text(status, {card.right() - kSideChatCardPad - sw, cy + 1.f},
+                                metrics::TEXT_UI_XS, st_col, FontStyle::UiMedium);
+                    cy += lh_sm;
+                    if (!body_lines.empty()) {
+                        cy += 6.f;
+                        for (const auto& sp : body_lines) {
+                            r.push_text(std::string_view(body.data() + sp.start, sp.end - sp.start),
+                                        {x + kSideChatCardPad, cy}, metrics::TEXT_UI_XS,
+                                        is_error ? th.destructive : th.text_secondary, FontStyle::Ui);
+                            cy += lh_xs + 2.f;
+                        }
+                    }
+                    if (has_btn) {
+                        cy += 8.f;
+                        const char* lbl = can_bring_back ? "Bring back" : "Copy quote";
+                        const float bw = r.measure_text(lbl, metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 18.f;
+                        const Rect btn{card.right() - kSideChatCardPad - bw, cy, bw, kSideChatBtnH};
+                        r.push_quad(btn, can_bring_back ? th.btn_primary_bg : th.btn_secondary_bg,
+                                    kSideChatBtnH * 0.5f);
+                        const float tw = r.measure_text(lbl, metrics::TEXT_UI_XS, FontStyle::UiMedium).w;
+                        r.push_text(lbl, {btn.x + (btn.w - tw) * 0.5f,
+                                          btn.y + (btn.h - r.line_height(metrics::TEXT_UI_XS, FontStyle::UiMedium)) * 0.5f},
+                                    metrics::TEXT_UI_XS,
+                                    can_bring_back ? th.btn_primary_fg : th.foreground,
+                                    FontStyle::UiMedium);
+                        if (can_bring_back) {
+                            impl.side_chat_bring_hits.emplace_back(btn, op_id);
+                        } else {
+                            impl.side_chat_copy_hits.emplace_back(btn, quote_to_copy);
+                        }
+                    }
+                    y += card_h + kSideChatCardGap;
+                };
+
+                std::string seen_id;
+                if (has_active_for_parent) {
+                    seen_id = active_sc->side_chat_id;
+                    const bool is_err = active_sc->status == "failed" || active_sc->status == "timeout";
+                    const bool can_bb = active_sc->answer_complete && !active_sc->delivered &&
+                                        !active_sc->bring_back_in_flight;
+                    const std::string body = is_err ? active_sc->error : active_sc->answer;
+                    const std::string quote = !active_sc->quote.empty()
+                                                  ? active_sc->quote
+                                                  : (active_sc->answer.empty() ? std::string() : side_chat_quote(active_sc->answer));
+                    draw_side_card(active_sc->prompt, active_sc->status, body, is_err,
+                                   can_bb, active_sc->operation_id, can_bb ? std::string() : quote);
+                }
+                for (const auto& rec : impl.side_chat_cache) {
+                    if (!seen_id.empty() && rec.id == seen_id) continue;
+                    const bool is_err = rec.status == "failed" || rec.status == "timeout";
+                    const std::string body = is_err ? rec.error : rec.answer;
+                    const std::string quote = !rec.quote.empty()
+                                                  ? rec.quote
+                                                  : (rec.answer.empty() ? std::string() : side_chat_quote(rec.answer));
+                    draw_side_card(rec.prompt, rec.status, body, is_err, false, "", quote);
+                }
+                break;
+            }
             case RightTab::Preview:
                 impl.file_preview.render(r, view_area);
                 if (const auto kind = impl.file_preview.media();
@@ -449,6 +605,23 @@ bool InspectorDock::handle_event(const InputEvent& ev, Rect bounds) {
             case RightTab::Preview:
                 return impl.file_preview.handle_event(ev, view_area);
             case RightTab::Plan:
+                return true;
+            case RightTab::SideChat:
+                if (ev.type == InputEvent::Type::MouseDown && ev.button == 0) {
+                    for (const auto& [rc, op_id] : impl.side_chat_bring_hits) {
+                        if (rc.contains(ev.pos)) {
+                            (void)side_chat_bring_back(state, op_id);
+                            return true;
+                        }
+                    }
+                    for (const auto& [rc, quote] : impl.side_chat_copy_hits) {
+                        if (rc.contains(ev.pos)) {
+                            if (state.window) state.window->clipboard_set(quote);
+                            state.push_toast("Quote copied");
+                            return true;
+                        }
+                    }
+                }
                 return true;
         }
     }

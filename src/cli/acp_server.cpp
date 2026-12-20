@@ -168,6 +168,13 @@ void handle_session_event(AcpServer& srv, const std::string& session_id, AcpSess
         case Event::Kind::SessionSwitch:
         case Event::Kind::UserMessageCommitted:
             break;
+        case Event::Kind::QuestionRequest:
+            if (ev.question_reply) {
+                try {
+                    ev.question_reply->set_value("");
+                } catch (const std::future_error&) {}
+            }
+            break;
     }
 }
 

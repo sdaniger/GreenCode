@@ -478,6 +478,8 @@ struct ShellHits {
     Rect dock_tab_terminal{};
     Rect dock_close{};
     Rect dock_overflow{};
+    Rect dock_switcher_card{};
+    std::vector<KeyedHit> dock_switcher_rows{};
     // Legacy (kept for over_shell_button compat)
     Rect inspector_explorer{};
     Rect inspector_diff{};
@@ -1312,6 +1314,7 @@ struct ShellView::Impl {
     // Pane resize drag state.
     bool dragging_sidebar = false;
     bool dragging_inspector = false;
+    bool dock_switcher_open = false;
 
     // Sidebar scroll offset (px).
     float sidebar_scroll = 0.f;
@@ -1384,6 +1387,7 @@ struct ShellView::Impl {
     void render_toasts(IRenderer& r);
     void render_shortcuts_modal(IRenderer& r);
     void render_hub_confirm(IRenderer& r);  // sidebar.cpp — hub removal confirmation
+    void render_dock_switcher(IRenderer& r);  // top_strip.cpp — right-panel switcher popover
     void render_tooltip(IRenderer& r);  // top_strip.cpp — hover tooltip (M7/M8)
 
     // Event handling per region.
@@ -1403,6 +1407,7 @@ struct ShellView::Impl {
     bool event_toasts(const InputEvent& ev);
     bool event_shortcuts(const InputEvent& ev);
     bool event_hub_confirm(const InputEvent& ev);  // sidebar.cpp — modal capture
+    bool event_dock_switcher(const InputEvent& ev);  // top_strip.cpp — popover capture
 
     // Palette support (palette.cpp).
     std::vector<shell::PaletteEntry> build_palette_entries() const;

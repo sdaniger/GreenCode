@@ -12931,3 +12931,189 @@ TEST(desktop_composer_slash_allows_external_backend_and_skills) {
         if (b.kind == Block::Kind::Text) esent += b.text;
     ASSERT_EQ(esent, std::string("/swarm audit codebase"));
 }
+
+TEST(app_open_link_previews_file_urls_and_relative_paths) {
+    TestHomeGuard home("gc_open_link_preview");
+    const fs::path src_dir = home.dir / "src";
+    fs::create_directories(src_dir);
+    const fs::path target = src_dir / "my file.cpp";
+    {
+        std::ofstream f(target);
+        f << "int main() {}\n";
+    }
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(draft_test_config(), store, nullptr);
+    state.active_cwd = home.dir;
+    state.right_dock_open = false;
+
+    state.open_link("file://" + (src_dir / "my%20file.cpp").string() + "#L10-L20");
+    ASSERT_TRUE(state.right_dock_open);
+    ASSERT_TRUE(state.right_tab == ui::RightTab::Preview);
+    ASSERT_TRUE(state.preview_file.has_value());
+    ASSERT_EQ(state.preview_file->lexically_normal(), target.lexically_normal());
+
+    state.preview_file.reset();
+    state.right_dock_open = false;
+    state.right_tab = ui::RightTab::Explorer;
+    state.open_link("src/my file.cpp:42:5");
+    ASSERT_TRUE(state.right_dock_open);
+    ASSERT_TRUE(state.right_tab == ui::RightTab::Preview);
+    ASSERT_TRUE(state.preview_file.has_value());
+    ASSERT_EQ(state.preview_file->lexically_normal(), target.lexically_normal());
+
+    // Non-existent relative link does not open preview.
+    state.preview_file.reset();
+    state.right_dock_open = false;
+    state.open_link("src/does_not_exist.cpp:10");
+    ASSERT_FALSE(state.right_dock_open);
+    ASSERT_FALSE(state.preview_file.has_value());
+}
+
+TEST(ask_user_tool_answers_and_cancels_cleanly) {
+    Config cfg = draft_test_config();
+    auto reg = ToolRegistry::create_default(cfg);
+    ITool* tool = reg->find("ask_user");
+    ASSERT_TRUE(tool != nullptr);
+
+    // Non-interactive call (no EventQueue) fails cleanly.
+    ToolContext no_ev;
+    auto err_out = tool->execute(Json::parse(R"({"question":"Pick one"})").value(), no_ev);
+    ASSERT_TRUE(err_out.is_error);
+
+    // Interactive answer path.
+    EventQueue eq;
+    std::atomic<bool> cancel{false};
+    ToolContext ctx;
+    ctx.events = &eq;
+    ctx.cancel_flag = &cancel;
+    ToolOutput ans_out;
+    std::thread worker([&] {
+        ans_out = tool->execute(
+            Json::parse(R"({"question":"Framework?","options":["A",{"label":"B","description":"Fast"}],"allow_custom":false})").value(),
+            ctx);
+    });
+    Event ev;
+    ASSERT_TRUE(eq.wait_pop(ev, 2000));
+    ASSERT_TRUE(ev.kind == Event::Kind::QuestionRequest);
+    ASSERT_EQ(ev.text, std::string("Framework?"));
+    ASSERT_TRUE(ev.question_reply != nullptr);
+    ASSERT_FALSE(ev.input["allow_custom"].as_bool());
+    ev.question_reply->set_value("B");
+    worker.join();
+    ASSERT_FALSE(ans_out.is_error);
+    ASSERT_EQ(ans_out.content, std::string("User answered: B"));
+
+    // Cancellation path.
+    std::atomic<bool> cancel2{false};
+    ToolContext ctx2;
+    ctx2.events = &eq;
+    ctx2.cancel_flag = &cancel2;
+    ToolOutput cancel_out;
+    std::thread worker2([&] {
+        cancel_out = tool->execute(Json::parse(R"({"question":"Wait forever?"})").value(), ctx2);
+    });
+    Event ev2;
+    ASSERT_TRUE(eq.wait_pop(ev2, 2000));
+    ASSERT_TRUE(ev2.kind == Event::Kind::QuestionRequest);
+    cancel2.store(true, std::memory_order_release);
+    worker2.join();
+    ASSERT_TRUE(cancel_out.is_error);
+    ASSERT_TRUE(cancel_out.content.find("cancelled") != std::string::npos);
+}
+
+TEST(desktop_error_continue_and_model_handoff_flag) {
+    TestHomeGuard home("gc_error_continue_handoff");
+    auto store = std::make_shared<SessionStore>(2);
+    Config cfg = draft_test_config();
+    ui::AppState state(cfg, store, nullptr);
+    state.active_cwd = home.dir;
+    state.reload_sessions();
+    const std::string sid = state.create_new_thread(home.dir);
+    ASSERT_TRUE(state.send_user_prompt("first prompt"));
+    auto rt = state.active_runtime();
+    ASSERT_TRUE(rt != nullptr);
+    rt->agent->wait_idle();
+    state.poll_agent_events();
+
+    ui::chat::ChatCtx ctx(state);
+    ctx.model_picker.handoff_on_select = true;
+    state.model_picker_open = true;
+    ui::chat::model_picker_choose(ctx, "openai/gpt-5");
+    ASSERT_FALSE(ctx.model_picker.handoff_on_select);
+    ASSERT_FALSE(state.model_picker_open);
+    ASSERT_TRUE(rt->running);  // dispatched /model handoff asynchronously
+    rt->agent->wait_idle();
+    state.poll_agent_events();
+
+    // Verify QuestionRequest -> AppState::answer_question unblocks a waiting promise.
+    auto qreply = std::make_shared<std::promise<std::string>>();
+    auto qfut = qreply->get_future();
+    Event qev;
+    qev.kind = Event::Kind::QuestionRequest;
+    qev.text = "Proceed?";
+    qev.input = Json::parse(R"({"options":["Yes","No"],"allow_custom":true})").value();
+    qev.question_reply = qreply;
+    rt->agent->events().push(std::move(qev));
+    state.poll_agent_events();
+    ASSERT_TRUE(rt->pending_question.has_value());
+    ASSERT_EQ(rt->pending_question->choices.size(), size_t(2));
+    state.answer_question("Yes");
+    ASSERT_FALSE(rt->pending_question.has_value());
+    ASSERT_EQ(qfut.get(), std::string("Yes"));
+    (void)sid;
+}
+
+TEST(right_tab_plan_and_side_chat_switch) {
+    TestHomeGuard home("gc_right_tab_side_chat");
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(draft_test_config(), store, nullptr);
+    state.active_cwd = home.dir;
+    state.right_dock_open = true;
+    state.right_tab = ui::RightTab::Explorer;
+
+    ui::ShellView shell(state);
+    MockUiRenderer renderer;
+    const ui::Size vp{1280.f, 800.f};
+    ui::Rect main_r, insp_r;
+
+    shell.render_frame(renderer, vp, main_r, insp_r);
+    shell.render_overlays(renderer, vp);
+
+    // Click H.dock_overflow (strip.right() - INSET_GAP - trailing_w + overflow_w * 0.5).
+    const float overflow_x =
+        vp.w - ui::metrics::INSET_GAP - (24.f + 2.f + 28.f + 8.f) + 12.f;
+    auto click = [&](float x, float y) {
+        ui::InputEvent ev;
+        ev.type = ui::InputEvent::Type::MouseDown;
+        ev.button = 0;
+        ev.pos = ui::Point{x, y};
+        return shell.handle_event(ev, vp);
+    };
+
+    ASSERT_TRUE(click(overflow_x, 22.f));
+    renderer.clear_frame();
+    shell.render_frame(renderer, vp, main_r, insp_r);
+    shell.render_overlays(renderer, vp);
+    ASSERT_TRUE(renderer.has_text_containing("Review"));
+    ASSERT_TRUE(renderer.has_text_containing("Files"));
+    ASSERT_TRUE(renderer.has_text_containing("Terminal"));
+    ASSERT_TRUE(renderer.has_text_containing("Plan"));
+    ASSERT_TRUE(renderer.has_text_containing("Side chats"));
+
+    auto sc_box = renderer.box_of("Side chats");
+    ASSERT_TRUE(sc_box.has_value());
+    ASSERT_TRUE(click(sc_box->x + sc_box->w * 0.5f, sc_box->y + sc_box->h * 0.5f));
+    ASSERT_TRUE(state.right_dock_open);
+    ASSERT_TRUE(state.right_tab == ui::RightTab::SideChat);
+
+    // Reopen switcher and pick Plan.
+    ASSERT_TRUE(click(overflow_x, 22.f));
+    renderer.clear_frame();
+    shell.render_frame(renderer, vp, main_r, insp_r);
+    shell.render_overlays(renderer, vp);
+    auto plan_box = renderer.box_of("Plan");
+    ASSERT_TRUE(plan_box.has_value());
+    ASSERT_TRUE(click(plan_box->x + plan_box->w * 0.5f, plan_box->y + plan_box->h * 0.5f));
+    ASSERT_TRUE(state.right_dock_open);
+    ASSERT_TRUE(state.right_tab == ui::RightTab::Plan);
+}

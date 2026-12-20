@@ -377,6 +377,10 @@ void forward_delegate_event(EventQueue* parent, Event event, const std::string& 
         parent->push(std::move(event));
     } else if (event.kind == Event::Kind::PermissionRequest && event.permission_reply) {
         event.permission_reply->set_value(Decision::Deny);
+    } else if (event.kind == Event::Kind::QuestionRequest && event.question_reply) {
+        try {
+            event.question_reply->set_value("");
+        } catch (const std::future_error&) {}
     }
 }
 

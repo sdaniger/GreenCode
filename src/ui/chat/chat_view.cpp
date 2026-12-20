@@ -124,6 +124,15 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             }
             (void)st.control_active_goal("clear");
             return true;
+        case HitKind::DraftWorktreeToggle:
+            ctx.composer.draft_use_worktree = !ctx.composer.draft_use_worktree;
+            return true;
+        case HitKind::QuestionOption:
+            st.answer_question(hit.payload);
+            return true;
+        case HitKind::QuestionDismiss:
+            st.answer_question("");
+            return true;
         case HitKind::ComposerImageRemove:
             chat::composer_remove_image(ctx, hit.a);
             return true;
@@ -169,6 +178,7 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
         }
         case HitKind::ModelButton:
             st.model_picker_open = !st.model_picker_open;
+            ctx.model_picker.handoff_on_select = false;
             if (st.model_picker_open) {
                 st.access_picker_open = false;
                 st.plus_menu_open = false;
@@ -325,6 +335,33 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             }
             return true;
         }
+        case HitKind::ErrorContinue: {
+            if (rt && rt->running) return true;
+            bool has_goal = false;
+            if (st.route == RouteKind::Thread && !st.active_session_id.empty() &&
+                !st.is_ephemeral_draft(st.active_session_id)) {
+                for (const auto& m : st.sessions) {
+                    if (m.id == st.active_session_id && m.goal.has_value()) {
+                        has_goal = true;
+                        break;
+                    }
+                }
+            }
+            if (has_goal) {
+                (void)st.control_active_goal("resume");
+            } else {
+                (void)st.send_user_prompt("Continue from where you left off.");
+            }
+            return true;
+        }
+        case HitKind::ErrorChangeModel:
+            st.model_picker_open = true;
+            st.access_picker_open = false;
+            st.plus_menu_open = false;
+            ctx.model_picker.handoff_on_select = true;
+            chat::model_picker_select_tab(ctx, "");
+            ctx.model_picker.sync->dirty = true;
+            return true;
         case HitKind::None:
             return false;
     }
@@ -464,13 +501,19 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
                             hovered_err_turn = static_cast<int>(it->a);
                         } else if (it->kind == chat::HitKind::ErrorRecall) {
                             hovered_err_turn = static_cast<int>(it->a);
-                            hovered_err_action = static_cast<int>(it->a) * 3;
+                            hovered_err_action = static_cast<int>(it->a) * 5;
                         } else if (it->kind == chat::HitKind::ErrorCopy) {
                             hovered_err_turn = static_cast<int>(it->a);
-                            hovered_err_action = static_cast<int>(it->a) * 3 + 1;
+                            hovered_err_action = static_cast<int>(it->a) * 5 + 1;
                         } else if (it->kind == chat::HitKind::ErrorRetry) {
                             hovered_err_turn = static_cast<int>(it->a);
-                            hovered_err_action = static_cast<int>(it->a) * 3 + 2;
+                            hovered_err_action = static_cast<int>(it->a) * 5 + 2;
+                        } else if (it->kind == chat::HitKind::ErrorContinue) {
+                            hovered_err_turn = static_cast<int>(it->a);
+                            hovered_err_action = static_cast<int>(it->a) * 5 + 3;
+                        } else if (it->kind == chat::HitKind::ErrorChangeModel) {
+                            hovered_err_turn = static_cast<int>(it->a);
+                            hovered_err_action = static_cast<int>(it->a) * 5 + 4;
                         }
                         break;
                     }
@@ -502,6 +545,7 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
             // Clicking outside an open popover dismisses it.
             if (ctx.state.model_picker_open && !ctx.model_picker_rect.contains(ev.pos)) {
                 ctx.state.model_picker_open = false;
+                ctx.model_picker.handoff_on_select = false;
                 return true;
             }
             if (ctx.state.access_picker_open && !ctx.mode_menu_rect.contains(ev.pos)) {

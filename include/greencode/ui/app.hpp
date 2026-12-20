@@ -43,6 +43,7 @@ enum class RightTab : uint8_t {
     Terminal,
     Preview,
     Plan,
+    SideChat,
 };
 
 enum class SettingsTab : uint8_t {
@@ -73,6 +74,18 @@ struct PendingPermission {
     std::string tool;
     std::string summary;
     std::shared_ptr<std::promise<Decision>> reply;
+};
+
+struct QuestionChoice {
+    std::string label;
+    std::string description;
+};
+
+struct PendingQuestion {
+    std::string question;
+    std::vector<QuestionChoice> choices;
+    bool allow_custom = true;
+    std::shared_ptr<std::promise<std::string>> reply;
 };
 
 struct WorkLogEntry {
@@ -107,6 +120,7 @@ struct ThreadRuntime {
     std::shared_ptr<AgentSession> agent;
     std::vector<TranscriptTurn> turns;
     std::optional<PendingPermission> pending_permission;
+    std::optional<PendingQuestion> pending_question;
     Usage usage;
     bool running = false;
 };
@@ -239,6 +253,7 @@ public:
     std::optional<std::string> recall_last_queued();
     void cancel_active_turn();
     void answer_permission(Decision d);
+    void answer_question(std::string answer);
     bool start_goal_turn(const std::string& criteria);
     bool control_active_goal(std::string_view action);
 

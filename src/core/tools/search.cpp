@@ -2,6 +2,7 @@
 
 #include "greencode/core/git.hpp"
 
+#include <future>
 #include <regex>
 #include <set>
 
@@ -286,6 +287,43 @@ ToolOutput todo_write(const Json& input, ToolContext& ctx) {
     return tool_ok(cap_end(output, kOutputCap, "\n... [todo output truncated] ...\n"));
 }
 
+ToolOutput ask_user_exec(const Json& input, ToolContext& ctx) {
+    const std::string question = first_string(input, {"question", "prompt"});
+    if (question.empty()) return tool_error("ask_user requires a non-empty question");
+    if (!ctx.events) return tool_error("ask_user requires an interactive session");
+
+    const Json& opts = input["options"];
+    const bool allow_custom = input["allow_custom"].is_bool() ? input["allow_custom"].as_bool() : true;
+    Json payload = make_object({
+        {"options", opts.is_array() ? opts : Json(Json::Array{})},
+        {"allow_custom", Json(allow_custom)},
+    });
+
+    auto reply = std::make_shared<std::promise<std::string>>();
+    auto fut = reply->get_future();
+
+    Event ev;
+    ev.kind = Event::Kind::QuestionRequest;
+    ev.name = "ask_user";
+    ev.text = question;
+    ev.input = std::move(payload);
+    ev.question_reply = reply;
+    ctx.events->push(std::move(ev));
+
+    while (fut.wait_for(std::chrono::milliseconds(50)) != std::future_status::ready) {
+        if (ctx.cancel_flag && ctx.cancel_flag->load(std::memory_order_acquire)) {
+            try {
+                reply->set_value("");
+            } catch (const std::future_error&) {}
+            return tool_error("Question cancelled");
+        }
+    }
+
+    const std::string ans = fut.get();
+    if (ans.empty()) return tool_ok("User dismissed the question.");
+    return tool_ok("User answered: " + ans);
+}
+
 }  // namespace
 
 std::unique_ptr<ITool> make_glob_tool() {
@@ -322,6 +360,20 @@ std::unique_ptr<ITool> make_todo_write_tool() {
     ToolDef def{"todo_write", "Replace the session's todo list and persist it in the workspace database.",
         make_schema({{"todos", make_object({{"type", Json("array")}})}}, {"todos"})};
     return std::make_unique<BasicTool>(std::move(def), true, todo_write, [](const Json&) { return "todo_write"; });
+}
+
+std::unique_ptr<ITool> make_ask_user_tool() {
+    ToolDef def{
+        "ask_user",
+        "Ask the user a clarifying question with optional choices.",
+        make_schema({
+            {"question", string_schema()},
+            {"options", make_object({{"type", Json("array")}})},
+            {"allow_custom", boolean_schema()},
+        }, {"question"})};
+    return std::make_unique<BasicTool>(std::move(def), false, ask_user_exec, [](const Json& input) {
+        return "ask_user " + first_string(input, {"question", "prompt"});
+    });
 }
 
 }  // namespace greencode::tools_internal

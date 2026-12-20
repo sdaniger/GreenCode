@@ -1494,6 +1494,31 @@ void process_events(TuiState& st) {
             case Event::Kind::UsageAux:
             case Event::Kind::PlanUpdate:  // desktop-only live plan
                 break;
+            case Event::Kind::QuestionRequest: {
+                std::string msg = "question: " + ev.text;
+                const Json& opts_val = ev.input["options"];
+                if (opts_val.is_array() && !opts_val.as_array().empty()) {
+                    msg += " [";
+                    bool first = true;
+                    for (const auto& item : opts_val.as_array()) {
+                        std::string label = item.is_string()
+                                                ? item.as_string()
+                                                : (item.is_object() ? item.get_str("label") : "");
+                        if (label.empty()) continue;
+                        if (!first) msg += " | ";
+                        first = false;
+                        msg += label;
+                    }
+                    msg += "]";
+                }
+                push_line(st, LineKind::Info, msg);
+                if (ev.question_reply) {
+                    try {
+                        ev.question_reply->set_value("");
+                    } catch (const std::future_error&) {}
+                }
+                break;
+            }
             case Event::Kind::Notify:
                 push_line(st, LineKind::Info, ev.text);
                 break;

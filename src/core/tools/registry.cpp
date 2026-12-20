@@ -100,6 +100,7 @@ std::unique_ptr<ToolRegistry> ToolRegistry::create_default(const Config& cfg) {
     registry->register_tool(tools_internal::make_git_status_tool());
     registry->register_tool(tools_internal::make_git_diff_tool());
     registry->register_tool(tools_internal::make_todo_write_tool());
+    registry->register_tool(tools_internal::make_ask_user_tool());
     registry->register_tool(tools_internal::make_web_fetch_tool());
 #ifdef __APPLE__
     if (cfg.computer_use) {

@@ -296,6 +296,25 @@ void model_picker_choose(ChatCtx& ctx, const std::string& payload) {
         picker_toggle_fanout(ctx, payload);
         return;
     }
+    if (ctx.model_picker.handoff_on_select) {
+        ctx.model_picker.handoff_on_select = false;
+        st.model_picker_open = false;
+        const bool is_backend = st.cfg.backend_spec(payload).has_value();
+        const bool persisted_thread = st.route == RouteKind::Thread &&
+                                      !st.active_session_id.empty() &&
+                                      !st.is_ephemeral_draft(st.active_session_id);
+        auto rt = persisted_thread ? st.active_runtime() : nullptr;
+        const bool idle_native = rt && rt->agent && !rt->running &&
+                                 (rt->agent->meta().backend.empty() ||
+                                  rt->agent->meta().backend == "native");
+        if (idle_native && !is_backend) {
+            (void)st.send_user_prompt("/model " + payload);
+        } else {
+            st.set_active_model(payload);
+            st.push_toast("Model changed", humanize_model(payload), false);
+        }
+        return;
+    }
     st.set_active_model(payload);
     // Outside a thread the next prompt creates one; remember the choice for it.
     // The picker stays open so effort can be set next.
@@ -634,6 +653,7 @@ bool model_picker_handle_key(ChatCtx& ctx, const InputEvent& ev) {
     switch (ev.key) {
         case KeyCode::Escape:
             ctx.state.model_picker_open = false;
+            ctx.model_picker.handoff_on_select = false;
             break;
         case KeyCode::Enter:
             // Shift+Enter toggles the highlighted row into the fan-out
