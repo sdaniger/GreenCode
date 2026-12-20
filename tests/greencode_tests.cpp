@@ -13117,3 +13117,114 @@ TEST(right_tab_plan_and_side_chat_switch) {
     ASSERT_TRUE(state.right_dock_open);
     ASSERT_TRUE(state.right_tab == ui::RightTab::Plan);
 }
+
+TEST(open_thread_syncs_active_cwd_and_filters_worktree_projects) {
+    TestHomeGuard home("gc_audit_cwd_worktrees");
+    const fs::path proj_a = home.dir / "proj-a";
+    const fs::path proj_b = home.dir / "proj-b";
+    const fs::path wt_b = proj_b / ".greencode" / "worktrees" / "gc-wt-123456";
+    const fs::path dead_dir = home.dir / "gc-fanout-999999-agent_1";
+    const fs::path missing_dir = home.dir / "gone-project";
+    fs::create_directories(proj_a);
+    fs::create_directories(proj_b);
+    fs::create_directories(wt_b);
+    fs::create_directories(dead_dir);
+
+    auto store = std::make_shared<SessionStore>(2);
+    SessionMeta meta_b = SessionMeta::create_new(proj_b, "mistral/mistral-5-0-flash");
+    SessionMeta meta_wt = SessionMeta::create_new(wt_b, "mistral/mistral-5-0-flash");
+    SessionMeta meta_dead = SessionMeta::create_new(dead_dir, "mistral/mistral-5-0-flash");
+    SessionMeta meta_missing = SessionMeta::create_new(missing_dir, "mistral/mistral-5-0-flash");
+    ASSERT_OK(store->save_meta(meta_b));
+    ASSERT_OK(store->save_meta(meta_wt));
+    ASSERT_OK(store->save_meta(meta_dead));
+    ASSERT_OK(store->save_meta(meta_missing));
+
+    ui::AppState state(draft_test_config(), store, nullptr);
+    state.active_cwd = proj_a;
+    state.reload_sessions();
+
+    auto has_proj = [&](const fs::path& p) {
+        return std::any_of(state.projects.begin(), state.projects.end(),
+                           [&](const fs::path& x) {
+                               return ui::shell::path_key(x) == ui::shell::path_key(p);
+                           });
+    };
+    ASSERT_TRUE(has_proj(proj_a));
+    ASSERT_TRUE(has_proj(proj_b));
+    ASSERT_FALSE(has_proj(wt_b));
+    ASSERT_FALSE(has_proj(dead_dir));
+    ASSERT_FALSE(has_proj(missing_dir));
+
+    state.open_thread(meta_b.id);
+    ASSERT_EQ(ui::shell::path_key(state.active_cwd), ui::shell::path_key(proj_b));
+    ASSERT_EQ(ui::shell::path_key(state.projects.front()), ui::shell::path_key(proj_b));
+}
+
+TEST(model_provider_infers_bare_model_families) {
+    ASSERT_EQ(ui::chat::model_provider("mistral-5-0-flash"), std::string("mistral"));
+    ASSERT_EQ(ui::chat::model_provider("claude-sonnet-4-5"), std::string("anthropic"));
+    ASSERT_EQ(ui::chat::model_provider("gpt-5"), std::string("openai"));
+    ASSERT_EQ(ui::chat::model_provider("gemini-2.5-pro"), std::string("google"));
+    ASSERT_EQ(ui::chat::model_provider("openai/gpt-5"), std::string("openai"));
+}
+
+TEST(layout_thread_tabs_keeps_active_tab_labeled_when_crowded) {
+    TestHomeGuard home("gc_audit_tabs_crowded");
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(draft_test_config(), store, nullptr);
+    for (int i = 0; i < 8; ++i) {
+        ui::TabItem t;
+        t.session_id = "s" + std::to_string(i);
+        t.title = "Thread " + std::to_string(i);
+        state.tabs.push_back(std::move(t));
+    }
+    state.route = ui::RouteKind::Thread;
+    state.active_session_id = "s5";
+
+    MockUiRenderer renderer;
+    const auto entries =
+        ui::shell::layout_thread_tabs(state, renderer, 0.f, 360.f, 0.f, 44.f);
+    ASSERT_EQ(entries.size(), size_t(8));
+    ASSERT_FALSE(entries[5].hidden);
+    ASSERT_FALSE(entries[5].shown_title.empty());
+    ASSERT_TRUE(entries[5].pill.w >= ui::shell::kTabActiveMinWidth - 0.5f);
+}
+
+TEST(settings_sidebar_ignores_workspace_scroll) {
+    TestHomeGuard home("gc_audit_settings_scroll");
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(draft_test_config(), store, nullptr);
+    state.active_cwd = home.dir;
+    state.route = ui::RouteKind::Settings;
+    state.sidebar_open = true;
+
+    ui::ShellView shell(state);
+    // Render workspace once, then scroll it far down via mouse wheel.
+    MockUiRenderer renderer;
+    ui::Rect main_r, insp_r;
+    state.route = ui::RouteKind::Home;
+    for (int i = 0; i < 40; ++i) {
+        SessionMeta m = SessionMeta::create_new(home.dir, "mistral/mistral-5-0-flash");
+        m.title = "Item " + std::to_string(i);
+        state.sessions.push_back(m);
+    }
+    shell.render_frame(renderer, {1280.f, 800.f}, main_r, insp_r);
+    ui::InputEvent wheel;
+    wheel.type = ui::InputEvent::Type::Scroll;
+    wheel.pos = ui::Point{150.f, 200.f};
+    wheel.delta = ui::Point{0.f, -600.f};
+    (void)shell.handle_event(wheel, {1280.f, 800.f});
+
+    // Switch to Settings: navigation labels must remain visible at the top.
+    state.route = ui::RouteKind::Settings;
+    renderer.clear_frame();
+    shell.render_frame(renderer, {1280.f, 800.f}, main_r, insp_r);
+    auto gen = renderer.box_of("General");
+    auto prov = renderer.box_of("Providers");
+    auto app = renderer.box_of("Appearance");
+    ASSERT_TRUE(gen.has_value());
+    ASSERT_TRUE(prov.has_value());
+    ASSERT_TRUE(app.has_value());
+    ASSERT_TRUE(gen->y >= ui::metrics::TOP_BAR_HEIGHT && gen->y < 140.f);
+}

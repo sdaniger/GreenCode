@@ -33,10 +33,12 @@ std::vector<DiffLine> parse_unified_diff(const std::string& diff_text) {
         if (line.empty()) continue;
         DiffLine dl;
         if (line.rfind("diff --git", 0) == 0 || line.rfind("index ", 0) == 0 ||
-            line.rfind("--- ", 0) == 0 || line.rfind("+++ ", 0) == 0 ||
-            line.rfind("new file", 0) == 0 || line.rfind("deleted file", 0) == 0 ||
-            line.rfind("similarity", 0) == 0 || line.rfind("rename", 0) == 0) {
-            dl.kind = DiffLine::Kind::Header;
+            line.rfind("--- ", 0) == 0 || line.rfind("+++ ", 0) == 0) {
+            continue;
+        } else if (line.rfind("new file", 0) == 0 || line.rfind("deleted file", 0) == 0 ||
+                   line.rfind("similarity", 0) == 0 || line.rfind("rename", 0) == 0 ||
+                   line.rfind("Binary files", 0) == 0) {
+            dl.kind = DiffLine::Kind::Meta;
             dl.text = line;
         } else if (line.rfind("@@", 0) == 0) {
             dl.kind = DiffLine::Kind::Hunk;
@@ -81,6 +83,7 @@ struct DiffViewer::Impl {
     bool commit_focused = false;
     float file_list_scroll = 0.f;
     float diff_scroll = 0.f;
+    float diff_scroll_x = 0.f;
     bool loading = false;
 
     explicit Impl(AppState& s) : state(s) {}
@@ -164,6 +167,35 @@ void DiffViewer::render(IRenderer& r, Rect bounds) {
             std::string behind = "-" + std::to_string(impl.status.behind);
             r.push_text(behind, {ax, branch_bar.y + 6.f}, metrics::TEXT_UI_XS, th.destructive);
         }
+
+        // Total changed summary right-aligned.
+        int total_add = 0, total_del = 0;
+        for (const auto& f : impl.status.files) {
+            total_add += f.additions;
+            total_del += f.deletions;
+        }
+        if (!impl.status.files.empty()) {
+            float rx = branch_bar.right() - 8.f;
+            const float ly = branch_bar.y + (branch_bar.h - r.line_height(metrics::TEXT_UI_XS, FontStyle::Ui)) * 0.5f;
+            if (total_del > 0) {
+                const std::string ds = "-" + std::to_string(total_del);
+                const float dw = r.measure_text(ds, metrics::TEXT_UI_XS, FontStyle::Mono).w;
+                r.push_text(ds, {rx - dw, ly}, metrics::TEXT_UI_XS, th.destructive, FontStyle::Mono);
+                rx -= dw + 6.f;
+            }
+            if (total_add > 0) {
+                const std::string as = "+" + std::to_string(total_add);
+                const float aw = r.measure_text(as, metrics::TEXT_UI_XS, FontStyle::Mono).w;
+                r.push_text(as, {rx - aw, ly}, metrics::TEXT_UI_XS, th.success, FontStyle::Mono);
+                rx -= aw + 8.f;
+            }
+            const std::string fc = std::to_string(impl.status.files.size()) +
+                                   (impl.status.files.size() == 1 ? " file" : " files");
+            const float fw = r.measure_text(fc, metrics::TEXT_UI_XS, FontStyle::Ui).w;
+            if (rx - fw > ax + 10.f) {
+                r.push_text(fc, {rx - fw, ly}, metrics::TEXT_UI_XS, th.text_tertiary, FontStyle::Ui);
+            }
+        }
     }
 
     // --- Commit bar (transparent, blends into surface) ---
@@ -192,20 +224,32 @@ void DiffViewer::render(IRenderer& r, Rect bounds) {
                       !impl.status.files.empty();
     r.push_quad(commit_btn,
                 can_commit ? th.btn_primary_bg : th.btn_secondary_bg,
-                metrics::RADIUS_SM);
-    r.push_clipped_text("Commit", commit_btn, metrics::TEXT_UI_XS,
-                        can_commit ? th.btn_primary_fg : th.text_tertiary,
-                        FontStyle::UiMedium, true);
+                metrics::RADIUS_SM, can_commit ? 0.f : 1.f, th.border);
+    {
+        const float cw = r.measure_text("Commit", metrics::TEXT_UI_XS, FontStyle::UiMedium).w;
+        r.push_clipped_text("Commit",
+                            {commit_btn.x + std::max(2.f, (commit_btn.w - cw) * 0.5f), commit_btn.y,
+                             commit_btn.w, commit_btn.h},
+                            metrics::TEXT_UI_XS,
+                            can_commit ? th.btn_primary_fg : th.text_tertiary,
+                            FontStyle::UiMedium, true);
+    }
     cx = commit_btn.right() + 6.f;
 
     Rect push_btn = {cx, commit_bar.y + 6.f, 48.f, kCommitBarHeight - 12.f};
     bool can_push = impl.has_status && impl.status.ahead > 0;
     r.push_quad(push_btn,
                 can_push ? th.btn_primary_bg : th.btn_secondary_bg,
-                metrics::RADIUS_SM);
-    r.push_clipped_text("Push", push_btn, metrics::TEXT_UI_XS,
-                        can_push ? th.btn_primary_fg : th.text_tertiary,
-                        FontStyle::UiMedium, true);
+                metrics::RADIUS_SM, can_push ? 0.f : 1.f, th.border);
+    {
+        const float pw = r.measure_text("Push", metrics::TEXT_UI_XS, FontStyle::UiMedium).w;
+        r.push_clipped_text("Push",
+                            {push_btn.x + std::max(2.f, (push_btn.w - pw) * 0.5f), push_btn.y,
+                             push_btn.w, push_btn.h},
+                            metrics::TEXT_UI_XS,
+                            can_push ? th.btn_primary_fg : th.text_tertiary,
+                            FontStyle::UiMedium, true);
+    }
 
     // --- Body: file list + diff ---
     Rect body = {bounds.x, y, bounds.w, bounds.bottom() - y};
@@ -252,24 +296,33 @@ void DiffViewer::render(IRenderer& r, Rect bounds) {
         r.push_clipped_text(sc, pill, metrics::TEXT_UI_2XS, pill_color,
                             FontStyle::UiBold, true);
 
+        // +/- counts (colored, right-aligned with reserved width).
+        float counts_reserve = 8.f;
+        if (f.additions > 0 || f.deletions > 0) {
+            float rx = row.right() - 8.f;
+            const float cy = row.y + (row.h - r.line_height(metrics::TEXT_UI_2XS, FontStyle::Mono)) * 0.5f;
+            if (f.deletions > 0) {
+                const std::string ds = "-" + std::to_string(f.deletions);
+                const float dw = r.measure_text(ds, metrics::TEXT_UI_2XS, FontStyle::Mono).w;
+                r.push_text(ds, {rx - dw, cy}, metrics::TEXT_UI_2XS, th.destructive, FontStyle::Mono);
+                rx -= dw + 6.f;
+            }
+            if (f.additions > 0) {
+                const std::string as = "+" + std::to_string(f.additions);
+                const float aw = r.measure_text(as, metrics::TEXT_UI_2XS, FontStyle::Mono).w;
+                r.push_text(as, {rx - aw, cy}, metrics::TEXT_UI_2XS, th.success, FontStyle::Mono);
+                rx -= aw + 6.f;
+            }
+            counts_reserve = row.right() - rx + 6.f;
+        }
+
         // File path.
-        Rect path_rect = {pill.right() + 6.f, row.y, row.w - 90.f, kFileRowHeight};
+        Rect path_rect = {pill.right() + 6.f, row.y,
+                          std::max(24.f, row.right() - counts_reserve - (pill.right() + 6.f)),
+                          kFileRowHeight};
         r.push_clipped_text(f.path, path_rect, metrics::TEXT_UI_SM,
                             selected ? th.foreground : th.text_secondary,
                             FontStyle::Ui, true);
-
-        // +/- counts.
-        if (f.additions > 0 || f.deletions > 0) {
-            std::string counts;
-            if (f.additions > 0) counts += "+" + std::to_string(f.additions);
-            if (f.deletions > 0) {
-                if (!counts.empty()) counts += " ";
-                counts += "-" + std::to_string(f.deletions);
-            }
-            Size cs = r.measure_text(counts, metrics::TEXT_UI_2XS, FontStyle::Mono);
-            r.push_text(counts, {row.right() - cs.w - 8.f, row.y + 5.f},
-                        metrics::TEXT_UI_2XS, th.text_tertiary, FontStyle::Mono);
-        }
 
         fy += kFileRowHeight;
     }
@@ -304,10 +357,11 @@ void DiffViewer::render(IRenderer& r, Rect bounds) {
                 fg = th.destructive;
                 break;
             case DiffLine::Kind::Hunk:
-                bg = th.accent.with_alpha(0.08f);
-                fg = th.accent;
+                bg = th.blue.with_alpha(0.08f);
+                fg = th.blue;
                 break;
             case DiffLine::Kind::Header:
+            case DiffLine::Kind::Meta:
                 fg = th.text_tertiary;
                 break;
             default:
@@ -336,10 +390,21 @@ void DiffViewer::render(IRenderer& r, Rect bounds) {
             lx += 32.f;
         }
 
-        // Diff text.
-        Rect text_rect = {lx, row.y, row.right() - lx - 4.f, kRowHeight};
-        r.push_clipped_text(dl.text, text_rect, metrics::TEXT_CHAT_CODE,
-                            fg, FontStyle::Mono, true);
+        // Sign column (+ / - / space).
+        const char* sign = " ";
+        Color sign_fg = th.text_tertiary;
+        if (dl.kind == DiffLine::Kind::Added) { sign = "+"; sign_fg = th.success; }
+        else if (dl.kind == DiffLine::Kind::Removed) { sign = "-"; sign_fg = th.destructive; }
+        r.push_text(sign, {lx, row.y + 3.f}, metrics::TEXT_CHAT_CODE, sign_fg, FontStyle::Mono);
+        lx += 12.f;
+
+        // Diff text (horizontally scrollable).
+        Rect text_rect = {lx, row.y, std::max(0.f, row.right() - lx - 4.f), kRowHeight};
+        r.push_clip(text_rect);
+        r.push_clipped_text(dl.text, {text_rect.x - impl.diff_scroll_x, text_rect.y,
+                                      text_rect.w + impl.diff_scroll_x + 400.f, text_rect.h},
+                            metrics::TEXT_CHAT_CODE, fg, FontStyle::Mono, true);
+        r.pop_clip();
 
         dy += kRowHeight;
     }
@@ -411,6 +476,7 @@ bool DiffViewer::handle_event(const InputEvent& ev, Rect bounds) {
                     impl.selected_file = impl.status.files[static_cast<size_t>(idx)].path;
                     impl.load_diff_for_selected();
                     impl.diff_scroll = 0.f;
+                    impl.diff_scroll_x = 0.f;
                 }
                 return true;
             }
@@ -433,11 +499,16 @@ bool DiffViewer::handle_event(const InputEvent& ev, Rect bounds) {
                 return true;
             }
             if (diff_area.contains(ev.pos)) {
-                impl.diff_scroll -= ev.delta.y;
-                float max_s = std::max(0.f,
-                    static_cast<float>(impl.diff_lines.size()) * kRowHeight -
-                    diff_area.h);
-                impl.diff_scroll = std::clamp(impl.diff_scroll, 0.f, max_s);
+                if (ev.mods.shift) {
+                    impl.diff_scroll_x = std::max(0.f, impl.diff_scroll_x - ev.delta.y);
+                } else {
+                    impl.diff_scroll_x = std::max(0.f, impl.diff_scroll_x - ev.delta.x);
+                    impl.diff_scroll -= ev.delta.y;
+                    float max_s = std::max(0.f,
+                        static_cast<float>(impl.diff_lines.size()) * kRowHeight -
+                        diff_area.h);
+                    impl.diff_scroll = std::clamp(impl.diff_scroll, 0.f, max_s);
+                }
                 return true;
             }
             return false;

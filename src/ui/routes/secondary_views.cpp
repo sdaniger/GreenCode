@@ -123,6 +123,38 @@ AsyncGitCache& git_cache() {
     return c;
 }
 
+void routes_centered_text(IRenderer& r, Rect rc, std::string_view text, float size,
+                          Color color, FontStyle style) {
+    if (text.empty() || rc.empty()) return;
+    const float tw = r.measure_text(text, size, style).w;
+    if (tw <= rc.w - 4.f) {
+        const float tx = rc.x + (rc.w - tw) * 0.5f;
+        r.push_clipped_text(text, {tx, rc.y, rc.right() - tx, rc.h}, size, color, style, true);
+    } else {
+        r.push_clipped_text(text, rc.inset(4.f, 0.f), size, color, style, true);
+    }
+}
+
+std::string routes_ellipsize(IRenderer& r, std::string_view text, float max_w,
+                             float size, FontStyle style) {
+    if (text.empty() || max_w <= 0.f) return {};
+    if (r.measure_text(text, size, style).w <= max_w) return std::string(text);
+    static const std::string kDots = "...";
+    const float dw = r.measure_text(kDots, size, style).w;
+    if (max_w <= dw + 2.f) return {};
+    std::string out(text);
+    while (!out.empty()) {
+        size_t cut = out.size() - 1;
+        while (cut > 0 && (static_cast<unsigned char>(out[cut]) & 0xC0) == 0x80) --cut;
+        out.erase(cut);
+        if (r.measure_text(out, size, style).w + dw <= max_w) break;
+    }
+    out += kDots;
+    return out;
+}
+
+std::string format_run_relative_time(uint64_t then_ms, uint64_t now_ms);
+
 void draw_page_header(IRenderer& r, Rect bounds, std::string_view title,
                       std::string_view subtitle, const Theme& th) {
     Rect header = {bounds.x, bounds.y, bounds.w, kHeaderHeight};
@@ -136,43 +168,80 @@ void draw_page_header(IRenderer& r, Rect bounds, std::string_view title,
 
 // ---- Inbox ---------------------------------------------------------------
 
-void render_inbox(IRenderer& r, Rect bounds, AppState& state) {
+void render_inbox(IRenderer& r, Rect bounds, AppState& state,
+                  std::vector<std::pair<Rect, std::string>>& inbox_hits,
+                  float& inbox_scroll, float& inbox_content_h) {
     auto& th = r.theme();
     draw_page_header(r, bounds, "Inbox", "Unread and recent threads", th);
 
     Rect content = {bounds.x + 24.f, bounds.y + kHeaderHeight,
                     bounds.w - 48.f, bounds.h - kHeaderHeight - 24.f};
+    inbox_hits.clear();
     r.push_clip(content);
 
-    float y = content.y;
+    const uint64_t now_ms = unix_time_ms();
+    float y = content.y - inbox_scroll;
     int shown = 0;
+    uint64_t newest_ts = 0;
     for (const auto& meta : state.sessions) {
-        if (shown >= 30) break;
-        if (!meta.unread && shown > 0 && meta.updated < state.sessions[0].updated - 86400000) {
-            // Skip old read threads beyond the first few.
+        if (meta.updated > newest_ts) newest_ts = meta.updated;
+    }
+    for (const auto& meta : state.sessions) {
+        if (shown >= 50) break;
+        if (state.is_ephemeral_draft(meta.id) || meta.archived) continue;
+        const bool empty_untitled = meta.title.empty() && meta.total_usage.input == 0 &&
+                                    meta.total_usage.output == 0;
+        if (empty_untitled && !meta.unread && !meta.goal.has_value()) continue;
+        if (!meta.unread && !meta.goal.has_value() && shown > 5 &&
+            newest_ts > 86400000ull && meta.updated < newest_ts - 86400000ull) {
             continue;
         }
         Rect row = {content.x, y, content.w, 56.f};
-        r.push_quad(row, th.card_bg, metrics::RADIUS_MD);
+        if (row.bottom() >= content.y && row.y <= content.bottom()) {
+            r.push_quad(row, th.card_bg, metrics::RADIUS_MD, 1.f, th.border);
 
-        // Unread dot.
-        if (meta.unread) {
-            r.push_quad({row.x + 12.f, row.y + 24.f, 8.f, 8.f}, th.accent, 4.f);
+            // Unread dot.
+            if (meta.unread) {
+                r.push_quad({row.x + 12.f, row.y + 24.f, 8.f, 8.f}, th.accent, 4.f);
+            }
+
+            const std::string rel = format_run_relative_time(meta.updated, now_ms);
+            float right = row.right() - 14.f;
+            if (!rel.empty()) {
+                const float rw = r.measure_text(rel, metrics::TEXT_UI_XS, FontStyle::Ui).w;
+                r.push_text(rel, {right - rw, row.y + 10.f}, metrics::TEXT_UI_XS, th.text_tertiary);
+                right -= rw + 10.f;
+            }
+            if (meta.goal.has_value()) {
+                const float gw = r.measure_text("Goal", metrics::TEXT_UI_2XS, FontStyle::UiMedium).w + 12.f;
+                const Rect gpill{right - gw, row.y + 8.f, gw, 18.f};
+                r.push_quad(gpill, th.accent.with_alpha(0.14f), 9.f, 0.5f, th.accent.with_alpha(0.45f));
+                routes_centered_text(r, gpill, "Goal", metrics::TEXT_UI_2XS, th.accent, FontStyle::UiMedium);
+                right = gpill.x - 8.f;
+            }
+
+            const std::string title = meta.title.empty() ? "Untitled" : meta.title;
+            const float title_w = std::max(40.f, right - (row.x + 28.f));
+            r.push_clipped_text(routes_ellipsize(r, title, title_w, metrics::TEXT_UI_SM, FontStyle::UiMedium),
+                                {row.x + 28.f, row.y + 8.f, title_w, 18.f}, metrics::TEXT_UI_SM,
+                                th.foreground, FontStyle::UiMedium, true);
+            std::string detail = meta.cwd.filename().string() + "  ·  " + meta.model;
+            r.push_clipped_text(routes_ellipsize(r, detail, std::max(40.f, row.w - 42.f),
+                                                 metrics::TEXT_UI_XS, FontStyle::Ui),
+                                {row.x + 28.f, row.y + 28.f, std::max(40.f, row.w - 42.f), 16.f},
+                                metrics::TEXT_UI_XS, th.text_tertiary, FontStyle::Ui, true);
+            const Rect hit = row.intersect(content);
+            if (!hit.empty()) inbox_hits.emplace_back(hit, meta.id);
         }
-
-        r.push_text(meta.title.empty() ? "Untitled" : meta.title,
-                    {row.x + 28.f, row.y + 8.f}, metrics::TEXT_UI_SM,
-                    th.foreground, FontStyle::UiMedium);
-        std::string detail = meta.cwd.filename().string() + "  ·  " + meta.model;
-        r.push_text(detail, {row.x + 28.f, row.y + 28.f},
-                    metrics::TEXT_UI_XS, th.text_tertiary);
-
         y += 56.f + 8.f;
         ++shown;
     }
+    inbox_content_h = static_cast<float>(shown) * 64.f;
+    const float max_scroll = std::max(0.f, inbox_content_h - content.h);
+    if (inbox_scroll > max_scroll) inbox_scroll = max_scroll;
 
     if (shown == 0) {
-        r.push_text("No threads yet", {content.x, content.y + 20.f},
+        r.push_text("No recent threads yet", {content.x, content.y + 20.f},
                     metrics::TEXT_UI_SM, th.text_tertiary);
     }
 
@@ -181,7 +250,8 @@ void render_inbox(IRenderer& r, Rect bounds, AppState& state) {
 
 // ---- Projects ------------------------------------------------------------
 
-void render_projects(IRenderer& r, Rect bounds, AppState& state) {
+void render_projects(IRenderer& r, Rect bounds, AppState& state,
+                     float& projects_scroll, float& projects_content_h) {
     auto& th = r.theme();
     draw_page_header(r, bounds, "Projects", "Workspace folders", th);
 
@@ -190,43 +260,51 @@ void render_projects(IRenderer& r, Rect bounds, AppState& state) {
     r.push_clip(content);
 
     float card_w = (content.w - kCardGap) * 0.5f;
-    float y = content.y;
+    float y = content.y - projects_scroll;
     float x = content.x;
     int col = 0;
 
     for (const auto& proj : state.projects) {
         Rect card = {x, y, card_w, 100.f};
-        r.push_quad(card, th.card_bg, metrics::RADIUS_LG);
+        r.push_quad(card, th.card_bg, metrics::RADIUS_LG, 1.f, th.border);
 
         std::string name = proj.filename().string();
         if (name.empty()) name = proj.string();
-        r.push_text(name, {card.x + kCardPadding, card.y + 12.f},
-                    metrics::TEXT_UI_SM, th.foreground, FontStyle::UiSemiBold);
+        r.push_clipped_text(routes_ellipsize(r, name, std::max(40.f, card.w - 2.f * kCardPadding),
+                                             metrics::TEXT_UI_SM, FontStyle::UiSemiBold),
+                            {card.x + kCardPadding, card.y + 12.f,
+                             std::max(40.f, card.w - 2.f * kCardPadding), 18.f},
+                            metrics::TEXT_UI_SM, th.foreground, FontStyle::UiSemiBold, true);
 
         // Git info (async cached so render never blocks the UI thread).
         auto entry = git_cache().snapshot_or_fetch(proj, false, state.window);
         std::string branch = entry.has_status ? "not a repo" : "loading...";
         std::string changes;
+        bool has_changes = false;
         if (entry.has_status && entry.status.is_repo) {
             branch = entry.status.branch;
             size_t n = entry.status.files.size();
-            changes = std::to_string(n) + " changed";
+            has_changes = n > 0;
+            changes = has_changes ? std::to_string(n) + " changed" : "Clean";
         }
         r.draw_icon(IconId::GitBranch,
                     {card.x + kCardPadding, card.y + 36.f, 14.f, 14.f},
                     th.text_tertiary);
-        r.push_text(branch, {card.x + kCardPadding + 18.f, card.y + 36.f},
-                    metrics::TEXT_UI_XS, th.text_secondary);
+        r.push_clipped_text(routes_ellipsize(r, branch, std::max(40.f, card.w - 2.f * kCardPadding - 18.f),
+                                             metrics::TEXT_UI_XS, FontStyle::Ui),
+                            {card.x + kCardPadding + 18.f, card.y + 36.f,
+                             std::max(40.f, card.w - 2.f * kCardPadding - 18.f), 14.f},
+                            metrics::TEXT_UI_XS, th.text_secondary, FontStyle::Ui, true);
         if (!changes.empty()) {
             r.push_text(changes, {card.x + kCardPadding, card.y + 54.f},
-                        metrics::TEXT_UI_XS, th.warning);
+                        metrics::TEXT_UI_XS, has_changes ? th.warning : th.text_tertiary);
         }
 
         // Open button.
-        Rect open_btn = {card.x + kCardPadding, card.y + 70.f, 80.f, 22.f};
-        r.push_quad(open_btn, th.btn_secondary_bg, metrics::RADIUS_SM);
-        r.push_clipped_text("Open Thread", open_btn, metrics::TEXT_UI_XS,
-                            th.foreground, FontStyle::UiMedium, true);
+        Rect open_btn = {card.x + kCardPadding, card.y + 70.f, 88.f, 22.f};
+        r.push_quad(open_btn, th.btn_secondary_bg, metrics::RADIUS_SM, 1.f, th.border);
+        routes_centered_text(r, open_btn, "Open Thread", metrics::TEXT_UI_XS,
+                             th.foreground, FontStyle::UiMedium);
 
         x += card_w + kCardGap;
         if (++col >= 2) {
@@ -242,8 +320,12 @@ void render_projects(IRenderer& r, Rect bounds, AppState& state) {
     r.draw_icon(IconId::Plus,
                 {add_card.x + add_card.w * 0.5f - 10.f, add_card.y + 30.f, 20.f, 20.f},
                 th.text_tertiary);
-    r.push_clipped_text("Add Folder", add_card.inset(0.f, 56.f),
-                        metrics::TEXT_UI_XS, th.text_tertiary, FontStyle::Ui, true);
+    routes_centered_text(r, {add_card.x, add_card.y + 54.f, add_card.w, 18.f},
+                         "Add Folder", metrics::TEXT_UI_XS, th.text_tertiary, FontStyle::Ui);
+
+    projects_content_h = (y + 100.f + projects_scroll) - content.y;
+    const float max_scroll = std::max(0.f, projects_content_h - content.h);
+    if (projects_scroll > max_scroll) projects_scroll = max_scroll;
 
     r.pop_clip();
 }
@@ -586,9 +668,9 @@ void render_tasks_header(IRenderer& r, Rect bounds, TasksUiState& ui) {
         const bool selected = ui.view_mode == mode;
         r.push_quad(rect, selected ? th.btn_primary_bg : th.card_bg, metrics::RADIUS_MD,
                     selected ? 0.f : 1.f, th.border);
-        r.push_clipped_text(label, rect, metrics::TEXT_UI_XS,
-                            selected ? th.btn_primary_fg : th.text_secondary,
-                            FontStyle::UiMedium, true);
+        routes_centered_text(r, rect, label, metrics::TEXT_UI_XS,
+                             selected ? th.btn_primary_fg : th.text_secondary,
+                             FontStyle::UiMedium);
         ui.hits.push_back({TaskHit::Kind::ToggleView, rect, "", "",
                            mode == TaskViewMode::Board ? "board" : "list"});
     };
@@ -617,8 +699,8 @@ float draw_task_actions(IRenderer& r, const TaskRow& row, Rect bounds,
     if (!row.todo.thread_id.empty()) {
         Rect open_button = {right - 50.f, action_y, 50.f, 24.f};
         r.push_quad(open_button, th.btn_secondary_bg, metrics::RADIUS_SM, 1.f, th.border);
-        r.push_clipped_text("Open", open_button, metrics::TEXT_UI_XS, th.foreground,
-                            FontStyle::UiMedium, true);
+        routes_centered_text(r, open_button, "Open", metrics::TEXT_UI_XS, th.foreground,
+                             FontStyle::UiMedium);
         ui.hits.push_back({TaskHit::Kind::OpenThread, open_button,
                            row.ref.session_id, row.ref.todo_id, row.todo.thread_id});
         right = open_button.x - 8.f;
@@ -626,8 +708,8 @@ float draw_task_actions(IRenderer& r, const TaskRow& row, Rect bounds,
     if (task_can_delegate(row)) {
         Rect delegate_button = {right - 76.f, action_y, 76.f, 24.f};
         r.push_quad(delegate_button, th.btn_primary_bg, metrics::RADIUS_SM);
-        r.push_clipped_text("Delegate", delegate_button, metrics::TEXT_UI_XS,
-                            th.btn_primary_fg, FontStyle::UiMedium, true);
+        routes_centered_text(r, delegate_button, "Delegate", metrics::TEXT_UI_XS,
+                             th.btn_primary_fg, FontStyle::UiMedium);
         ui.hits.push_back({TaskHit::Kind::Delegate, delegate_button,
                            row.ref.session_id, row.ref.todo_id, ""});
         right = delegate_button.x - 8.f;
@@ -635,8 +717,8 @@ float draw_task_actions(IRenderer& r, const TaskRow& row, Rect bounds,
         Rect status = {right - 76.f, action_y, 76.f, 24.f};
         r.push_quad(status, th.btn_secondary_bg.with_alpha(0.45f), metrics::RADIUS_SM,
                     1.f, th.border.with_alpha(0.5f));
-        r.push_clipped_text(row.run_in_flight ? "Working…" : "Delegated", status,
-                            metrics::TEXT_UI_XS, th.text_tertiary, FontStyle::UiMedium, true);
+        routes_centered_text(r, status, row.run_in_flight ? "Working…" : "Delegated",
+                             metrics::TEXT_UI_XS, th.text_tertiary, FontStyle::UiMedium);
         right = status.x - 8.f;
     }
     return right;
@@ -1474,8 +1556,8 @@ void render_workflows(IRenderer& r, Rect bounds, AppState& state, std::vector<Bo
             Rect act_btn = {card.x + card.w - 92.f, card.y + 8.f, 82.f, 24.f};
             r.push_quad(act_btn, th.btn_secondary_bg, metrics::RADIUS_SM, 1.f, th.border);
             const char* act_lbl = (run.status == TaskStatus::Running) ? "Cancel" : "Cleanup";
-            r.push_clipped_text(act_lbl, act_btn, metrics::TEXT_UI_XS, th.text_secondary,
-                                FontStyle::UiMedium, true);
+            routes_centered_text(r, act_btn, act_lbl, metrics::TEXT_UI_XS, th.text_secondary,
+                                 FontStyle::UiMedium);
             hits.push_back({run.status == TaskStatus::Running ? BoardHit::Kind::OrchCancelRun
                                                              : BoardHit::Kind::OrchCleanupRun,
                             act_btn, run.run_id});
@@ -1536,13 +1618,13 @@ void render_workflows(IRenderer& r, Rect bounds, AppState& state, std::vector<Bo
                     if (workflow_run_in_flight(state, file_key)) {
                         r.push_quad(run_btn, th.btn_secondary_bg.with_alpha(0.45f),
                                     metrics::RADIUS_SM, 1.f, th.border.with_alpha(0.5f));
-                        r.push_clipped_text("Running…", run_btn, metrics::TEXT_UI_XS,
-                                            th.text_tertiary, FontStyle::UiMedium, true);
+                        routes_centered_text(r, run_btn, "Running…", metrics::TEXT_UI_XS,
+                                             th.text_tertiary, FontStyle::UiMedium);
                     } else {
                         r.push_quad(run_btn, th.btn_secondary_bg, metrics::RADIUS_SM, 1.f,
                                     th.border);
-                        r.push_clipped_text("Run", run_btn, metrics::TEXT_UI_XS, th.foreground,
-                                            FontStyle::UiMedium, true);
+                        routes_centered_text(r, run_btn, "Run", metrics::TEXT_UI_XS,
+                                             th.foreground, FontStyle::UiMedium);
                         hits.push_back({BoardHit::Kind::RunWorkflowFile, run_btn, file_key});
                     }
                     y += 54.f;
@@ -1552,6 +1634,7 @@ void render_workflows(IRenderer& r, Rect bounds, AppState& state, std::vector<Bo
         if (!any_wf) {
             r.push_text("Place YAML/JSON/TOML workflow files in the project root to see them here.",
                         {content.x, y}, metrics::TEXT_UI_SM, th.text_tertiary);
+            y += 24.f;
         }
     }
 
@@ -1636,7 +1719,7 @@ void render_pull_requests(IRenderer& r, Rect bounds, AppState& state) {
 
     // Branch card.
     Rect branch_card = {content.x, y, content.w, 72.f};
-    r.push_quad(branch_card, th.card_bg, metrics::RADIUS_LG);
+    r.push_quad(branch_card, th.card_bg, metrics::RADIUS_LG, 1.f, th.border);
     r.draw_icon(IconId::GitBranch,
                 {branch_card.x + kCardPadding, branch_card.y + 12.f, 18.f, 18.f},
                 th.accent);
@@ -1652,7 +1735,7 @@ void render_pull_requests(IRenderer& r, Rect bounds, AppState& state) {
 
     std::string changes = std::to_string(entry.status.files.size()) + " files changed";
     r.push_text(changes, {branch_card.x + kCardPadding, branch_card.y + 56.f},
-                metrics::TEXT_UI_XS, th.warning);
+                metrics::TEXT_UI_XS, entry.status.files.empty() ? th.text_tertiary : th.warning);
 
     y += 72.f + kCardGap;
 
@@ -1661,17 +1744,21 @@ void render_pull_requests(IRenderer& r, Rect bounds, AppState& state) {
                 metrics::TEXT_UI_SM, th.text_tertiary, FontStyle::UiSemiBold);
     y += 24.f;
 
+    const float commit_lh_xs = r.line_height(metrics::TEXT_UI_XS, FontStyle::Mono);
+    const float rel_lh_xs = r.line_height(metrics::TEXT_UI_XS, FontStyle::Ui);
     for (const auto& commit : entry.log) {
         Rect row = {content.x, y, content.w, 40.f};
-        r.push_quad(row, th.card_bg, metrics::RADIUS_SM);
-        r.push_text(commit.short_hash, {row.x + 10.f, row.y + 10.f},
+        r.push_quad(row, th.card_bg, metrics::RADIUS_SM, 1.f, th.border);
+        r.push_text(commit.short_hash,
+                    {row.x + 10.f, row.y + (row.h - commit_lh_xs) * 0.5f},
                     metrics::TEXT_UI_XS, th.accent, FontStyle::Mono);
-        r.push_clipped_text(commit.subject,
-                            {row.x + 70.f, row.y, row.w - 180.f, row.h},
+        r.push_clipped_text(routes_ellipsize(r, commit.subject, std::max(40.f, row.w - 180.f),
+                                             metrics::TEXT_UI_SM, FontStyle::Ui),
+                            {row.x + 70.f, row.y, std::max(40.f, row.w - 180.f), row.h},
                             metrics::TEXT_UI_SM, th.foreground,
                             FontStyle::Ui, true);
         r.push_text(commit.relative_time,
-                    {row.right() - 100.f, row.y + 10.f},
+                    {row.right() - 100.f, row.y + (row.h - rel_lh_xs) * 0.5f},
                     metrics::TEXT_UI_XS, th.text_tertiary);
         y += 40.f + 4.f;
     }
@@ -1707,14 +1794,16 @@ void render_plugins(IRenderer& r, Rect bounds, AppState& state) {
     } else {
         for (const auto& skill : skills) {
             Rect row = {content.x, y, content.w, 44.f};
-            r.push_quad(row, th.card_bg, metrics::RADIUS_MD);
+            r.push_quad(row, th.card_bg, metrics::RADIUS_MD, 1.f, th.border);
             r.draw_icon(IconId::Sparkles,
                         {row.x + 12.f, row.y + 12.f, 20.f, 20.f},
                         th.purple);
             r.push_text(skill.name, {row.x + 40.f, row.y + 6.f},
                         metrics::TEXT_UI_SM, th.foreground, FontStyle::UiMedium);
-            r.push_clipped_text(skill.description,
-                                {row.x + 40.f, row.y + 24.f, row.w - 50.f, 16.f},
+            const float desc_w = std::max(40.f, row.w - 52.f);
+            r.push_clipped_text(routes_ellipsize(r, skill.description, desc_w,
+                                                 metrics::TEXT_UI_XS, FontStyle::Ui),
+                                {row.x + 40.f, row.y + 24.f, desc_w, 16.f},
                                 metrics::TEXT_UI_XS, th.text_tertiary,
                                 FontStyle::Ui, true);
             y += 44.f + 6.f;
@@ -1736,7 +1825,7 @@ void render_plugins(IRenderer& r, Rect bounds, AppState& state) {
     } else {
         for (const auto& rule : rules) {
             Rect row = {content.x, y, content.w, 36.f};
-            r.push_quad(row, th.card_bg, metrics::RADIUS_MD);
+            r.push_quad(row, th.card_bg, metrics::RADIUS_MD, 1.f, th.border);
             r.draw_icon(IconId::Shield,
                         {row.x + 12.f, row.y + 8.f, 20.f, 20.f},
                         th.blue);
@@ -1763,6 +1852,11 @@ struct RoutesView::Impl {
     // Hit regions registered by the most recent render pass (immediate-mode:
     // handle_event hit-tests against these, so layout lives only in render).
     std::vector<BoardHit> board_hits;
+    std::vector<std::pair<Rect, std::string>> inbox_hits;
+    float inbox_scroll = 0.f;
+    float inbox_content_h = 0.f;
+    float projects_scroll = 0.f;
+    float projects_content_h = 0.f;
     TasksUiState tasks;
 
     explicit Impl(AppState& s) : state(s) {}
@@ -1808,10 +1902,12 @@ void RoutesView::render(IRenderer& r, Rect bounds) {
 
     switch (state.route) {
         case RouteKind::Inbox:
-            render_inbox(r, bounds, state);
+            render_inbox(r, bounds, state, impl_->inbox_hits,
+                         impl_->inbox_scroll, impl_->inbox_content_h);
             break;
         case RouteKind::Projects:
-            render_projects(r, bounds, state);
+            render_projects(r, bounds, state,
+                            impl_->projects_scroll, impl_->projects_content_h);
             break;
         case RouteKind::Tasks:
             render_tasks(r, bounds, state, impl_->tasks);
@@ -1847,23 +1943,34 @@ bool RoutesView::handle_event(const InputEvent& ev, Rect bounds) {
             return handle_tasks_event(ev, bounds, state, impl_->tasks);
 
         case RouteKind::Projects: {
+            Rect content = {bounds.x + 24.f, bounds.y + kHeaderHeight,
+                            bounds.w - 48.f, bounds.h - kHeaderHeight - 24.f};
+            if (ev.type == InputEvent::Type::Scroll && content.contains(ev.pos)) {
+                impl_->projects_scroll -= ev.delta.y;
+                const float max_s = std::max(0.f, impl_->projects_content_h - content.h);
+                impl_->projects_scroll = std::clamp(impl_->projects_scroll, 0.f, max_s);
+                return true;
+            }
             if (ev.type == InputEvent::Type::MouseDown) {
-                Rect content = {bounds.x + 24.f, bounds.y + kHeaderHeight,
-                                bounds.w - 48.f, bounds.h - kHeaderHeight - 24.f};
                 if (content.contains(ev.pos)) {
                     float card_w = (content.w - kCardGap) * 0.5f;
                     float local_x = ev.pos.x - content.x;
-                    float local_y = ev.pos.y - content.y;
+                    float local_y = ev.pos.y - content.y + impl_->projects_scroll;
                     int col = static_cast<int>(local_x / (card_w + kCardGap));
                     int row_idx = static_cast<int>(local_y / (100.f + kCardGap));
                     int idx = row_idx * 2 + col;
                     if (idx >= 0 && idx < static_cast<int>(state.projects.size())) {
                         // Open thread for this project.
-                        state.create_new_thread(state.projects[static_cast<size_t>(idx)]);
+                        const std::filesystem::path dir = state.projects[static_cast<size_t>(idx)];
+                        std::error_code ec;
+                        if (std::filesystem::is_directory(dir, ec)) {
+                            state.active_cwd = dir;
+                        }
+                        state.create_new_thread(dir);
                         return true;
                     }
                     // Check "Add Folder" card.
-                    if (idx == static_cast<int>(state.projects.size())) {
+                    if (idx == static_cast<int>(state.projects.size()) && state.window) {
                         if (auto dir = state.window->open_folder_dialog()) {
                             state.add_project(*dir);
                         }
@@ -1931,14 +2038,18 @@ bool RoutesView::handle_event(const InputEvent& ev, Rect bounds) {
         }
 
         case RouteKind::Inbox: {
-            if (ev.type == InputEvent::Type::MouseDown) {
-                Rect content = {bounds.x + 24.f, bounds.y + kHeaderHeight,
-                                bounds.w - 48.f, bounds.h - kHeaderHeight - 24.f};
-                if (content.contains(ev.pos)) {
-                    float local_y = ev.pos.y - content.y;
-                    int idx = static_cast<int>(local_y / 64.f);
-                    if (idx >= 0 && idx < static_cast<int>(state.sessions.size())) {
-                        state.open_thread(state.sessions[static_cast<size_t>(idx)].id);
+            Rect content = {bounds.x + 24.f, bounds.y + kHeaderHeight,
+                            bounds.w - 48.f, bounds.h - kHeaderHeight - 24.f};
+            if (ev.type == InputEvent::Type::Scroll && content.contains(ev.pos)) {
+                impl_->inbox_scroll -= ev.delta.y;
+                const float max_s = std::max(0.f, impl_->inbox_content_h - content.h);
+                impl_->inbox_scroll = std::clamp(impl_->inbox_scroll, 0.f, max_s);
+                return true;
+            }
+            if (ev.type == InputEvent::Type::MouseDown && ev.button == 0) {
+                for (const auto& [rc, sid] : impl_->inbox_hits) {
+                    if (rc.contains(ev.pos)) {
+                        state.open_thread(sid);
                         return true;
                     }
                 }

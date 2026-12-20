@@ -11,6 +11,8 @@ namespace {
 
 constexpr float kFontSize = 12.f;
 constexpr float kCellPadX = 0.f;
+constexpr float kTermPadTop = 8.f;
+constexpr float kTermPadX = 8.f;
 constexpr float kScrollbarWidth = 6.f;
 
 // Convert a char32_t to a UTF-8 string for push_text.
@@ -185,6 +187,9 @@ void TerminalView::render(IRenderer& r, Rect bounds) {
     r.push_quad(term_area, th.code_block_bg, metrics::RADIUS_SM);
     r.push_clip(term_area);
 
+    term_area = {term_area.x + kTermPadX, term_area.y + kTermPadTop,
+                 std::max(0.f, term_area.w - 2.f * kTermPadX),
+                 std::max(0.f, term_area.h - kTermPadTop)};
     impl_->update_pty_size(term_area);
     impl_->ensure_spawned();
 
@@ -354,10 +359,13 @@ bool TerminalView::handle_event(const InputEvent& ev, Rect bounds) {
     term_area.y += 4.f;
     term_area.h -= 4.f;
     if (term_area.empty()) return false;
+    Rect inner_area = {term_area.x + kTermPadX, term_area.y + kTermPadTop,
+                       std::max(0.f, term_area.w - 2.f * kTermPadX),
+                       std::max(0.f, term_area.h - kTermPadTop)};
 
     switch (ev.type) {
         case InputEvent::Type::MouseDown: {
-            if (term_area.contains(ev.pos)) {
+            if (term_area.contains(ev.pos) || inner_area.contains(ev.pos)) {
                 impl.focused = true;
                 // Click below content snaps to tail.
                 impl.scroll_offset = 0.f;

@@ -374,7 +374,12 @@ void render_model_picker(IRenderer& r, ChatCtx& ctx, Rect bounds) {
         cur_backend == "native" ? cur_model : cur_backend + "/" + cur_model;
     const std::vector<PickerTab> tabs = build_tabs(st, mp, cur_payload);
     auto is_current = [&](const PickerItem& it) {
-        return it.payload == cur_payload || it.payload == cur_backend;
+        if (it.payload == cur_payload || it.payload == cur_backend) return true;
+        if (cur_backend == "native" && cur_model.find('/') == std::string::npos &&
+            !cur_model.empty()) {
+            return ProviderRegistry::split_model_spec(it.payload).second == cur_model;
+        }
+        return false;
     };
 
     const PickerTab* tab = nullptr;
@@ -441,6 +446,14 @@ void render_model_picker(IRenderer& r, ChatCtx& ctx, Rect bounds) {
             if (&t == tab) r.push_quad(Rect{cx - 9.f, tr.bottom() - 4.f, 18.f, 2.f}, tk.accent, 1.f);
             ctx.add_hit(tr, HitKind::PickerTab, 0, t.id);
             tx += tab_w;
+        }
+        if (tab && !tab->label.empty()) {
+            const float label_w = text_width(r, tab->label, metrics::TEXT_UI_XS, FontStyle::UiMedium);
+            if (tx + label_w + 12.f <= pop.right() - kPad) {
+                draw_text(r, tab->label, pop.right() - kPad - label_w,
+                          y + (kTabH - nat_line_h(r, metrics::TEXT_UI_XS, FontStyle::UiMedium)) * 0.5f,
+                          metrics::TEXT_UI_XS, tk.text_tertiary, FontStyle::UiMedium);
+            }
         }
     }
     y += kTabH;

@@ -1133,11 +1133,23 @@ void render_slash_popup(IRenderer& r, ChatCtx& ctx) {
     size_t first = 0;
     if (c.slash_index >= rows) first = std::min(total - rows, c.slash_index - rows + 1);
 
-    const float w = std::min(440.f, tray.w - 28.f);
+    const float w = std::min(460.f, tray.w - 28.f);
     const float x = tray.x + 14.f;
     const float row_h = 26.f;
-    const float h = static_cast<float>(rows) * row_h + 8.f;
+    const bool has_overflow = total > rows;
+    const float footer_h = has_overflow ? 18.f : 0.f;
+    const float h = static_cast<float>(rows) * row_h + footer_h + 8.f;
     Rect pop{x, ctx.composer_block_top - kGap - h, w, h};
+
+    // Align descriptions to a single column across the visible rows.
+    float max_nw = 0.f;
+    for (size_t vi = 0; vi < rows; ++vi) {
+        const size_t idx = c.slash_matches[first + vi];
+        if (idx >= c.slash_items.size()) continue;
+        const std::string nm = "/" + c.slash_items[idx].name;
+        max_nw = std::max(max_nw, text_width(r, nm, metrics::TEXT_UI_SM, FontStyle::Mono));
+    }
+    const float desc_col_offset = std::clamp(max_nw + 14.f, 92.f, 150.f);
 
     r.push_quad(pop, tk.popover_bg, 12.f, 1.f, tk.popover_border, 16.f);
     r.push_clip(pop.inset(1.f));
@@ -1164,7 +1176,7 @@ void render_slash_popup(IRenderer& r, ChatCtx& ctx) {
                       metrics::TEXT_UI_XS, tk.text_tertiary, FontStyle::UiMedium);
             badge_reserve = bw + 12.f;
         }
-        const float desc_x = row.x + 8.f + nw + 12.f;
+        const float desc_x = row.x + 8.f + std::max(desc_col_offset, nw + 10.f);
         const float desc_w = std::max(0.f, row.right() - 8.f - badge_reserve - desc_x);
         if (desc_w > 20.f && !cmd.desc.empty()) {
             draw_text(r, truncate_to_width(r, cmd.desc, metrics::TEXT_UI_SM, FontStyle::Ui, desc_w),
@@ -1172,6 +1184,16 @@ void render_slash_popup(IRenderer& r, ChatCtx& ctx) {
                       FontStyle::Ui);
         }
         ctx.add_hit(row, HitKind::SlashSelect, static_cast<uint32_t>(i), cmd.name);
+    }
+    if (has_overflow) {
+        const size_t below = total > first + rows ? total - (first + rows) : 0;
+        const std::string hint = below > 0
+                                     ? "\xE2\x86\x91/\xE2\x86\x93  " + std::to_string(below) + " more"
+                                     : "\xE2\x86\x91/\xE2\x86\x93  " + std::to_string(first) + " above";
+        const float fy = pop.y + 4.f + static_cast<float>(rows) * row_h;
+        draw_text(r, hint, pop.x + 12.f,
+                  fy + (footer_h - nat_line_h(r, metrics::TEXT_UI_XS, FontStyle::Ui)) * 0.5f,
+                  metrics::TEXT_UI_XS, tk.text_tertiary, FontStyle::Ui);
     }
     r.pop_clip();
 }
@@ -1202,7 +1224,7 @@ void render_plus_menu(IRenderer& r, ChatCtx& ctx, Rect bounds) {
          mode == PermissionMode::Plan},
         {IconId::Shield, "Full access", "Auto-approve", HitKind::PlusMenuFullAccess,
          mode == PermissionMode::Full},
-        {IconId::Workflows, "Side chat", "/side", HitKind::PlusMenuSideChat, false},
+        {IconId::NewThread, "Side chat", "/side", HitKind::PlusMenuSideChat, false},
         {IconId::GitBranch, "New worktree thread", "", HitKind::PlusMenuWorktree, false},
     };
     constexpr size_t kItemCount = sizeof(items) / sizeof(items[0]);
@@ -1574,7 +1596,9 @@ void layout_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     // Minimal drafts gain a Synara computer/project/branch row above the
     // input. The tray grows upward; the input/control geometry stays exactly
     // where it was, so existing hit-testing and AX bottom-row math remain valid.
-    const float context_block = ctx.minimal_draft_chrome
+    const bool show_project_context = ctx.minimal_draft_chrome ||
+                                      ctx.state.route == RouteKind::Home;
+    const float context_block = show_project_context
                                     ? kProjectContextH + kProjectContextGap
                                     : 0.f;
     const float tray_h = kTrayPad + context_block + inner_h + kControlH + kTrayPad;
@@ -1584,7 +1608,7 @@ void layout_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     // compose with this geometry; neither is a promotion signal.
     const float tray_y = bounds.y + bounds.h - kBottomMargin - tray_h;
     ctx.tray_rect = Rect{tray_x, tray_y, tray_w, tray_h};
-    ctx.project_context_rect = ctx.minimal_draft_chrome
+    ctx.project_context_rect = show_project_context
                                    ? Rect{inner_x, tray_y + kTrayPad, inner_w, kProjectContextH}
                                    : Rect{};
 
@@ -1808,7 +1832,9 @@ void render_queued_strip(IRenderer& r, ChatCtx& ctx) {
 
 void render_project_context(IRenderer& r, ChatCtx& ctx) {
     const Rect bounds = ctx.project_context_rect;
-    if (bounds.empty() || !ctx.minimal_draft_chrome) return;
+    const bool show_project_context = ctx.minimal_draft_chrome ||
+                                      ctx.state.route == RouteKind::Home;
+    if (bounds.empty() || !show_project_context) return;
     const Theme& tk = r.theme();
     const float chip_h = 26.f;
     const float y = bounds.y + (bounds.h - chip_h) * 0.5f;
@@ -1835,7 +1861,12 @@ void render_project_context(IRenderer& r, ChatCtx& ctx) {
     if (wt_w > 0.f && project_width() < 76.f) wt_w = 0.f;
     if (branch_w > 0.f && project_width() < 76.f) branch_w = 0.f;
     if (project_width() < 76.f) computer_w = 28.f;
-    const float project_w = std::max(40.f, project_width());
+    std::string name = ctx.state.active_cwd.filename().string();
+    if (name.empty()) name = ctx.state.active_cwd.string();
+    if (name.empty()) name = "workspace";
+    const float natural_proj_w = 25.f + text_width(r, name, metrics::TEXT_UI_XS,
+                                                   FontStyle::UiMedium) + 22.f;
+    const float project_w = std::clamp(natural_proj_w, 40.f, std::max(40.f, project_width()));
 
     const Rect computer{bounds.x, y, computer_w, chip_h};
     r.push_quad(computer, tk.card_bg, chip_h * 0.5f, 0.5f, tk.border);
@@ -1853,9 +1884,6 @@ void render_project_context(IRenderer& r, ChatCtx& ctx) {
                 open ? tk.border_focus : tk.border);
     r.draw_icon(IconId::Folder, {project.x + 8.f, cy - 6.5f, 13.f, 13.f},
                 open ? tk.foreground : tk.text_secondary);
-    std::string name = ctx.state.active_cwd.filename().string();
-    if (name.empty()) name = ctx.state.active_cwd.string();
-    if (name.empty()) name = "workspace";
     const float text_x = project.x + 25.f;
     const float text_w = std::max(0.f, project.right() - 22.f - text_x);
     if (text_w > 4.f) {
@@ -1864,11 +1892,12 @@ void render_project_context(IRenderer& r, ChatCtx& ctx) {
         r.push_clipped_text(shown, {text_x, project.y, text_w, project.h},
                             metrics::TEXT_UI_XS, open ? tk.foreground : tk.text_secondary,
                             FontStyle::UiMedium, true);
-        // Synara's dotted-underline project heading affordance (segmented so it
-        // remains visibly distinct from a text input underline).
+        // Synara's dotted-underline project heading affordance (tightly under text).
+        const float underline_w = std::min(text_w, text_width(r, shown, metrics::TEXT_UI_XS,
+                                                              FontStyle::UiMedium));
         const float line_y = project.bottom() - 3.f;
-        for (float x = text_x; x < text_x + text_w - 2.f; x += 5.f) {
-            r.push_line({x, line_y}, {std::min(x + 2.f, text_x + text_w), line_y},
+        for (float x = text_x; x < text_x + underline_w - 1.f; x += 5.f) {
+            r.push_line({x, line_y}, {std::min(x + 2.f, text_x + underline_w), line_y},
                         0.7f, tk.text_tertiary.with_alpha(0.65f));
         }
     }
@@ -2083,8 +2112,11 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
             r.push_quad(send_btn, tk.btn_primary_bg, kBottomRowH * 0.5f);
             r.draw_icon(IconId::SendUp, send_btn.inset(8.f), tk.btn_primary_fg);
         } else {
-            // Empty: #3a3a3c fill with muted arrow.
-            r.push_quad(send_btn, Color::hex(0x3a3a3c), kBottomRowH * 0.5f);
+            // Empty: muted disabled fill matching the active theme.
+            const Color empty_bg = tk.variant == ThemeVariant::Dark
+                                       ? Color::hex(0x3a3a3c)
+                                       : Color::hex(0xe4e4e7);
+            r.push_quad(send_btn, empty_bg, kBottomRowH * 0.5f);
             r.draw_icon(IconId::SendUp, send_btn.inset(8.f), tk.text_tertiary);
         }
         ctx.add_hit(send_btn, HitKind::ComposerSend);

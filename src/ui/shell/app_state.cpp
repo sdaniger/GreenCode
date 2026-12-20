@@ -1525,6 +1525,18 @@ void apply_location(AppState& st, RouteKind r, const std::string& session_id) {
     if (changed) ++st.location_generation;
 }
 
+void sync_active_cwd_for_thread(AppState& st, const std::string& session_id) {
+    if (session_id.empty()) return;
+    const SessionMeta* meta = find_session(st, session_id);
+    if (!meta || meta->cwd.empty()) return;
+    std::error_code ec;
+    if (std::filesystem::is_directory(meta->cwd, ec) &&
+        shell::path_key(st.active_cwd) != shell::path_key(meta->cwd)) {
+        st.active_cwd = meta->cwd;
+        rebuild_projects(st);
+    }
+}
+
 }  // namespace
 
 std::vector<MonitorStatusRow> monitor_status_rows(const AppState& st) {
@@ -1593,6 +1605,26 @@ void clear_turn_start(AppState& state, const std::string& thread_id) {
 // reorder st.projects WITHOUT a full reload_sessions() (which reloads metas
 // and must stay free to merge other in-memory state). Keep the logic here,
 // next to reload_sessions, as the single source of truth.
+namespace {
+
+bool is_ephemeral_worktree_path(const std::filesystem::path& p) {
+    const std::string norm = p.lexically_normal().generic_string();
+    if (norm.find("/.greencode/worktrees/") != std::string::npos) return true;
+    const std::string base = shell::path_basename(p);
+    return base.rfind("gc-fanout-", 0) == 0 || base.rfind("gc-orch-", 0) == 0 ||
+           base.rfind("gc-wt-", 0) == 0;
+}
+
+std::filesystem::path parent_repo_of_worktree(const std::filesystem::path& p) {
+    const std::string norm = p.lexically_normal().generic_string();
+    static constexpr std::string_view kMarker = "/.greencode/worktrees/";
+    const size_t pos = norm.find(kMarker);
+    if (pos == std::string::npos || pos == 0) return {};
+    return std::filesystem::path(norm.substr(0, pos));
+}
+
+}  // namespace
+
 void rebuild_projects(AppState& st) {
     std::vector<std::filesystem::path> out;
     std::set<std::string> seen;
@@ -1602,9 +1634,35 @@ void rebuild_projects(AppState& st) {
         if (key.empty() || !seen.insert(key).second) return;
         out.push_back(p);
     };
-    add(st.active_cwd);  // the current working directory always stays first
+    std::error_code ec;
+    if (!st.active_cwd.empty()) {
+        if (is_ephemeral_worktree_path(st.active_cwd)) {
+            const auto parent = parent_repo_of_worktree(st.active_cwd);
+            if (!parent.empty() && std::filesystem::is_directory(parent, ec)) {
+                add(parent);
+            } else {
+                add(st.active_cwd);
+            }
+        } else {
+            add(st.active_cwd);  // the current working directory always stays first
+        }
+    }
     for (const auto& p : st.cfg.projects) add(p);
-    for (const auto& m : st.sessions) add(m.cwd);
+    for (const auto& m : st.sessions) {
+        if (m.cwd.empty()) continue;
+        if (is_ephemeral_worktree_path(m.cwd)) {
+            const auto parent = parent_repo_of_worktree(m.cwd);
+            ec.clear();
+            if (!parent.empty() && std::filesystem::is_directory(parent, ec)) {
+                add(parent);
+            }
+            continue;
+        }
+        ec.clear();
+        if (std::filesystem::is_directory(m.cwd, ec)) {
+            add(m.cwd);
+        }
+    }
     st.projects = std::move(out);
 }
 
@@ -1917,7 +1975,12 @@ void AppState::go_back() {
     --nav_cursor;
     RouteKind r = RouteKind::Home;
     std::string sid;
-    if (parse_nav_key(nav_history[nav_cursor], r, sid)) apply_location(*this, r, sid);
+    if (parse_nav_key(nav_history[nav_cursor], r, sid)) {
+        apply_location(*this, r, sid);
+        if (r == RouteKind::Thread && !sid.empty() && !is_ephemeral_draft(sid)) {
+            sync_active_cwd_for_thread(*this, sid);
+        }
+    }
 }
 
 void AppState::go_forward() {
@@ -1925,7 +1988,12 @@ void AppState::go_forward() {
     ++nav_cursor;
     RouteKind r = RouteKind::Home;
     std::string sid;
-    if (parse_nav_key(nav_history[nav_cursor], r, sid)) apply_location(*this, r, sid);
+    if (parse_nav_key(nav_history[nav_cursor], r, sid)) {
+        apply_location(*this, r, sid);
+        if (r == RouteKind::Thread && !sid.empty() && !is_ephemeral_draft(sid)) {
+            sync_active_cwd_for_thread(*this, sid);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2705,6 +2773,7 @@ void AppState::open_thread(const std::string& session_id) {
             (void)save_session_meta(m);
         }
     }
+    sync_active_cwd_for_thread(*this, session_id);
     navigate(RouteKind::Thread, session_id);
 }
 

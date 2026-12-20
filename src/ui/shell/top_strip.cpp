@@ -109,10 +109,54 @@ std::vector<TabStripEntry> layout_thread_tabs(const AppState& st, IRenderer& r,
         }
     }
 
-    // Lay out left-to-right. Pills that no longer fit are hidden (reachable
-    // via the overflow chevron / command palette) instead of collapsing into
-    // unlabeled icons; the active tab is never hidden — it is clamped into
-    // the remaining space.
+    // When crowded, drop inactive tabs (farthest from the active tab first)
+    // so the active tab always keeps its minimum readable label instead of
+    // collapsing into a bare close button.
+    std::vector<bool> dropped(n, false);
+    size_t active_idx = n;
+    for (size_t i = 0; i < n; ++i) {
+        if (is_active(i)) {
+            active_idx = i;
+            break;
+        }
+    }
+    if (total > avail && active_idx < n && avail >= 48.f) {
+        const float active_min = std::min({widths[active_idx], avail, kTabActiveMinWidth});
+        auto recompute_total = [&]() {
+            float sum = 0.f;
+            size_t vis = 0;
+            for (size_t i = 0; i < n; ++i) {
+                if (dropped[i]) continue;
+                sum += widths[i];
+                ++vis;
+            }
+            if (vis > 1) sum += kTabGap * static_cast<float>(vis - 1);
+            return sum;
+        };
+        while (total > avail) {
+            size_t victim = n;
+            size_t best_dist = 0;
+            for (size_t i = 0; i < n; ++i) {
+                if (i == active_idx || dropped[i]) continue;
+                const size_t dist = i > active_idx ? i - active_idx : active_idx - i;
+                if (victim == n || dist > best_dist) {
+                    victim = i;
+                    best_dist = dist;
+                }
+            }
+            if (victim == n) break;
+            dropped[victim] = true;
+            total = recompute_total();
+            // Stop once the active tab has room to keep its minimum width.
+            if (total <= avail && widths[active_idx] >= active_min - 0.01f) break;
+        }
+        if (widths[active_idx] < active_min) {
+            widths[active_idx] = active_min;
+        }
+    }
+
+    // Lay out left-to-right in original order. Dropped or overflowing pills
+    // stay reachable via the overflow chevron / command palette.
     float tx = tabs_left;
     for (size_t i = 0; i < n; ++i) {
         const TabItem& tab = st.tabs[i];
@@ -122,7 +166,7 @@ std::vector<TabStripEntry> layout_thread_tabs(const AppState& st, IRenderer& r,
         e.title = tab.title.empty() ? "New thread" : tab.title;
         e.active = is_active(i);
         float w = widths[i];
-        if (tx + w > limit + 0.5f) {
+        if (dropped[i] || tx + w > limit + 0.5f) {
             if (!e.active) {
                 e.hidden = true;
                 out.push_back(std::move(e));

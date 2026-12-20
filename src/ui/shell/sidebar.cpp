@@ -131,13 +131,14 @@ void ShellView::Impl::render_sidebar(IRenderer& r) {
     r.push_clip(panel);
     const float x = panel.x + shell::kSidebarPadX;
     const float w = panel.w - 2.f * shell::kSidebarPadX;
-    float y = panel.y + 8.f - sidebar_scroll;
-
     if (st.route == RouteKind::Settings) {
-        render_sidebar_settings(r, x, y, w);
-    } else {
-        render_sidebar_workspace(r, x, y, w);
+        float settings_y = panel.y + 8.f;
+        render_sidebar_settings(r, x, settings_y, w);
+        r.pop_clip();
+        return;
     }
+    float y = panel.y + 8.f;
+    render_sidebar_workspace(r, x, y, w);
     H.sidebar_content_height = std::max(0.f, y + sidebar_scroll - panel.y);
     r.pop_clip();
 
@@ -639,7 +640,26 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
         footer_h = std::min(footer_h, panel.h * 0.45f);
     }
     const Rect footer{panel.x, panel.bottom() - footer_h, panel.w, footer_h};
-    r.push_clip({panel.x, panel.y, panel.w, std::max(0.f, panel.h - footer_h)});
+    const float scroll_top = y;
+    const Rect body_clip{panel.x, scroll_top, panel.w, std::max(0.f, footer.y - scroll_top)};
+    const size_t b_projects = H.sidebar_projects.size();
+    const size_t b_project_new = H.sidebar_project_new.size();
+    const size_t b_threads = H.sidebar_threads.size();
+    const size_t b_pin = H.sidebar_thread_pin.size();
+    const size_t b_archive = H.sidebar_thread_archive.size();
+    const size_t b_unsnooze = H.sidebar_thread_unsnooze.size();
+    const size_t b_more = H.sidebar_show_more.size();
+    const size_t b_hubs = H.sidebar_hubs.size();
+    const size_t b_hub_rm = H.sidebar_hub_remove.size();
+    const size_t b_monitors = H.sidebar_monitors.size();
+    const size_t b_sc_rows = H.sidebar_side_chat_rows.size();
+    const size_t b_sc_bb = H.sidebar_side_chat_bring_back.size();
+    const size_t b_app_ok = H.sidebar_approval_approve.size();
+    const size_t b_app_no = H.sidebar_approval_reject.size();
+    const size_t b_app_can = H.sidebar_approval_cancel.size();
+    const size_t b_app_ch = H.sidebar_approval_choices.size();
+    r.push_clip(body_clip);
+    y = scroll_top - sidebar_scroll;
 
     // Projects section.
     render_section_header("Projects");
@@ -1142,6 +1162,58 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
 
     const float content_end = y;
     r.pop_clip();  // end clip above the pinned Chats footer
+    auto trim_body = [&](std::vector<shell::ShellHits::KeyedHit>& v, size_t from) {
+        for (size_t i = from; i < v.size(); ++i) {
+            Rect& rc = v[i].rect;
+            const float top = std::max(rc.y, body_clip.y);
+            const float bottom = std::min(rc.bottom(), body_clip.bottom());
+            rc.y = top;
+            rc.h = bottom - top;
+        }
+        v.erase(std::remove_if(v.begin() + static_cast<std::ptrdiff_t>(from), v.end(),
+                               [](const auto& h) { return h.rect.h <= 0.f; }),
+                v.end());
+    };
+    trim_body(H.sidebar_projects, b_projects);
+    trim_body(H.sidebar_project_new, b_project_new);
+    trim_body(H.sidebar_threads, b_threads);
+    trim_body(H.sidebar_thread_pin, b_pin);
+    trim_body(H.sidebar_thread_archive, b_archive);
+    trim_body(H.sidebar_thread_unsnooze, b_unsnooze);
+    trim_body(H.sidebar_show_more, b_more);
+    trim_body(H.sidebar_hubs, b_hubs);
+    trim_body(H.sidebar_hub_remove, b_hub_rm);
+    trim_body(H.sidebar_monitors, b_monitors);
+    trim_body(H.sidebar_side_chat_rows, b_sc_rows);
+    trim_body(H.sidebar_side_chat_bring_back, b_sc_bb);
+    trim_body(H.sidebar_approval_approve, b_app_ok);
+    trim_body(H.sidebar_approval_reject, b_app_no);
+    trim_body(H.sidebar_approval_cancel, b_app_can);
+    for (size_t i = b_app_ch; i < H.sidebar_approval_choices.size(); ++i) {
+        Rect& rc = H.sidebar_approval_choices[i].rect;
+        const float top = std::max(rc.y, body_clip.y);
+        const float bottom = std::min(rc.bottom(), body_clip.bottom());
+        rc.y = top;
+        rc.h = bottom - top;
+    }
+    H.sidebar_approval_choices.erase(
+        std::remove_if(H.sidebar_approval_choices.begin() + static_cast<std::ptrdiff_t>(b_app_ch),
+                       H.sidebar_approval_choices.end(),
+                       [](const auto& h) { return h.rect.h <= 0.f; }),
+        H.sidebar_approval_choices.end());
+    auto trim_single = [&](Rect& rc) {
+        if (rc.empty()) return;
+        const float top = std::max(rc.y, body_clip.y);
+        const float bottom = std::min(rc.bottom(), body_clip.bottom());
+        if (bottom <= top) rc = Rect{};
+        else { rc.y = top; rc.h = bottom - top; }
+    };
+    trim_single(H.sidebar_snoozed_header);
+    trim_single(H.sidebar_needs_you_header);
+    trim_single(H.sidebar_hubs_header);
+    trim_single(H.sidebar_monitors_header);
+    trim_single(H.sidebar_side_chat_header);
+    trim_single(H.sidebar_approval_reason_field);
     if (!show_chats) {
         H.sidebar_chats_header = Rect{};
         H.sidebar_chats_list = Rect{};
@@ -1339,7 +1411,12 @@ bool ShellView::Impl::event_sidebar(const InputEvent& ev) {
             }
             for (const auto& h : H.sidebar_project_new) {
                 if (h.rect.contains(p)) {
-                    (void)st.create_new_thread(std::filesystem::path(h.key));
+                    const std::filesystem::path dir(h.key);
+                    std::error_code ec;
+                    if (std::filesystem::is_directory(dir, ec)) {
+                        st.active_cwd = dir;
+                    }
+                    (void)st.create_new_thread(dir);
                     return true;
                 }
             }

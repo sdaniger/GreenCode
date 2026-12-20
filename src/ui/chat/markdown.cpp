@@ -546,6 +546,19 @@ std::string format_count(uint64_t n) {
 std::string model_provider(std::string_view spec) {
     size_t slash = spec.find('/');
     if (slash != std::string_view::npos) return std::string(spec.substr(0, slash));
+    const std::string low = lower_copy(spec);
+    if (low.find("claude") != std::string::npos) return "anthropic";
+    if (low.rfind("gpt-", 0) == 0 || low.rfind("o1", 0) == 0 || low.rfind("o3", 0) == 0 ||
+        low.rfind("o4", 0) == 0 || low.find("codex") != std::string::npos) {
+        return "openai";
+    }
+    if (low.find("mistral") != std::string::npos || low.find("devstral") != std::string::npos ||
+        low.find("codestral") != std::string::npos || low.find("magistral") != std::string::npos ||
+        low.find("ministral") != std::string::npos || low.find("pixtral") != std::string::npos) {
+        return "mistral";
+    }
+    if (low.find("gemini") != std::string::npos) return "google";
+    if (low.find("grok") != std::string::npos) return "xai";
     return {};
 }
 
