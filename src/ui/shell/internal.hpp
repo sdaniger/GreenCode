@@ -27,6 +27,7 @@
 #include "greencode/core/side_chat.hpp" // Durable one-prompt forked side chats
 #include "greencode/core/workflow.hpp"  // WorkflowApprovalChoice (rich object-form gates)
 #include "greencode/ui/app.hpp"
+#include "../engine/motion.hpp"
 
 namespace greencode::ui {
 namespace shell {
@@ -483,9 +484,12 @@ struct ShellHits {
     Rect dock_tab_diff{};
     Rect dock_tab_terminal{};
     Rect dock_close{};
+    Rect dock_add_tab{};
     Rect dock_overflow{};
     Rect dock_switcher_card{};
     std::vector<KeyedHit> dock_switcher_rows{};
+    std::vector<KeyedHit> dock_open_tabs{};
+    std::vector<KeyedHit> dock_open_tab_close{};
     // Legacy (kept for over_shell_button compat)
     Rect inspector_explorer{};
     Rect inspector_diff{};
@@ -519,7 +523,10 @@ struct ShellHits {
     Rect sidebar_filter{};
     Rect sidebar_header_chevron{};
     std::vector<KeyedHit> sidebar_projects{};
-    std::vector<KeyedHit> sidebar_project_new{};  // hover button, key = project path
+    std::vector<KeyedHit> sidebar_project_new{};       // hover button, key = project path
+    std::vector<KeyedHit> sidebar_project_terminal{};  // hover button: new thread + Terminal tab
+    std::vector<KeyedHit> sidebar_project_review{};    // hover button: new thread + Diff tab
+    std::vector<KeyedHit> sidebar_project_pin{};       // hover button: toggle pinned project
     std::vector<KeyedHit> sidebar_threads{};  // key = session id
     std::vector<KeyedHit> sidebar_thread_pin{};
     std::vector<KeyedHit> sidebar_thread_archive{};
@@ -665,6 +672,11 @@ enum class PaletteAction : uint8_t {
     BindActiveThreadAsHub,
     OpenHub,    // id = hub id; switches to the designated coordinator thread
     RemoveHub,  // id = hub id; opens the confirmation overlay, never removes directly
+    NewChat,
+    ImportProjects,
+    ImportThread,
+    SelectColorTheme,  // id = preset id from Theme::presets()
+    SetGlassStyle,     // id = solid | frosted | liquid
 };
 
 struct PaletteEntry {
@@ -761,7 +773,7 @@ struct QuotaCache {
 //                   (false) when there is no active thread or an empty queue.
 // ---------------------------------------------------------------------------
 bool steer_queued(AppState& st, size_t index);
-std::optional<std::string> edit_queued(AppState& st, size_t index);
+std::optional<QueuedTurn> edit_queued(AppState& st, size_t index);
 bool delete_queued(AppState& st, size_t index);
 bool send_oldest_queued(AppState& st);
 
@@ -1316,6 +1328,8 @@ struct ShellView::Impl {
     // render_frame.
     std::string tooltip_text;
     Rect tooltip_anchor{};
+    std::string tooltip_last_text;
+    Rect tooltip_last_anchor{};
 
     // Pane resize drag state.
     bool dragging_sidebar = false;
@@ -1328,6 +1342,7 @@ struct ShellView::Impl {
 
     // Command palette state.
     std::string palette_query;
+    std::string palette_marked;
     size_t palette_selected = 0;
     float palette_scroll = 0.f;
     float palette_content_height = 0.f;
@@ -1335,12 +1350,22 @@ struct ShellView::Impl {
     bool palette_was_open = false;
     bool palette_dirty = true;
     std::vector<shell::PaletteEntry> palette_entries;
+    AppearTransition palette_appear;
 
     // Shortcuts modal state.
     std::string shortcuts_query;
     float shortcuts_scroll = 0.f;
     float shortcuts_list_height = 0.f;
     bool shortcuts_was_open = false;
+    AppearTransition shortcuts_appear;
+
+    // Entrance transitions for transient shell overlays (epoch bumps per open).
+    AppearTransition thread_menu_appear;
+    AppearTransition usage_appear;
+    AppearTransition project_picker_appear;
+    AppearTransition hub_confirm_appear;
+    AppearTransition dock_switcher_appear;
+    AppearTransition tooltip_appear;
 
     // Provider usage rings & popover (rail.cpp).
     uint64_t usage_refreshed_ms = 0;
@@ -1353,6 +1378,9 @@ struct ShellView::Impl {
     bool menu_confirm_delete = false;
     bool menu_snooze_mode = false;    // menu drilled into the snooze preset list
     bool menu_snooze_custom = false;  // ... and then into the custom duration input
+    bool menu_handoff_mode = false;
+    bool menu_fork_mode = false;
+    bool menu_copy_mode = false;
     std::string snooze_buf;
     std::string renaming_id;
     std::string rename_buf;
@@ -1362,6 +1390,7 @@ struct ShellView::Impl {
     std::string approval_reason_run_id;
     std::string approval_reason_choice;
     std::string approval_reason_buf;
+    std::string sidebar_ime_marked;
 
     // Hub removal confirmation overlay (sidebar.cpp): empty = closed. Set by
     // the sidebar hover remove button and the palette "Remove hub" action;

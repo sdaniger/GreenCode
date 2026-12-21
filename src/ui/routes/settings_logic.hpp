@@ -69,6 +69,32 @@ inline bool valid_repo_spec(std::string_view text) {
     return true;
 }
 
+// Custom provider / harness identifier: starts with alnum, [a-z0-9._-], non-reserved.
+inline bool valid_provider_id(std::string_view id) {
+    if (id.empty() || id.size() > 48) return false;
+    if (id == "native" || id == "__favorites__") return false;
+    const auto is_alnum_lo = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+    };
+    if (!is_alnum_lo(id.front())) return false;
+    for (char c : id) {
+        if (!is_alnum_lo(c) && c != '-' && c != '_' && c != '.') return false;
+    }
+    return true;
+}
+
+// Base URL override: empty (use built-in default) or http(s)://... with no whitespace.
+inline bool valid_base_url(std::string_view url) {
+    if (url.empty()) return true;
+    if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) return false;
+    const size_t host_start = url.find("://") + 3;
+    if (host_start >= url.size()) return false;
+    for (char c : url) {
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') return false;
+    }
+    return true;
+}
+
 // Keeps only the characters allowed while typing into a given editor.
 // Numeric editors take digits only; repo specs take owner/repo characters.
 inline std::string filter_input(std::string_view editor_key, std::string_view text) {
@@ -76,6 +102,8 @@ inline std::string filter_input(std::string_view editor_key, std::string_view te
     out.reserve(text.size());
     const bool numeric = (editor_key == "max_tokens" || editor_key == "compact_at" ||
                           editor_key == "max_tool_calls");
+    const bool slug_id = (editor_key == "cp:id" || editor_key == "ch:id");
+    const bool free_text = (editor_key == "prov_search" || editor_key == "ch:cmd");
     for (char c : text) {
         const unsigned char uc = static_cast<unsigned char>(c);
         if (numeric) {
@@ -85,8 +113,17 @@ inline std::string filter_input(std::string_view editor_key, std::string_view te
                 c == '/' || c == '-' || c == '_' || c == '.') {
                 out.push_back(c);
             }
+        } else if (slug_id) {
+            if (uc >= 'A' && uc <= 'Z') {
+                out.push_back(static_cast<char>(uc - 'A' + 'a'));
+            } else if ((uc >= 'a' && uc <= 'z') || (uc >= '0' && uc <= '9') ||
+                       c == '-' || c == '_' || c == '.') {
+                out.push_back(c);
+            }
+        } else if (free_text) {
+            if (uc >= 0x20 && c != '\x7f') out.push_back(c);
         } else {
-            // API keys: any non-whitespace character.
+            // API keys, URLs, model lists: any non-whitespace character.
             if (c != ' ' && c != '\t' && c != '\n' && c != '\r') out.push_back(c);
         }
     }

@@ -640,6 +640,7 @@ bool update_accessibility_geometry_state(
             invalidate = true;
             break;
         case InputEvent::Type::OpenUrl:
+        case InputEvent::Type::FileDrop:
             invalidate = true;
             layout.composer_geometry_uncertain = true;
             break;
@@ -770,12 +771,17 @@ int main(int argc, char* argv[]) {
 
     inspector.set_cwd(cwd);
 
-    // If a session exists for this cwd, open it; otherwise show home.
-    auto latest = store->latest_for_cwd(cwd);
-    if (latest.ok && latest.value().has_value()) {
-        state.open_thread(latest.value()->id);
-    } else {
-        state.navigate(RouteKind::Home);
+    // Restore open tabs, active thread, sidebar/dock layout, and pinned projects
+    // unless --cwd or greencode:// explicitly overrides the target.
+    state.load_desktop_state(!explicit_cwd);
+    const bool restored_session = (state.route == RouteKind::Thread && !state.active_session_id.empty());
+    if (!restored_session) {
+        auto latest = store->latest_for_cwd(state.active_cwd);
+        if (latest.ok && latest.value().has_value()) {
+            state.open_thread(latest.value()->id);
+        } else {
+            state.navigate(RouteKind::Home);
+        }
     }
     for (int i = 1; i < argc; ++i) {
         std::string_view arg(argv[i]);
@@ -790,7 +796,7 @@ int main(int argc, char* argv[]) {
     auto layout = std::make_shared<LayoutCache>();
     // An existing session or URL may restore transient composer state that is
     // private to ChatView. Start with the uncertain landmark suppressed.
-    if (latest.ok && latest.value().has_value()) {
+    if (state.route == RouteKind::Thread && !state.active_session_id.empty()) {
         layout->composer_geometry_uncertain = true;
     }
     for (int i = 1; i < argc; ++i) {
@@ -805,7 +811,9 @@ int main(int argc, char* argv[]) {
     window->run(
         // on_render
         [&, layout](IRenderer& r, Size viewport) {
-            r.set_theme(state.theme_variant);
+            r.set_theme_resolved(Theme::resolve(
+                state.cfg.color_theme, state.theme_variant,
+                state.cfg.accent_color, parse_glass_style(state.cfg.glass_style)));
 
             layout->viewport = viewport;
 
@@ -855,15 +863,19 @@ int main(int argc, char* argv[]) {
             // Shell overlays (command palette, shortcuts modal, toasts) on top.
             shell.render_overlays(r, viewport);
 
-            // Native media view sits above Metal, so hide it under modal overlays.
-            auto media = state.right_dock_open ? inspector.media_view()
-                                               : InspectorDock::MediaView{};
-            if (state.command_palette_open || state.shortcuts_modal_open ||
-                state.model_picker_open || state.access_picker_open ||
-                state.plus_menu_open || project_picker_is_open(state)) {
-                media = {};
-            }
+            // Native media and WKWebView browser sit above Metal, so hide them under modal overlays.
+            const bool overlay_blocked = shell.has_blocking_overlay();
+            auto media = (state.right_dock_open && !overlay_blocked) ? inspector.media_view()
+                                                                     : InspectorDock::MediaView{};
             window->show_media(media.path, media.rect, media.video);
+            const Rect browser_rc = (state.right_dock_open && !overlay_blocked)
+                                        ? inspector.browser_rect()
+                                        : Rect{};
+            window->show_browser(!browser_rc.empty(), browser_rc);
+            auto screen_ov = (state.right_dock_open && !overlay_blocked)
+                                 ? inspector.screen_overlay()
+                                 : PlatformWindow::ScreenOverlay{};
+            window->show_screen_frame(screen_ov);
             update_accessibility_route_state(state, *layout);
             window->set_accessibility_nodes(
                 make_live_accessibility_nodes(state, *layout, r, shell, chat));

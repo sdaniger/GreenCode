@@ -29,7 +29,11 @@ std::vector<shell::PaletteEntry> ShellView::Impl::build_palette_entries() const 
         IconId icon;
     };
     static constexpr ActionDef kActions[] = {
+        {shell::PaletteAction::NewChat, "New chat", "⌥⌘N", IconId::MessageSquare},
         {shell::PaletteAction::NewThread, "New thread", "⌘N", IconId::NewThread},
+        {shell::PaletteAction::OpenFolder, "Add project", "⇧⌘O", IconId::Folder},
+        {shell::PaletteAction::ImportProjects, "Import projects from...", "", IconId::FolderOpen},
+        {shell::PaletteAction::ImportThread, "Import thread from...", "⌘I", IconId::File},
         {shell::PaletteAction::NewWorktreeThread, "New worktree thread", "", IconId::GitBranch},
         {shell::PaletteAction::ForkThread, "Fork active thread", "", IconId::SplitPane},
         {shell::PaletteAction::OpenOrchestration, "Orchestration & Workflows", "", IconId::Workflows},
@@ -55,66 +59,96 @@ std::vector<shell::PaletteEntry> ShellView::Impl::build_palette_entries() const 
         {shell::PaletteAction::BindActiveThreadAsHub, "Bind active thread as hub coordinator", "",
          IconId::Pin},
     };
-    for (const auto& def : kActions) {
-        if (!matches(def.label)) continue;
-        shell::PaletteEntry e;
-        e.action = def.action;
-        e.label = def.label;
-        e.hint = def.hint;
-        e.section = "Actions";
-        e.icon = def.icon;
-        out.push_back(std::move(e));
-    }
-
-    // Registered projects use the same normalization/filtering and selection
-    // helper as the anchored picker. Opening ⌘K never persists anything;
-    // choosing an already-registered row is also config-write-free.
-    for (const auto& project : st.projects) {
-        if (project.empty()) continue;
-        const std::string name = shell::path_basename(project);
-        const std::string full_path = project.generic_string();
-        if (!matches(name) && !matches(full_path)) continue;
-        const bool current = shell::path_key(project) == shell::path_key(st.active_cwd);
-        shell::PaletteEntry e;
-        e.action = shell::PaletteAction::SelectProject;
-        e.id = full_path;
-        e.label = name;
-        e.hint = std::string(current ? "Current · " : "") + full_path;
-        e.section = "Projects";
-        e.icon = IconId::Folder;
-        out.push_back(std::move(e));
-    }
-
-    // Recent threads (sessions are kept sorted by recency). Ranked after the
-    // static actions but BEFORE the goal-launch entries below, so typing a
-    // thread's name pre-selects the thread (Enter opens it) instead of an
-    // orchestration launch with that text as the goal.
-    size_t count = 0;
-    for (const auto& meta : st.sessions) {
-        if (count >= 8) break;
-        const std::string title = meta.title.empty() ? "New thread" : meta.title;
-        if (!matches(title)) continue;
-        shell::PaletteEntry e;
-        e.action = shell::PaletteAction::OpenThread;
-        e.id = meta.id;
-        e.label = title;
-        e.section = "Threads";
-        e.provider = shell::provider_of_thread(meta);
-        std::string hint;
-        for (const auto& p : st.projects) {
-            if (shell::path_within(meta.cwd, p)) {
-                hint = shell::path_basename(p);
-                break;
+    auto append_actions = [&](const char* sec) {
+        for (const auto& def : kActions) {
+            if (!matches(def.label)) continue;
+            shell::PaletteEntry e;
+            e.action = def.action;
+            e.label = def.label;
+            e.hint = def.hint;
+            e.section = sec;
+            e.icon = def.icon;
+            out.push_back(std::move(e));
+        }
+    };
+    auto append_threads = [&](const char* sec, size_t max_rows) {
+        std::set<std::string> seen;
+        size_t count = 0;
+        for (const auto& meta : st.sessions) {
+            if (count >= max_rows) break;
+            if (q.empty() && (st.is_ephemeral_draft(meta.id) || meta.temporary)) continue;
+            const std::string title = meta.title.empty() ? "New thread" : meta.title;
+            if (!matches(title)) continue;
+            seen.insert(meta.id);
+            shell::PaletteEntry e;
+            e.action = shell::PaletteAction::OpenThread;
+            e.id = meta.id;
+            e.label = title;
+            e.section = sec;
+            e.provider = shell::provider_of_thread(meta);
+            std::string hint;
+            for (const auto& p : st.projects) {
+                if (shell::path_within(meta.cwd, p)) {
+                    hint = shell::path_basename(p);
+                    break;
+                }
+            }
+            const std::string age = shell::format_relative_time(meta.updated, unix_time_ms());
+            if (!age.empty()) {
+                if (!hint.empty()) hint += ", ";
+                hint += age;
+            }
+            e.hint = std::move(hint);
+            out.push_back(std::move(e));
+            ++count;
+        }
+        // Full-text thread search on non-empty query.
+        if (!q.empty() && st.store && count < max_rows) {
+            auto hits = search_threads(*st.store, palette_query, max_rows - count);
+            if (hits.ok) {
+                for (const auto& hit : hits.value()) {
+                    if (seen.count(hit.meta.id) != 0) continue;
+                    seen.insert(hit.meta.id);
+                    shell::PaletteEntry e;
+                    e.action = shell::PaletteAction::OpenThread;
+                    e.id = hit.meta.id;
+                    e.label = hit.meta.title.empty() ? "New thread" : hit.meta.title;
+                    e.section = sec;
+                    e.provider = shell::provider_of_thread(hit.meta);
+                    e.hint = hit.snippet;
+                    out.push_back(std::move(e));
+                }
             }
         }
-        const std::string age = shell::format_relative_time(meta.updated, unix_time_ms());
-        if (!age.empty()) {
-            if (!hint.empty()) hint += ", ";
-            hint += age;
+    };
+    auto append_projects = [&]() {
+        for (const auto& project : st.projects) {
+            if (project.empty()) continue;
+            const std::string name = shell::path_basename(project);
+            const std::string full_path = project.generic_string();
+            if (!matches(name) && !matches(full_path)) continue;
+            const bool current = shell::path_key(project) == shell::path_key(st.active_cwd);
+            shell::PaletteEntry e;
+            e.action = shell::PaletteAction::SelectProject;
+            e.id = full_path;
+            e.label = name;
+            e.hint = std::string(current ? "Current · " : "") + full_path;
+            e.section = "Projects";
+            e.icon = IconId::Folder;
+            out.push_back(std::move(e));
         }
-        e.hint = std::move(hint);
-        out.push_back(std::move(e));
-        ++count;
+    };
+
+    if (q.empty()) {
+        // Synara empty-query order: Recent chats (5) -> Quick actions -> Projects -> Hubs.
+        append_threads(tr(st, "Recent chats", "最近のチャット"), 5);
+        append_actions(tr(st, "Quick actions", "クイックアクション"));
+        append_projects();
+    } else {
+        // Non-empty query keeps Actions > Projects > Threads > Hubs > Launch.
+        append_actions("Actions");
+        append_projects();
+        append_threads("Threads", 8);
     }
 
     // Hubs (Synara-style project hubs): one switch entry plus one remove entry
@@ -156,6 +190,55 @@ std::vector<shell::PaletteEntry> ShellView::Impl::build_palette_entries() const 
             rm.icon = IconId::Close;
             rm.hint = project_name;
             out.push_back(std::move(rm));
+        }
+    }
+
+    // Themes & glass translucency quick switch (placed after Hubs so existing
+    // empty-query and query-ranking order stays untouched).
+    {
+        const char* theme_sec = tr(st, "Themes", "テーマ");
+        for (const auto& p : Theme::presets()) {
+            const std::string label =
+                std::string(tr(st, "Theme: ", "テーマ: ")) + (is_ja(st) ? p.name_ja : p.name_en);
+            const bool matched = matches(label) || matches(p.id) || matches(p.name_en) ||
+                                 matches(p.name_ja) || matches("theme") || matches("color");
+            if (!matched) continue;
+            shell::PaletteEntry e;
+            e.action = shell::PaletteAction::SelectColorTheme;
+            e.id = p.id;
+            e.label = label;
+            e.hint = p.id == st.cfg.color_theme
+                         ? tr(st, "Active", "適用中")
+                         : (p.variant == ThemeVariant::Dark ? tr(st, "Dark", "ダーク")
+                                                            : tr(st, "Light", "ライト"));
+            e.section = theme_sec;
+            e.icon = IconId::Palette;
+            e.accent_rgb = p.preview_accent;
+            out.push_back(std::move(e));
+        }
+        struct GlassDef {
+            const char* id;
+            const char* label_en;
+            const char* label_ja;
+        };
+        static constexpr GlassDef kGlassDefs[] = {
+            {"solid", "Glass: Solid", "ガラス: 不透明"},
+            {"frosted", "Glass: Frosted", "ガラス: フロスト"},
+            {"liquid", "Glass: Liquid Glass", "ガラス: リキッドガラス"},
+        };
+        for (const auto& g : kGlassDefs) {
+            const std::string label = is_ja(st) ? g.label_ja : g.label_en;
+            const bool matched = matches(label) || matches(g.id) || matches("glass") ||
+                                 matches("translucency") || matches("blur");
+            if (!matched) continue;
+            shell::PaletteEntry e;
+            e.action = shell::PaletteAction::SetGlassStyle;
+            e.id = g.id;
+            e.label = label;
+            e.hint = st.cfg.glass_style == g.id ? tr(st, "Active", "適用中") : "";
+            e.section = theme_sec;
+            e.icon = IconId::Sparkles;
+            out.push_back(std::move(e));
         }
     }
 
@@ -224,6 +307,35 @@ void ShellView::Impl::run_palette_action(const shell::PaletteEntry& entry) {
     st.command_palette_open = false;
     palette_was_open = false;
     switch (entry.action) {
+        case shell::PaletteAction::NewChat:
+            (void)st.create_new_thread({});
+            break;
+        case shell::PaletteAction::ImportProjects: {
+            const std::filesystem::path uhome = user_home_dir();
+            size_t added = 0;
+            std::error_code ec;
+            for (const char* rel : {".claude/projects", ".codex", ".pi"}) {
+                const std::filesystem::path root = uhome / rel;
+                if (!std::filesystem::is_directory(root, ec)) continue;
+                for (std::filesystem::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+                    if (it->is_directory(ec)) {
+                        const auto before = st.cfg.projects.size();
+                        st.add_project(it->path());
+                        if (st.cfg.projects.size() > before) ++added;
+                    }
+                }
+            }
+            st.push_toast(tr(st, "Projects imported", "プロジェクトを取り込みました"),
+                          std::to_string(added) + (is_ja(st) ? " 件追加" : " added"));
+            break;
+        }
+        case shell::PaletteAction::ImportThread:
+            if (st.window) {
+                if (auto picked = st.window->open_file_dialog(); picked && !picked->empty()) {
+                    st.push_toast(tr(st, "Import thread", "スレッドを取り込み"), *picked);
+                }
+            }
+            break;
         case shell::PaletteAction::NewThread:
             (void)st.create_new_thread(st.active_cwd);
             break;
@@ -330,6 +442,29 @@ void ShellView::Impl::run_palette_action(const shell::PaletteEntry& entry) {
             // the palette. run_palette_action already closed the palette.
             open_hub_confirm(entry.id);
             break;
+        case shell::PaletteAction::SelectColorTheme:
+            if (const ThemePresetInfo* p = Theme::find_preset(entry.id)) {
+                st.cfg.color_theme = p->id;
+                st.theme_variant = p->variant;
+                st.cfg.theme = p->variant == ThemeVariant::Dark ? "dark" : "light";
+                (void)st.save_config();
+                st.push_toast(tr(st, "Theme updated", "テーマを変更しました"),
+                              is_ja(st) ? p->name_ja : p->name_en);
+                if (st.window) st.window->request_redraw();
+            }
+            break;
+        case shell::PaletteAction::SetGlassStyle: {
+            const GlassStyle gs = parse_glass_style(entry.id);
+            st.cfg.glass_style = glass_style_id(gs);
+            (void)st.save_config();
+            const char* name = gs == GlassStyle::Solid
+                                   ? tr(st, "Solid", "不透明")
+                                   : (gs == GlassStyle::Liquid ? tr(st, "Liquid Glass", "リキッドガラス")
+                                                               : tr(st, "Frosted", "フロスト"));
+            st.push_toast(tr(st, "Glass style updated", "ガラス質感を変更しました"), name);
+            if (st.window) st.window->request_redraw();
+            break;
+        }
     }
 }
 
@@ -347,6 +482,7 @@ void ShellView::Impl::render_palette(IRenderer& r) {
     if (!palette_was_open) {
         palette_was_open = true;
         palette_query.clear();
+        palette_marked.clear();
         palette_selected = 0;
         palette_scroll = 0.f;
         palette_dirty = true;
@@ -356,8 +492,12 @@ void ShellView::Impl::render_palette(IRenderer& r) {
     }
     ensure_palette_entries();
 
-    // Dim backdrop.
+    const float appear = appear_progress(r, palette_appear, 0x0A11CE11ull, 32.f);
+    // Dim backdrop (fades in place; the card itself settles down from 4px).
+    r.push_alpha(appear);
     r.push_quad({0.f, 0.f, vp.w, vp.h}, Color::hex(0x000000, 0.45f));
+    r.pop_alpha();
+    const FadeSlide layer(r, appear, 0.f, 4.f);
 
     const float card_w = std::min(shell::kPaletteWidth, vp.w - 40.f);
     const float card_x = (vp.w - card_w) * 0.5f;
@@ -397,24 +537,28 @@ void ShellView::Impl::render_palette(IRenderer& r) {
     const Rect card{card_x, card_y, card_w, card_h};
     H.palette_card = card;
 
-    r.push_quad(card, tk.popover_bg, metrics::RADIUS_XL, 1.f, tk.popover_border, 24.f);
+    const bool dark = tk.variant == ThemeVariant::Dark;
+    r.push_surface(card, tk.popover_bg, tk.popover_bg, Radii::all(metrics::RADIUS_XL), 1.f,
+                   tk.popover_border, dark ? 0.06f : 0.f, 18.f);
 
-    // Search input.
+    // Codex / Spotlight-style borderless search header with a 1px hairline divider.
     const Rect input{card.x + 10.f, card.y + 10.f, card.w - 20.f, input_h};
-    r.push_quad(input, tk.editor_bg, metrics::RADIUS_SM, 1.f, tk.border_focus);
+    r.push_quad({card.x, input.bottom() + 4.f, card.w, 1.f}, tk.surface_divider);
     r.draw_icon(IconId::Search,
-                {input.x + 10.f, input.y + (input.h - 14.f) * 0.5f, 14.f, 14.f},
+                {input.x + 8.f, input.y + (input.h - 14.f) * 0.5f, 14.f, 14.f},
                 tk.text_tertiary);
-    const bool query_empty = palette_query.empty();
+    const std::string query_disp = palette_query + palette_marked;
+    const bool query_empty = query_disp.empty();
     const std::string shown = query_empty ? "Search threads, projects, routes, or commands..."
-                                          : palette_query;
+                                          : query_disp;
     const Color query_fg = query_empty ? tk.text_tertiary : tk.foreground;
-    r.push_clipped_text(shown, {input.x + 32.f, input.y, input.w - 40.f, input.h},
+    r.push_clipped_text(shown, {input.x + 30.f, input.y, input.w - 38.f, input.h},
                         metrics::TEXT_UI, query_fg, FontStyle::Ui, true);
-    if (std::fmod(r.animation_time(), 1.f) < 0.5f) {
-        const float tw = r.measure_text(palette_query, metrics::TEXT_UI, FontStyle::Ui).w;
-        const float caret_x = std::min(input.x + 32.f + tw, input.right() - 8.f);
-        r.push_quad({caret_x, input.y + 8.f, 1.5f, input.h - 16.f}, tk.accent);
+    {
+        const float caret_a = palette_marked.empty() ? caret_blink(r, r.animation_time()) : 1.f;
+        const float tw = r.measure_text(query_disp, metrics::TEXT_UI, FontStyle::Ui).w;
+        const float caret_x = std::min(input.x + 30.f + tw, input.right() - 8.f);
+        r.push_quad({caret_x, input.y + 8.f, 1.5f, input.h - 16.f}, tk.foreground.mul_alpha(caret_a));
     }
     H.palette_input = input;
     if (st.window) st.window->set_ime_rect(input);
@@ -490,9 +634,14 @@ bool ShellView::Impl::event_palette(const InputEvent& ev) {
 
     switch (ev.type) {
         case InputEvent::Type::KeyDown: {
+            if (!palette_marked.empty()) {
+                if (ev.key == KeyCode::Escape) palette_marked.clear();
+                return true;
+            }
             if (ev.key == KeyCode::Escape) {
                 st.command_palette_open = false;
                 palette_was_open = false;
+                palette_marked.clear();
                 return true;
             }
             if (shell::is_cmd_key(ev, 'k') || shell::is_cmd_key(ev, 'p')) {
@@ -525,9 +674,21 @@ bool ShellView::Impl::event_palette(const InputEvent& ev) {
             return true;  // modal: swallow everything else (TextInput carries text)
         }
         case InputEvent::Type::TextInput:
+            palette_marked.clear();
             palette_query += ev.text;
             palette_selected = 0;
             palette_dirty = true;
+            return true;
+        case InputEvent::Type::ImeMarkedText:
+            palette_marked = ev.text;
+            return true;
+        case InputEvent::Type::ImeUnmark:
+            if (!palette_marked.empty()) {
+                palette_query += palette_marked;
+                palette_marked.clear();
+                palette_selected = 0;
+                palette_dirty = true;
+            }
             return true;
         case InputEvent::Type::MouseMove:
             for (size_t i = 0; i < hits.palette_rows.size() && i < palette_entries.size(); ++i) {

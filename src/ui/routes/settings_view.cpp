@@ -1,16 +1,22 @@
 #include "internal.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <map>
+#include <memory>
+#include <mutex>
+#include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "greencode/core/auth.hpp"
+#include "greencode/core/provider.hpp"
 #include "greencode/ui/app.hpp"
 
 #include "settings_logic.hpp"
@@ -70,15 +76,43 @@ float g_pop_scroll = 0.f;
 
 std::map<std::string, AuthStatus> g_auth;  // cached: Keychain lookups are slow per frame
 
+enum class ProviderFilter { All, Connected, Harnesses, Cloud, Asia, Gateways, Local, Custom };
+
+struct ProviderTestResult {
+    bool testing = false;
+    bool ok = false;
+    std::string text;
+};
+
+struct ProviderTestSync {
+    std::mutex mu;
+    std::map<std::string, ProviderTestResult> results;
+    std::atomic<bool> any_ok{false};
+};
+
+ProviderFilter g_prov_filter = ProviderFilter::All;
+std::string g_prov_search;
+bool g_show_add_provider = false;
+std::string g_cp_id;
+std::string g_cp_url;
+std::string g_cp_key;
+std::string g_cp_models;
+WireKind g_cp_wire = WireKind::OpenAI;
+bool g_show_add_harness = false;
+std::string g_ch_id;
+std::string g_ch_cmd;
+ExternalProtocol g_ch_proto = ExternalProtocol::Acp;
+std::shared_ptr<ProviderTestSync> g_test_sync = std::make_shared<ProviderTestSync>();
+
 constexpr const char* kSameAsActive = "(same as active)";
 
-const char* settings_tab_label(SettingsTab tab) {
+const char* settings_tab_label(SettingsTab tab, const AppState& st) {
     switch (tab) {
-        case SettingsTab::General: return "General";
-        case SettingsTab::Providers: return "Providers";
-        case SettingsTab::Models: return "Models";
-        case SettingsTab::Permissions: return "Permissions";
-        case SettingsTab::Appearance: return "Appearance";
+        case SettingsTab::General: return tr(st, "General", "一般");
+        case SettingsTab::Providers: return tr(st, "Providers", "プロバイダ");
+        case SettingsTab::Models: return tr(st, "Models", "モデル");
+        case SettingsTab::Permissions: return tr(st, "Permissions", "権限");
+        case SettingsTab::Appearance: return tr(st, "Appearance", "外観");
     }
     return "";
 }
@@ -90,8 +124,7 @@ void cancel_edit() {
 }
 
 void save_cfg(AppState& st) {
-    auto res = st.cfg.save();
-    if (!res.ok) st.push_toast("Save failed", res.err, true);
+    if (!st.save_config()) return;
     // Open threads use the new settings from their next turn on.
     for (auto& [id, rt] : st.runtimes)
         if (rt && rt->agent) rt->agent->update_config(st.cfg);
@@ -533,6 +566,49 @@ void draw_effort_row(IRenderer& r, Card& c, AppState& state, std::string_view ti
     draw_effort_segmented(r, row, state, row.right() - kCardPadX);
 }
 
+// Follow-up segmented control: what a plain mid-turn submit does. Writing
+// through save_cfg() also marks the choice as explicit in config.toml.
+void draw_follow_up_segmented(IRenderer& r, Rect row, AppState& state, float right) {
+    auto& th = r.theme();
+    struct Option {
+        const char* value;
+        const char* label;
+    };
+    static constexpr Option kOptions[] = {{"steer", "Steer"}, {"queue", "Queue"}};
+    const float h = 26.f;
+    const float gap = 4.f;
+    float widths[2];
+    float total = gap;
+    for (int i = 0; i < 2; ++i) {
+        widths[i] = r.measure_text(kOptions[i].label, metrics::TEXT_UI_XS, FontStyle::UiMedium).w +
+                    20.f;
+        total += widths[i];
+    }
+    float x = right - total;
+    const float cy = row.y + row.h * 0.5f;
+    for (int i = 0; i < 2; ++i) {
+        Rect seg = {x, cy - h * 0.5f, widths[i], h};
+        x += widths[i] + gap;
+        const std::string value = kOptions[i].value;
+        const bool sel = state.cfg.follow_up == value;
+        const bool hover = seg.contains(g_mouse);
+        if (sel) {
+            r.push_quad(seg, Color::mix(th.accent, th.card_bg, 0.18f), metrics::RADIUS_SM, 1.f,
+                        th.accent.with_alpha(0.7f));
+        } else if (hover) {
+            r.push_quad(seg, th.list_hover, metrics::RADIUS_SM);
+        }
+        text_centered(r, kOptions[i].label, seg, metrics::TEXT_UI_XS,
+                      sel ? th.foreground : (hover ? th.text_secondary : th.text_tertiary),
+                      FontStyle::UiMedium);
+        add_hit(seg, [value](AppState& st) {
+            if (st.cfg.follow_up == value) return;
+            st.cfg.follow_up = value;
+            save_cfg(st);
+        });
+    }
+}
+
 // ---------------------------------------------------------------------------
 // General tab
 // ---------------------------------------------------------------------------
@@ -549,6 +625,17 @@ void render_general(IRenderer& r, Rect column, AppState& state, float& y) {
                           "For tasks an API model delegates",
                           cfg.subagent_model.value_or(kSameAsActive));
         draw_effort_row(r, c, state, "Reasoning effort");
+        y = c.bottom();
+    }
+    y += kSectionGap;
+
+    draw_section_header(r, y, column, "Follow-up");
+    {
+        Card c = card_begin(r, column, y, 1);
+        Rect row = card_row(c);
+        draw_row_text(r, row, "While a turn is running",
+                      "What Enter does when you send mid-turn", 0.f, 150.f);
+        draw_follow_up_segmented(r, row, state, row.right() - kCardPadX);
         y = c.bottom();
     }
     y += kSectionGap;
@@ -645,149 +732,960 @@ void run_in_terminal(const std::string& name, const std::string& cmd) {
     (void)std::system(open_cmd.c_str());
 }
 
+void ensure_provider_entry(Config& cfg, const std::string& prov) {
+    auto it = cfg.providers.find(prov);
+    if (it != cfg.providers.end()) {
+        it->second.enabled = true;
+        return;
+    }
+    if (const ApiProviderDef* def = find_api_provider(prov)) {
+        ProviderCfg p;
+        p.name = def->name;
+        p.wire = def->wire;
+        p.base_url = def->base_url;
+        p.api_key_env = def->env;
+        p.enabled = true;
+        cfg.providers[def->name] = std::move(p);
+    }
+}
+
 void save_key(AppState& st) {
     // g_edit_key == "key:<provider>"
     const std::string prov = g_edit_key.substr(4);
     auto res = AuthStore::set_secret(prov, g_edit_buffer);
-    if (res.ok) st.push_toast("API key saved", prov);
-    else st.push_toast("Save failed", res.err, true);
+    if (res.ok) {
+        ensure_provider_entry(st.cfg, prov);
+        save_cfg(st);
+        ++st.providers_revision;
+        st.push_toast(tr(st, "API key saved", "APIキーを保存しました"), prov);
+    } else {
+        st.push_toast(tr(st, "Save failed", "保存に失敗しました"), res.err, true);
+    }
     g_auth.erase(prov);
+    {
+        std::lock_guard<std::mutex> lk(g_test_sync->mu);
+        g_test_sync->results.erase(prov);
+    }
     cancel_edit();
+}
+
+void save_url(AppState& st, const std::string& prov, const std::string& url) {
+    if (!settings::valid_base_url(url)) {
+        st.push_toast(tr(st, "Invalid Base URL", "無効な Base URL です"),
+                      tr(st, "Use http:// or https:// (or leave empty to reset)",
+                         "http:// または https:// で始めてください（空欄で既定値にリセット）"),
+                      true);
+        return;
+    }
+    const ApiProviderDef* def = find_api_provider(prov);
+    if (url.empty()) {
+        if (def) {
+            ensure_provider_entry(st.cfg, prov);
+            st.cfg.providers[prov].base_url = def->base_url;
+        } else if (auto it = st.cfg.providers.find(prov); it != st.cfg.providers.end()) {
+            it->second.base_url.clear();
+        }
+    } else {
+        ensure_provider_entry(st.cfg, prov);
+        st.cfg.providers[prov].base_url = url;
+    }
+    save_cfg(st);
+    ++st.providers_revision;
+    {
+        std::lock_guard<std::mutex> lk(g_test_sync->mu);
+        g_test_sync->results.erase(prov);
+    }
+    cancel_edit();
+    st.push_toast(url.empty() ? tr(st, "Base URL reset", "Base URL をリセットしました")
+                              : tr(st, "Base URL saved", "Base URL を保存しました"),
+                  prov);
+}
+
+void start_provider_test(AppState& st, const std::string& prov) {
+    {
+        std::lock_guard<std::mutex> lk(g_test_sync->mu);
+        auto& tr_res = g_test_sync->results[prov];
+        if (tr_res.testing) return;
+        tr_res.testing = true;
+        tr_res.ok = false;
+        tr_res.text = tr(st, "testing...", "テスト中...");
+    }
+    const bool ja = is_ja(st);
+    std::thread([cfg = st.cfg, prov, sync = g_test_sync, win = st.window, ja]() {
+        auto res = ProviderRegistry::list_models(cfg, prov);
+        {
+            std::lock_guard<std::mutex> lk(sync->mu);
+            auto& out = sync->results[prov];
+            out.testing = false;
+            if (res.ok) {
+                out.ok = true;
+                out.text = std::to_string(res.value().size()) + (ja ? " モデル" : " models");
+                sync->any_ok = true;
+            } else {
+                out.ok = false;
+                std::string msg = res.err;
+                const auto colon = msg.find(": ");
+                if (colon != std::string::npos) msg = msg.substr(colon + 2);
+                if (msg.size() > 36) msg = msg.substr(0, 33) + "...";
+                out.text = std::move(msg);
+            }
+        }
+        if (win) win->request_redraw();
+    }).detach();
+}
+
+std::string ascii_lower_str(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
+bool match_search(std::string_view q_lo, std::initializer_list<std::string_view> fields) {
+    if (q_lo.empty()) return true;
+    for (std::string_view f : fields) {
+        if (!f.empty() && ascii_lower_str(f).find(q_lo) != std::string::npos) return true;
+    }
+    return false;
+}
+
+std::vector<std::string> split_commas(std::string_view s) {
+    std::vector<std::string> out;
+    size_t pos = 0;
+    while (pos <= s.size()) {
+        size_t comma = s.find(',', pos);
+        if (comma == std::string_view::npos) comma = s.size();
+        std::string_view tok = s.substr(pos, comma - pos);
+        while (!tok.empty() && tok.front() == ' ') tok.remove_prefix(1);
+        while (!tok.empty() && tok.back() == ' ') tok.remove_suffix(1);
+        if (!tok.empty()) out.emplace_back(tok);
+        if (comma == s.size()) break;
+        pos = comma + 1;
+    }
+    return out;
+}
+
+std::vector<std::string> split_spaces(std::string_view s) {
+    std::vector<std::string> out;
+    std::istringstream iss{std::string(s)};
+    std::string tok;
+    while (iss >> tok) out.push_back(std::move(tok));
+    return out;
+}
+
+const char* wire_short_label(WireKind w) {
+    switch (w) {
+        case WireKind::OpenAI: return "OpenAI";
+        case WireKind::Anthropic: return "Anthropic";
+        case WireKind::Responses: return "Responses";
+        case WireKind::Gemini: return "Gemini";
+        case WireKind::Mistral: return "Mistral";
+        case WireKind::Bedrock: return "Bedrock";
+    }
+    return "OpenAI";
+}
+
+const char* proto_short_label(ExternalProtocol p) {
+    switch (p) {
+        case ExternalProtocol::Acp: return "ACP";
+        case ExternalProtocol::CliStream: return "CLI";
+        case ExternalProtocol::Pi: return "Pi";
+        case ExternalProtocol::Native: return "Native";
+    }
+    return "ACP";
+}
+
+void draw_pill_btn(IRenderer& r, Rect pill, std::string_view label, bool active,
+                   std::function<void(AppState&)> action) {
+    auto& th = r.theme();
+    const bool hover = !active && pill.contains(g_mouse);
+    const Color bg = active ? th.accent.with_alpha(0.16f)
+                            : (hover ? th.list_hover : th.card_bg);
+    const Color border = active ? th.accent.with_alpha(0.55f) : th.border;
+    const Color fg = active ? th.foreground : (hover ? th.text_secondary : th.text_tertiary);
+    r.push_quad(pill, bg, metrics::RADIUS_SM, 1.f, border);
+    text_centered(r, label, pill, metrics::TEXT_UI_XS, fg,
+                  active ? FontStyle::UiSemiBold : FontStyle::UiMedium);
+    if (action) add_hit(pill, std::move(action));
+}
+
+void render_custom_provider_form(IRenderer& r, Rect column, AppState& state, float& y) {
+    auto& th = r.theme();
+    draw_section_header(r, y, column, tr(state, "New custom API provider", "新規カスタム API プロバイダ"));
+    Card c = card_begin(r, column, y, 6);
+
+    {
+        Rect row = card_row(c);
+        draw_row_text(r, row, tr(state, "Provider ID", "プロバイダ ID"),
+                      tr(state, "Lowercase slug, e.g. my-gateway", "英小文字スラッグ（例: my-gateway）"),
+                      0.f, 260.f);
+        draw_inline_field(r, row, "cp:id", g_cp_id, "my-gateway", row.right() - kCardPadX, 240.f, true);
+    }
+    {
+        Rect row = card_row(c);
+        draw_row_text(r, row, tr(state, "Wire protocol", "通信プロトコル"), "", 0.f, 390.f);
+        static const WireKind kWires[] = {WireKind::OpenAI, WireKind::Anthropic, WireKind::Responses,
+                                          WireKind::Gemini, WireKind::Mistral};
+        float rx = row.right() - kCardPadX;
+        for (int i = 4; i >= 0; --i) {
+            const WireKind w = kWires[i];
+            const char* lbl = wire_short_label(w);
+            const float pw = std::max(58.f, r.measure_text(lbl, metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 18.f);
+            Rect pill{rx - pw, row.y + (row.h - 24.f) * 0.5f, pw, 24.f};
+            draw_pill_btn(r, pill, lbl, g_cp_wire == w, [w](AppState&) { g_cp_wire = w; });
+            rx = pill.x - 5.f;
+        }
+    }
+    {
+        Rect row = card_row(c);
+        draw_row_text(r, row, "Base URL",
+                      tr(state, "e.g. https://api.example.com/v1", "例: https://api.example.com/v1"),
+                      0.f, 330.f);
+        draw_inline_field(r, row, "cp:url", g_cp_url, "https://.../v1",
+                          row.right() - kCardPadX, 310.f, true);
+    }
+    {
+        Rect row = card_row(c);
+        draw_row_text(r, row, tr(state, "API key", "API キー"),
+                      tr(state, "Optional for local servers (stored in Keychain)",
+                         "ローカルサーバーでは省略可（Keychain に保存）"),
+                      0.f, 330.f);
+        draw_inline_field(r, row, "cp:key", g_cp_key,
+                          tr(state, "sk-... (optional)", "sk-...（省略可）"),
+                          row.right() - kCardPadX, 310.f, true);
+    }
+    {
+        Rect row = card_row(c);
+        draw_row_text(r, row, tr(state, "Default models", "既定モデル"),
+                      tr(state, "Optional comma-separated model IDs",
+                         "省略可・カンマ区切りのモデル ID"),
+                      0.f, 330.f);
+        draw_inline_field(r, row, "cp:models", g_cp_models, "model-a,model-b",
+                          row.right() - kCardPadX, 310.f, true);
+    }
+    {
+        Rect row = card_row(c);
+        const float cy = row.y + row.h * 0.5f;
+        r.push_clipped_text(
+            tr(state, "Works with any OpenAI / Anthropic / Gemini / Mistral compatible endpoint",
+               "OpenAI / Anthropic / Gemini / Mistral 互換エンドポイントに対応"),
+            {row.x + kCardPadX, row.y, std::max(0.f, row.w - 230.f), row.h},
+            metrics::TEXT_UI_XS, th.text_tertiary, FontStyle::Ui, true);
+        Rect cancel = draw_button(r, row.right() - kCardPadX, cy, tr(state, "Cancel", "キャンセル"),
+                                  BtnKind::Secondary, [](AppState&) {
+                                      g_show_add_provider = false;
+                                      cancel_edit();
+                                  });
+        draw_button(r, cancel.x - 6.f, cy, tr(state, "Save provider", "保存"), BtnKind::Primary,
+                    [](AppState& st) {
+                        if (!settings::valid_provider_id(g_cp_id)) {
+                            st.push_toast(tr(st, "Invalid provider ID", "無効なプロバイダ ID"),
+                                          tr(st, "Use lowercase letters, digits, -, _, or .",
+                                             "英小文字・数字・-・_・. を使用してください"),
+                                          true);
+                            return;
+                        }
+                        if (g_cp_url.empty() || !settings::valid_base_url(g_cp_url)) {
+                            st.push_toast(tr(st, "Invalid Base URL", "無効な Base URL"),
+                                          tr(st, "Enter an http:// or https:// URL",
+                                             "http:// または https:// で始まる URL を入力してください"),
+                                          true);
+                            return;
+                        }
+                        ProviderCfg p;
+                        p.name = g_cp_id;
+                        p.wire = g_cp_wire;
+                        p.base_url = g_cp_url;
+                        p.enabled = true;
+                        p.models = split_commas(g_cp_models);
+                        const bool local = g_cp_url.find("://localhost") != std::string::npos ||
+                                           g_cp_url.find("://127.0.0.1") != std::string::npos ||
+                                           g_cp_url.find("://[::1]") != std::string::npos;
+                        if (!local) {
+                            std::string upper = g_cp_id;
+                            for (char& ch : upper) {
+                                if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
+                                else if (ch == '-' || ch == '.') ch = '_';
+                            }
+                            p.api_key_env = upper + "_API_KEY";
+                        }
+                        st.cfg.providers[p.name] = std::move(p);
+                        if (!g_cp_key.empty()) {
+                            (void)AuthStore::set_secret(g_cp_id, g_cp_key);
+                        }
+                        save_cfg(st);
+                        g_auth.erase(g_cp_id);
+                        ++st.providers_revision;
+                        st.push_toast(tr(st, "Custom provider added", "カスタムプロバイダを追加しました"),
+                                      g_cp_id);
+                        g_cp_id.clear();
+                        g_cp_url.clear();
+                        g_cp_key.clear();
+                        g_cp_models.clear();
+                        g_cp_wire = WireKind::OpenAI;
+                        g_show_add_provider = false;
+                        cancel_edit();
+                    });
+    }
+    y = c.bottom() + kSectionGap;
+}
+
+void render_custom_harness_form(IRenderer& r, Rect column, AppState& state, float& y) {
+    auto& th = r.theme();
+    draw_section_header(r, y, column, tr(state, "New custom agent harness", "新規カスタムエージェントハーネス"));
+    Card c = card_begin(r, column, y, 4);
+
+    {
+        Rect row = card_row(c);
+        draw_row_text(r, row, tr(state, "Harness ID", "ハーネス ID"),
+                      tr(state, "Lowercase slug, e.g. my-acp", "英小文字スラッグ（例: my-acp）"),
+                      0.f, 260.f);
+        draw_inline_field(r, row, "ch:id", g_ch_id, "my-acp", row.right() - kCardPadX, 240.f, true);
+    }
+    {
+        Rect row = card_row(c);
+        draw_row_text(r, row, tr(state, "Protocol", "プロトコル"), "", 0.f, 240.f);
+        static const ExternalProtocol kProtos[] = {ExternalProtocol::Acp,
+                                                   ExternalProtocol::CliStream,
+                                                   ExternalProtocol::Pi};
+        float rx = row.right() - kCardPadX;
+        for (int i = 2; i >= 0; --i) {
+            const ExternalProtocol p = kProtos[i];
+            const char* lbl = proto_short_label(p);
+            const float pw = std::max(54.f, r.measure_text(lbl, metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 18.f);
+            Rect pill{rx - pw, row.y + (row.h - 24.f) * 0.5f, pw, 24.f};
+            draw_pill_btn(r, pill, lbl, g_ch_proto == p, [p](AppState&) { g_ch_proto = p; });
+            rx = pill.x - 5.f;
+        }
+    }
+    {
+        Rect row = card_row(c);
+        draw_row_text(r, row, tr(state, "Launch command", "起動コマンド"),
+                      tr(state, "Executable and arguments, e.g. my-agent acp",
+                         "実行ファイルと引数（例: my-agent acp）"),
+                      0.f, 330.f);
+        draw_inline_field(r, row, "ch:cmd", g_ch_cmd, "my-agent acp",
+                          row.right() - kCardPadX, 310.f, true);
+    }
+    {
+        Rect row = card_row(c);
+        const float cy = row.y + row.h * 0.5f;
+        r.push_clipped_text(
+            tr(state, "Saved to config.toml under [[backends]]",
+               "config.toml の [[backends]] に保存されます"),
+            {row.x + kCardPadX, row.y, std::max(0.f, row.w - 230.f), row.h},
+            metrics::TEXT_UI_XS, th.text_tertiary, FontStyle::Ui, true);
+        Rect cancel = draw_button(r, row.right() - kCardPadX, cy, tr(state, "Cancel", "キャンセル"),
+                                  BtnKind::Secondary, [](AppState&) {
+                                      g_show_add_harness = false;
+                                      cancel_edit();
+                                  });
+        draw_button(r, cancel.x - 6.f, cy, tr(state, "Save harness", "保存"), BtnKind::Primary,
+                    [](AppState& st) {
+                        if (!settings::valid_provider_id(g_ch_id) || find_api_provider(g_ch_id)) {
+                            st.push_toast(tr(st, "Invalid harness ID", "無効なハーネス ID"),
+                                          tr(st, "Pick a unique lowercase slug",
+                                             "重複しない英小文字スラッグを入力してください"),
+                                          true);
+                            return;
+                        }
+                        auto cmd = split_spaces(g_ch_cmd);
+                        if (cmd.empty()) {
+                            st.push_toast(tr(st, "Command required", "コマンドが必要です"),
+                                          tr(st, "Example: my-agent acp", "例: my-agent acp"),
+                                          true);
+                            return;
+                        }
+                        BackendCfg bc;
+                        bc.name = g_ch_id;
+                        bc.protocol = g_ch_proto;
+                        bc.command = std::move(cmd);
+                        bc.available = Config::find_executable(bc.command[0]).has_value();
+                        bc.enabled = true;
+                        bool updated = false;
+                        for (auto& existing : st.cfg.backends) {
+                            if (existing.name == bc.name) {
+                                existing = bc;
+                                updated = true;
+                                break;
+                            }
+                        }
+                        if (!updated) st.cfg.backends.push_back(std::move(bc));
+                        st.cfg.detect_installed_backends();
+                        save_cfg(st);
+                        ++st.providers_revision;
+                        st.push_toast(tr(st, "Custom harness saved", "カスタムハーネスを保存しました"),
+                                      g_ch_id);
+                        g_ch_id.clear();
+                        g_ch_cmd.clear();
+                        g_ch_proto = ExternalProtocol::Acp;
+                        g_show_add_harness = false;
+                        cancel_edit();
+                    });
+    }
+    y = c.bottom() + kSectionGap;
+}
+
+void draw_provider_badge_slot(IRenderer& r, Rect row, const std::string& id) {
+    auto& th = r.theme();
+    const float sz = 16.f;
+    r.draw_provider_badge(id, {row.x + kCardPadX, row.y + (row.h - sz) * 0.5f, sz, sz}, th.accent);
 }
 
 void render_providers(IRenderer& r, Rect column, AppState& state, float& y) {
     auto& th = r.theme();
+    if (g_test_sync->any_ok.exchange(false)) {
+        ++state.providers_revision;
+    }
 
-    // --- Coding agents (harness CLIs) ---
-    const float header_y = y;
-    draw_section_header(r, y, column, "Coding agents (CLI harnesses)");
-    draw_button(r, column.right(), header_y + 11.f, "Rescan", BtnKind::Secondary,
-                [](AppState& st) {
-                    st.cfg.detect_installed_backends();
-                    g_auth.clear();
-                    st.push_toast("Harnesses rescanned");
-                });
-    r.push_text("Install the CLI, sign in (opens Terminal), then pick it in the composer",
-                {column.x + 2.f, y + 4.f}, metrics::TEXT_UI_XS, th.text_tertiary);
-    y += 22.f;
+    const auto& h_defs = harness_defs();
+    const auto& p_defs = api_provider_defs();
 
-    {
-        const auto& defs = harness_defs();
-        Card c = card_begin(r, column, y, static_cast<int>(defs.size()));
-        for (const HarnessDef& h : defs) {
-            const BackendCfg* b = nullptr;
-            for (const auto& bc : state.cfg.backends)
-                if (bc.name == h.name) b = &bc;
-            const bool installed = b && b->available;
+    // Collect custom harnesses and custom providers.
+    std::vector<const BackendCfg*> custom_harnesses;
+    for (const BackendCfg& b : state.cfg.backends) {
+        if (!find_harness(b.name)) custom_harnesses.push_back(&b);
+    }
+    std::vector<const ProviderCfg*> custom_providers;
+    for (const auto& [name, p] : state.cfg.providers) {
+        if (!find_api_provider(name)) custom_providers.push_back(&p);
+    }
 
-            bool signed_in = false;
-            if (installed && (std::string_view(h.name) == "claude" ||
-                              std::string_view(h.name) == "codex")) {
-                // Only Claude/Codex logins are readable without spawning the CLI.
-                const char* prov = (std::string_view(h.name) == "claude") ? "anthropic" : "openai";
-                const auto& as = cached_status(prov, state.cfg);
-                signed_in = as.signed_in &&
-                            (as.source == "claude-cli" || as.source == "codex-cli");
-            }
-
-            Rect row = card_row(c);
-            const float cy = row.y + row.h * 0.5f;
-            const float right = row.right() - kCardPadX;
-            draw_row_text(r, row, h.label, (std::string("$ ") + h.login), 0.f, 300.f);
-
-            if (signed_in) {
-                // Signed in: no big action button; a subtle Re-auth link on hover.
-                Rect badge = draw_badge(r, right, cy, "signed in", th.success);
-                if (row.contains(g_mouse)) {
-                    const std::string name = h.name, login = h.login;
-                    draw_button(r, badge.x - 8.f, cy, "Re-auth", BtnKind::Ghost,
-                                [name, login](AppState&) { run_in_terminal(name, login); });
-                }
-            } else if (installed) {
-                Rect badge = draw_badge(r, right, cy, "installed", th.text_secondary);
-                const std::string name = h.name, login = h.login;
-                draw_button(r, badge.x - 8.f, cy, "Sign in", BtnKind::Primary,
-                            [name, login](AppState&) { run_in_terminal(name, login); });
-            } else {
-                Rect badge = draw_badge(r, right, cy, "not installed", th.text_tertiary);
-                const std::string url = h.docs_url;
-                draw_button(r, badge.x - 8.f, cy, "Install guide", BtnKind::Secondary,
-                            [url](AppState& st) { st.open_link(url); });
+    // Count summary stats & categories.
+    int count_connected = 0;
+    int count_installed = 0;
+    int count_cloud = 0, count_asia = 0, count_gateway = 0, count_local = 0;
+    for (const HarnessDef& h : h_defs) {
+        for (const auto& bc : state.cfg.backends) {
+            if (bc.name == h.name && bc.available) {
+                ++count_installed;
+                break;
             }
         }
-        y = c.bottom();
     }
-    y += kSectionGap;
+    for (const BackendCfg* b : custom_harnesses) {
+        if (b->available) ++count_installed;
+    }
+    for (const ApiProviderDef& p : p_defs) {
+        switch (p.category) {
+            case ProviderCategory::Cloud: ++count_cloud; break;
+            case ProviderCategory::AsiaFrontier: ++count_asia; break;
+            case ProviderCategory::Gateway: ++count_gateway; break;
+            case ProviderCategory::Local: ++count_local; break;
+        }
+        if (*p.env != '\0' && cached_status(p.name, state.cfg).signed_in) {
+            ++count_connected;
+        }
+    }
+    for (const ProviderCfg* cp : custom_providers) {
+        if (cached_status(cp->name, state.cfg).signed_in ||
+            cp->base_url.find("://localhost") != std::string::npos ||
+            cp->base_url.find("://127.0.0.1") != std::string::npos) {
+            ++count_connected;
+        }
+    }
 
-    // --- API keys (direct providers) ---
-    draw_section_header(r, y, column, "API keys (direct providers)");
+    // --- Header + action buttons ---
+    const float header_y = y;
+    draw_section_header(r, y, column, tr(state, "Providers & harnesses", "プロバイダとハーネス"));
     {
-        const auto& defs = api_provider_defs();
-        Card c = card_begin(r, column, y, static_cast<int>(defs.size()));
-        for (const ApiProviderDef& p : defs) {
-            const std::string name = p.name;
-            const std::string key_id = "key:" + name;
-            const bool editing = (g_edit_key == key_id);
-            Rect row = card_row(c, editing ? std::function<void(AppState&)>([](AppState&) {})
-                                          : nullptr);
-            const float cy = row.y + row.h * 0.5f;
-            const float right = row.right() - kCardPadX;
+        float bx = column.right();
+        const float cy = header_y + 11.f;
+        Rect rescan = draw_button(r, bx, cy, tr(state, "Rescan", "再スキャン"), BtnKind::Secondary,
+                                  [](AppState& st) {
+                                      st.cfg.detect_installed_backends();
+                                      g_auth.clear();
+                                      {
+                                          std::lock_guard<std::mutex> lk(g_test_sync->mu);
+                                          g_test_sync->results.clear();
+                                      }
+                                      ++st.providers_revision;
+                                      st.push_toast(tr(st, "Providers & harnesses rescanned",
+                                                       "プロバイダとハーネスを再スキャンしました"));
+                                  });
+        Rect add_h = draw_button(r, rescan.x - 6.f, cy,
+                                 tr(state, "+ Harness", "+ ハーネス"), BtnKind::Secondary,
+                                 [](AppState&) {
+                                     g_show_add_harness = !g_show_add_harness;
+                                     if (g_show_add_harness) g_show_add_provider = false;
+                                     cancel_edit();
+                                 });
+        draw_button(r, add_h.x - 6.f, cy,
+                    tr(state, "+ Custom Provider", "+ カスタムプロバイダ"), BtnKind::Primary,
+                    [](AppState&) {
+                        g_show_add_provider = !g_show_add_provider;
+                        if (g_show_add_provider) g_show_add_harness = false;
+                        cancel_edit();
+                    });
+    }
+    const std::string summary =
+        is_ja(state)
+            ? (std::to_string(h_defs.size() + custom_harnesses.size()) + " ハーネス（" +
+               std::to_string(count_installed) + " 導入済）・" +
+               std::to_string(p_defs.size() + custom_providers.size()) + " API プロバイダ（" +
+               std::to_string(count_connected) + " 接続済）")
+            : (std::to_string(h_defs.size() + custom_harnesses.size()) + " harnesses (" +
+               std::to_string(count_installed) + " installed) · " +
+               std::to_string(p_defs.size() + custom_providers.size()) + " API providers (" +
+               std::to_string(count_connected) + " connected)");
+    r.push_text(summary, {column.x + 2.f, y + 4.f}, metrics::TEXT_UI_XS, th.text_tertiary);
+    y += 24.f;
 
-            if (editing) {
-                // Field + Cancel/Save on the right; title clipped to the left.
-                const float field_right = right - 140.f;
-                const float field_w = std::max(120.f, row.w - 170.f - 150.f);
-                const float field_x = field_right - field_w;
-                draw_row_text(r, row, p.label, "", 0.f, row.right() - field_x);
-                draw_inline_field(r, row, key_id, "",
-                                  std::string("Paste key (") + p.env + ") - Enter saves, Esc cancels",
-                                  field_right, field_w, true);
-                Rect cancel = draw_button(r, right, cy, "Cancel", BtnKind::Secondary,
-                                          [](AppState&) { cancel_edit(); });
-                draw_button(r, cancel.x - 6.f, cy, "Save", BtnKind::Primary, [](AppState& st) {
-                    if (!g_edit_buffer.empty()) save_key(st);
-                });
-                continue;
+    // --- Search bar ---
+    {
+        const float sh = 34.f;
+        const bool clear_visible = !g_prov_search.empty();
+        const float clear_w = clear_visible ? 62.f : 0.f;
+        Rect srow{column.x, y, column.w, sh};
+        r.push_quad(srow, th.card_bg, metrics::RADIUS_MD, 1.f,
+                    g_edit_key == "prov_search" ? th.border_focus : th.border);
+        r.draw_icon(IconId::Search, {srow.x + 11.f, srow.y + (sh - 14.f) * 0.5f, 14.f, 14.f},
+                    th.text_tertiary);
+        Rect text_box{srow.x + 32.f, srow.y, srow.w - 42.f - clear_w, sh};
+        if (g_edit_key == "prov_search") g_edit_rect = srow;
+        const std::string shown =
+            g_prov_search.empty()
+                ? tr(state, "Search harnesses, providers, env vars, or URLs...",
+                     "ハーネス・プロバイダ・環境変数・URL で検索...")
+                : g_prov_search;
+        r.push_clipped_text(shown, text_box, metrics::TEXT_UI_SM,
+                            g_prov_search.empty() ? th.text_tertiary : th.foreground,
+                            FontStyle::Ui, true);
+        if (g_edit_key == "prov_search" && !g_edit_buffer.empty()) {
+            const float cw = r.measure_text(g_edit_buffer, metrics::TEXT_UI_SM, FontStyle::Ui).w;
+            const float cx = std::min(text_box.x + cw + 1.f, text_box.right() - 2.f);
+            r.push_quad({cx, srow.y + 8.f, 1.5f, sh - 16.f}, th.accent);
+        }
+        add_hit(srow,
+                [](AppState&) {
+                    g_edit_key = "prov_search";
+                    g_edit_buffer = g_prov_search;
+                    g_edit_fresh = false;
+                    g_dropdown.clear();
+                },
+                true);
+        if (clear_visible) {
+            Rect clr{srow.right() - 56.f, srow.y + 5.f, 50.f, sh - 10.f};
+            draw_pill_btn(r, clr, tr(state, "Clear", "クリア"), false, [](AppState&) {
+                g_prov_search.clear();
+                if (g_edit_key == "prov_search") g_edit_buffer.clear();
+            });
+        }
+        y += sh + 10.f;
+    }
+
+    // --- Category filter pills (flow-wrapped) ---
+    {
+        struct FilterDef {
+            ProviderFilter f;
+            std::string label;
+        };
+        const int total_all = static_cast<int>(h_defs.size() + custom_harnesses.size() +
+                                               p_defs.size() + custom_providers.size());
+        const int total_h = static_cast<int>(h_defs.size() + custom_harnesses.size());
+        const int total_custom = static_cast<int>(custom_harnesses.size() + custom_providers.size());
+        std::vector<FilterDef> filters = {
+            {ProviderFilter::All, tr(state, "All", "すべて") + std::string(" (") + std::to_string(total_all) + ")"},
+            {ProviderFilter::Connected, tr(state, "Connected", "接続済") + std::string(" (") + std::to_string(count_connected + count_installed) + ")"},
+            {ProviderFilter::Harnesses, tr(state, "Harnesses", "ハーネス") + std::string(" (") + std::to_string(total_h) + ")"},
+            {ProviderFilter::Cloud, tr(state, "Cloud", "クラウド") + std::string(" (") + std::to_string(count_cloud) + ")"},
+            {ProviderFilter::Asia, tr(state, "Asia / DSH", "アジア / DSH") + std::string(" (") + std::to_string(count_asia) + ")"},
+            {ProviderFilter::Gateways, tr(state, "Gateways", "ゲートウェイ") + std::string(" (") + std::to_string(count_gateway) + ")"},
+            {ProviderFilter::Local, tr(state, "Local", "ローカル") + std::string(" (") + std::to_string(count_local) + ")"},
+            {ProviderFilter::Custom, tr(state, "Custom", "カスタム") + std::string(" (") + std::to_string(total_custom) + ")"},
+        };
+        float px = column.x;
+        float py = y;
+        const float ph = 25.f;
+        for (const auto& fd : filters) {
+            const float pw =
+                r.measure_text(fd.label, metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 18.f;
+            if (px > column.x && px + pw > column.right()) {
+                px = column.x;
+                py += ph + 6.f;
             }
+            const ProviderFilter pf = fd.f;
+            draw_pill_btn(r, {px, py, pw, ph}, fd.label, g_prov_filter == pf,
+                          [pf](AppState&) { g_prov_filter = pf; });
+            px += pw + 6.f;
+        }
+        y = py + ph + 16.f;
+    }
 
-            if (*p.env == '\0') {
-                draw_row_text(r, row, p.label, "Local server - no key needed", 0.f, 260.f);
-                Rect badge = draw_badge(r, right, cy, "no key needed", th.text_tertiary);
-                const std::string url = p.key_url;
-                draw_button(r, badge.x - 8.f, cy, "Download", BtnKind::Secondary,
-                            [url](AppState& st) { st.open_link(url); });
-                continue;
+    // --- Inline creation cards ---
+    if (g_show_add_provider) render_custom_provider_form(r, column, state, y);
+    if (g_show_add_harness) render_custom_harness_form(r, column, state, y);
+
+    const std::string q_lo = ascii_lower_str(g_prov_search);
+    const bool show_harnesses =
+        g_prov_filter == ProviderFilter::All || g_prov_filter == ProviderFilter::Connected ||
+        g_prov_filter == ProviderFilter::Harnesses || g_prov_filter == ProviderFilter::Custom;
+
+    // --- Coding agents (harness CLIs & ACP) ---
+    if (show_harnesses) {
+        std::vector<const HarnessDef*> vis_defs;
+        if (g_prov_filter != ProviderFilter::Custom) {
+            for (const HarnessDef& h : h_defs) {
+                const BackendCfg* b = nullptr;
+                for (const auto& bc : state.cfg.backends)
+                    if (bc.name == h.name) b = &bc;
+                const bool installed = b && b->available;
+                if (g_prov_filter == ProviderFilter::Connected && !installed) continue;
+                if (!match_search(q_lo, {h.name, h.label, h.executable, h.login})) continue;
+                vis_defs.push_back(&h);
             }
+        }
+        std::vector<const BackendCfg*> vis_custom_h;
+        for (const BackendCfg* b : custom_harnesses) {
+            if (g_prov_filter == ProviderFilter::Connected && !b->available) continue;
+            const std::string cmd0 = b->command.empty() ? std::string() : b->command[0];
+            if (!match_search(q_lo, {b->name, cmd0})) continue;
+            vis_custom_h.push_back(b);
+        }
 
-            const AuthStatus& as = cached_status(name, state.cfg);
-            draw_row_text(r, row, p.label, (std::string("Env: ") + p.env), 0.f,
-                          std::min(400.f, row.w * 0.55f));
-            Rect badge = draw_badge(r, right, cy,
-                                    as.signed_in ? "connected via " + as.label : "not configured",
-                                    as.signed_in ? th.success : th.text_tertiary);
-            float bx = badge.x - 8.f;
-            Rect set = draw_button(r, bx, cy, as.signed_in ? "Change key" : "Add key",
-                                   as.signed_in ? BtnKind::Secondary : BtnKind::Primary,
-                                   [key_id](AppState&) {
-                                       g_edit_key = key_id;
-                                       g_edit_buffer.clear();
+        if (!vis_defs.empty() || !vis_custom_h.empty()) {
+            draw_section_header(r, y, column,
+                                tr(state, "Coding agents (CLI / ACP harnesses)",
+                                   "コーディングエージェント（CLI / ACP ハーネス）"));
+            r.push_text(tr(state, "Install the CLI, sign in via Terminal, then pick it in the composer",
+                           "CLI をインストールしてターミナルでサインインすると、コンポーザーから選択できます"),
+                        {column.x + 2.f, y - 4.f}, metrics::TEXT_UI_XS, th.text_tertiary);
+            y += 18.f;
+
+            Card c = card_begin(r, column, y,
+                                static_cast<int>(vis_defs.size() + vis_custom_h.size()));
+            for (const HarnessDef* hp : vis_defs) {
+                const HarnessDef& h = *hp;
+                const BackendCfg* b = nullptr;
+                for (const auto& bc : state.cfg.backends)
+                    if (bc.name == h.name) b = &bc;
+                const bool installed = b && b->available;
+
+                bool signed_in = false;
+                if (installed && (std::string_view(h.name) == "claude" ||
+                                  std::string_view(h.name) == "codex")) {
+                    const char* prov = (std::string_view(h.name) == "claude") ? "anthropic" : "openai";
+                    const auto& as = cached_status(prov, state.cfg);
+                    signed_in = as.signed_in &&
+                                (as.source == "claude-cli" || as.source == "codex-cli");
+                }
+
+                Rect row = card_row(c);
+                const float cy = row.y + row.h * 0.5f;
+                const float right = row.right() - kCardPadX;
+                draw_provider_badge_slot(r, row, h.name);
+                draw_row_text(r, row, h.label, std::string("$ ") + h.login, 26.f, 260.f);
+
+                if (signed_in) {
+                    Rect badge = draw_badge(r, right, cy, tr(state, "signed in", "サインイン済"),
+                                            th.success);
+                    if (row.contains(g_mouse)) {
+                        const std::string name = h.name, login = h.login;
+                        draw_button(r, badge.x - 8.f, cy, tr(state, "Re-auth", "再認証"),
+                                    BtnKind::Ghost,
+                                    [name, login](AppState&) { run_in_terminal(name, login); });
+                    }
+                } else if (installed) {
+                    Rect badge = draw_badge(r, right, cy, tr(state, "installed", "導入済"),
+                                            th.text_secondary);
+                    const std::string name = h.name, login = h.login;
+                    draw_button(r, badge.x - 8.f, cy, tr(state, "Sign in", "サインイン"),
+                                BtnKind::Primary,
+                                [name, login](AppState&) { run_in_terminal(name, login); });
+                } else {
+                    Rect badge = draw_badge(r, right, cy, tr(state, "not installed", "未導入"),
+                                            th.text_tertiary);
+                    const std::string url = h.docs_url;
+                    draw_button(r, badge.x - 8.f, cy, tr(state, "Install guide", "導入ガイド"),
+                                BtnKind::Secondary, [url](AppState& st) { st.open_link(url); });
+                }
+            }
+            for (const BackendCfg* bp : vis_custom_h) {
+                const BackendCfg& b = *bp;
+                std::string cmd_str;
+                for (size_t i = 0; i < b.command.size(); ++i) {
+                    if (i > 0) cmd_str.push_back(' ');
+                    cmd_str += b.command[i];
+                }
+                Rect row = card_row(c);
+                const float cy = row.y + row.h * 0.5f;
+                const float right = row.right() - kCardPadX;
+                draw_provider_badge_slot(r, row, b.name);
+                draw_row_text(r, row, b.name,
+                              std::string(proto_short_label(b.protocol)) + " · $ " + cmd_str,
+                              26.f, 220.f);
+                Rect badge = draw_badge(r, right, cy,
+                                        b.available ? tr(state, "installed", "導入済")
+                                                    : tr(state, "not found", "未検出"),
+                                        b.available ? th.success : th.text_tertiary);
+                const std::string bname = b.name;
+                draw_button(r, badge.x - 8.f, cy, tr(state, "Delete", "削除"), BtnKind::Secondary,
+                            [bname](AppState& st) {
+                                std::erase_if(st.cfg.backends,
+                                              [&](const BackendCfg& x) { return x.name == bname; });
+                                save_cfg(st);
+                                ++st.providers_revision;
+                                st.push_toast(tr(st, "Harness removed", "ハーネスを削除しました"),
+                                              bname);
+                            });
+            }
+            y = c.bottom() + kSectionGap;
+        }
+    }
+
+    // Helper to draw a single API provider row (shared by custom & built-in cards).
+    auto draw_api_row = [&](Card& c, const std::string& name, const std::string& label,
+                            const std::string& env_str, const std::string& default_url,
+                            const std::string& docs_url, bool is_local, bool is_custom,
+                            WireKind wire) {
+        const std::string key_id = "key:" + name;
+        const std::string url_id = "url:" + name;
+        const bool editing_key = (g_edit_key == key_id);
+        const bool editing_url = (g_edit_key == url_id);
+        auto cfg_it = state.cfg.providers.find(name);
+        const std::string cur_url =
+            (cfg_it != state.cfg.providers.end() && !cfg_it->second.base_url.empty())
+                ? cfg_it->second.base_url
+                : default_url;
+        const bool url_overridden = !is_custom && !cur_url.empty() && cur_url != default_url;
+
+        Rect row = card_row(c);
+        const float cy = row.y + row.h * 0.5f;
+        const float right = row.right() - kCardPadX;
+        draw_provider_badge_slot(r, row, name);
+
+        if (editing_key) {
+            const float field_right = right - 148.f;
+            const float field_w = std::max(120.f, row.w - 196.f - 156.f);
+            const float field_x = field_right - field_w;
+            draw_row_text(r, row, label, "", 26.f, row.right() - field_x);
+            draw_inline_field(r, row, key_id, "",
+                              env_str.empty()
+                                  ? tr(state, "Paste API key - Enter saves", "キーを貼り付け (Enter で保存)")
+                                  : (tr(state, "Paste key (", "キーを貼り付け (") + env_str + ")"),
+                              field_right, field_w, true);
+            Rect cancel = draw_button(r, right, cy, tr(state, "Cancel", "キャンセル"),
+                                      BtnKind::Secondary, [](AppState&) { cancel_edit(); });
+            draw_button(r, cancel.x - 6.f, cy, tr(state, "Save", "保存"), BtnKind::Primary,
+                        [](AppState& st) {
+                            if (g_edit_buffer.empty()) {
+                                st.push_toast(tr(st, "API key required", "API キーが必要です"),
+                                              tr(st, "Paste a key, or press Esc to cancel",
+                                                 "キーを貼り付けるか Esc でキャンセルしてください"),
+                                              true);
+                                return;
+                            }
+                            save_key(st);
+                        });
+            return;
+        }
+
+        if (editing_url) {
+            const float field_right = right - 148.f;
+            const float field_w = std::max(140.f, row.w - 196.f - 156.f);
+            const float field_x = field_right - field_w;
+            draw_row_text(r, row, label, "", 26.f, row.right() - field_x);
+            draw_inline_field(r, row, url_id, cur_url,
+                              is_custom ? "https://.../v1" : default_url,
+                              field_right, field_w, true);
+            Rect cancel = draw_button(r, right, cy, tr(state, "Cancel", "キャンセル"),
+                                      BtnKind::Secondary, [](AppState&) { cancel_edit(); });
+            draw_button(r, cancel.x - 6.f, cy, tr(state, "Save", "保存"), BtnKind::Primary,
+                        [name](AppState& st) { save_url(st, name, g_edit_buffer); });
+            return;
+        }
+
+        ProviderTestResult test_res;
+        bool has_test = false;
+        {
+            std::lock_guard<std::mutex> lk(g_test_sync->mu);
+            if (auto it = g_test_sync->results.find(name); it != g_test_sync->results.end()) {
+                test_res = it->second;
+                has_test = true;
+            }
+        }
+
+        const AuthStatus& as = cached_status(name, state.cfg);
+        std::string sub;
+        if (is_custom) {
+            sub = std::string(wire_short_label(wire)) + " · " + cur_url;
+        } else if (is_local) {
+            sub = tr(state, "Local · ", "ローカル · ") + cur_url;
+        } else if (url_overridden) {
+            sub = "URL: " + cur_url;
+        } else {
+            sub = std::string("Env: ") + env_str;
+        }
+        draw_row_text(r, row, label, sub, 26.f, std::min(430.f, row.w * 0.58f));
+
+        std::string badge_text;
+        Color badge_col = th.text_tertiary;
+        if (has_test) {
+            badge_text = test_res.text;
+            badge_col = test_res.testing ? th.text_secondary
+                                         : (test_res.ok ? th.success : th.destructive);
+        } else if (is_local) {
+            badge_text = tr(state, "local", "ローカル");
+            badge_col = th.text_secondary;
+        } else if (as.signed_in) {
+            badge_text = tr(state, "connected · ", "接続済 · ") + as.label;
+            badge_col = th.success;
+        } else {
+            badge_text = tr(state, "not configured", "未設定");
+            badge_col = th.text_tertiary;
+        }
+
+        Rect badge = draw_badge(r, right, cy, badge_text, badge_col);
+        float bx = badge.x - 8.f;
+
+        if (!is_local) {
+            Rect set_btn = draw_button(r, bx, cy,
+                                       as.signed_in ? tr(state, "Key", "キー")
+                                                    : tr(state, "Add key", "キー追加"),
+                                       as.signed_in ? BtnKind::Secondary : BtnKind::Primary,
+                                       [key_id](AppState&) {
+                                           g_edit_key = key_id;
+                                           g_edit_buffer.clear();
+                                           g_edit_fresh = true;
+                                           g_dropdown.clear();
+                                       });
+            bx = set_btn.x - 6.f;
+        }
+
+        Rect url_btn = draw_button(r, bx, cy, "URL", BtnKind::Ghost,
+                                   [url_id, cur_url](AppState&) {
+                                       g_edit_key = url_id;
+                                       g_edit_buffer = cur_url;
                                        g_edit_fresh = true;
                                        g_dropdown.clear();
                                    });
-            const std::string url = p.key_url;
-            Rect get = draw_button(r, set.x - 6.f, cy, "Get key", BtnKind::Secondary,
-                                   [url](AppState& st) { st.open_link(url); });
-            if (as.signed_in && (as.source == "keychain" || as.source == "auth.json")) {
-                draw_button(r, get.x - 6.f, cy, "Remove", BtnKind::Secondary, [name](AppState& st) {
-                    auto res = AuthStore::clear_secret(name);
-                    if (!res.ok) st.push_toast("Remove failed", res.err, true);
-                    g_auth.erase(name);
-                });
-            }
+        bx = url_btn.x - 6.f;
+
+        if (is_local || as.signed_in) {
+            Rect test_btn = draw_button(r, bx, cy, tr(state, "Test", "テスト"), BtnKind::Secondary,
+                                        [name](AppState& st) { start_provider_test(st, name); });
+            bx = test_btn.x - 6.f;
         }
-        y = c.bottom();
+
+        if (!docs_url.empty() && !as.signed_in) {
+            Rect docs_btn = draw_button(r, bx, cy,
+                                        is_local ? tr(state, "Docs", "公式")
+                                                 : tr(state, "Get key", "取得"),
+                                        BtnKind::Secondary,
+                                        [docs_url](AppState& st) { st.open_link(docs_url); });
+            bx = docs_btn.x - 6.f;
+        }
+
+        if (is_custom) {
+            draw_button(r, bx, cy, tr(state, "Remove", "削除"), BtnKind::Ghost,
+                        [name](AppState& st) {
+                            (void)AuthStore::clear_secret(name);
+                            st.cfg.providers.erase(name);
+                            save_cfg(st);
+                            g_auth.erase(name);
+                            {
+                                std::lock_guard<std::mutex> lk(g_test_sync->mu);
+                                g_test_sync->results.erase(name);
+                            }
+                            ++st.providers_revision;
+                            st.push_toast(tr(st, "Provider removed", "プロバイダを削除しました"),
+                                          name);
+                        });
+        } else if (as.signed_in && (as.source == "keychain" || as.source == "auth.json")) {
+            draw_button(r, bx, cy, tr(state, "Remove", "削除"), BtnKind::Ghost,
+                        [name](AppState& st) {
+                            auto res = AuthStore::clear_secret(name);
+                            if (!res.ok) {
+                                st.push_toast(tr(st, "Remove failed", "削除に失敗しました"),
+                                              res.err, true);
+                            }
+                            g_auth.erase(name);
+                            {
+                                std::lock_guard<std::mutex> lk(g_test_sync->mu);
+                                g_test_sync->results.erase(name);
+                            }
+                            ++st.providers_revision;
+                        });
+        }
+    };
+
+    // --- Custom API providers ---
+    const bool show_custom_p =
+        g_prov_filter == ProviderFilter::All || g_prov_filter == ProviderFilter::Connected ||
+        g_prov_filter == ProviderFilter::Custom;
+    if (show_custom_p && !custom_providers.empty()) {
+        std::vector<const ProviderCfg*> vis_cp;
+        for (const ProviderCfg* cp : custom_providers) {
+            const bool is_local = cp->base_url.find("://localhost") != std::string::npos ||
+                                  cp->base_url.find("://127.0.0.1") != std::string::npos ||
+                                  cp->base_url.find("://[::1]") != std::string::npos;
+            const bool conn = is_local || cached_status(cp->name, state.cfg).signed_in;
+            if (g_prov_filter == ProviderFilter::Connected && !conn) continue;
+            if (!match_search(q_lo, {cp->name, cp->base_url, cp->api_key_env})) continue;
+            vis_cp.push_back(cp);
+        }
+        if (!vis_cp.empty()) {
+            draw_section_header(r, y, column,
+                                tr(state, "Custom API providers", "カスタム API プロバイダ"));
+            Card c = card_begin(r, column, y, static_cast<int>(vis_cp.size()));
+            for (const ProviderCfg* cp : vis_cp) {
+                const bool is_local = cp->api_key_env.empty() &&
+                                      (cp->base_url.find("://localhost") != std::string::npos ||
+                                       cp->base_url.find("://127.0.0.1") != std::string::npos ||
+                                       cp->base_url.find("://[::1]") != std::string::npos);
+                draw_api_row(c, cp->name, cp->name, cp->api_key_env, cp->base_url, "",
+                             is_local, true, cp->wire);
+            }
+            y = c.bottom() + kSectionGap;
+        }
     }
-    y += kSectionGap;
+
+    // --- Built-in API providers grouped by category ---
+    auto render_category_section = [&](ProviderCategory cat, const char* title_en,
+                                       const char* title_ja) {
+        const bool cat_ok =
+            g_prov_filter == ProviderFilter::All || g_prov_filter == ProviderFilter::Connected ||
+            (g_prov_filter == ProviderFilter::Cloud && cat == ProviderCategory::Cloud) ||
+            (g_prov_filter == ProviderFilter::Asia && cat == ProviderCategory::AsiaFrontier) ||
+            (g_prov_filter == ProviderFilter::Gateways && cat == ProviderCategory::Gateway) ||
+            (g_prov_filter == ProviderFilter::Local && cat == ProviderCategory::Local);
+        if (!cat_ok) return;
+
+        std::vector<const ApiProviderDef*> vis;
+        for (const ApiProviderDef& p : p_defs) {
+            if (p.category != cat) continue;
+            const bool is_local = (*p.env == '\0');
+            if (g_prov_filter == ProviderFilter::Connected &&
+                (is_local || !cached_status(p.name, state.cfg).signed_in)) {
+                continue;
+            }
+            std::string cfg_url;
+            if (auto it = state.cfg.providers.find(p.name); it != state.cfg.providers.end()) {
+                cfg_url = it->second.base_url;
+            }
+            if (!match_search(q_lo, {p.name, p.label, p.env, p.alt_env, p.base_url, cfg_url})) {
+                continue;
+            }
+            vis.push_back(&p);
+        }
+        if (vis.empty()) return;
+
+        draw_section_header(r, y, column, tr(state, title_en, title_ja));
+        Card c = card_begin(r, column, y, static_cast<int>(vis.size()));
+        for (const ApiProviderDef* pp : vis) {
+            const ApiProviderDef& p = *pp;
+            draw_api_row(c, p.name, p.label, p.env, p.base_url, p.key_url,
+                         *p.env == '\0', false, p.wire);
+        }
+        y = c.bottom() + kSectionGap;
+    };
+
+    render_category_section(ProviderCategory::Cloud, "Cloud API providers", "クラウド API プロバイダ");
+    render_category_section(ProviderCategory::AsiaFrontier,
+                            "Asia frontier & DSH providers", "アジアフロンティア・DSH プロバイダ");
+    render_category_section(ProviderCategory::Gateway,
+                            "Gateways & fast inference", "ゲートウェイ・高速推論");
+    render_category_section(ProviderCategory::Local,
+                            "Local runtimes (no key needed)", "ローカル実行（キー不要）");
 
     // --- Import CLI logins ---
     {
@@ -795,17 +1693,24 @@ void render_providers(IRenderer& r, Rect column, AppState& state, float& y) {
         Rect row = card_row(c, [](AppState& st) {
             auto result = AuthStore::import_cli_logins();
             g_auth.clear();
-            if (result.ok) st.push_toast("CLI logins imported");
-            else st.push_toast("Import failed", result.err, true);
+            ++st.providers_revision;
+            if (result.ok) st.push_toast(tr(st, "CLI logins imported", "CLI ログインをインポートしました"));
+            else st.push_toast(tr(st, "Import failed", "インポートに失敗しました"), result.err, true);
         });
-        draw_row_text(r, row, "Import CLI logins",
-                      "Read Claude Code / Codex credentials into GreenCode", 0.f, 140.f);
-        draw_button(r, row.right() - kCardPadX, row.y + row.h * 0.5f, "Import",
-                    BtnKind::Secondary, [](AppState& st) {
+        draw_row_text(r, row, tr(state, "Import CLI logins", "CLI ログインをインポート"),
+                      tr(state, "Read Claude Code / Codex credentials into GreenCode",
+                         "Claude Code / Codex の認証情報を読み込みます"),
+                      0.f, 140.f);
+        draw_button(r, row.right() - kCardPadX, row.y + row.h * 0.5f,
+                    tr(state, "Import", "インポート"), BtnKind::Secondary, [](AppState& st) {
                         auto result = AuthStore::import_cli_logins();
                         g_auth.clear();
-                        if (result.ok) st.push_toast("CLI logins imported");
-                        else st.push_toast("Import failed", result.err, true);
+                        ++st.providers_revision;
+                        if (result.ok)
+                            st.push_toast(tr(st, "CLI logins imported", "CLI ログインをインポートしました"));
+                        else
+                            st.push_toast(tr(st, "Import failed", "インポートに失敗しました"),
+                                          result.err, true);
                     });
         y = c.bottom();
     }
@@ -868,20 +1773,29 @@ void render_permissions(IRenderer& r, Rect column, AppState& state, float& y) {
     auto& th = r.theme();
     auto& cfg = state.cfg;
 
-    draw_section_header(r, y, column, "Permission mode");
+    draw_section_header(r, y, column, tr(state, "Permission mode", "権限モード"));
     {
         struct ModeDef {
             PermissionMode mode;
-            const char* label;
-            const char* detail;
+            const char* label_en;
+            const char* label_ja;
+            const char* detail_en;
+            const char* detail_ja;
         };
         static const ModeDef kModes[] = {
-            {PermissionMode::Ask, "Ask", "Prompt before edits and commands"},
-            {PermissionMode::Full, "Full", "Auto-approve all tool calls"},
-            {PermissionMode::Plan, "Plan", "Read-only with plan approval"},
-            {PermissionMode::ReadOnly, "Read Only", "Block all write operations"},
+            {PermissionMode::Ask, "Ask", "確認",
+             "Prompt before edits and commands", "編集やコマンド実行前に確認します"},
+            {PermissionMode::AutoApprove, "Approve for me", "自動で判断して承認",
+             "Allow routine edits and safe commands; prompt on destructive actions",
+             "通常の編集と安全なコマンドは自動承認し、危険な操作のみ確認します"},
+            {PermissionMode::Full, "Full", "フル",
+             "Auto-approve all tool calls", "すべてのツール呼び出しを自動承認します"},
+            {PermissionMode::Plan, "Plan", "プラン",
+             "Read-only with plan approval", "読み取り専用で計画を確認します"},
+            {PermissionMode::ReadOnly, "Read Only", "読み取り専用",
+             "Block all write operations", "すべての書き込み操作をブロックします"},
         };
-        Card c = card_begin(r, column, y, 4);
+        Card c = card_begin(r, column, y, 5);
         for (const auto& mc : kModes) {
             const PermissionMode mode = mc.mode;
             Rect row = card_row(c, [mode](AppState& st) {
@@ -894,7 +1808,8 @@ void render_permissions(IRenderer& r, Rect column, AppState& state, float& y) {
                             metrics::RADIUS_MD);
             }
             draw_radio(r, {row.x + kCardPadX + 8.f, row.y + row.h * 0.5f}, selected);
-            draw_row_text(r, row, mc.label, mc.detail, 28.f, 0.f);
+            draw_row_text(r, row, tr(state, mc.label_en, mc.label_ja),
+                          tr(state, mc.detail_en, mc.detail_ja), 28.f, 0.f);
         }
         y = c.bottom();
     }
@@ -969,14 +1884,79 @@ void render_permissions(IRenderer& r, Rect column, AppState& state, float& y) {
 void select_theme(AppState& st, ThemeVariant v, bool system) {
     st.theme_variant = v;
     st.cfg.theme = system ? "system" : (v == ThemeVariant::Dark ? "dark" : "light");
+    if (!system) {
+        st.cfg.color_theme = std::string(Theme::counterpart_preset(st.cfg.color_theme, v));
+    }
     save_cfg(st);
     if (st.window) st.window->request_redraw();
 }
 
+void draw_preset_card(IRenderer& r, Rect card, const ThemePresetInfo& preset, bool selected,
+                      AppState& state) {
+    auto& th = r.theme();
+    const bool hover = !selected && card.contains(g_mouse);
+    const Theme pv = Theme::resolve(preset.id, preset.variant, "theme", GlassStyle::Frosted);
+    const bool dark_pv = preset.variant == ThemeVariant::Dark;
+    const Color border = selected ? th.accent : (hover ? th.border_heavy : th.border);
+    r.push_quad(card, hover ? Color::mix(th.card_bg, th.foreground, 0.025f) : th.card_bg,
+                metrics::RADIUS_LG, selected ? 1.5f : 1.f, border);
+
+    // Clean flat editorial miniature macOS window preview.
+    Rect prev = {card.x + 7.f, card.y + 7.f, card.w - 14.f, 52.f};
+    r.push_quad(prev, Color::hex(preset.preview_bg), metrics::RADIUS_SM, 0.5f,
+                dark_pv ? Color::hex(0xffffff, 0.10f) : Color::hex(0x000000, 0.09f));
+
+    // Tiny quiet titlebar strip with 3 muted window dots.
+    const float bar_h = 10.f;
+    r.push_quad({prev.x, prev.y + bar_h, prev.w, 0.5f},
+                dark_pv ? Color::hex(0xffffff, 0.07f) : Color::hex(0x000000, 0.06f));
+    const Color dot_col = dark_pv ? Color::hex(0xffffff, 0.18f) : Color::hex(0x000000, 0.16f);
+    for (int d = 0; d < 3; ++d) {
+        r.push_quad({prev.x + 5.f + static_cast<float>(d) * 5.5f, prev.y + 3.5f, 3.f, 3.f},
+                    dot_col, 1.5f);
+    }
+
+    Rect inner{prev.x + 4.f, prev.y + bar_h + 4.f, prev.w - 8.f, prev.h - bar_h - 8.f};
+    const float sw = std::max(16.f, inner.w * 0.25f);
+    r.push_quad({inner.x, inner.y, sw, inner.h},
+                Color::hex(preset.preview_sidebar), 3.f);
+    const float cx = inner.x + sw + 5.f;
+    const float cw = std::max(8.f, inner.right() - cx);
+    r.push_quad({cx, inner.y + 3.f, cw * 0.72f, 4.f},
+                pv.foreground.with_alpha(dark_pv ? 0.24f : 0.16f), 2.f);
+    r.push_quad({cx, inner.y + 11.f, cw * 0.92f, 3.5f},
+                pv.foreground.with_alpha(dark_pv ? 0.12f : 0.09f), 1.75f);
+    r.push_quad({cx, inner.y + 18.f, cw * 0.76f, 3.5f},
+                pv.foreground.with_alpha(dark_pv ? 0.12f : 0.09f), 1.75f);
+    r.push_quad({cx, inner.bottom() - 6.f, 18.f, 5.f},
+                Color::hex(preset.preview_accent), 2.5f);
+
+    Rect label_row = {card.x + 9.f, prev.bottom() + 6.f, card.w - 18.f, 22.f};
+    draw_radio(r, {label_row.x + 8.f, label_row.y + label_row.h * 0.5f}, selected);
+    const char* name = is_ja(state) ? preset.name_ja : preset.name_en;
+    r.push_clipped_text(name, {label_row.x + 22.f, label_row.y, label_row.w - 22.f, label_row.h},
+                        metrics::TEXT_UI_XS,
+                        selected ? th.foreground : th.text_secondary,
+                        selected ? FontStyle::UiSemiBold : FontStyle::UiMedium, true);
+
+    const std::string preset_id = preset.id;
+    const ThemeVariant variant = preset.variant;
+    add_hit(card, [preset_id, variant](AppState& st) {
+        st.cfg.color_theme = preset_id;
+        st.theme_variant = variant;
+        st.cfg.theme = variant == ThemeVariant::Dark ? "dark" : "light";
+        save_cfg(st);
+        if (st.window) st.window->request_redraw();
+    });
+}
+
 void render_appearance(IRenderer& r, Rect column, AppState& state, float& y) {
     auto& th = r.theme();
+    const bool dark = th.variant == ThemeVariant::Dark;
 
-    draw_section_header(r, y, column, "Theme");
+    // 1. Mode (Dark / Light / System) — kept at the top with exact "Light" label
+    //    so quick switching and existing Appearance tests work without scrolling.
+    draw_section_header(r, y, column, tr(state, "Theme", "モード"));
 
     struct ThemeOpt {
         ThemeVariant variant;
@@ -984,15 +1964,15 @@ void render_appearance(IRenderer& r, Rect column, AppState& state, float& y) {
         bool system;
     };
     std::vector<ThemeOpt> opts = {
-        {ThemeVariant::Dark, "Dark", false},
-        {ThemeVariant::Light, "Light", false},
+        {ThemeVariant::Dark, tr(state, "Dark", "ダーク"), false},
+        {ThemeVariant::Light, tr(state, "Light", "ライト"), false},
     };
-    if (state.window) opts.push_back({ThemeVariant::Dark, "System", true});
+    if (state.window) opts.push_back({ThemeVariant::Dark, tr(state, "System", "システム"), true});
 
     const float gap = 12.f;
     const float card_w = (column.w - gap * static_cast<float>(opts.size() - 1)) /
                          static_cast<float>(opts.size());
-    const float card_h = 132.f;
+    const float card_h = 84.f;
     const bool system_active = (state.cfg.theme == "system");
 
     float cx = column.x;
@@ -1005,31 +1985,30 @@ void render_appearance(IRenderer& r, Rect column, AppState& state, float& y) {
         const ThemeVariant pv_variant =
             opt.system ? (state.window->system_is_dark() ? ThemeVariant::Dark : ThemeVariant::Light)
                        : opt.variant;
-        const Theme pv = Theme::for_variant(pv_variant);
+        const Theme pv = Theme::resolve(
+            Theme::counterpart_preset(state.cfg.color_theme, pv_variant),
+            pv_variant, state.cfg.accent_color, parse_glass_style(state.cfg.glass_style));
 
         r.push_quad(card, th.card_bg, metrics::RADIUS_LG, selected ? 1.5f : 1.f,
                     selected ? th.accent : th.border);
 
-        // Miniature preview: fake sidebar + content lines + accent line, all
-        // inset so the preview's rounded corners stay clean.
-        Rect prev = {card.x + 8.f, card.y + 8.f, card.w - 16.f, 80.f};
-        r.push_quad(prev, pv.content_bg, metrics::RADIUS_MD);
-        Rect inner = prev.inset(6.f);
-        const float sidebar_w = inner.w * 0.26f;
-        r.push_quad({inner.x, inner.y, sidebar_w, inner.h}, pv.sidebar_bg, metrics::RADIUS_SM);
-        const float content_x = inner.x + sidebar_w + 6.f;
+        Rect prev = {card.x + 8.f, card.y + 8.f, card.w - 16.f, 40.f};
+        r.push_quad(prev, pv.content_bg, metrics::RADIUS_SM, 0.5f,
+                    pv_variant == ThemeVariant::Dark ? Color::hex(0xffffff, 0.08f)
+                                                     : Color::hex(0x000000, 0.08f));
+        Rect inner = prev.inset(5.f);
+        const float sidebar_w = inner.w * 0.25f;
+        r.push_quad({inner.x, inner.y, sidebar_w, inner.h}, pv.sidebar_bg, 3.f);
+        const float content_x = inner.x + sidebar_w + 5.f;
         const float content_w = inner.right() - content_x;
-        r.push_quad({content_x, inner.y + 2.f, content_w * 0.7f, 6.f}, pv.card_bg,
-                    metrics::RADIUS_SM);
-        r.push_quad({content_x, inner.y + 14.f, content_w, 6.f}, pv.border, metrics::RADIUS_SM);
-        r.push_quad({content_x, inner.y + 26.f, content_w * 0.85f, 6.f}, pv.border,
-                    metrics::RADIUS_SM);
-        r.push_quad({content_x, inner.y + 40.f, content_w * 0.5f, 6.f}, pv.accent,
-                    metrics::RADIUS_SM);
+        r.push_quad({content_x, inner.y + 2.f, content_w * 0.72f, 5.f},
+                    pv.foreground.with_alpha(0.22f), 2.5f);
+        r.push_quad({content_x, inner.y + 11.f, content_w * 0.9f, 4.f},
+                    pv.border_heavy, 2.f);
+        r.push_quad({content_x, inner.bottom() - 6.f, content_w * 0.48f, 5.f},
+                    pv.accent, 2.5f);
 
-        // Label row BELOW the preview, on the page theme surface so the text
-        // is always readable regardless of the previewed variant.
-        Rect label_row = {card.x + 12.f, prev.bottom() + 8.f, card.w - 24.f, 24.f};
+        Rect label_row = {card.x + 12.f, prev.bottom() + 6.f, card.w - 24.f, 22.f};
         draw_radio(r, {label_row.x + 8.f, label_row.y + label_row.h * 0.5f}, selected);
         r.push_clipped_text(opt.label, {label_row.x + 24.f, label_row.y, label_row.w - 24.f,
                                         label_row.h},
@@ -1041,7 +2020,6 @@ void render_appearance(IRenderer& r, Rect column, AppState& state, float& y) {
         const bool is_system = opt.system;
         add_hit(card, [v, is_system, selected](AppState& st) {
             if (selected) return;
-            // "System" resolves to the live system appearance at click time.
             if (is_system && st.window) {
                 select_theme(st,
                              st.window->system_is_dark() ? ThemeVariant::Dark : ThemeVariant::Light,
@@ -1051,7 +2029,246 @@ void render_appearance(IRenderer& r, Rect column, AppState& state, float& y) {
             }
         });
     }
-    y += card_h;
+    y += card_h + kSectionGap;
+
+    // 2. Color Themes Gallery (6 Dark + 4 Light curated presets)
+    draw_section_header(r, y, column, tr(state, "Color themes", "カラーテーマ"));
+    const auto& presets = Theme::presets();
+    const std::string active_preset =
+        Theme::find_preset(state.cfg.color_theme)
+            ? state.cfg.color_theme
+            : (state.theme_variant == ThemeVariant::Light ? "porcelain-glass" : "graphite-ember");
+
+    // Dark palettes (3x2 grid)
+    r.push_text(tr(state, "Dark palettes", "ダークパレット"), {column.x + 2.f, y},
+                metrics::TEXT_UI_XS, th.text_tertiary, FontStyle::UiMedium);
+    y += 20.f;
+    {
+        std::vector<const ThemePresetInfo*> dark_presets;
+        for (const auto& p : presets) {
+            if (p.variant == ThemeVariant::Dark) dark_presets.push_back(&p);
+        }
+        const int cols = 3;
+        const float pgap = 10.f;
+        const float pw = (column.w - pgap * static_cast<float>(cols - 1)) / static_cast<float>(cols);
+        const float ph = 92.f;
+        for (size_t i = 0; i < dark_presets.size(); ++i) {
+            const int col = static_cast<int>(i) % cols;
+            const int row = static_cast<int>(i) / cols;
+            Rect rc{column.x + static_cast<float>(col) * (pw + pgap),
+                    y + static_cast<float>(row) * (ph + pgap), pw, ph};
+            draw_preset_card(r, rc, *dark_presets[i], active_preset == dark_presets[i]->id, state);
+        }
+        const int rows = static_cast<int>((dark_presets.size() + cols - 1) / cols);
+        y += static_cast<float>(rows) * ph + static_cast<float>(std::max(0, rows - 1)) * pgap + 14.f;
+    }
+
+    // Light palettes (4x1 grid)
+    r.push_text(tr(state, "Light palettes", "ライトパレット"), {column.x + 2.f, y},
+                metrics::TEXT_UI_XS, th.text_tertiary, FontStyle::UiMedium);
+    y += 20.f;
+    {
+        std::vector<const ThemePresetInfo*> light_presets;
+        for (const auto& p : presets) {
+            if (p.variant == ThemeVariant::Light) light_presets.push_back(&p);
+        }
+        const int cols = 4;
+        const float pgap = 10.f;
+        const float pw = (column.w - pgap * static_cast<float>(cols - 1)) / static_cast<float>(cols);
+        const float ph = 92.f;
+        for (size_t i = 0; i < light_presets.size(); ++i) {
+            const int col = static_cast<int>(i) % cols;
+            const int row = static_cast<int>(i) / cols;
+            Rect rc{column.x + static_cast<float>(col) * (pw + pgap),
+                    y + static_cast<float>(row) * (ph + pgap), pw, ph};
+            draw_preset_card(r, rc, *light_presets[i], active_preset == light_presets[i]->id, state);
+        }
+        const int rows = static_cast<int>((light_presets.size() + cols - 1) / cols);
+        y += static_cast<float>(rows) * ph + static_cast<float>(std::max(0, rows - 1)) * pgap + kSectionGap;
+    }
+
+    // 3. Accent Color Swatches (4x2 grid inside a glass card)
+    draw_section_header(r, y, column, tr(state, "Accent color", "アクセントカラー"));
+    {
+        const auto& swatches = Theme::accent_swatches();
+        const int cols = 4;
+        const int rows = static_cast<int>((swatches.size() + cols - 1) / cols);
+        const float pad = 12.f;
+        const float sw_h = 34.f;
+        const float sw_gap = 8.f;
+        const float box_h = pad * 2.f + static_cast<float>(rows) * sw_h +
+                            static_cast<float>(std::max(0, rows - 1)) * sw_gap;
+        Rect box{column.x, y, column.w, box_h};
+        r.push_quad(box, th.card_bg, metrics::RADIUS_LG, 1.f, th.border);
+
+        const ThemePresetInfo* cur_preset = Theme::find_preset(active_preset);
+        const float sw_w = (column.w - pad * 2.f - sw_gap * static_cast<float>(cols - 1)) /
+                           static_cast<float>(cols);
+        for (size_t i = 0; i < swatches.size(); ++i) {
+            const auto& sw = swatches[i];
+            const int col = static_cast<int>(i) % cols;
+            const int row = static_cast<int>(i) / cols;
+            Rect pill{box.x + pad + static_cast<float>(col) * (sw_w + sw_gap),
+                      box.y + pad + static_cast<float>(row) * (sw_h + sw_gap), sw_w, sw_h};
+            const bool sel = (state.cfg.accent_color == sw.id) ||
+                             (state.cfg.accent_color.empty() && std::string_view(sw.id) == "theme");
+            const bool hover = !sel && pill.contains(g_mouse);
+            const uint32_t dot_rgb =
+                std::string_view(sw.id) == "theme" && cur_preset
+                    ? cur_preset->preview_accent
+                    : (dark ? sw.dark_rgb : sw.light_rgb);
+            const Color dot = Color::hex(dot_rgb);
+            if (sel) {
+                r.push_quad(pill, Color::mix(dot, th.card_bg, dark ? 0.78f : 0.86f),
+                            metrics::RADIUS_SM, 1.25f, dot.with_alpha(0.75f));
+            } else {
+                r.push_quad(pill, hover ? th.list_hover : th.foreground.with_alpha(dark ? 0.03f : 0.02f),
+                            metrics::RADIUS_SM, 1.f, th.border_light);
+            }
+            const float dot_r = 5.5f;
+            const float dot_cx = pill.x + 14.f;
+            const float dot_cy = pill.y + pill.h * 0.5f;
+            r.push_quad({dot_cx - dot_r, dot_cy - dot_r, dot_r * 2.f, dot_r * 2.f},
+                        dot, dot_r, sel ? 1.5f : 0.f, Color::rgba(1.f, 1.f, 1.f, 0.45f));
+            const char* label = is_ja(state) ? sw.name_ja : sw.name_en;
+            r.push_clipped_text(label, {dot_cx + dot_r + 8.f, pill.y, pill.right() - (dot_cx + dot_r + 14.f), pill.h},
+                                metrics::TEXT_UI_XS,
+                                sel ? th.foreground : (hover ? th.text_secondary : th.text_tertiary),
+                                sel ? FontStyle::UiSemiBold : FontStyle::UiMedium, true);
+            const std::string sw_id = sw.id;
+            add_hit(pill, [sw_id](AppState& st) {
+                if (st.cfg.accent_color == sw_id) return;
+                st.cfg.accent_color = sw_id;
+                save_cfg(st);
+                if (st.window) st.window->request_redraw();
+            });
+        }
+        y = box.bottom() + kSectionGap;
+    }
+
+    // 4. Glass & Atmosphere (3-tier macOS vibrancy + Ambient aurora toggle)
+    draw_section_header(r, y, column, tr(state, "Glass & atmosphere", "ガラス質感・雰囲気"));
+    {
+        Card c = card_begin(r, column, y, 2);
+
+        // Row 1: Window glass intensity segmented control
+        Rect glass_row = card_row(c);
+        draw_row_text(r, glass_row, tr(state, "Window glass", "ウィンドウの透明感"),
+                      tr(state, "Adjust translucency and macOS blur",
+                         "透明感と macOS ブラー強度を調整"),
+                      0.f, 270.f);
+        struct GlassOpt {
+            const char* id;
+            const char* label_en;
+            const char* label_ja;
+        };
+        static constexpr GlassOpt kGlassOpts[] = {
+            {"solid", "Solid", "不透明"},
+            {"frosted", "Frosted", "フロスト"},
+            {"liquid", "Liquid Glass", "リキッド"},
+        };
+        const float sh = 26.f;
+        const float sgap = 4.f;
+        float sw[3] = {};
+        float total = sgap * 2.f;
+        for (int i = 0; i < 3; ++i) {
+            const char* lbl = is_ja(state) ? kGlassOpts[i].label_ja : kGlassOpts[i].label_en;
+            sw[i] = r.measure_text(lbl, metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 20.f;
+            total += sw[i];
+        }
+        float sx = glass_row.right() - kCardPadX - total;
+        const float scy = glass_row.y + glass_row.h * 0.5f;
+        const std::string cur_glass = glass_style_id(parse_glass_style(state.cfg.glass_style));
+        for (int i = 0; i < 3; ++i) {
+            Rect seg{sx, scy - sh * 0.5f, sw[i], sh};
+            sx += sw[i] + sgap;
+            const bool sel = (cur_glass == kGlassOpts[i].id);
+            const bool hover = !sel && seg.contains(g_mouse);
+            if (sel) {
+                r.push_quad(seg, Color::mix(th.accent, th.card_bg, dark ? 0.72f : 0.84f),
+                            metrics::RADIUS_SM, 1.f, th.accent.with_alpha(0.75f));
+            } else if (hover) {
+                r.push_quad(seg, th.list_hover, metrics::RADIUS_SM);
+            }
+            const char* lbl = is_ja(state) ? kGlassOpts[i].label_ja : kGlassOpts[i].label_en;
+            text_centered(r, lbl, seg, metrics::TEXT_UI_XS,
+                          sel ? th.foreground : (hover ? th.text_secondary : th.text_tertiary),
+                          FontStyle::UiMedium);
+            const std::string gid = kGlassOpts[i].id;
+            add_hit(seg, [gid](AppState& st) {
+                if (st.cfg.glass_style == gid) return;
+                st.cfg.glass_style = gid;
+                save_cfg(st);
+                if (st.window) st.window->request_redraw();
+            });
+        }
+
+        // Row 2: Ambient aurora glow toggle
+        Rect glow_row = card_row(c, [](AppState& st) {
+            st.cfg.ambient_glow = !st.cfg.ambient_glow;
+            save_cfg(st);
+            if (st.window) st.window->request_redraw();
+        });
+        draw_row_text(r, glow_row, tr(state, "Ambient aurora glow", "アンビエントオーロラ光"),
+                      tr(state, "Soft theme-tinted glow across the canvas top",
+                         "キャンバス上部にテーマ色の淡い光を重ねます"),
+                      0.f, 64.f);
+        draw_toggle(r, glow_row.right() - kCardPadX, glow_row.y + glow_row.h * 0.5f,
+                    state.cfg.ambient_glow);
+
+        y = c.bottom() + kSectionGap;
+    }
+
+    draw_section_header(r, y, column, tr(state, "Language", "表示言語"));
+    {
+        Card c = card_begin(r, column, y, 1);
+        Rect row = card_row(c);
+        draw_row_text(r, row, tr(state, "Interface language", "UI の表示言語"),
+                      tr(state, "Switch between English and Japanese immediately",
+                         "英語と日本語をすぐに切り替えます"),
+                      0.f, 200.f);
+        const struct {
+            const char* code;
+            const char* label;
+        } kLangs[] = {
+            {"en", "English"},
+            {"ja", "日本語"},
+        };
+        const float h = 26.f;
+        const float gap = 4.f;
+        float widths[2] = {};
+        float total = gap;
+        for (int i = 0; i < 2; ++i) {
+            widths[i] = r.measure_text(kLangs[i].label, metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 22.f;
+            total += widths[i];
+        }
+        float x = row.right() - kCardPadX - total;
+        const float cy = row.y + row.h * 0.5f;
+        const std::string cur_lang = state.cfg.ui_language == "ja" ? "ja" : "en";
+        for (int i = 0; i < 2; ++i) {
+            Rect seg{x, cy - h * 0.5f, widths[i], h};
+            x += widths[i] + gap;
+            const bool sel = (cur_lang == kLangs[i].code);
+            const bool hover = seg.contains(g_mouse);
+            if (sel) {
+                r.push_quad(seg, Color::mix(th.accent, th.card_bg, 0.18f), metrics::RADIUS_SM, 1.f,
+                            th.accent.with_alpha(0.7f));
+            } else if (hover) {
+                r.push_quad(seg, th.list_hover, metrics::RADIUS_SM);
+            }
+            text_centered(r, kLangs[i].label, seg, metrics::TEXT_UI_XS,
+                          sel ? th.foreground : (hover ? th.text_secondary : th.text_tertiary),
+                          FontStyle::UiMedium);
+            const std::string code = kLangs[i].code;
+            add_hit(seg, [code](AppState& st) {
+                if (st.cfg.ui_language == code) return;
+                st.cfg.ui_language = code;
+                save_cfg(st);
+                if (st.window) st.window->request_redraw();
+            });
+        }
+        y = c.bottom();
+    }
 }
 
 }  // namespace
@@ -1070,12 +2287,12 @@ void render_settings_page(IRenderer& r, Rect bounds, AppState& state) {
         SettingsTab::Permissions, SettingsTab::Appearance,
     };
 
-    // Tab bar across the top.
+    // Tab bar across the top (quiet transparent sheet separated by hairline).
     Rect tab_bar = {bounds.x, bounds.y, bounds.w, kTabBarHeight};
-    r.push_quad(tab_bar, th.content_bg);
+    r.push_quad(tab_bar, th.chat_surface_bg.with_alpha(0.f));
     float tx = tab_bar.x + 16.f;
     for (SettingsTab tab : kTabs) {
-        const char* label = settings_tab_label(tab);
+        const char* label = settings_tab_label(tab, state);
         const Size ls = r.measure_text(label, metrics::TEXT_UI_SM, FontStyle::UiMedium);
         Rect tr = {tx, tab_bar.y + 4.f, ls.w + 20.f, kTabBarHeight - 8.f};
         tx = tr.right() + 4.f;
@@ -1131,12 +2348,27 @@ void render_settings_page(IRenderer& r, Rect bounds, AppState& state) {
 
 namespace {
 
+void sync_live_field_buffer() {
+    if (g_edit_key == "prov_search") g_prov_search = g_edit_buffer;
+    else if (g_edit_key == "cp:id") g_cp_id = g_edit_buffer;
+    else if (g_edit_key == "cp:url") g_cp_url = g_edit_buffer;
+    else if (g_edit_key == "cp:key") g_cp_key = g_edit_buffer;
+    else if (g_edit_key == "cp:models") g_cp_models = g_edit_buffer;
+    else if (g_edit_key == "ch:id") g_ch_id = g_edit_buffer;
+    else if (g_edit_key == "ch:cmd") g_ch_cmd = g_edit_buffer;
+}
+
+bool is_live_form_editor(std::string_view key) {
+    return key == "prov_search" || key.rfind("cp:", 0) == 0 || key.rfind("ch:", 0) == 0;
+}
+
 void append_input(std::string_view text) {
     if (g_edit_fresh) {
         g_edit_buffer.clear();
         g_edit_fresh = false;
     }
     g_edit_buffer += settings::filter_input(g_edit_key, text);
+    sync_live_field_buffer();
 }
 
 void apply_edit(AppState& st) {
@@ -1180,14 +2412,28 @@ void apply_edit(AppState& st) {
         }
     } else if (key.rfind("key:", 0) == 0) {
         if (!buf.empty()) save_key(st);
+        return;
+    } else if (key.rfind("url:", 0) == 0) {
+        save_url(st, key.substr(4), buf);
+        return;
+    } else if (is_live_form_editor(key)) {
+        sync_live_field_buffer();
+        cancel_edit();
+        return;
     }
     // Invalid numeric input keeps the editor open so the user can fix it.
-    if (g_edit_key == key) st.push_toast("Enter a number", "Only digits are accepted here", true);
+    if (g_edit_key == key &&
+        (key == "max_tokens" || key == "compact_at" || key == "max_tool_calls")) {
+        st.push_toast("Enter a number", "Only digits are accepted here", true);
+    }
 }
 
 // Clicking elsewhere keeps what was typed, except a half-typed key.
 void leave_edit(AppState& st) {
-    if (!g_edit_key.empty() && !g_edit_fresh && g_edit_key.rfind("key:", 0) != 0) apply_edit(st);
+    if (!g_edit_key.empty() && !g_edit_fresh && g_edit_key.rfind("key:", 0) != 0) {
+        if (is_live_form_editor(g_edit_key)) sync_live_field_buffer();
+        else apply_edit(st);
+    }
     cancel_edit();
 }
 
@@ -1252,6 +2498,7 @@ bool handle_settings_event(const InputEvent& ev, Rect bounds, AppState& state) {
                         while (sz > 0 && (static_cast<unsigned char>(g_edit_buffer[sz]) & 0xC0) == 0x80) --sz;
                         g_edit_buffer.resize(sz);
                     }
+                    sync_live_field_buffer();
                 } else if (ev.mods.cmd && ev.key == KeyCode::Char && ev.codepoint == 'v' &&
                            state.window) {
                     append_input(state.window->clipboard_get());

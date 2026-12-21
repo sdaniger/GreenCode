@@ -48,6 +48,9 @@ void group_sessions(const AppState& st, const std::vector<const SessionMeta*>& a
     };
     for (auto& g : groups) pinned_first(g.threads);
     pinned_first(unassigned);
+    // Pinned projects float to the top of the Projects list.
+    std::stable_partition(groups.begin(), groups.end(),
+                          [&st](const ProjectGroup& g) { return st.is_project_pinned(g.path); });
 }
 
 SessionMeta* find_meta(AppState& st, const std::string& id) {
@@ -150,6 +153,23 @@ void ShellView::Impl::render_sidebar(IRenderer& r) {
 // Workspace navigation
 // ---------------------------------------------------------------------------
 
+static std::string format_relative_time_compact(const AppState& st, uint64_t updated_ms, uint64_t now_ms) {
+    if (updated_ms < 1000000000000ULL || now_ms < updated_ms) return {};
+    const uint64_t diff_s = (now_ms - updated_ms) / 1000;
+    const bool ja = is_ja(st);
+    if (diff_s < 60) return ja ? "今" : "now";
+    const uint64_t diff_m = diff_s / 60;
+    if (diff_m < 60) return std::to_string(diff_m) + (ja ? "分" : "m");
+    const uint64_t diff_h = diff_m / 60;
+    if (diff_h < 24) return std::to_string(diff_h) + (ja ? "時間" : "h");
+    const uint64_t diff_d = diff_h / 24;
+    if (diff_d < 7) return std::to_string(diff_d) + (ja ? "日" : "d");
+    const uint64_t diff_w = diff_d / 7;
+    if (diff_d < 30) return std::to_string(diff_w) + (ja ? "週" : "w");
+    const uint64_t diff_mo = std::max<uint64_t>(1, diff_d / 30);
+    return std::to_string(diff_mo) + (ja ? "ヶ月" : "mo");
+}
+
 void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, float w) {
     AppState& st = state;
     const Theme& tk = r.theme();
@@ -195,7 +215,7 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
         if (hovered) r.push_quad(row, tk.list_hover, metrics::RADIUS_MD);
         r.draw_icon(IconId::NewThread, {row.x + 8.f, row.y + 8.f, 16.f, 16.f},
                     hovered ? tk.foreground : tk.text_secondary);
-        r.push_clipped_text("New thread", {row.x + 32.f, row.y, w - 38.f, row.h},
+        r.push_clipped_text(tr(st, "New thread", "新しいスレッド"), {row.x + 32.f, row.y, w - 38.f, row.h},
                             metrics::TEXT_UI, tk.foreground, FontStyle::UiMedium, true);
         H.sidebar_new_thread = row;
         y += row.h + 6.f;
@@ -208,16 +228,21 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
                     st.search_focused ? tk.border_focus : tk.border);
         r.draw_icon(IconId::Search, {filter.x + 8.f, filter.y + 7.f, 14.f, 14.f},
                     tk.text_tertiary);
-        const bool empty = st.sidebar_filter.empty();
-        const std::string shown = empty ? "Filter threads..." : st.sidebar_filter;
+        const std::string filter_disp = st.sidebar_filter + sidebar_ime_marked;
+        const bool empty = filter_disp.empty();
+        const std::string shown = empty ? std::string(tr(st, "Filter threads...", "スレッドを絞り込む..."))
+                                        : filter_disp;
         const Color fg = empty ? tk.text_tertiary : tk.foreground;
         r.push_clipped_text(shown, {filter.x + 28.f, filter.y, filter.w - 34.f, filter.h},
                             metrics::TEXT_UI_SM, fg, FontStyle::Ui, true);
-        if (st.search_focused && std::fmod(r.animation_time(), 1.f) < 0.5f) {
+        if (st.search_focused) {
+            const float caret_a =
+                sidebar_ime_marked.empty() ? caret_blink(r, r.animation_time()) : 1.f;
             const float tw =
-                r.measure_text(st.sidebar_filter, metrics::TEXT_UI_SM, FontStyle::Ui).w;
+                r.measure_text(filter_disp, metrics::TEXT_UI_SM, FontStyle::Ui).w;
             const float caret_x = std::min(filter.x + 28.f + tw, filter.right() - 6.f);
-            r.push_quad({caret_x, filter.y + 6.f, 1.5f, filter.h - 12.f}, tk.accent);
+            r.push_quad({caret_x, filter.y + 6.f, 1.5f, filter.h - 12.f},
+                        tk.accent.mul_alpha(caret_a));
         }
         H.sidebar_filter = filter;
         if (st.window) st.window->set_ime_rect(filter);
@@ -245,10 +270,13 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
         const bool active =
             st.route == RouteKind::Thread && st.active_session_id == meta.id;
         const bool hovered = row.contains(mp);
+        uint64_t row_hash = 1469598103934665603ull;
+        for (unsigned char ch : meta.id) { row_hash ^= ch; row_hash *= 1099511628211ull; }
+        const float rht = r.animate_value(row_hash ^ 0x51DEBA01ull, hovered ? 1.f : 0.f, 18.f);
         if (active) {
             r.push_quad(row, tk.list_active, metrics::RADIUS_MD);
-        } else if (hovered) {
-            r.push_quad(row, tk.list_hover, metrics::RADIUS_MD);
+        } else if (rht > 0.01f) {
+            r.push_quad(row, tk.list_hover.mul_alpha(rht), metrics::RADIUS_MD);
         }
 
         // Leading 14x14 provider badge (or animated spinner while running).
@@ -273,13 +301,16 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
             const Rect field{text_x - 2.f, row.y + 3.f, row.right() - text_x - 2.f, row.h - 6.f};
             r.push_quad(field, tk.editor_bg, metrics::RADIUS_SM, 1.f, tk.border_focus);
             const Rect text_rc{field.x + 5.f, field.y, field.w - 10.f, field.h};
-            r.push_clipped_text(rename_buf, text_rc, metrics::TEXT_UI, tk.foreground, FontStyle::Ui,
+            const std::string rename_disp = rename_buf + sidebar_ime_marked;
+            r.push_clipped_text(rename_disp, text_rc, metrics::TEXT_UI, tk.foreground, FontStyle::Ui,
                                 true);
-            if (std::fmod(r.animation_time(), 1.f) < 0.5f) {
-                const float tw = r.measure_text(rename_buf, metrics::TEXT_UI, FontStyle::Ui).w;
+            {
+                const float caret_a =
+                    sidebar_ime_marked.empty() ? caret_blink(r, r.animation_time()) : 1.f;
+                const float tw = r.measure_text(rename_disp, metrics::TEXT_UI, FontStyle::Ui).w;
                 r.push_quad({std::min(text_rc.x + tw, field.right() - 4.f), field.y + 4.f, 1.5f,
                              field.h - 8.f},
-                            tk.accent);
+                            tk.accent.mul_alpha(caret_a));
             }
             if (st.window) st.window->set_ime_rect(field);
             H.sidebar_rename_field = field;
@@ -331,6 +362,17 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
         if (!running && meta.unread && !hovered) {
             r.push_quad({trailing - 8.f, row.y + row.h * 0.5f - 3.f, 6.f, 6.f}, tk.accent, 3.f);
             trailing -= 10.f;
+        }
+        if (!running && !hovered && !snoozed) {
+            const std::string rel = format_relative_time_compact(st, meta.updated, now_ms);
+            if (!rel.empty()) {
+                const float rw = r.measure_text(rel, metrics::TEXT_UI_XS, FontStyle::Ui).w;
+                if (trailing - rw - 8.f > text_x + 48.f) {
+                    r.push_clipped_text(rel, {trailing - rw - 2.f, row.y, rw + 2.f, row.h},
+                                        metrics::TEXT_UI_XS, tk.text_tertiary, FontStyle::Ui, true);
+                    trailing -= rw + 6.f;
+                }
+            }
         }
 
         // 13px ellipsized title.
@@ -536,21 +578,24 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
                 // Inline reason input (same pattern as the snooze custom
                 // duration field): Enter submits, Esc cancels.
                 r.push_quad(reason_field, tk.editor_bg, metrics::RADIUS_SM, 1.f, tk.border_focus);
-                const bool empty = approval_reason_buf.empty();
+                const std::string reason_disp = approval_reason_buf + sidebar_ime_marked;
+                const bool empty = reason_disp.empty();
                 const std::string shown = empty ? "Reason text (Enter sends)"
-                                                : approval_reason_buf;
+                                                : reason_disp;
                 const Color fg = empty ? tk.text_tertiary : tk.foreground;
                 r.push_clipped_text(shown,
                                     {reason_field.x + 6.f, reason_field.y, reason_field.w - 12.f,
                                      reason_field.h},
                                     metrics::TEXT_UI_SM, fg, FontStyle::Ui, true);
-                if (std::fmod(r.animation_time(), 1.f) < 0.5f) {
-                    const float tw = r.measure_text(approval_reason_buf, metrics::TEXT_UI_SM,
+                {
+                    const float caret_a =
+                        sidebar_ime_marked.empty() ? caret_blink(r, r.animation_time()) : 1.f;
+                    const float tw = r.measure_text(reason_disp, metrics::TEXT_UI_SM,
                                                     FontStyle::Ui)
                                          .w;
                     r.push_quad({std::min(reason_field.x + 6.f + tw, reason_field.right() - 4.f),
                                  reason_field.y + 4.f, 1.5f, reason_field.h - 8.f},
-                                tk.accent);
+                                tk.accent.mul_alpha(caret_a));
                 }
                 if (st.window) st.window->set_ime_rect(reason_field);
                 H.sidebar_approval_reason_field = reason_field;
@@ -589,7 +634,8 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
         const Rect more{row_x, y, row_w, 24.f};
         const bool hovered = more.contains(mp);
         if (hovered) r.push_quad(more, tk.list_hover, metrics::RADIUS_SM);
-        r.push_clipped_text(expanded ? "Show less" : "Show more",
+        r.push_clipped_text(expanded ? tr(st, "Show less", "折りたたむ")
+                                     : tr(st, "Show more", "もっと見る"),
                             {more.x + 24.f, more.y, more.w - 28.f, more.h},
                             metrics::TEXT_UI_SM,
                             hovered ? tk.text_secondary : tk.text_tertiary, FontStyle::Ui, true);
@@ -610,7 +656,7 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
     auto hide_empty_drafts = [&](std::vector<const SessionMeta*>& v) {
         v.erase(std::remove_if(v.begin(), v.end(),
                                [&](const SessionMeta* m) {
-                                   return session_is_empty_draft(st, *m);
+                                   return m->temporary || session_is_empty_draft(st, *m);
                                }),
                 v.end());
     };
@@ -645,6 +691,9 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
     const Rect body_clip{panel.x, scroll_top, panel.w, std::max(0.f, footer.y - scroll_top)};
     const size_t b_projects = H.sidebar_projects.size();
     const size_t b_project_new = H.sidebar_project_new.size();
+    const size_t b_project_term = H.sidebar_project_terminal.size();
+    const size_t b_project_rev = H.sidebar_project_review.size();
+    const size_t b_project_pin = H.sidebar_project_pin.size();
     const size_t b_threads = H.sidebar_threads.size();
     const size_t b_pin = H.sidebar_thread_pin.size();
     const size_t b_archive = H.sidebar_thread_archive.size();
@@ -663,7 +712,7 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
     y = scroll_top - sidebar_scroll;
 
     // Projects section.
-    render_section_header("Projects");
+    render_section_header(tr(st, "Projects", "プロジェクト"));
     for (auto& g : groups) {
         std::vector<const SessionMeta*> visible_threads;
         for (const SessionMeta* meta : g.threads) {
@@ -684,18 +733,35 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
                         {row.x + 4.f, row.y + (row.h - 15.f) * 0.5f, 15.f, 15.f},
                         hovered ? tk.text_secondary : tk.text_tertiary);
             const std::string name = shell::path_basename(g.path);
-            const float name_w = hovered ? w - 56.f : w - 32.f;  // room for the hover button
+            const bool pinned = st.is_project_pinned(g.path);
+            // Hover reveals 4 right-to-left icons: Pin, Code review, Terminal, New thread.
+            const float reserve = hovered ? (4.f * 22.f + 12.f) : (pinned ? 22.f : 8.f);
+            const float name_w = std::max(0.f, w - 24.f - reserve);
             r.push_clipped_text(
                 shell::ellipsize(r, name, name_w, metrics::TEXT_UI, FontStyle::UiMedium),
                 {row.x + 24.f, row.y, name_w + 4.f, row.h}, metrics::TEXT_UI, tk.text_secondary,
                 FontStyle::UiMedium, true);
             if (hovered) {
-                // Synara: hovering a project offers "new thread in this project".
-                const Rect btn{row.right() - 26.f, row.y + (row.h - 22.f) * 0.5f, 22.f, 22.f};
-                if (btn.contains(mp)) r.push_quad(btn, tk.list_hover, metrics::RADIUS_SM);
-                r.draw_icon(IconId::NewThread, btn.inset(4.f),
-                            btn.contains(mp) ? tk.foreground : tk.text_tertiary);
-                H.sidebar_project_new.push_back({btn, g.path.string()});
+                const float by = row.y + (row.h - 22.f) * 0.5f;
+                const Rect btn_new{row.right() - 24.f, by, 22.f, 22.f};
+                const Rect btn_term{btn_new.x - 22.f, by, 22.f, 22.f};
+                const Rect btn_rev{btn_term.x - 22.f, by, 22.f, 22.f};
+                const Rect btn_pin{btn_rev.x - 22.f, by, 22.f, 22.f};
+                auto draw_proj_btn = [&](Rect rc, IconId ic, bool lit,
+                                         std::vector<shell::ShellHits::KeyedHit>& out) {
+                    const bool over = rc.contains(mp);
+                    if (over) r.push_quad(rc, tk.list_active, metrics::RADIUS_SM);
+                    r.draw_icon(ic, rc.inset(4.f),
+                                (over || lit) ? (lit ? tk.accent : tk.foreground) : tk.text_tertiary);
+                    out.push_back({rc, g.path.string()});
+                };
+                draw_proj_btn(btn_new, IconId::NewThread, false, H.sidebar_project_new);
+                draw_proj_btn(btn_term, IconId::Terminal, false, H.sidebar_project_terminal);
+                draw_proj_btn(btn_rev, IconId::CodeReview, false, H.sidebar_project_review);
+                draw_proj_btn(btn_pin, IconId::Pin, pinned, H.sidebar_project_pin);
+            } else if (pinned) {
+                r.draw_icon(IconId::Pin, {row.right() - 18.f, row.y + (row.h - 12.f) * 0.5f, 12.f, 12.f},
+                            tk.accent.with_alpha(0.8f));
             }
             H.sidebar_projects.push_back({row, g.key});
             y += row.h;
@@ -741,7 +807,7 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
         r.draw_icon(IconId::Workflows,
                     {header.x + 4.f, header.y + (header.h - 13.f) * 0.5f, 13.f, 13.f},
                     header_hovered ? tk.text_secondary : tk.text_tertiary);
-        r.push_clipped_text("Hubs", {header.x + 22.f, header.y, w - 64.f, header.h},
+        r.push_clipped_text(tr(st, "Hubs", "ハブ"), {header.x + 22.f, header.y, w - 64.f, header.h},
                             metrics::TEXT_UI_SM, tk.text_tertiary, FontStyle::UiSemiBold, true);
         const std::string hub_count = std::to_string(hub_list.size());
         const float hcw = r.measure_text(hub_count, metrics::TEXT_UI_SM, FontStyle::UiSemiBold).w;
@@ -896,7 +962,8 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
                     {header.x + 4.f, header.y + (header.h - 13.f) * 0.5f, 13.f, 13.f},
                     any_working ? tk.accent : tk.text_tertiary,
                     any_working ? r.animation_time() * 1.6f : 0.f);
-        r.push_clipped_text(any_working ? "Working" : "Monitors",
+        r.push_clipped_text(any_working ? tr(st, "Working", "実行中")
+                                        : tr(st, "Monitors", "モニター"),
                             {header.x + 22.f, header.y, w - 64.f, header.h},
                             metrics::TEXT_UI_SM,
                             any_working ? tk.accent : tk.text_tertiary,
@@ -1177,6 +1244,9 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
     };
     trim_body(H.sidebar_projects, b_projects);
     trim_body(H.sidebar_project_new, b_project_new);
+    trim_body(H.sidebar_project_terminal, b_project_term);
+    trim_body(H.sidebar_project_review, b_project_rev);
+    trim_body(H.sidebar_project_pin, b_project_pin);
     trim_body(H.sidebar_threads, b_threads);
     trim_body(H.sidebar_thread_pin, b_pin);
     trim_body(H.sidebar_thread_archive, b_archive);
@@ -1290,21 +1360,22 @@ void ShellView::Impl::render_sidebar_settings(IRenderer& r, float x, float& y, f
     const Point mp = mouse;
     const Rect panel = layout.sidebar;
 
-    r.push_clipped_text("Settings", {x + 4.f, y, w - 8.f, shell::kSidebarHeaderHeight},
+    r.push_clipped_text(tr(st, "Settings", "設定"), {x + 4.f, y, w - 8.f, shell::kSidebarHeaderHeight},
                         16.f, tk.foreground, FontStyle::UiBold, true);
     y += shell::kSidebarHeaderHeight + 6.f;
 
     struct SettingsNavDef {
         SettingsTab tab;
-        const char* label;
+        const char* en;
+        const char* ja;
         IconId icon;
     };
     static constexpr SettingsNavDef kNav[] = {
-        {SettingsTab::General, "General", IconId::Settings},
-        {SettingsTab::Providers, "Providers", IconId::Plugins},
-        {SettingsTab::Models, "Models", IconId::Sparkles},
-        {SettingsTab::Permissions, "Permissions", IconId::Shield},
-        {SettingsTab::Appearance, "Appearance", IconId::Sun},
+        {SettingsTab::General, "General", "一般", IconId::Settings},
+        {SettingsTab::Providers, "Providers", "プロバイダ", IconId::Plugins},
+        {SettingsTab::Models, "Models", "モデル", IconId::Sparkles},
+        {SettingsTab::Permissions, "Permissions", "権限", IconId::Shield},
+        {SettingsTab::Appearance, "Appearance", "外観", IconId::Sun},
     };
     for (const auto& def : kNav) {
         const Rect row{x, y, w, 30.f};
@@ -1318,7 +1389,7 @@ void ShellView::Impl::render_sidebar_settings(IRenderer& r, float x, float& y, f
         const Color fg =
             active ? tk.foreground : (hovered ? tk.foreground : tk.text_secondary);
         r.draw_icon(def.icon, {row.x + 7.f, row.y + 7.f, 16.f, 16.f}, fg);
-        r.push_clipped_text(def.label, {row.x + 30.f, row.y, w - 36.f, row.h}, metrics::TEXT_UI,
+        r.push_clipped_text(tr(st, def.en, def.ja), {row.x + 30.f, row.y, w - 36.f, row.h}, metrics::TEXT_UI,
                             fg, active ? FontStyle::UiSemiBold : FontStyle::Ui, true);
         H.settings_rows.push_back({row, def.tab});
         y += row.h + 2.f;
@@ -1330,7 +1401,7 @@ void ShellView::Impl::render_sidebar_settings(IRenderer& r, float x, float& y, f
     if (hovered) r.push_quad(back, tk.list_hover, metrics::RADIUS_MD);
     r.draw_icon(IconId::ChevronLeft, {back.x + 7.f, back.y + 7.f, 16.f, 16.f},
                 hovered ? tk.foreground : tk.text_secondary);
-    r.push_clipped_text("Back to workspace", {back.x + 30.f, back.y, w - 36.f, back.h},
+    r.push_clipped_text(tr(st, "Back to workspace", "ワークスペースに戻る"), {back.x + 30.f, back.y, w - 36.f, back.h},
                         metrics::TEXT_UI, hovered ? tk.foreground : tk.text_secondary,
                         FontStyle::UiMedium, true);
     H.settings_back = back;
@@ -1409,6 +1480,34 @@ bool ShellView::Impl::event_sidebar(const InputEvent& ev) {
             if (H.sidebar_filter.contains(p)) {
                 st.search_focused = true;
                 return true;
+            }
+            for (const auto& h : H.sidebar_project_pin) {
+                if (h.rect.contains(p)) {
+                    st.toggle_pin_project(h.key);
+                    return true;
+                }
+            }
+            for (const auto& h : H.sidebar_project_terminal) {
+                if (h.rect.contains(p)) {
+                    const std::filesystem::path dir(h.key);
+                    std::error_code ec;
+                    if (std::filesystem::is_directory(dir, ec)) st.active_cwd = dir;
+                    (void)st.create_new_thread(dir);
+                    st.right_tab = RightTab::Terminal;
+                    st.right_dock_open = true;
+                    return true;
+                }
+            }
+            for (const auto& h : H.sidebar_project_review) {
+                if (h.rect.contains(p)) {
+                    const std::filesystem::path dir(h.key);
+                    std::error_code ec;
+                    if (std::filesystem::is_directory(dir, ec)) st.active_cwd = dir;
+                    (void)st.create_new_thread(dir);
+                    st.right_tab = RightTab::Diff;
+                    st.right_dock_open = true;
+                    return true;
+                }
             }
             for (const auto& h : H.sidebar_project_new) {
                 if (h.rect.contains(p)) {
@@ -1580,6 +1679,10 @@ bool ShellView::Impl::event_sidebar(const InputEvent& ev) {
             return false;
         case InputEvent::Type::KeyDown:
             if (!approval_reason_run_id.empty()) {
+                if (!sidebar_ime_marked.empty()) {
+                    if (ev.key == KeyCode::Escape) sidebar_ime_marked.clear();
+                    return true;
+                }
                 // Inline approval-reason input captures all typing while open.
                 if (ev.key == KeyCode::Escape) {
                     close_approval_reason();
@@ -1614,8 +1717,13 @@ bool ShellView::Impl::event_sidebar(const InputEvent& ev) {
                 return true;  // consume other keys while the field is focused
             }
             if (!renaming_id.empty()) {
+                if (!sidebar_ime_marked.empty()) {
+                    if (ev.key == KeyCode::Escape) sidebar_ime_marked.clear();
+                    return true;
+                }
                 if (ev.key == KeyCode::Escape) {
                     renaming_id.clear();
+                    sidebar_ime_marked.clear();
                 } else if (ev.key == KeyCode::Enter) {
                     commit_rename();
                 } else if (ev.key == KeyCode::Backspace) {
@@ -1628,9 +1736,14 @@ bool ShellView::Impl::event_sidebar(const InputEvent& ev) {
                 return true;
             }
             if (st.search_focused) {
+                if (!sidebar_ime_marked.empty()) {
+                    if (ev.key == KeyCode::Escape) sidebar_ime_marked.clear();
+                    return true;
+                }
                 if (ev.key == KeyCode::Escape) {
                     st.search_focused = false;
                     st.sidebar_filter.clear();
+                    sidebar_ime_marked.clear();
                     return true;
                 }
                 if (ev.key == KeyCode::Backspace) {
@@ -1639,21 +1752,48 @@ bool ShellView::Impl::event_sidebar(const InputEvent& ev) {
                 }
                 if (ev.key == KeyCode::Enter) {
                     st.search_focused = false;
+                    sidebar_ime_marked.clear();
                     return true;
                 }
             }
             return false;
         case InputEvent::Type::TextInput:
             if (!approval_reason_run_id.empty()) {
+                sidebar_ime_marked.clear();
                 approval_reason_buf += ev.text;
                 return true;
             }
             if (!renaming_id.empty()) {
+                sidebar_ime_marked.clear();
                 rename_buf += ev.text;
                 return true;
             }
             if (st.search_focused) {
+                sidebar_ime_marked.clear();
                 st.sidebar_filter += ev.text;
+                return true;
+            }
+            return false;
+        case InputEvent::Type::ImeMarkedText:
+            if (!approval_reason_run_id.empty() || !renaming_id.empty() || st.search_focused) {
+                sidebar_ime_marked = ev.text;
+                return true;
+            }
+            return false;
+        case InputEvent::Type::ImeUnmark:
+            if (!approval_reason_run_id.empty()) {
+                approval_reason_buf += sidebar_ime_marked;
+                sidebar_ime_marked.clear();
+                return true;
+            }
+            if (!renaming_id.empty()) {
+                rename_buf += sidebar_ime_marked;
+                sidebar_ime_marked.clear();
+                return true;
+            }
+            if (st.search_focused) {
+                st.sidebar_filter += sidebar_ime_marked;
+                sidebar_ime_marked.clear();
                 return true;
             }
             return false;
@@ -1669,29 +1809,42 @@ namespace greencode::ui {
 namespace {
 constexpr float kMenuW = 208.f;
 constexpr float kMenuRowH = 28.f;
-const char* menu_label(const std::string& id, const SessionMeta& m, bool confirm_delete) {
-    if (id == "open") return "Open";
-    if (id == "pin") return m.pinned ? "Unpin" : "Pin";
-    if (id == "rename") return "Rename";
-    if (id == "unread") return m.unread ? "Mark as read" : "Mark as unread";
-    if (id == "snooze") return "Snooze…";
-    if (id == "unsnooze") return "Unsnooze";
-    if (id == "snooze:back") return "Back";
-    if (id == "snooze:1h") return "In 1 hour";
-    if (id == "snooze:3h") return "In 3 hours";
-    if (id == "snooze:tonight") return "Tonight";
-    if (id == "snooze:tomorrow") return "Tomorrow morning";
-    if (id == "snooze:week") return "Next week";
-    if (id == "snooze:custom") return "Custom…";
-    if (id == "copy_id") return "Copy thread ID";
-    if (id == "archive") return "Archive";
-    if (id == "delete") return confirm_delete ? "Click again to delete" : "Delete";
+const char* menu_label(const AppState& st, const std::string& id, const SessionMeta& m, bool confirm_delete) {
+    if (id == "open") return tr(st, "Open", "開く");
+    if (id == "pin") return m.pinned ? tr(st, "Unpin", "ピン留め解除") : tr(st, "Pin", "ピン留め");
+    if (id == "rename") return tr(st, "Rename thread", "名前を変更");
+    if (id == "unread") return m.unread ? tr(st, "Mark read", "既読にする") : tr(st, "Mark unread", "未読にする");
+    if (id == "snooze") return tr(st, "Snooze", "スヌーズ");
+    if (id == "unsnooze") return tr(st, "Unsnooze", "スヌーズ解除");
+    if (id == "handoff") return tr(st, "Handoff", "引き継ぐ");
+    if (id == "fork") return tr(st, "Fork", "フォーク");
+    if (id == "fork:plain") return tr(st, "Fork thread", "スレッドをフォーク");
+    if (id == "fork:worktree") return tr(st, "Fork in worktree", "Worktree でフォーク");
+    if (id == "copy") return tr(st, "Copy", "コピー");
+    if (id == "copy_id") return tr(st, "Copy thread ID", "スレッド ID をコピー");
+    if (id == "copy_md") return tr(st, "Copy as Markdown", "Markdown でコピー");
+    if (id == "copy_path") return tr(st, "Copy project path", "パスをコピー");
+    if (id == "copy_link") return tr(st, "Copy greencode:// link", "リンクをコピー");
+    if (id == "open_terminal") return tr(st, "Open Path in Terminal", "ターミナルで開く");
+    if (id == "hub") return tr(st, "Continue as a hub", "ハブとして続ける");
+    if (id == "back" || id == "snooze:back") return tr(st, "Back", "戻る");
+    if (id == "snooze:1h") return tr(st, "In 1 hour", "1時間後");
+    if (id == "snooze:3h") return tr(st, "In 3 hours", "3時間後");
+    if (id == "snooze:tonight") return tr(st, "Tonight", "今夜");
+    if (id == "snooze:tomorrow") return tr(st, "Tomorrow morning", "明朝");
+    if (id == "snooze:week") return tr(st, "Next week", "来週");
+    if (id == "snooze:custom") return tr(st, "Custom…", "カスタム…");
+    if (id == "archive") return tr(st, "Archive", "アーカイブ");
+    if (id == "delete") return confirm_delete ? tr(st, "Click again to delete", "もう一度クリックで削除")
+                                              : tr(st, "Delete", "削除");
+    if (id.rfind("handoff:", 0) == 0) return id.c_str() + 8;
     return "";
 }
 
 // Separator hairline above these rows (visual grouping inside the menu).
 bool menu_separator_before(const std::string& id) {
-    return id == "archive" || id == "snooze:1h";
+    return id == "snooze" || id == "handoff" || id == "copy_id" || id == "hub" ||
+           id == "archive" || id == "snooze:1h";
 }
 }  // namespace
 
@@ -1700,6 +1853,9 @@ void ShellView::Impl::close_thread_menu() {
     menu_confirm_delete = false;
     menu_snooze_mode = false;
     menu_snooze_custom = false;
+    menu_handoff_mode = false;
+    menu_fork_mode = false;
+    menu_copy_mode = false;
     snooze_buf.clear();
 }
 
@@ -1707,6 +1863,7 @@ void ShellView::Impl::close_approval_reason() {
     approval_reason_run_id.clear();
     approval_reason_choice.clear();
     approval_reason_buf.clear();
+    sidebar_ime_marked.clear();
 }
 
 void ShellView::Impl::render_thread_menu(IRenderer& r) {
@@ -1719,11 +1876,14 @@ void ShellView::Impl::render_thread_menu(IRenderer& r) {
         close_thread_menu();
         return;
     }
+    const float appear = appear_progress(r, thread_menu_appear, 0x0A11CE12ull, 32.f);
+    const FadeSlide layer(r, appear, 0.f, 2.f);
     const bool snoozed = thread_is_snoozed(*meta, unix_time_ms());
 
     // Row list for the current menu level: main actions, the snooze preset
     // drill-in, or (menu_snooze_custom) an inline duration input instead.
     std::vector<MenuItem> items;
+    std::vector<std::string> handoff_ids;
     if (menu_snooze_mode) {
         items = {
             {"snooze:back", IconId::ChevronLeft}, {"snooze:1h", IconId::Clock},
@@ -1731,14 +1891,41 @@ void ShellView::Impl::render_thread_menu(IRenderer& r) {
             {"snooze:tomorrow", IconId::Sun},     {"snooze:week", IconId::Clock},
             {"snooze:custom", IconId::MoreDots},
         };
+    } else if (menu_handoff_mode) {
+        items.push_back({"back", IconId::ChevronLeft});
+        for (const std::string& m : state.cfg.all_picker_models()) {
+            handoff_ids.push_back("handoff:" + m);
+            items.push_back({handoff_ids.back().c_str(), IconId::Zap});
+            if (handoff_ids.size() >= 10) break;
+        }
+    } else if (menu_fork_mode) {
+        items = {
+            {"back", IconId::ChevronLeft},
+            {"fork:plain", IconId::Fork},
+            {"fork:worktree", IconId::GitBranch},
+        };
+    } else if (menu_copy_mode) {
+        items = {
+            {"back", IconId::ChevronLeft},
+            {"copy_id", IconId::Copy},
+            {"copy_md", IconId::File},
+            {"copy_path", IconId::Folder},
+            {"copy_link", IconId::ExternalOpen},
+        };
     } else {
         items = {
-            {"open", IconId::ExternalOpen}, {"pin", IconId::Pin},
-            {"rename", IconId::NewThread},  {"unread", IconId::Eye},
+            {"rename", IconId::NewThread},
+            {"pin", IconId::Pin},
+            {"unread", IconId::Eye},
             {"snooze", IconId::Clock},
         };
         if (snoozed) items.push_back({"unsnooze", IconId::Sun});
+        items.push_back({"handoff", IconId::Zap});
+        items.push_back({"fork", IconId::Fork});
         items.push_back({"copy_id", IconId::Copy});
+        items.push_back({"copy", IconId::Copy});
+        items.push_back({"open_terminal", IconId::Terminal});
+        items.push_back({"hub", IconId::Workflows});
         items.push_back({"archive", IconId::Archive});
         items.push_back({"delete", IconId::Close});
     }
@@ -1756,7 +1943,7 @@ void ShellView::Impl::render_thread_menu(IRenderer& r) {
     const Size vp = layout.viewport;
     if (card.right() > vp.w - 8.f) card.x = vp.w - 8.f - card.w;
     if (card.bottom() > vp.h - 8.f) card.y = std::max(8.f, vp.h - 8.f - card.h);
-    r.push_quad(card, tk.popover_bg, metrics::RADIUS_LG, 1.f, tk.popover_border, 18.f);
+    r.push_quad(card, tk.popover_bg, metrics::RADIUS_LG, 1.f, tk.popover_border, 12.f);
     H.thread_menu_card = card;
 
     float y = card.y + 4.f;
@@ -1772,11 +1959,12 @@ void ShellView::Impl::render_thread_menu(IRenderer& r) {
         const Color fg = empty ? tk.text_tertiary : tk.foreground;
         r.push_clipped_text(shown, {field.x + 6.f, field.y, field.w - 12.f, field.h},
                             metrics::TEXT_UI_SM, fg, FontStyle::Ui, true);
-        if (std::fmod(r.animation_time(), 1.f) < 0.5f) {
+        {
+            const float caret_a = caret_blink(r, r.animation_time());
             const float tw = r.measure_text(snooze_buf, metrics::TEXT_UI_SM, FontStyle::Ui).w;
             r.push_quad({std::min(field.x + 6.f + tw, field.right() - 4.f), field.y + 4.f, 1.5f,
                          field.h - 8.f},
-                        tk.accent);
+                        tk.accent.mul_alpha(caret_a));
         }
         if (state.window) state.window->set_ime_rect(field);
         H.thread_menu_custom_field = field;
@@ -1798,9 +1986,13 @@ void ShellView::Impl::render_thread_menu(IRenderer& r) {
         if (row.contains(mouse)) r.push_quad(row, tk.list_hover, metrics::RADIUS_SM);
         const Color fg = danger ? tk.destructive : tk.foreground;
         r.draw_icon(item.icon, {row.x + 8.f, row.y + 7.f, 14.f, 14.f}, danger ? tk.destructive : tk.text_secondary);
-        r.push_clipped_text(menu_label(id, *meta, menu_confirm_delete),
-                            {row.x + 30.f, row.y, row.w - 34.f, row.h}, metrics::TEXT_UI_SM, fg,
-                            FontStyle::Ui, true);
+        const bool is_sub = (id == "snooze" || id == "handoff" || id == "fork" || id == "copy");
+        r.push_clipped_text(menu_label(state, id, *meta, menu_confirm_delete),
+                            {row.x + 30.f, row.y, row.w - (is_sub ? 48.f : 34.f), row.h},
+                            metrics::TEXT_UI_SM, fg, FontStyle::Ui, true);
+        if (is_sub) {
+            r.draw_icon(IconId::ChevronRightSm, {row.right() - 18.f, row.y + 9.f, 10.f, 10.f}, tk.text_tertiary);
+        }
         H.thread_menu_items.push_back({row, id});
         y += kMenuRowH;
     }
@@ -1849,12 +2041,14 @@ bool ShellView::Impl::event_thread_menu(const InputEvent& ev) {
     }
 
     if (ev.type == InputEvent::Type::KeyDown && ev.key == KeyCode::Escape) {
-        if (menu_snooze_mode) {
-            menu_snooze_mode = false;  // back to the main menu level
-        } else {
-            close_thread_menu();
+        if (ev.key == KeyCode::Escape) {
+            if (menu_snooze_mode || menu_handoff_mode || menu_fork_mode || menu_copy_mode) {
+                menu_snooze_mode = menu_handoff_mode = menu_fork_mode = menu_copy_mode = false;
+            } else {
+                close_thread_menu();
+            }
+            return true;
         }
-        return true;
     }
     if (ev.type != InputEvent::Type::MouseDown) return false;
     for (const auto& h : H.thread_menu_items) {
@@ -1864,8 +2058,20 @@ bool ShellView::Impl::event_thread_menu(const InputEvent& ev) {
             menu_snooze_mode = true;
             return true;
         }
-        if (h.key == "snooze:back") {
-            menu_snooze_mode = false;
+        if (h.key == "handoff") {
+            menu_handoff_mode = true;
+            return true;
+        }
+        if (h.key == "fork") {
+            menu_fork_mode = true;
+            return true;
+        }
+        if (h.key == "copy") {
+            menu_copy_mode = true;
+            return true;
+        }
+        if (h.key == "snooze:back" || h.key == "back") {
+            menu_snooze_mode = menu_handoff_mode = menu_fork_mode = menu_copy_mode = false;
             return true;
         }
         if (h.key == "snooze:custom") {
@@ -1906,7 +2112,39 @@ void ShellView::Impl::thread_action(const std::string& id, const std::string& ac
         save();
     } else if (action == "copy_id") {
         if (st.window) st.window->clipboard_set(id);
-        st.push_toast("Copied thread ID");
+        st.push_toast(tr(st, "Copied thread ID", "スレッド ID をコピーしました"));
+    } else if (action == "copy_path") {
+        if (st.window) st.window->clipboard_set(m->cwd.string());
+        st.push_toast(tr(st, "Copied project path", "パスをコピーしました"));
+    } else if (action == "copy_link") {
+        if (st.window) st.window->clipboard_set("greencode://thread/" + id);
+        st.push_toast(tr(st, "Copied link", "リンクをコピーしました"));
+    } else if (action == "copy_md") {
+        std::string md = "# " + (m->title.empty() ? std::string("Thread") : m->title) + "\n\n";
+        if (auto rit = st.runtimes.find(id); rit != st.runtimes.end() && rit->second) {
+            for (const auto& t : rit->second->turns) {
+                md += t.kind == TranscriptTurn::Kind::User ? "## User\n" : "## Assistant\n";
+                md += t.text + "\n\n";
+            }
+        }
+        if (st.window) st.window->clipboard_set(md);
+        st.push_toast(tr(st, "Copied as Markdown", "Markdown でコピーしました"));
+    } else if (action == "open_terminal") {
+        st.open_thread(id);
+        st.right_tab = RightTab::Terminal;
+        st.right_dock_open = true;
+    } else if (action == "fork:plain") {
+        st.open_thread(id);
+        (void)st.fork_active_thread();
+    } else if (action == "fork:worktree") {
+        (void)st.create_worktree_thread(m->cwd);
+    } else if (action == "hub") {
+        (void)hub_bind_thread(st, m->cwd, id, HubAppearance{});
+    } else if (action.rfind("handoff:", 0) == 0) {
+        const std::string model = action.substr(8);
+        st.open_thread(id);
+        st.set_active_model(model);
+        st.push_toast(tr(st, "Handed off", "モデルを引き継ぎました"), model);
     } else if (action == "unsnooze" || action.rfind("snooze:", 0) == 0) {
         // Snooze presets / wake: mutate + persist via the shared helpers.
         snooze_action_apply(st, id, action);
@@ -1941,6 +2179,7 @@ void ShellView::Impl::thread_action(const std::string& id, const std::string& ac
 
 void ShellView::Impl::commit_rename() {
     const std::string id = std::exchange(renaming_id, std::string{});
+    sidebar_ime_marked.clear();
     std::string title = rename_buf;
     const auto b = title.find_first_not_of(" \t");
     const auto e = title.find_last_not_of(" \t");
@@ -2003,17 +2242,21 @@ void ShellView::Impl::render_hub_confirm(IRenderer& r) {
     H.hub_confirm_cancel = Rect{};
     if (hub_confirm_remove_id.empty()) return;
 
+    const float appear = appear_progress(r, hub_confirm_appear, 0x0A11CE13ull, 32.f);
     const Theme& tk = r.theme();
     const Size vp = layout.viewport;
     const Point mp = mouse;
 
-    // Dim backdrop + centered card.
+    // Dim backdrop (fades in place; the card itself settles down from 4px).
+    r.push_alpha(appear);
     r.push_quad({0.f, 0.f, vp.w, vp.h}, Color::hex(0x000000, 0.45f));
+    r.pop_alpha();
+    const FadeSlide layer(r, appear, 0.f, 4.f);
     const float card_w = std::min(420.f, vp.w - 40.f);
     const float card_h = 176.f;
     const Rect card{(vp.w - card_w) * 0.5f, std::max(96.f, vp.h * 0.5f - card_h * 0.5f), card_w,
                     card_h};
-    r.push_quad(card, tk.popover_bg, metrics::RADIUS_XL, 1.f, tk.popover_border, 24.f);
+    r.push_quad(card, tk.popover_bg, metrics::RADIUS_XL, 1.f, tk.popover_border, 16.f);
     H.hub_confirm_card = card;
 
     r.push_clipped_text("Remove hub?", {card.x + 20.f, card.y + 16.f, card.w - 40.f, 20.f},

@@ -484,7 +484,7 @@ void reconcile_committed_queues(const std::shared_ptr<Book>& book) {
         if (!latest) continue;  // deleted during recovery; nothing to resurrect
         bool has_marker = false;
         for (const auto& queued : latest.value().queue) {
-            if (pr_watch_desktop_wake_event_id(queued)) {
+            if (pr_watch_desktop_wake_event_id(queued.text)) {
                 has_marker = true;
                 break;
             }
@@ -499,8 +499,8 @@ void reconcile_committed_queues(const std::shared_ptr<Book>& book) {
         const auto committed = committed_wake_ids(full.value().messages);
         auto& queue = latest.value().queue;
         const size_t before = queue.size();
-        queue.erase(std::remove_if(queue.begin(), queue.end(), [&](const std::string& prompt) {
-            const auto id = pr_watch_desktop_wake_event_id(prompt);
+        queue.erase(std::remove_if(queue.begin(), queue.end(), [&](const QueuedTurn& prompt) {
+            const auto id = pr_watch_desktop_wake_event_id(prompt.text);
             return id && committed.count(*id) != 0;
         }), queue.end());
         if (queue.size() == before) continue;
@@ -977,7 +977,7 @@ PrepareResult prepare_wake(AppState& state,
     bool route_failed = false;
     std::string mutation_error;
     auto mutated = runtime->agent->mutate_queue(
-        [&](std::vector<std::string>& queue, const SessionMeta& latest) -> Result<void> {
+        [&](std::vector<QueuedTurn>& queue, const SessionMeta& latest) -> Result<void> {
             auto route = validate_route(latest);
             if (!route) {
                 route_failed = true;
@@ -1005,8 +1005,8 @@ PrepareResult prepare_wake(AppState& state,
                                  " changed during wake preparation; retrying with a fresh snapshot";
                 return Result<void>::failure(mutation_error);
             }
-            auto matches = [&](const std::string& candidate) {
-                const auto marker = pr_watch_desktop_wake_event_id(candidate);
+            auto matches = [&](const QueuedTurn& candidate) {
+                const auto marker = pr_watch_desktop_wake_event_id(candidate.text);
                 return marker && *marker == id;
             };
 
@@ -1017,7 +1017,7 @@ PrepareResult prepare_wake(AppState& state,
             } else if (std::none_of(queue.begin(), queue.end(), matches)) {
                 // mutate_queue returns only after this exact latest generation
                 // is saved, so a successful return is also durability proof.
-                queue.push_back(prompt);
+                queue.emplace_back(prompt);
             }
             return Result<void>::success();
         });
@@ -1055,7 +1055,7 @@ PrepareResult prepare_wake(AppState& state,
     prep.prompt = prompt;
     prep.already_committed = committed;
     prep.queue_front = !committed && !queue.empty() &&
-                       pr_watch_desktop_wake_event_id(queue.front()).value_or("") == id;
+                       pr_watch_desktop_wake_event_id(queue.front().text).value_or("") == id;
     return PrepareResult::Ready;
 }
 
@@ -1475,12 +1475,12 @@ bool pr_watch_desktop_user_message_committed(AppState& state,
     if (state.is_ephemeral_draft(thread_id) || agent->is_ephemeral()) return false;
     bool removed = false;
     auto mutated = agent->mutate_queue(
-        [&](std::vector<std::string>& queue, const SessionMeta& latest) -> Result<void> {
+        [&](std::vector<QueuedTurn>& queue, const SessionMeta& latest) -> Result<void> {
             if (latest.id != thread_id)
                 return Result<void>::failure("session identity changed during PR marker cleanup");
             const size_t before = queue.size();
-            queue.erase(std::remove_if(queue.begin(), queue.end(), [&](const std::string& candidate) {
-                            return pr_watch_desktop_wake_event_id(candidate).value_or("") == *id;
+            queue.erase(std::remove_if(queue.begin(), queue.end(), [&](const QueuedTurn& candidate) {
+                            return pr_watch_desktop_wake_event_id(candidate.text).value_or("") == *id;
                         }),
                         queue.end());
             removed = queue.size() != before;

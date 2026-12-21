@@ -16,6 +16,7 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <set>
@@ -43,6 +44,8 @@ struct RuntimeBook {
     std::vector<std::string> lru_oldest_first;
     std::map<std::string, uint64_t> turn_started_ms;
     std::map<std::string, size_t> pending_user_commits;
+    std::map<std::string, std::map<std::string, std::vector<TurnFileEdit>>> pending_tool_edits;
+    std::map<std::string, std::map<std::string, std::pair<int, int>>> pre_turn_git_stats;
 };
 
 std::mutex g_book_mu;
@@ -64,6 +67,61 @@ void book_forget(AppState* st, const std::string& id) {
     v.erase(std::remove(v.begin(), v.end(), id), v.end());
     b.turn_started_ms.erase(id);
     b.pending_user_commits.erase(id);
+    b.pending_tool_edits.erase(id);
+    b.pre_turn_git_stats.erase(id);
+}
+
+void book_stash_tool_edits(AppState* st, const std::string& sid, const std::string& tool_id,
+                           std::vector<TurnFileEdit> edits) {
+    if (tool_id.empty() || edits.empty()) return;
+    std::lock_guard<std::mutex> lk(g_book_mu);
+    g_books[st].pending_tool_edits[sid][tool_id] = std::move(edits);
+}
+
+std::vector<TurnFileEdit> book_take_tool_edits(AppState* st, const std::string& sid,
+                                               const std::string& tool_id) {
+    if (tool_id.empty()) return {};
+    std::lock_guard<std::mutex> lk(g_book_mu);
+    auto it = g_books.find(st);
+    if (it == g_books.end()) return {};
+    auto sit = it->second.pending_tool_edits.find(sid);
+    if (sit == it->second.pending_tool_edits.end()) return {};
+    auto tit = sit->second.find(tool_id);
+    if (tit == sit->second.end()) return {};
+    std::vector<TurnFileEdit> out = std::move(tit->second);
+    sit->second.erase(tit);
+    return out;
+}
+
+void book_set_pre_turn_git(AppState* st, const std::string& sid,
+                           std::map<std::string, std::pair<int, int>> snap) {
+    std::lock_guard<std::mutex> lk(g_book_mu);
+    g_books[st].pre_turn_git_stats[sid] = std::move(snap);
+}
+
+std::optional<std::map<std::string, std::pair<int, int>>> book_take_pre_turn_git(
+    AppState* st, const std::string& sid) {
+    std::lock_guard<std::mutex> lk(g_book_mu);
+    auto it = g_books.find(st);
+    if (it == g_books.end()) return std::nullopt;
+    auto& m = it->second.pre_turn_git_stats;
+    auto fit = m.find(sid);
+    if (fit == m.end()) return std::nullopt;
+    auto out = std::move(fit->second);
+    m.erase(fit);
+    return out;
+}
+
+void book_snapshot_turn_git(AppState* st, const std::string& sid,
+                            const std::filesystem::path& cwd) {
+    if (cwd.empty() || !git::is_repo(cwd)) return;
+    auto res = git::status(cwd);
+    if (!res) return;
+    std::map<std::string, std::pair<int, int>> snap;
+    for (const auto& f : res.value().files) {
+        snap[f.path] = {f.additions, f.deletions};
+    }
+    book_set_pre_turn_git(st, sid, std::move(snap));
 }
 
 void book_set_turn_start(AppState* st, const std::string& id, uint64_t ms) {
@@ -387,10 +445,306 @@ void settle_answer(TranscriptTurn& t) {
     }
 }
 
+std::string to_lower_ascii(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    return out;
+}
+
+std::string normalize_edit_path(const std::filesystem::path& cwd, std::string_view raw) {
+    if (raw.empty()) return {};
+    std::string s(raw);
+    std::filesystem::path p(s);
+    if (!cwd.empty() && p.is_absolute()) {
+        std::error_code ec;
+        std::filesystem::path rel = std::filesystem::relative(p.lexically_normal(), cwd.lexically_normal(), ec);
+        if (!ec && !rel.empty()) {
+            const std::string rs = rel.generic_string();
+            if (rs.rfind("..", 0) != 0) s = rs;
+        }
+    } else {
+        s = p.lexically_normal().generic_string();
+    }
+    while (s.rfind("./", 0) == 0) s.erase(0, 2);
+    return s;
+}
+
+std::vector<std::string_view> split_diff_lines(std::string_view s) {
+    std::vector<std::string_view> lines;
+    if (s.empty()) return lines;
+    size_t pos = 0;
+    while (pos < s.size()) {
+        const size_t nl = s.find('\n', pos);
+        if (nl == std::string_view::npos) {
+            lines.push_back(s.substr(pos));
+            break;
+        }
+        lines.push_back(s.substr(pos, nl - pos));
+        pos = nl + 1;
+    }
+    return lines;
+}
+
+void compute_string_edit_stats(std::string_view old_s, std::string_view new_s,
+                               int& out_add, int& out_del, std::string& out_diff) {
+    const auto old_lines = split_diff_lines(old_s);
+    const auto new_lines = split_diff_lines(new_s);
+    const size_t min_n = std::min(old_lines.size(), new_lines.size());
+    size_t prefix = 0;
+    while (prefix < min_n && old_lines[prefix] == new_lines[prefix]) ++prefix;
+    size_t suffix = 0;
+    while (suffix < min_n - prefix &&
+           old_lines[old_lines.size() - 1 - suffix] == new_lines[new_lines.size() - 1 - suffix]) {
+        ++suffix;
+    }
+    const size_t old_end = old_lines.size() - suffix;
+    const size_t new_end = new_lines.size() - suffix;
+    out_del = static_cast<int>(old_end - prefix);
+    out_add = static_cast<int>(new_end - prefix);
+
+    if (out_add == 0 && out_del == 0) {
+        out_diff.clear();
+        return;
+    }
+    const size_t ctx_before = prefix > 0 ? 1 : 0;
+    const size_t ctx_after = suffix > 0 ? 1 : 0;
+    const size_t hunk_old_len = (old_end - prefix) + ctx_before + ctx_after;
+    const size_t hunk_new_len = (new_end - prefix) + ctx_before + ctx_after;
+    const size_t start_line = prefix + 1 - ctx_before;
+    std::string d = "@@ -" + std::to_string(start_line) + "," + std::to_string(hunk_old_len) +
+                    " +" + std::to_string(start_line) + "," + std::to_string(hunk_new_len) + " @@\n";
+    size_t emitted = 1;
+    constexpr size_t kMaxDiffLines = 60;
+    if (ctx_before > 0 && emitted < kMaxDiffLines) {
+        d += " ";
+        d += old_lines[prefix - 1];
+        d += "\n";
+        ++emitted;
+    }
+    for (size_t i = prefix; i < old_end && emitted < kMaxDiffLines; ++i, ++emitted) {
+        d += "-";
+        d += old_lines[i];
+        d += "\n";
+    }
+    for (size_t i = prefix; i < new_end && emitted < kMaxDiffLines; ++i, ++emitted) {
+        d += "+";
+        d += new_lines[i];
+        d += "\n";
+    }
+    if (ctx_after > 0 && emitted < kMaxDiffLines) {
+        d += " ";
+        d += old_lines[old_end];
+        d += "\n";
+    }
+    if (!d.empty() && d.back() == '\n') d.pop_back();
+    out_diff = std::move(d);
+}
+
+std::string first_json_str(const Json& obj, std::initializer_list<const char*> keys) {
+    if (!obj.is_object()) return {};
+    for (const char* k : keys) {
+        const std::string v = obj.get_str(k);
+        if (!v.empty()) return v;
+    }
+    return {};
+}
+
+std::vector<TurnFileEdit> extract_tool_edits(const std::string& tool_name, const Json& input,
+                                             const std::filesystem::path& cwd) {
+    std::vector<TurnFileEdit> out;
+    if (!input.is_object()) return out;
+    const std::string name = to_lower_ascii(tool_name);
+
+    if (name == "write" || name == "write_file" || name == "create_file") {
+        const std::string raw = first_json_str(input, {"path", "file_path", "file", "TargetFile"});
+        if (raw.empty()) return out;
+        TurnFileEdit e;
+        e.path = normalize_edit_path(cwd, raw);
+        const std::string content = input.get_str("content");
+        const auto lines = split_diff_lines(content);
+        e.additions = static_cast<int>(lines.size());
+        e.deletions = 0;
+        if (!lines.empty()) {
+            std::string d = "@@ -0,0 +1," + std::to_string(lines.size()) + " @@\n";
+            const size_t cap = std::min<size_t>(lines.size(), 59);
+            for (size_t i = 0; i < cap; ++i) {
+                d += "+";
+                d += lines[i];
+                d += "\n";
+            }
+            if (!d.empty() && d.back() == '\n') d.pop_back();
+            e.diff = std::move(d);
+        }
+        out.push_back(std::move(e));
+        return out;
+    }
+    if (name == "edit" || name == "edit_file" || name == "str_replace_editor") {
+        const std::string raw = first_json_str(input, {"path", "file_path", "file", "TargetFile"});
+        if (raw.empty()) return out;
+        const bool has_old_new = (input["old_string"].is_string() && input["new_string"].is_string()) ||
+                                 (input["old_str"].is_string() && input["new_str"].is_string());
+        if (!has_old_new) return out;
+        const std::string& old_s = input["old_string"].is_string()
+                                       ? input["old_string"].as_string()
+                                       : input["old_str"].as_string();
+        const std::string& new_s = input["new_string"].is_string()
+                                       ? input["new_string"].as_string()
+                                       : input["new_str"].as_string();
+        TurnFileEdit e;
+        e.path = normalize_edit_path(cwd, raw);
+        compute_string_edit_stats(old_s, new_s, e.additions, e.deletions, e.diff);
+        out.push_back(std::move(e));
+        return out;
+    }
+    if (name == "multi_edit" || name == "multiedit") {
+        const std::string def_path = first_json_str(input, {"path", "file_path", "file"});
+        const Json& arr = input["edits"];
+        if (!arr.is_array()) return out;
+        for (const auto& item : arr.as_array()) {
+            if (!item.is_object()) continue;
+            std::string raw = first_json_str(item, {"path", "file_path", "file"});
+            if (raw.empty()) raw = def_path;
+            if (raw.empty()) continue;
+            if (!item["old_string"].is_string() || !item["new_string"].is_string()) continue;
+            TurnFileEdit e;
+            e.path = normalize_edit_path(cwd, raw);
+            compute_string_edit_stats(item["old_string"].as_string(),
+                                      item["new_string"].as_string(),
+                                      e.additions, e.deletions, e.diff);
+            out.push_back(std::move(e));
+        }
+        return out;
+    }
+    if (name == "replace_file_content") {
+        const std::string raw = first_json_str(input, {"TargetFile", "path", "file_path"});
+        if (raw.empty()) return out;
+        if (!input["TargetContent"].is_string() || !input["ReplacementContent"].is_string()) return out;
+        TurnFileEdit e;
+        e.path = normalize_edit_path(cwd, raw);
+        compute_string_edit_stats(input["TargetContent"].as_string(),
+                                  input["ReplacementContent"].as_string(),
+                                  e.additions, e.deletions, e.diff);
+        out.push_back(std::move(e));
+        return out;
+    }
+    if (name == "multi_replace_file_content") {
+        const std::string raw = first_json_str(input, {"TargetFile", "path", "file_path"});
+        if (raw.empty()) return out;
+        const Json& chunks = input["ReplacementChunks"];
+        if (!chunks.is_array()) return out;
+        for (const auto& ch : chunks.as_array()) {
+            if (!ch.is_object()) continue;
+            if (!ch["TargetContent"].is_string() || !ch["ReplacementContent"].is_string()) continue;
+            TurnFileEdit e;
+            e.path = normalize_edit_path(cwd, raw);
+            compute_string_edit_stats(ch["TargetContent"].as_string(),
+                                      ch["ReplacementContent"].as_string(),
+                                      e.additions, e.deletions, e.diff);
+            out.push_back(std::move(e));
+        }
+        return out;
+    }
+    return out;
+}
+
+void merge_turn_file_edit(std::vector<TurnFileEdit>& list, TurnFileEdit edit) {
+    if (edit.path.empty()) return;
+    for (auto& cur : list) {
+        if (cur.path != edit.path) continue;
+        cur.additions += edit.additions;
+        cur.deletions += edit.deletions;
+        if (!edit.diff.empty() && cur.diff.size() < 4096) {
+            if (!cur.diff.empty()) cur.diff += "\n";
+            const size_t room = 4096 - cur.diff.size();
+            if (edit.diff.size() <= room) cur.diff += edit.diff;
+            else cur.diff.append(edit.diff, 0, room);
+        }
+        return;
+    }
+    list.push_back(std::move(edit));
+}
+
+bool is_subagent_tool_name(std::string_view name) {
+    return name == "spawn_subagent" || name == "delegate_task" ||
+           name == "Agent" || name == "Task" ||
+           name == "invoke_subagent" || name == "subagent";
+}
+
+void populate_subagent_from_input(WorkLogEntry& e, const Json& input, const std::string& tool_name) {
+    if (!is_subagent_tool_name(tool_name)) return;
+    e.is_subagent = true;
+    if (!input.is_object()) return;
+    if (e.subagent_role.empty()) {
+        std::string r = input.get_str("role");
+        if (r.empty()) r = input.get_str("description");
+        if (r.empty()) r = input.get_str("title");
+        e.subagent_role = std::move(r);
+    }
+    if (e.subagent_backend.empty()) {
+        std::string b = input.get_str("backend");
+        if (b.empty()) b = input.get_str("harness");
+        if (b.empty()) b = "native";
+        e.subagent_backend = std::move(b);
+    }
+    if (e.subagent_model.empty()) {
+        e.subagent_model = input.get_str("model");
+    }
+    if (e.summary.empty()) {
+        std::string p = input.get_str("prompt");
+        if (p.empty()) p = input.get_str("task");
+        if (!p.empty()) e.summary = shell::one_line(p);
+    }
+}
+
+void parse_subagent_output_header(WorkLogEntry& e) {
+    if (!e.is_subagent || e.output.rfind("[subagent ", 0) != 0) return;
+    const size_t close_br = e.output.find(']');
+    if (close_br == std::string::npos || close_br > 320) return;
+    const std::string_view hdr(e.output.data() + 10, close_br - 10);
+    size_t pos = 0;
+    while (pos < hdr.size()) {
+        while (pos < hdr.size() && hdr[pos] == ' ') ++pos;
+        if (pos >= hdr.size()) break;
+        const size_t end = hdr.find(' ', pos);
+        const std::string_view tok = (end == std::string_view::npos)
+                                         ? hdr.substr(pos)
+                                         : hdr.substr(pos, end - pos);
+        const size_t eq = tok.find('=');
+        if (eq != std::string_view::npos) {
+            const std::string_view k = tok.substr(0, eq);
+            const std::string_view v = tok.substr(eq + 1);
+            if (k == "session" && !v.empty()) e.subagent_session_id = std::string(v);
+            else if (k == "harness" && !v.empty()) e.subagent_backend = std::string(v);
+            else if (k == "branch" && !v.empty()) e.subagent_branch = std::string(v);
+            else if (k == "role" && !v.empty() && e.subagent_role.empty()) {
+                std::string r(v);
+                std::replace(r.begin(), r.end(), '_', ' ');
+                e.subagent_role = std::move(r);
+            } else if (k == "steps" && !v.empty()) {
+                e.subagent_steps = static_cast<uint32_t>(std::max(0, std::atoi(std::string(v).c_str())));
+            }
+        }
+        if (end == std::string_view::npos) break;
+        pos = end + 1;
+    }
+    size_t body = close_br + 1;
+    if (body < e.output.size() && e.output[body] == '\n') ++body;
+    e.output.erase(0, body);
+}
+
+void sort_turn_file_edits(std::vector<TurnFileEdit>& list) {
+    std::sort(list.begin(), list.end(),
+              [](const TurnFileEdit& a, const TurnFileEdit& b) { return a.path < b.path; });
+}
+
 // Convert a persisted transcript into display turns. Tool-result messages are
 // folded into the originating assistant turn's work logs, and consecutive
 // assistant messages merge into one turn (matching live streaming behavior).
-std::vector<TranscriptTurn> turns_from_messages(const std::vector<Message>& messages) {
+std::vector<TranscriptTurn> turns_from_messages(const std::vector<Message>& messages,
+                                                const std::filesystem::path& cwd = {}) {
     std::map<std::string, const Block*> tool_results;
     for (const auto& m : messages) {
         if (m.role != Role::User) continue;
@@ -420,6 +774,7 @@ std::vector<TranscriptTurn> turns_from_messages(const std::vector<Message>& mess
             turn.kind = TranscriptTurn::Kind::User;
             turn.text = std::move(text);
             turn.image_count = image_count;
+            turn.timestamp_ms = m.timestamp_ms;
             turns.push_back(std::move(turn));
             continue;
         }
@@ -430,9 +785,11 @@ std::vector<TranscriptTurn> turns_from_messages(const std::vector<Message>& mess
         } else {
             TranscriptTurn turn;
             turn.kind = TranscriptTurn::Kind::Assistant;
+            turn.timestamp_ms = m.timestamp_ms;
             turns.push_back(std::move(turn));
             target = &turns.back();
         }
+        if (m.timestamp_ms > 0) target->timestamp_ms = m.timestamp_ms;
         if (asked_ms > 0 && m.timestamp_ms > asked_ms) target->duration_ms = m.timestamp_ms - asked_ms;
         // Persisted failed-turn annotation: an assistant message with empty content
         // whose error string says why the turn failed. Attach it to the target turn,
@@ -463,10 +820,17 @@ std::vector<TranscriptTurn> turns_from_messages(const std::vector<Message>& mess
                     entry.running = false;
                     entry.started_ms = m.timestamp_ms;
                     entry.finished_ms = m.timestamp_ms;
+                    populate_subagent_from_input(entry, b.input, b.name);
                     auto it = tool_results.find(b.id);
                     if (it != tool_results.end()) {
                         entry.output = it->second->text;
                         entry.is_error = it->second->is_error;
+                        parse_subagent_output_header(entry);
+                    }
+                    if (!entry.is_error) {
+                        for (auto& fe : extract_tool_edits(b.name, b.input, cwd)) {
+                            merge_turn_file_edit(target->edited_files, std::move(fe));
+                        }
                     }
                     target->work_logs.push_back(std::move(entry));
                     break;
@@ -477,6 +841,9 @@ std::vector<TranscriptTurn> turns_from_messages(const std::vector<Message>& mess
         }
     }
     if (!turns.empty()) settle_answer(turns.back());
+    for (auto& t : turns) {
+        if (!t.edited_files.empty()) sort_turn_file_edits(t.edited_files);
+    }
     // Drop assistant turns that ended up completely empty. A turn carrying only a
     // persisted error annotation is kept: it is the error bubble of a failed turn.
     turns.erase(std::remove_if(turns.begin(), turns.end(),
@@ -1772,6 +2139,7 @@ AppState::~AppState() {
         g_toast_books.erase(this);
     }
     // Project picker registry (top_strip.cpp): UI-thread state keyed by AppState*.
+    if (desktop_state_loaded) save_desktop_state();
     project_picker_forget(*this);
 }
 
@@ -1858,7 +2226,10 @@ void AppState::add_project(const std::filesystem::path& dir) {
     }
     if (!in_cfg) {
         cfg.projects.push_back(dir);
-        (void)cfg.save();
+        if (auto saved = cfg.save(); !saved) {
+            push_toast(tr(*this, "Could not save project", "プロジェクトを保存できませんでした"),
+                       saved.err, true);
+        }
     }
     const bool in_projects = std::any_of(projects.begin(), projects.end(), [&](const auto& p) {
         return shell::path_key(p) == key;
@@ -1870,11 +2241,148 @@ bool AppState::is_ephemeral_draft(const std::string& session_id) const {
     return ephemeral_drafts.find(session_id) != ephemeral_drafts.end();
 }
 
+bool AppState::is_temporary_draft(const std::string& session_id) const {
+    auto it = ephemeral_drafts.find(session_id);
+    return it != ephemeral_drafts.end() && it->second.temporary;
+}
+
+void AppState::set_draft_temporary(const std::string& session_id, bool temporary) {
+    auto it = ephemeral_drafts.find(session_id);
+    if (it == ephemeral_drafts.end()) return;
+    it->second.temporary = temporary;
+    if (SessionMeta* visible = find_session_mut(*this, session_id)) {
+        visible->temporary = temporary;
+    }
+    if (auto rit = runtimes.find(session_id); rit != runtimes.end() && rit->second && rit->second->agent) {
+        rit->second->agent->set_temporary(temporary);
+    }
+}
+
+bool AppState::is_project_pinned(const std::filesystem::path& dir) const {
+    return !dir.empty() && pinned_projects.count(shell::path_key(dir)) != 0;
+}
+
+void AppState::toggle_pin_project(const std::filesystem::path& dir) {
+    if (dir.empty()) return;
+    const std::string key = shell::path_key(dir);
+    if (pinned_projects.count(key) != 0) pinned_projects.erase(key);
+    else pinned_projects.insert(key);
+    save_desktop_state();
+}
+
+void AppState::load_desktop_state(bool restore_session) {
+    desktop_state_loaded = true;
+    const std::filesystem::path path = home_dir() / "desktop-state.json";
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec)) return;
+    std::ifstream in(path);
+    if (!in) return;
+    std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    auto parsed = Json::parse(raw);
+    if (!parsed || !parsed->is_object()) return;
+    const Json& j = *parsed;
+    if (j.contains("sidebar_open") && j["sidebar_open"].is_bool()) {
+        sidebar_open = j["sidebar_open"].as_bool();
+    }
+    if (j.contains("sidebar_width") && j["sidebar_width"].is_number()) {
+        sidebar_width = std::clamp(static_cast<float>(j["sidebar_width"].as_double()),
+                                   metrics::SIDEBAR_MIN_WIDTH, metrics::SIDEBAR_MAX_WIDTH);
+    }
+    if (j.contains("right_dock_open") && j["right_dock_open"].is_bool()) {
+        right_dock_open = j["right_dock_open"].as_bool();
+    }
+    if (j.contains("right_dock_width") && j["right_dock_width"].is_number()) {
+        right_dock_width = std::clamp(static_cast<float>(j["right_dock_width"].as_double()),
+                                      metrics::INSPECTOR_MIN_WIDTH, metrics::INSPECTOR_MAX_WIDTH);
+    }
+    pinned_projects.clear();
+    if (j.contains("pinned_projects") && j["pinned_projects"].is_array()) {
+        for (const auto& item : j["pinned_projects"].as_array()) {
+            if (item.is_string() && !item.as_string().empty()) {
+                pinned_projects.insert(shell::path_key(item.as_string()));
+            }
+        }
+    }
+    if (!restore_session) return;
+    if (j.contains("active_cwd") && j["active_cwd"].is_string()) {
+        const std::filesystem::path saved_cwd = j["active_cwd"].as_string();
+        if (!saved_cwd.empty() && std::filesystem::is_directory(saved_cwd, ec)) {
+            active_cwd = saved_cwd;
+        }
+    }
+    auto is_restorable = [&](const std::string& sid) -> bool {
+        if (sid.empty() || is_ephemeral_draft(sid)) return false;
+        const SessionMeta* m = find_session(*this, sid);
+        return m != nullptr && !m->archived;
+    };
+    if (j.contains("open_tabs") && j["open_tabs"].is_array()) {
+        for (const auto& item : j["open_tabs"].as_array()) {
+            if (!item.is_string()) continue;
+            const std::string& sid = item.as_string();
+            if (is_restorable(sid)) ensure_tab(*this, sid);
+        }
+    }
+    if (j.contains("active_session_id") && j["active_session_id"].is_string()) {
+        const std::string sid = j["active_session_id"].as_string();
+        if (is_restorable(sid)) open_thread(sid);
+    }
+}
+
+void AppState::save_desktop_state() const {
+    if (!store) return;
+    const std::filesystem::path dir = home_dir();
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) return;
+    Json j = Json::object();
+    Json open_tabs = Json::array();
+    for (const auto& tab : tabs) {
+        if (tab.session_id.empty() || is_ephemeral_draft(tab.session_id)) continue;
+        open_tabs.push_back(Json(tab.session_id));
+    }
+    j["open_tabs"] = std::move(open_tabs);
+    const std::string saved_active =
+        (!active_session_id.empty() && !is_ephemeral_draft(active_session_id))
+            ? active_session_id
+            : std::string();
+    j["active_session_id"] = saved_active;
+    j["active_cwd"] = active_cwd.string();
+    j["sidebar_open"] = sidebar_open;
+    j["sidebar_width"] = static_cast<double>(sidebar_width);
+    j["right_dock_open"] = right_dock_open;
+    j["right_dock_width"] = static_cast<double>(right_dock_width);
+    Json pins = Json::array();
+    for (const auto& p : pinned_projects) pins.push_back(Json(p));
+    j["pinned_projects"] = std::move(pins);
+    const std::filesystem::path target = dir / "desktop-state.json";
+    const std::filesystem::path tmp = dir / "desktop-state.json.tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) return;
+        const std::string body = j.dump(2);
+        out.write(body.data(), static_cast<std::streamsize>(body.size()));
+        out.flush();
+        if (!out) return;
+    }
+    ::chmod(tmp.c_str(), 0600);
+    std::filesystem::rename(tmp, target, ec);
+}
+
 bool AppState::uses_minimal_draft_chrome() const {
     // Deliberately keyed to promotion state, not transcript emptiness: local
     // command output must not make an unsaved landing look like a saved thread.
-    return route == RouteKind::Thread && !active_session_id.empty() &&
-           is_ephemeral_draft(active_session_id);
+    // Exception: once a temporary chat has sent a turn, hide the draft context bar.
+    if (route != RouteKind::Thread || active_session_id.empty() ||
+        !is_ephemeral_draft(active_session_id)) {
+        return false;
+    }
+    if (is_temporary_draft(active_session_id)) {
+        if (auto rit = runtimes.find(active_session_id);
+            rit != runtimes.end() && rit->second && !rit->second->turns.empty()) {
+            return false;
+        }
+    }
+    return true;
 }
 
 Result<void> AppState::save_session_meta(const SessionMeta& meta) {
@@ -1884,6 +2392,15 @@ Result<void> AppState::save_session_meta(const SessionMeta& meta) {
     }
     if (!store) return Result<void>::failure("no session store");
     return store->save_meta(meta);
+}
+
+bool AppState::save_config() {
+    auto res = cfg.save();
+    if (!res.ok) {
+        push_toast(tr(*this, "Save settings failed", "設定を保存できませんでした"), res.err, true);
+        return false;
+    }
+    return true;
 }
 
 Result<void> AppState::persist_ephemeral_draft(const std::string& session_id) {
@@ -1917,6 +2434,8 @@ Result<void> AppState::persist_ephemeral_draft(const std::string& session_id) {
     }
     // Match AgentSession::promote_ephemeral even when no runtime exists:
     // durable autonomy must never be crafted into an ephemeral generation.
+    if (meta.temporary)
+        return Result<void>::failure("temporary chat cannot be persisted");
     if (meta.goal)
         return Result<void>::failure("a goal requires an already persisted thread");
     meta.updated = unix_time_ms();
@@ -2147,6 +2666,14 @@ std::string AppState::launch_fanout_orchestration(const std::string& goal) {
     auto plan = OrchestrationPlan::make_fanout(active_cwd, g, pairs);
     std::string run_id = orch->start_async(plan);
     push_toast("Fan-out launched", std::to_string(pairs.size()) + " parallel agents (" + run_id + ")");
+    return run_id;
+}
+
+std::string AppState::launch_orchestration_plan(const OrchestrationPlan& plan) {
+    auto orch = ensure_orchestrator();
+    std::string run_id = orch->start_async(plan);
+    push_toast(tr(*this, "Orchestration launched", "オーケストレーションを開始しました"),
+               plan.name + " (" + run_id + ")");
     return run_id;
 }
 
@@ -2781,6 +3308,7 @@ void AppState::open_thread(const std::string& session_id) {
     }
     sync_active_cwd_for_thread(*this, session_id);
     navigate(RouteKind::Thread, session_id);
+    if (desktop_state_loaded) save_desktop_state();
 }
 
 void AppState::close_tab(const std::string& session_id) {
@@ -2821,6 +3349,7 @@ void AppState::close_tab(const std::string& session_id) {
             navigate(RouteKind::Home);
         }
     }
+    if (desktop_state_loaded) save_desktop_state();
     if (window) window->release_unused_memory();
     greencode::release_unused_memory();
 }
@@ -2921,7 +3450,7 @@ std::shared_ptr<ThreadRuntime> AppState::ensure_runtime(const std::string& sessi
     // drafts have an empty in-memory transcript and must never touch it.
     if (store && !ephemeral) {
         auto full = store->load_full(session_id);
-        if (full) rt->turns = turns_from_messages(full.value().messages);
+        if (full) rt->turns = turns_from_messages(full.value().messages, meta.cwd.empty() ? active_cwd : meta.cwd);
     }
     auto inserted = runtimes.emplace(session_id, std::move(rt));
     book_touch(this, session_id);
@@ -2961,17 +3490,13 @@ bool AppState::send_user_prompt(const std::string& text, std::vector<ImageAttach
     // Core slash commands run locally in the agent (no model call, no persisted
     // user message), so they must not create an optimistic user bubble.
     const bool core_command = AgentSession::is_slash_command(text);
-    if (steering && !images.empty()) {
-        // Steering queue is text-only; keep the draft so nothing is lost.
-        push_toast("Turn in progress", "Wait for the current turn to finish before sending images", true);
-        return false;
-    }
     if (steering && core_command) {
         push_toast("Turn in progress", "Wait for the current turn to finish before running a command", true);
         return false;
     }
 
     const bool ephemeral = is_ephemeral_draft(sid);
+    const bool temporary = is_temporary_draft(sid);
     if (ephemeral && core_command) {
         const size_t space = text.find(' ');
         const std::string command = text.substr(1, space == std::string::npos
@@ -2982,7 +3507,7 @@ bool AppState::send_user_prompt(const std::string& text, std::vector<ImageAttach
         if (command == "fork") return !fork_active_thread().empty();
     }
 
-    if (ephemeral && !core_command) {
+    if (ephemeral && !temporary && !core_command) {
         // A local command may be finishing on the worker. Do not mutate its
         // metadata or ephemeral flag underneath that worker; the user can
         // resubmit after Done. No provider turn exists for an untouched draft.
@@ -3000,23 +3525,30 @@ bool AppState::send_user_prompt(const std::string& text, std::vector<ImageAttach
     }
 
     // Explicit choices win; Default follows the `follow_up` config setting.
-    // An agent that takes no input mid-turn gets the text as the next turn instead.
-    const bool do_steer = steering && rt->agent->can_steer() && (follow_up == FollowUp::Steer ||
-                                       (follow_up == FollowUp::Default && cfg.follow_up == "steer"));
+    // An agent that takes no input mid-turn gets the prompt as the next turn instead.
+    const bool steer_requested = follow_up == FollowUp::Steer ||
+                                 (follow_up == FollowUp::Default && cfg.follow_up == "steer");
+    const bool do_steer = steering && steer_requested && rt->agent->can_steer() &&
+                          (images.empty() || rt->agent->can_steer_images());
+    const bool image_steer_fallback = steering && steer_requested && !images.empty() && !do_steer;
     if (steering && !do_steer) {
-        // t3code-style follow-up queue: the text runs as the next turn once
+        // t3code-style follow-up queue: the prompt runs as the next turn once
         // the current one finishes. The optimistic bubble shows it in the
         // transcript; the commit bookkeeping matches when the turn starts.
         if (!core_command) {
             TranscriptTurn user_turn;
             user_turn.kind = TranscriptTurn::Kind::User;
             user_turn.text = text;
+            user_turn.image_count = static_cast<uint32_t>(images.size());
             rt->turns.push_back(std::move(user_turn));
             book_note_optimistic_turn(this, sid, true);
         }
-        rt->agent->enqueue_turn(text);
+        rt->agent->enqueue_turn(text, std::move(images));
         push_toast("Queued",
-                   std::to_string(rt->agent->queued_turns().size()) + " waiting", false);
+                   image_steer_fallback
+                       ? "Images wait for the current turn; this backend cannot steer images"
+                       : std::to_string(rt->agent->queued_turns().size()) + " waiting",
+                   false);
         for (auto& tab : tabs) {
             if (tab.session_id == sid) tab.unread = false;
         }
@@ -3034,15 +3566,17 @@ bool AppState::send_user_prompt(const std::string& text, std::vector<ImageAttach
         user_turn.kind = TranscriptTurn::Kind::User;
         user_turn.text = text;
         user_turn.image_count = static_cast<uint32_t>(images.size());
+        user_turn.timestamp_ms = unix_time_ms();
         rt->turns.push_back(std::move(user_turn));
     }
 
     bool accepted = true;
     if (steering) {
-        rt->agent->steer(text);
+        rt->agent->steer(text, std::move(images));
     } else {
         rt->running = true;
         book_set_turn_start(this, sid, unix_time_ms());
+        book_snapshot_turn_git(this, sid, active_cwd);
         if (!core_command) book_note_optimistic_turn(this, sid, true);
         auto res = rt->agent->send_prompt(text, std::move(images));
         if (!res) {
@@ -3075,36 +3609,37 @@ bool AppState::send_user_prompt(const std::string& text, std::vector<ImageAttach
     return accepted;
 }
 
-std::optional<std::string> AppState::recall_last_queued() {
+std::optional<QueuedTurn> AppState::recall_last_queued() {
     if (route != RouteKind::Thread || active_session_id.empty()) return std::nullopt;
     auto rt = active_runtime();
     if (!rt || !rt->agent) return std::nullopt;
-    const auto queued = rt->agent->queued_turns();
+    const auto queued = rt->agent->queued_turn_entries();
     if (queued.empty()) return std::nullopt;
-    if (pr_watch_desktop_wake_event_id(queued.back())) {
+    if (pr_watch_desktop_wake_event_id(queued.back().text)) {
         push_toast("PR wake stays queued",
                    "Automatic PR markers cannot be recalled as ordinary drafts. "
                    "Delete the marker explicitly first.",
                    true);
         return std::nullopt;
     }
-    std::string text = queued.back();
+    QueuedTurn turn = queued.back();
     if (!rt->agent->remove_queued_turn(queued.size() - 1)) {
         push_toast("Unable to update queue", "The queued item changed before it could be recalled", true);
         return std::nullopt;
     }
     // Drop the matching optimistic bubble (queued turns append one User turn
-    // each, in order, so the last queued text sits at the transcript tail
+    // each, in order, so the last queued prompt sits at the transcript tail
     // while a turn is in flight) and unwind its commit bookkeeping.
     if (!rt->turns.empty() && rt->turns.back().kind == TranscriptTurn::Kind::User &&
-        rt->turns.back().text == text) {
+        rt->turns.back().text == turn.text &&
+        rt->turns.back().image_count == turn.images.size()) {
         rt->turns.pop_back();
         book_note_optimistic_turn(this, active_session_id, false);
     }
     for (auto& m : sessions) {
         if (m.id == active_session_id) m.updated = unix_time_ms();
     }
-    return text;
+    return turn;
 }
 
 // ---------------------------------------------------------------------------
@@ -3122,11 +3657,11 @@ namespace {
 // Resolves the active thread runtime and snapshots its queue for the strip
 // actions. Returns nullptr when there is nothing to act on.
 std::shared_ptr<ThreadRuntime> queued_action_runtime(AppState& st,
-                                                     std::vector<std::string>& out_queued) {
+                                                     std::vector<QueuedTurn>& out_queued) {
     if (st.route != RouteKind::Thread || st.active_session_id.empty()) return nullptr;
     auto rt = st.active_runtime();
     if (!rt || !rt->agent) return nullptr;
-    out_queued = rt->agent->queued_turns();
+    out_queued = rt->agent->queued_turn_entries();
     return rt;
 }
 
@@ -3145,14 +3680,15 @@ void touch_session_updated(AppState& st) {
 // was hydrated from disk after a restart) and stops at the first mismatched
 // User turn so an unrelated bubble is never removed.
 void remove_queued_bubble(AppState& st, ThreadRuntime& rt,
-                          const std::vector<std::string>& queued, size_t index) {
+                          const std::vector<QueuedTurn>& queued, size_t index) {
     if (index >= queued.size()) return;
     size_t qi = queued.size();
     for (size_t ti = rt.turns.size(); ti-- > 0;) {
         if (qi == 0) break;
         TranscriptTurn& t = rt.turns[ti];
         if (t.kind != TranscriptTurn::Kind::User) continue;
-        if (t.text != queued[qi - 1]) break;
+        if (t.text != queued[qi - 1].text ||
+            t.image_count != queued[qi - 1].images.size()) break;
         --qi;
         if (qi == index) {
             rt.turns.erase(rt.turns.begin() + static_cast<std::ptrdiff_t>(ti));
@@ -3165,10 +3701,10 @@ void remove_queued_bubble(AppState& st, ThreadRuntime& rt,
 }  // namespace
 
 bool steer_queued(AppState& st, size_t index) {
-    std::vector<std::string> queued;
+    std::vector<QueuedTurn> queued;
     auto rt = queued_action_runtime(st, queued);
     if (!rt || index >= queued.size()) return false;
-    if (pr_watch_desktop_wake_event_id(queued[index])) {
+    if (pr_watch_desktop_wake_event_id(queued[index].text)) {
         st.push_toast("PR wake stays queued",
                       "Automatic PR markers cannot be steered as ordinary prompts. "
                       "Wait for the turn boundary or Delete the marker explicitly.",
@@ -3180,18 +3716,21 @@ bool steer_queued(AppState& st, size_t index) {
                       "Start a turn first, or use Edit to move the message into the draft", true);
         return false;
     }
-    const std::string text = queued[index];
+    QueuedTurn turn = queued[index];
     // Slash commands are local turn-boundary operations, never literal text to
     // inject into the running model turn. Leave the row queued exactly like
     // send_oldest_queued() does for the oldest row.
-    if (AgentSession::is_slash_command(text)) {
+    if (AgentSession::is_slash_command(turn.text)) {
         st.push_toast("Command stays queued",
                       "Slash commands run when the current turn finishes", false);
         return false;
     }
-    if (!rt->agent->can_steer()) {
+    if (!rt->agent->can_steer() || (!turn.images.empty() && !rt->agent->can_steer_images())) {
         st.push_toast("Message stays queued",
-                      "This agent takes no input mid-turn; it is sent when the turn ends", false);
+                      turn.images.empty()
+                          ? "This agent takes no input mid-turn; it is sent when the turn ends"
+                          : "This agent cannot steer images; the message stays queued for the next turn",
+                      false);
         return false;
     }
     if (!rt->agent->remove_queued_turn(index)) {
@@ -3204,9 +3743,10 @@ bool steer_queued(AppState& st, size_t index) {
     // persists the steered message itself).
     TranscriptTurn user_turn;
     user_turn.kind = TranscriptTurn::Kind::User;
-    user_turn.text = text;
+    user_turn.text = turn.text;
+    user_turn.image_count = static_cast<uint32_t>(turn.images.size());
     rt->turns.push_back(std::move(user_turn));
-    rt->agent->steer(text);
+    rt->agent->steer(std::move(turn.text), std::move(turn.images));
     for (auto& tab : st.tabs) {
         if (tab.session_id == st.active_session_id) tab.unread = false;
     }
@@ -3215,32 +3755,32 @@ bool steer_queued(AppState& st, size_t index) {
     return true;
 }
 
-std::optional<std::string> edit_queued(AppState& st, size_t index) {
-    std::vector<std::string> queued;
+std::optional<QueuedTurn> edit_queued(AppState& st, size_t index) {
+    std::vector<QueuedTurn> queued;
     auto rt = queued_action_runtime(st, queued);
     if (!rt || index >= queued.size()) return std::nullopt;
-    if (pr_watch_desktop_wake_event_id(queued[index])) {
+    if (pr_watch_desktop_wake_event_id(queued[index].text)) {
         st.push_toast("PR wake stays queued",
                       "Automatic PR markers cannot be edited into ordinary prompts. "
                       "Delete the marker explicitly if you do not want this wake.",
                       true);
         return std::nullopt;
     }
-    std::string text = queued[index];
+    QueuedTurn turn = queued[index];
     if (!rt->agent->remove_queued_turn(index)) {
         st.push_toast("Unable to update queue", "The queued item changed before it could be edited", true);
         return std::nullopt;
     }
     remove_queued_bubble(st, *rt, queued, index);
     touch_session_updated(st);
-    return text;
+    return turn;
 }
 
 bool delete_queued(AppState& st, size_t index) {
-    std::vector<std::string> queued;
+    std::vector<QueuedTurn> queued;
     auto rt = queued_action_runtime(st, queued);
     if (!rt || index >= queued.size()) return false;
-    const auto pr_marker = pr_watch_desktop_wake_event_id(queued[index]);
+    const auto pr_marker = pr_watch_desktop_wake_event_id(queued[index].text);
     // Delete is the explicit escape hatch for a failed/stale PR wake. It never
     // pops/sends the marker through the ordinary user path and releases its
     // in-flight bookkeeping only after the durable removal succeeds.
@@ -3277,10 +3817,10 @@ bool delete_queued(AppState& st, size_t index) {
 // false (a silent no-op) when there is no active thread or the queue is empty.
 // ---------------------------------------------------------------------------
 bool send_oldest_queued(AppState& st) {
-    std::vector<std::string> queued;
+    std::vector<QueuedTurn> queued;
     auto rt = queued_action_runtime(st, queued);
     if (!rt || queued.empty()) return false;
-    if (pr_watch_desktop_wake_event_id(queued.front())) {
+    if (pr_watch_desktop_wake_event_id(queued.front().text)) {
         st.push_toast("PR wake stays queued",
                       "Automatic PR markers cannot be sent through the ordinary queue. "
                       "Wait for Done or Delete the marker explicitly.",
@@ -3291,7 +3831,7 @@ bool send_oldest_queued(AppState& st) {
         // t3code: slash commands wait for the current turn to finish rather
         // than steering into it; "send now" merely moves them to the front,
         // which item 0 already is. Leave the queue untouched.
-        if (AgentSession::is_slash_command(queued.front())) {
+        if (AgentSession::is_slash_command(queued.front().text)) {
             st.push_toast("Command stays queued",
                           "Slash commands run when the current turn finishes", false);
             return false;
@@ -3302,7 +3842,8 @@ bool send_oldest_queued(AppState& st) {
     const std::string sid = st.active_session_id;
     // A real queued prompt is the first-send boundary too. Save before popping
     // so an initial-save failure leaves both the draft and its queue intact.
-    if (st.is_ephemeral_draft(sid) && !AgentSession::is_slash_command(queued.front())) {
+    if (st.is_ephemeral_draft(sid) && !st.is_temporary_draft(sid) &&
+        !AgentSession::is_slash_command(queued.front().text)) {
         auto saved = st.persist_ephemeral_draft(sid);
         if (!saved) {
             st.push_toast("Unable to save thread", saved.err, true);
@@ -3317,7 +3858,8 @@ bool send_oldest_queued(AppState& st) {
     if (!next) return false;
     rt->running = true;
     book_set_turn_start(&st, sid, unix_time_ms());
-    auto res = rt->agent->send_prompt(*next);
+    book_snapshot_turn_git(&st, sid, st.active_cwd);
+    auto res = rt->agent->send_prompt(next->text, std::move(next->images));
     if (!res.ok) {
         rt->running = false;
         (void)book_take_turn_start(&st, sid);
@@ -3481,7 +4023,9 @@ bool retry_failed_turn(AppState& st, const std::string& sid) {
     // optimistic bubble.
     auto truncated = st.store->load_full(sid);
     if (truncated) {
-        rt->turns = turns_from_messages(truncated.value().messages);
+        const SessionMeta* meta = find_session(st, sid);
+        rt->turns = turns_from_messages(truncated.value().messages,
+                                        meta && !meta->cwd.empty() ? meta->cwd : st.active_cwd);
     } else {
         rt->turns.clear();
     }
@@ -3500,6 +4044,39 @@ void AppState::cancel_active_turn() {
     if (rt->pending_permission) answer_pending_permission(*rt, Decision::Deny);
     if (rt->pending_question) answer_pending_question(*rt, "");
     rt->agent->cancel();
+}
+
+bool AppState::undo_turn_edits(size_t turn_idx) {
+    auto rt = active_runtime();
+    if (!rt || turn_idx >= rt->turns.size()) return false;
+    const auto& files = rt->turns[turn_idx].edited_files;
+    if (files.empty()) return false;
+    std::vector<std::string> paths;
+    paths.reserve(files.size());
+    for (const auto& f : files) {
+        if (!f.path.empty()) paths.push_back(f.path);
+    }
+    auto res = git::restore_files(active_cwd, paths);
+    if (!res) {
+        push_toast(tr(*this, "Nothing to undo", "元に戻せる変更がありません"), res.err, true);
+        return false;
+    }
+    const int restored = res.value();
+    if (restored <= 0) {
+        push_toast(tr(*this, "Nothing to undo", "元に戻せる変更がありません"),
+                   tr(*this, "No tracked files from this turn could be reverted",
+                      "このターンで元に戻せる追跡ファイルはありません"),
+                   true);
+        return false;
+    }
+    branch_chip_refresh(*this);
+    if (is_ja(*this)) {
+        push_toast(std::to_string(restored) + " 個のファイルを元に戻しました");
+    } else {
+        push_toast(restored == 1 ? "Reverted 1 file"
+                                 : "Reverted " + std::to_string(restored) + " files");
+    }
+    return true;
 }
 
 bool AppState::start_goal_turn(const std::string& criteria) {
@@ -3655,7 +4232,8 @@ void AppState::toggle_theme() {
     theme_variant =
         theme_variant == ThemeVariant::Dark ? ThemeVariant::Light : ThemeVariant::Dark;
     cfg.theme = theme_variant == ThemeVariant::Dark ? "dark" : "light";
-    (void)cfg.save();
+    cfg.color_theme = std::string(Theme::counterpart_preset(cfg.color_theme, theme_variant));
+    save_config();
     if (window) window->request_redraw();
 }
 
@@ -3821,6 +4399,39 @@ void AppState::open_link(std::string_view url) {
     }
 }
 
+void AppState::open_right_tab(RightTab tab) {
+    if (std::find(open_right_tabs.begin(), open_right_tabs.end(), tab) == open_right_tabs.end()) {
+        open_right_tabs.push_back(tab);
+    }
+    right_tab = tab;
+    right_dock_open = true;
+}
+
+void AppState::close_right_tab(RightTab tab) {
+    auto it = std::find(open_right_tabs.begin(), open_right_tabs.end(), tab);
+    if (it != open_right_tabs.end()) {
+        const size_t idx = static_cast<size_t>(it - open_right_tabs.begin());
+        open_right_tabs.erase(it);
+        if (right_tab == tab) {
+            if (!open_right_tabs.empty()) {
+                right_tab = open_right_tabs[std::min(idx, open_right_tabs.size() - 1)];
+            } else if (!open_files.empty()) {
+                preview_file = open_files.back();
+                right_tab = RightTab::Preview;
+            } else {
+                open_right_tabs.push_back(RightTab::Launcher);
+                right_tab = RightTab::Launcher;
+            }
+        }
+    } else if (right_tab == tab) {
+        if (!open_right_tabs.empty()) right_tab = open_right_tabs.back();
+        else {
+            open_right_tabs.push_back(RightTab::Launcher);
+            right_tab = RightTab::Launcher;
+        }
+    }
+}
+
 void AppState::open_preview_file(const std::filesystem::path& p) {
     if (std::find(open_files.begin(), open_files.end(), p) == open_files.end()) {
         open_files.push_back(p);
@@ -3934,6 +4545,44 @@ bool AppState::poll_agent_events() {
                     it->output = ev.text;
                     break;
                 }
+                case Event::Kind::SubagentUpdate: {
+                    auto& turn = active_assistant_turn(*rt);
+                    auto it = std::find_if(turn.work_logs.begin(), turn.work_logs.end(),
+                                           [&](const WorkLogEntry& w) { return w.id == ev.id; });
+                    if (it == turn.work_logs.end()) {
+                        fold_narration(turn);
+                        WorkLogEntry entry;
+                        entry.id = ev.id;
+                        entry.tool_name = "spawn_subagent";
+                        entry.is_subagent = true;
+                        entry.running = true;
+                        entry.started_ms = now;
+                        turn.work_logs.push_back(std::move(entry));
+                        it = std::prev(turn.work_logs.end());
+                    }
+                    it->is_subagent = true;
+                    if (ev.input.is_object()) {
+                        if (const std::string r = ev.input.get_str("role"); !r.empty())
+                            it->subagent_role = r;
+                        if (const std::string b = ev.input.get_str("backend"); !b.empty())
+                            it->subagent_backend = b;
+                        if (const std::string m = ev.input.get_str("model"); !m.empty())
+                            it->subagent_model = m;
+                        if (const std::string s = ev.input.get_str("session_id"); !s.empty())
+                            it->subagent_session_id = s;
+                        if (const std::string br = ev.input.get_str("branch"); !br.empty())
+                            it->subagent_branch = br;
+                        if (ev.input.contains("steps")) {
+                            it->subagent_steps = static_cast<uint32_t>(
+                                std::max<int64_t>(0, ev.input.get_int("steps", 0)));
+                        }
+                    }
+                    if (!ev.name.empty() && it->subagent_session_id.empty()) {
+                        it->subagent_session_id = ev.name;
+                    }
+                    it->subagent_status_line = ev.text;
+                    break;
+                }
                 case Event::Kind::ToolStart: {
                     auto& turn = active_assistant_turn(*rt);
                     // The final ACP plan reuses the id its live PlanUpdate entry already has.
@@ -3948,7 +4597,21 @@ bool AppState::poll_agent_events() {
                     if (entry.summary.empty()) entry.summary = shell::one_line(ev.text);
                     entry.running = true;
                     entry.started_ms = now;
+                    populate_subagent_from_input(entry, ev.input, ev.name);
                     turn.work_logs.push_back(std::move(entry));
+                    const SessionMeta* meta = find_session(*this, sid);
+                    const std::filesystem::path edit_cwd =
+                        meta && !meta->cwd.empty() ? meta->cwd : active_cwd;
+                    auto edits = extract_tool_edits(ev.name, ev.input, edit_cwd);
+                    if (!edits.empty()) {
+                        book_stash_tool_edits(this, sid, ev.id, std::move(edits));
+                    }
+                    if (ev.name == "computer" || ev.name.rfind("computer_", 0) == 0 ||
+                        ev.name.find("greencode-computer") != std::string::npos) {
+                        if (!right_dock_open || right_tab == RightTab::Launcher) {
+                            open_right_tab(RightTab::Screen);
+                        }
+                    }
                     break;
                 }
                 case Event::Kind::ToolEnd: {
@@ -3962,6 +4625,8 @@ bool AppState::poll_agent_events() {
                                 w->finished_ms = now;
                                 w->output = ev.text;
                                 w->is_error = ev.is_error;
+                                w->subagent_status_line.clear();
+                                parse_subagent_output_header(*w);
                                 matched = true;
                                 break;
                             }
@@ -3979,7 +4644,18 @@ bool AppState::poll_agent_events() {
                         entry.started_ms = now;
                         entry.finished_ms = now;
                         entry.output = ev.text;
+                        populate_subagent_from_input(entry, ev.input, ev.name);
+                        parse_subagent_output_header(entry);
                         turn.work_logs.push_back(std::move(entry));
+                    }
+                    auto pending_edits = book_take_tool_edits(this, sid, ev.id);
+                    if (!ev.is_error && !pending_edits.empty() && !rt->turns.empty() &&
+                        rt->turns.back().kind == TranscriptTurn::Kind::Assistant) {
+                        auto& turn_edits = rt->turns.back().edited_files;
+                        for (auto& fe : pending_edits) {
+                            merge_turn_file_edit(turn_edits, std::move(fe));
+                        }
+                        sort_turn_file_edits(turn_edits);
                     }
                     break;
                 }
@@ -4108,11 +4784,55 @@ bool AppState::poll_agent_events() {
                     if (rt->pending_question) answer_pending_question(*rt, "");
 
                     const uint64_t started = book_take_turn_start(this, sid);
-                    if (started != 0) {
-                        for (auto t = rt->turns.rbegin(); t != rt->turns.rend(); ++t) {
-                            if (t->kind == TranscriptTurn::Kind::Assistant) {
-                                t->duration_ms = now > started ? now - started : 0;
-                                break;
+                    const auto pre_git = book_take_pre_turn_git(this, sid);
+                    TranscriptTurn* done_asst = nullptr;
+                    for (auto t = rt->turns.rbegin(); t != rt->turns.rend(); ++t) {
+                        if (t->kind == TranscriptTurn::Kind::Assistant) {
+                            done_asst = &(*t);
+                            break;
+                        }
+                    }
+                    if (done_asst) {
+                        if (started != 0) {
+                            done_asst->duration_ms = now > started ? now - started : 0;
+                        }
+                        if (pre_git.has_value()) {
+                            const SessionMeta* meta = find_session(*this, sid);
+                            const std::filesystem::path edit_cwd =
+                                meta && !meta->cwd.empty() ? meta->cwd : active_cwd;
+                            if (!edit_cwd.empty() && git::is_repo(edit_cwd)) {
+                                auto st_res = git::status(edit_cwd);
+                                if (st_res) {
+                                    for (const auto& f : st_res.value().files) {
+                                        auto pit = pre_git->find(f.path);
+                                        const bool existed = (pit != pre_git->end());
+                                        const int old_a = existed ? pit->second.first : 0;
+                                        const int old_d = existed ? pit->second.second : 0;
+                                        if (existed && f.additions == old_a && f.deletions == old_d) {
+                                            continue;
+                                        }
+                                        int da = f.additions - old_a;
+                                        int dd = f.deletions - old_d;
+                                        if (da < 0 || dd < 0) {
+                                            da = f.additions;
+                                            dd = f.deletions;
+                                        }
+                                        auto eit = std::find_if(
+                                            done_asst->edited_files.begin(),
+                                            done_asst->edited_files.end(),
+                                            [&](const TurnFileEdit& e) { return e.path == f.path; });
+                                        if (eit != done_asst->edited_files.end()) {
+                                            if (da > 0 || dd > 0) {
+                                                eit->additions = da;
+                                                eit->deletions = dd;
+                                            }
+                                        } else {
+                                            done_asst->edited_files.push_back(
+                                                TurnFileEdit{f.path, da, dd, ""});
+                                        }
+                                    }
+                                    sort_turn_file_edits(done_asst->edited_files);
+                                }
                             }
                         }
                     }
@@ -4187,7 +4907,7 @@ bool AppState::poll_agent_events() {
                         // first real queued prompt must be promoted create-only
                         // before pop/send. Local slash commands never promote.
                         const bool draft_turn = is_ephemeral_draft(sid);
-                        if (draft_turn && !queue_blocked) {
+                        if (draft_turn && !is_temporary_draft(sid) && !queue_blocked) {
                             const auto queued = rt->agent->queued_turns();
                             if (!queued.empty() && !AgentSession::is_slash_command(queued.front())) {
                                 auto saved = persist_ephemeral_draft(sid);
@@ -4208,12 +4928,15 @@ bool AppState::poll_agent_events() {
                             // Even after a draft was promoted for a queued user
                             // prompt, this drain must never synthesize Goal work
                             // from the formerly ephemeral generation.
-                            if (goal_next && !draft_turn)
-                                next = rt->agent->pop_next_goal_continuation();
+                            if (goal_next && !draft_turn) {
+                                if (auto goal = rt->agent->pop_next_goal_continuation())
+                                    next = QueuedTurn{std::move(*goal)};
+                            }
                             if (next) {
                                 rt->running = true;
                                 book_set_turn_start(this, sid, now);
-                                auto res = rt->agent->send_prompt_automatic(*next);
+                                book_snapshot_turn_git(this, sid, active_cwd);
+                                auto res = rt->agent->send_prompt_automatic(next->text, std::move(next->images));
                                 if (!res.ok) {
                                     rt->running = false;
                                     (void)book_take_turn_start(this, sid);

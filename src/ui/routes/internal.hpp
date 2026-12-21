@@ -29,8 +29,25 @@ struct BoardHit {
         PickWorkflowFile,   // preset: Open Workflow File
         RunWorkflowFile,    // per-file Run button (payload = file path)
         OrchCancelRun,      // orchestration card action (payload = run id)
-        OrchCleanupRun,     // orchestration card action (payload = run id)
-        OpenThread,         // orchestration step chip (payload = session id)
+        OrchCleanupRun,          // orchestration card action (payload = run id)
+        OrchGoalInput,           // studio inline goal input
+        OrchModeSelect,          // payload = "pipeline" | "fanout" | "subagent"
+        OrchCycleStageHarness,   // payload = "0" | "1" | "2"
+        OrchToggleFanoutHarness, // payload = backend id
+        OrchToggleSynthesize,
+        OrchToggleWorktrees,
+        OrchLaunchStudio,
+        OrchRetryRun,            // payload = run id
+        OrchRemoveRun,           // payload = run id
+        OrchClearFinished,
+        OrchSelectStage,         // payload = "<run_id>:<task_id>"
+        OrchApplyRecipe,         // payload = recipe id
+        OrchOpenStageMenu,       // payload = "0" | "1" | "2"
+        OrchPickStageHarness,    // payload = "<stage_idx>:<backend_id>"
+        OrchClearGoal,
+        OrchFilterRuns,          // payload = "all" | "active" | "failed"
+        OrchOpenProviderSettings,
+        OpenThread,              // orchestration step chip (payload = session id)
         OpenFile,           // skill / rule row (payload = file path)
         OpenUrl,            // pull request row (payload = url)
         OpenDiff,           // branch card: working-tree diff panel

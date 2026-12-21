@@ -33,9 +33,9 @@ const std::vector<ShortcutSection>& shortcut_sections() {
           {"Open Settings", "Configure providers, appearance, and preferences", {"⌘", ","}}}},
         {"Threads & Composer",
          {{"New Thread", "Start a new conversation thread", {"⌘", "N"}},
-          {"Send Message", "Submit the composer prompt (while running: the follow_up setting decides queue vs steer)", {"Enter"}},
+          {"Send Message", "Submit the composer prompt (while running: follows Follow-up, Steer by default)", {"Enter"}},
           {"Steer Running Turn", "Inject the draft into the running turn instead of queueing", {"Cmd", "Shift", "Enter"}},
-          {"Queue Follow-up", "Queue the draft as the next turn even when follow_up = steer", {"Cmd", "⌥", "Enter"}},
+          {"Queue Follow-up", "Queue the draft as the next turn instead of steering", {"Cmd", "⌥", "Enter"}},
           {"Send Oldest Queued", "Send the first queued message now without disturbing the draft", {"Ctrl", "Enter"}},
           {"Edit Last Queued", "Recall the last queued follow-up into the draft (empty draft, non-empty queue)", {"⌥", "↑"}},
           {"Recall Sent Prompt", "In an empty composer: navigate older/newer prompts in this thread; editing returns to a normal draft", {"↑", "↓"}},
@@ -47,6 +47,8 @@ const std::vector<ShortcutSection>& shortcut_sections() {
           {"Fan-out Select Model", "In the model picker: add/remove a model from the multi-model fan-out selection (plain click still switches model)", {"Shift", "Click"}},
           {"Launch Fan-out", "In the model picker: launch the fan-out run for the selected models (2+)", {"⌘", "Enter"}},
           {"New Line", "Insert a line break in the composer", {"Shift", "Enter"}},
+          {"Copy Selection", "Copy the selected transcript text (drag to select; Esc clears; a Copy/Quote menu also appears)", {"⌘", "C"}},
+          {"Quote Selection", "Quote the selected text into the composer as a blockquote with a blank line for a comment (also ⌘L; typing while text is selected quotes it too)", {"⇧", "⌘", "C"}},
           {"Cancel / Dismiss", "Close active dialogs, menus, or overlays", {"Esc"}}}},
         {"Panels & Tools",
          {{"Toggle Inspector", "Show or hide the inspector dock", {"⌘", "J"}},
@@ -98,8 +100,12 @@ void ShellView::Impl::render_shortcuts_modal(IRenderer& r) {
         shortcuts_scroll = 0.f;
     }
 
-    // Dim backdrop.
+    const float appear = appear_progress(r, shortcuts_appear, 0x0A11CE18ull, 24.f);
+    // Dim backdrop (fades in place; the card itself settles down from 8px).
+    r.push_alpha(appear);
     r.push_quad({0.f, 0.f, vp.w, vp.h}, Color::hex(0x000000, 0.45f));
+    r.pop_alpha();
+    const FadeSlide layer(r, appear, 0.f, 8.f);
 
     const std::string q = shell::to_lower(shortcuts_query);
     auto row_matches = [&](const ShortcutRow& row) {
@@ -143,7 +149,7 @@ void ShellView::Impl::render_shortcuts_modal(IRenderer& r) {
     const Rect card{card_x, card_y, card_w, card_h};
     H.shortcuts_card = card;
 
-    r.push_quad(card, tk.popover_bg, metrics::RADIUS_XL, 1.f, tk.popover_border, 24.f);
+    r.push_quad(card, tk.popover_bg, metrics::RADIUS_XL, 1.f, tk.popover_border, 16.f);
 
     // Title + subtitle.
     r.push_clipped_text("Keyboard Shortcuts", {card.x + 20.f, card.y + 14.f, card.w - 64.f, 22.f},
@@ -169,10 +175,11 @@ void ShellView::Impl::render_shortcuts_modal(IRenderer& r) {
                         {input.x + 30.f, input.y, input.w - 38.f, input.h},
                         metrics::TEXT_UI_SM, query_empty ? tk.text_tertiary : tk.foreground,
                         FontStyle::Ui, true);
-    if (std::fmod(r.animation_time(), 1.f) < 0.5f) {
+    {
+        const float caret_a = caret_blink(r, r.animation_time());
         const float tw = r.measure_text(shortcuts_query, metrics::TEXT_UI_SM, FontStyle::Ui).w;
         const float caret_x = std::min(input.x + 30.f + tw, input.right() - 8.f);
-        r.push_quad({caret_x, input.y + 7.f, 1.5f, input.h - 14.f}, tk.accent);
+        r.push_quad({caret_x, input.y + 7.f, 1.5f, input.h - 14.f}, tk.accent.mul_alpha(caret_a));
     }
     H.shortcuts_input = input;
     if (st.window) st.window->set_ime_rect(input);

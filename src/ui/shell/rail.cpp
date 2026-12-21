@@ -61,14 +61,17 @@ bool any_unread(const AppState& st) {
 
 void draw_rail_button(IRenderer& r, const Theme& tk, const shell::ChromeTokens& chrome, Rect rc,
                       IconId icon, bool active, bool hovered) {
-    Color fg = tk.text_tertiary;
+    const uint64_t anim_key = 0x8A110000ull ^
+                              (static_cast<uint64_t>(std::lround(rc.y)) << 12) ^
+                              static_cast<uint64_t>(icon);
+    const float ht = r.animate_value(anim_key, hovered ? 1.f : 0.f, 18.f);
+    Color fg = Color::mix(tk.text_tertiary, tk.foreground, ht);
     if (active) {
         r.push_quad(rc, chrome.tab_active_bg, shell::kRailButtonRadius, 0.5f,
                     tk.rail_inset_border);
         fg = tk.foreground;
-    } else if (hovered) {
-        r.push_quad(rc, tk.list_hover, shell::kRailButtonRadius);
-        fg = tk.foreground;
+    } else if (ht > 0.01f) {
+        r.push_quad(rc, tk.list_hover.mul_alpha(ht), shell::kRailButtonRadius);
     }
     r.draw_icon(icon, shell::centered_rect(rc, shell::kRailIconSize, shell::kRailIconSize), fg);
 }
@@ -1447,6 +1450,8 @@ void ShellView::Impl::render_rail(IRenderer& r) {
 void ShellView::Impl::render_usage_popover(IRenderer& r) {
     if (open_usage_provider.empty()) return;
     const Theme& tk = r.theme();
+    const float appear = appear_progress(r, usage_appear, 0x0A11CE14ull, 32.f);
+    const FadeSlide layer(r, appear, 0.f, 2.f);
     if (quota_cache && quota_cache->dirty.exchange(false, std::memory_order_acq_rel)) {
         refresh_usage_rings(tk, true);
     } else {
@@ -1484,7 +1489,9 @@ void ShellView::Impl::render_usage_popover(IRenderer& r) {
     hits.usage_popover_refresh = Rect{};
 
     // Opaque: the renderer has no backdrop blur, so a translucent card lets the transcript bleed through.
-    r.push_quad(card, tk.popover_bg, 12.f, 1.f, tk.popover_border, 24.f);
+    const bool dark = tk.variant == ThemeVariant::Dark;
+    r.push_surface(card, tk.popover_bg, tk.popover_bg, Radii::all(12.f), 1.f,
+                   tk.popover_border, dark ? 0.06f : 0.f, 14.f);
 
     const float cx = card.x + pm.pad_x;
     const float cw = card.w - 2.f * pm.pad_x;

@@ -26,20 +26,24 @@ uint64_t g_pointer_mods_ms = 0;
 
 void draw_chrome_button(IRenderer& r, const Theme& tk, Rect rc, IconId icon, bool hovered,
                         Color fg, bool fill_active, float icon_size = 15.f) {
+    const uint64_t anim_key = (static_cast<uint64_t>(std::lround(rc.x)) << 32) ^
+                              (static_cast<uint64_t>(std::lround(rc.y)) << 12) ^
+                              (static_cast<uint64_t>(icon) + 0x517cc1b7u);
+    const float ht = r.animate_value(anim_key, hovered ? 1.f : 0.f, 18.f);
     if (fill_active) {
-        r.push_quad(rc, tk.list_active, metrics::RADIUS_SM, 0.5f, tk.rail_inset_border);
-    } else if (hovered) {
-        r.push_quad(rc, tk.list_hover, metrics::RADIUS_SM);
+        r.push_quad(rc, tk.list_active, metrics::RADIUS_SM, 0.5f, tk.border_light);
+    } else if (ht > 0.01f) {
+        r.push_quad(rc, tk.list_hover.mul_alpha(ht), metrics::RADIUS_SM);
     }
-    r.draw_icon(icon, shell::centered_rect(rc, icon_size, icon_size), fg);
+    const Color icon_col = fill_active ? fg : Color::mix(fg, tk.foreground, ht * 0.45f);
+    r.draw_icon(icon, shell::centered_rect(rc, icon_size, icon_size), icon_col);
 }
 
 void toggle_right_tab(AppState& st, RightTab tab) {
     if (st.right_dock_open && st.right_tab == tab) {
         st.right_dock_open = false;
     } else {
-        st.right_tab = tab;
-        st.right_dock_open = true;
+        st.open_right_tab(tab);
     }
 }
 
@@ -457,13 +461,17 @@ void ShellView::Impl::render_project_picker(IRenderer& r) {
     const Theme& tk = r.theme();
     const Size vp = layout.viewport;
     if (vp.w <= 16.f || vp.h <= 16.f) return;
+    const float appear = appear_progress(r, project_picker_appear, 0x0A11CE15ull, 32.f);
     const std::vector<shell::ProjectPickerRow> rows =
         shell::project_picker_rows(st, ps.query);
     const size_t total = rows.size() + 1;  // final row is always Open folder...
     if (ps.selected >= total) ps.selected = total - 1;
 
     // A light backdrop makes the popover readable without hiding the draft.
+    r.push_alpha(appear);
     r.push_quad({0.f, 0.f, vp.w, vp.h}, Color::hex(0x000000, 0.20f));
+    r.pop_alpha();
+    const FadeSlide layer(r, appear, 0.f, 2.f);
 
     const float card_w = std::min(shell::kProjectPickerWidth, vp.w - 16.f);
     const float content_h = static_cast<float>(rows.size()) * shell::kProjectPickerRowHeight;
@@ -504,7 +512,9 @@ void ShellView::Impl::render_project_picker(IRenderer& r) {
     const Rect card{card_x, card_y, card_w, card_h};
     H.project_picker_card = card;
     ps.card_rect = card;
-    r.push_quad(card, tk.popover_bg, 12.f, 1.f, tk.popover_border, 24.f);
+    const bool dark = tk.variant == ThemeVariant::Dark;
+    r.push_surface(card, tk.popover_bg, tk.popover_bg, Radii::all(12.f), 1.f,
+                   tk.popover_border, dark ? 0.06f : 0.f, 14.f);
 
     const Rect input{card.x + 8.f, card.y + 8.f, card.w - 16.f, input_h};
     H.project_picker_input = input;
@@ -518,10 +528,11 @@ void ShellView::Impl::render_project_picker(IRenderer& r) {
     r.push_clipped_text(shown, {input.x + 30.f, input.y, input.w - 38.f, input.h},
                         metrics::TEXT_UI_SM, empty ? tk.text_tertiary : tk.foreground,
                         FontStyle::Ui, true);
-    if (std::fmod(r.animation_time(), 1.f) < 0.5f) {
+    {
+        const float caret_a = caret_blink(r, r.animation_time());
         const float text_w = r.measure_text(display, metrics::TEXT_UI_SM, FontStyle::Ui).w;
         const float caret_x = std::min(input.x + 30.f + text_w, input.right() - 8.f);
-        r.push_quad({caret_x, input.y + 7.f, 1.5f, input.h - 14.f}, tk.accent);
+        r.push_quad({caret_x, input.y + 7.f, 1.5f, input.h - 14.f}, tk.accent.mul_alpha(caret_a));
     }
     if (st.window) st.window->set_ime_rect(input);
     ps.ax_input.role = AccessibilityRole::TextArea;
@@ -718,7 +729,7 @@ bool ShellView::Impl::event_project_picker(const InputEvent& ev) {
             return true;
         case InputEvent::Type::ImeMarkedText:
             ps.marked = ev.text;
-            ps.ime_active = true;
+            ps.ime_active = !ev.text.empty();
             return true;
         case InputEvent::Type::ImeUnmark:
             if (ps.ime_active && !ps.marked.empty()) ps.query += ps.marked;
@@ -1124,21 +1135,35 @@ void ShellView::render_frame(IRenderer& r, Size viewport, Rect& out_main_rect,
     // Outer shell backdrop: translucent graphite behind everything.
     r.push_quad({0.f, 0.f, viewport.w, viewport.h}, chrome.rail_shell_bg);
 
-    // Sidebar inset panel: rounded TL+BL only, flush against the rail.
+    const bool dark = tk.variant == ThemeVariant::Dark;
+    // Sidebar inset panel: crisp flat frosted sheet, flush against the rail.
     if (!L.sidebar.empty()) {
         r.push_quad_radii(L.sidebar, chrome.rail_panel_bg,
                           Radii{metrics::INSET_RADIUS, 0.f, 0.f, metrics::INSET_RADIUS}, 0.5f,
                           tk.rail_inset_border);
     }
 
-    // Unified main+inspector card: rounded TR+BR when sidebar open (flush seam
-    // on the left), all four corners when the sidebar is closed.
+    // Unified main+inspector card: quiet flat sheet with hairline border (no
+    // gradient bevel or black shadow bleeding onto the frosted rail/sidebar).
     if (!L.card.empty()) {
         const Radii card_radii = st.sidebar_open
                                      ? Radii{0.f, metrics::INSET_RADIUS, metrics::INSET_RADIUS, 0.f}
                                      : Radii::all(metrics::INSET_RADIUS);
-        r.push_quad_radii(L.card, chrome.chat_surface_bg, card_radii, 0.5f,
-                          tk.rail_inset_border);
+        r.push_quad_radii(L.card, chrome.chat_surface_bg, card_radii, 0.5f, tk.rail_inset_border);
+        if (st.cfg.ambient_glow) {
+            const float ga = dark ? 0.026f : 0.032f;
+            const float gb = dark ? 0.018f : 0.022f;
+            r.push_clip(L.card);
+            r.push_radial_glow(
+                {L.card.x - L.card.w * 0.12f, L.card.y - 160.f,
+                 L.card.w * 0.85f, 460.f},
+                tk.ambient_primary.with_alpha(ga));
+            r.push_radial_glow(
+                {L.card.x + L.card.w * 0.28f, L.card.y - 190.f,
+                 L.card.w * 0.88f, 490.f},
+                tk.ambient_secondary.with_alpha(gb));
+            r.pop_clip();
+        }
     }
 
     // Crisp 1px vertical hairline along the sidebar/card flush seam.
@@ -1177,7 +1202,9 @@ void ShellView::render_overlays(IRenderer& r, Size viewport) {
     Impl& impl = *impl_;
     impl.layout.viewport = viewport;
     impl.render_toasts(r);
-    if (!impl.menu_thread_id.empty()) {
+    const bool thread_menu_open = !impl.menu_thread_id.empty();
+    impl.thread_menu_appear.sync(thread_menu_open);
+    if (thread_menu_open) {
         impl.render_thread_menu(r);
     } else {
         impl.close_thread_menu();  // also resets the snooze drill-in state
@@ -1185,14 +1212,18 @@ void ShellView::render_overlays(IRenderer& r, Size viewport) {
         impl.hits.thread_menu_items.clear();
         impl.hits.thread_menu_custom_field = Rect{};
     }
-    if (!impl.open_usage_provider.empty()) {
+    const bool usage_open = !impl.open_usage_provider.empty();
+    impl.usage_appear.sync(usage_open);
+    if (usage_open) {
         impl.render_usage_popover(r);
     } else {
         impl.hits.usage_popover_card = Rect{};
         impl.hits.usage_popover_settings = Rect{};
         impl.hits.usage_popover_refresh = Rect{};
     }
-    if (project_picker_is_open(impl.state)) {
+    const bool picker_open = project_picker_is_open(impl.state);
+    impl.project_picker_appear.sync(picker_open);
+    if (picker_open) {
         impl.render_project_picker(r);
     } else {
         impl.hits.project_picker_card = Rect{};
@@ -1200,17 +1231,23 @@ void ShellView::render_overlays(IRenderer& r, Size viewport) {
         impl.hits.project_picker_rows.clear();
         impl.hits.project_picker_open_folder = Rect{};
     }
-    if (impl.state.command_palette_open) {
+    const bool palette_open = impl.state.command_palette_open;
+    impl.palette_appear.sync(palette_open);
+    if (palette_open) {
         impl.render_palette(r);
     } else {
         impl.palette_was_open = false;
     }
-    if (impl.state.shortcuts_modal_open) {
+    const bool shortcuts_open = impl.state.shortcuts_modal_open;
+    impl.shortcuts_appear.sync(shortcuts_open);
+    if (shortcuts_open) {
         impl.render_shortcuts_modal(r);
     } else {
         impl.shortcuts_was_open = false;
     }
-    if (!impl.hub_confirm_remove_id.empty()) {
+    const bool hub_open = !impl.hub_confirm_remove_id.empty();
+    impl.hub_confirm_appear.sync(hub_open);
+    if (hub_open) {
         impl.render_hub_confirm(r);
     } else {
         impl.hits.hub_confirm_card = Rect{};
@@ -1218,6 +1255,7 @@ void ShellView::render_overlays(IRenderer& r, Size viewport) {
         impl.hits.hub_confirm_cancel = Rect{};
     }
     if (!impl.state.right_dock_open) impl.dock_switcher_open = false;
+    impl.dock_switcher_appear.sync(impl.dock_switcher_open);
     if (impl.dock_switcher_open) {
         impl.render_dock_switcher(r);
     } else {
@@ -1227,26 +1265,40 @@ void ShellView::render_overlays(IRenderer& r, Size viewport) {
     impl.render_tooltip(r);
 }
 
+bool ShellView::has_blocking_overlay() const {
+    const Impl& impl = *impl_;
+    const AppState& st = impl.state;
+    return st.command_palette_open || st.shortcuts_modal_open || st.model_picker_open ||
+           st.access_picker_open || st.plus_menu_open || project_picker_is_open(st) ||
+           impl.dock_switcher_open || !impl.menu_thread_id.empty() ||
+           !impl.open_usage_provider.empty() || !impl.hub_confirm_remove_id.empty();
+}
+
 void ShellView::Impl::render_dock_switcher(IRenderer& r) {
     struct SwitcherItem {
         const char* id;
-        const char* label;
+        const char* label_en;
+        const char* label_ja;
         IconId icon;
         RightTab tab;
     };
     static const SwitcherItem kItems[] = {
-        {"review", "Review", IconId::Diff, RightTab::Diff},
-        {"files", "Files", IconId::Folder, RightTab::Explorer},
-        {"terminal", "Terminal", IconId::Terminal, RightTab::Terminal},
-        {"plan", "Plan", IconId::Layout, RightTab::Plan},
-        {"side_chat", "Side chats", IconId::Sparkles, RightTab::SideChat},
+        {"review", "Review", "レビュー", IconId::Diff, RightTab::Diff},
+        {"terminal", "Terminal", "ターミナル", IconId::Terminal, RightTab::Terminal},
+        {"browser", "Browser", "ブラウザ", IconId::Window, RightTab::Browser},
+        {"screen", "Computer Screen", "コンピュータ画面", IconId::Eye, RightTab::Screen},
+        {"files", "Files", "ファイル", IconId::Folder, RightTab::Explorer},
+        {"side_chat", "Side chats", "サイドチャット", IconId::MessageSquare, RightTab::SideChat},
+        {"source_control", "Source control", "ソース管理", IconId::GitBranch, RightTab::SourceControl},
+        {"plan", "Plan", "プラン", IconId::Layout, RightTab::Plan},
     };
+    constexpr size_t kCount = sizeof(kItems) / sizeof(kItems[0]);
     const Theme& tk = r.theme();
     const Size vp = layout.viewport;
-    constexpr float kDockSwitcherW = 196.f;
+    constexpr float kDockSwitcherW = 204.f;
     constexpr float kDockSwitcherRowH = 30.f;
     constexpr float kDockSwitcherPad = 5.f;
-    const float h = 2.f * kDockSwitcherPad + 5.f * kDockSwitcherRowH;
+    const float h = 2.f * kDockSwitcherPad + static_cast<float>(kCount) * kDockSwitcherRowH;
 
     const Rect anchor = hits.dock_overflow.empty()
                             ? Rect{vp.w - 48.f, metrics::TOP_BAR_HEIGHT - 4.f, 24.f, 24.f}
@@ -1261,21 +1313,29 @@ void ShellView::Impl::render_dock_switcher(IRenderer& r) {
     hits.dock_switcher_card = card;
     hits.dock_switcher_rows.clear();
 
-    r.push_quad(card, tk.popover_bg, 10.f, 1.f, tk.popover_border, 18.f);
-    for (size_t i = 0; i < 5; ++i) {
+    const float appear = appear_progress(r, dock_switcher_appear, 0x0A11CE16ull, 32.f);
+    const FadeSlide layer(r, appear, 0.f, 2.f);
+    const bool dark = tk.variant == ThemeVariant::Dark;
+    r.push_surface(card, tk.popover_bg, tk.popover_bg, Radii::all(10.f), 1.f,
+                   tk.popover_border, dark ? 0.06f : 0.f, 12.f);
+    for (size_t i = 0; i < kCount; ++i) {
         const Rect row{card.x + kDockSwitcherPad,
                        card.y + kDockSwitcherPad + static_cast<float>(i) * kDockSwitcherRowH,
                        card.w - 2.f * kDockSwitcherPad, kDockSwitcherRowH};
         const bool active = state.right_dock_open && state.right_tab == kItems[i].tab;
         const bool hovered = row.contains(mouse);
+        const float ht = r.animate_value(0x0A11CE30ull + static_cast<uint64_t>(i),
+                                         hovered && !active ? 1.f : 0.f, 24.f);
         if (active) {
             r.push_quad(row, tk.list_active, 6.f);
-        } else if (hovered) {
-            r.push_quad(row, tk.list_hover, 6.f);
+        } else if (ht > 0.01f) {
+            r.push_quad(row, tk.list_hover.mul_alpha(ht), 6.f);
         }
-        const Color fg = active || hovered ? tk.foreground : tk.text_secondary;
+        const Color fg = active ? tk.foreground
+                                : Color::mix(tk.text_secondary, tk.foreground, ht);
         r.draw_icon(kItems[i].icon, {row.x + 8.f, row.y + (row.h - 14.f) * 0.5f, 14.f, 14.f}, fg);
-        r.push_clipped_text(kItems[i].label, {row.x + 29.f, row.y, row.w - 50.f, row.h},
+        r.push_clipped_text(tr(state, kItems[i].label_en, kItems[i].label_ja),
+                            {row.x + 29.f, row.y, row.w - 50.f, row.h},
                             metrics::TEXT_UI_SM, fg, active ? FontStyle::UiMedium : FontStyle::Ui,
                             true);
         if (active) {
@@ -1293,12 +1353,14 @@ bool ShellView::Impl::event_dock_switcher(const InputEvent& ev) {
     }
     if (ev.type == InputEvent::Type::MouseDown && ev.button == 0) {
         if (const auto* key = shell::hit_key(hits.dock_switcher_rows, ev.pos)) {
-            if (*key == "review") state.right_tab = RightTab::Diff;
-            else if (*key == "files") state.right_tab = RightTab::Explorer;
-            else if (*key == "terminal") state.right_tab = RightTab::Terminal;
-            else if (*key == "plan") state.right_tab = RightTab::Plan;
-            else if (*key == "side_chat") state.right_tab = RightTab::SideChat;
-            state.right_dock_open = true;
+            if (*key == "review") state.open_right_tab(RightTab::Diff);
+            else if (*key == "files") state.open_right_tab(RightTab::Explorer);
+            else if (*key == "terminal") state.open_right_tab(RightTab::Terminal);
+            else if (*key == "browser") state.open_right_tab(RightTab::Browser);
+            else if (*key == "screen") state.open_right_tab(RightTab::Screen);
+            else if (*key == "source_control") state.open_right_tab(RightTab::SourceControl);
+            else if (*key == "plan") state.open_right_tab(RightTab::Plan);
+            else if (*key == "side_chat") state.open_right_tab(RightTab::SideChat);
             dock_switcher_open = false;
             return true;
         }
@@ -1321,13 +1383,29 @@ bool ShellView::Impl::event_dock_switcher(const InputEvent& ev) {
 // ---------------------------------------------------------------------------
 
 void ShellView::Impl::render_tooltip(IRenderer& r) {
-    if (tooltip_text.empty()) return;
+    if (tooltip_text.empty()) {
+        tooltip_appear.sync(false);
+        tooltip_last_text.clear();
+        return;
+    }
     AppState& st = state;
     // Never over modal overlays or open menus/popovers.
     if (st.command_palette_open || st.shortcuts_modal_open || !menu_thread_id.empty() ||
         !open_usage_provider.empty() || !hub_confirm_remove_id.empty() || dock_switcher_open) {
+        tooltip_appear.sync(false);
         return;
     }
+    // Replay the entrance when the hovered target changes directly (text or
+    // anchor moved) instead of snapping the box to its new position.
+    if (tooltip_text != tooltip_last_text || tooltip_anchor.x != tooltip_last_anchor.x ||
+        tooltip_anchor.y != tooltip_last_anchor.y) {
+        tooltip_appear.was_open = false;
+    }
+    tooltip_last_text = tooltip_text;
+    tooltip_last_anchor = tooltip_anchor;
+    tooltip_appear.sync(true);
+    const float appear = appear_progress(r, tooltip_appear, 0x0A11CE17ull, 30.f);
+    const FadeSlide layer(r, appear, 0.f, 0.f);
     const Theme& tk = r.theme();
     const Size vp = layout.viewport;
     if (vp.w <= 0.f || vp.h <= 0.f) return;
@@ -1357,7 +1435,9 @@ void ShellView::Impl::render_tooltip(IRenderer& r) {
     if (y < 8.f) y = 8.f;
 
     const Rect box{x, y, box_w, box_h};
-    r.push_quad_radii(box, tk.editor_bg, Radii::all(8.f), 1.f, tk.border);
+    const bool dark = tk.variant == ThemeVariant::Dark;
+    r.push_surface(box, tk.popover_bg, tk.popover_bg, Radii::all(8.f), 1.f,
+                   tk.popover_border, dark ? 0.06f : 0.f, 12.f);
     for (size_t i = 0; i < line_count; ++i) {
         const std::string_view seg(tooltip_text.data() + lines[i].start,
                                    lines[i].end - lines[i].start);
@@ -1437,12 +1517,14 @@ bool ShellView::handle_event(const InputEvent& ev, Size viewport) {
         return true;
     }
     if (!impl.renaming_id.empty() &&
-        (ev.type == InputEvent::Type::KeyDown || ev.type == InputEvent::Type::TextInput)) {
+        (ev.type == InputEvent::Type::KeyDown || ev.type == InputEvent::Type::TextInput ||
+         ev.type == InputEvent::Type::ImeMarkedText || ev.type == InputEvent::Type::ImeUnmark)) {
         return impl.event_sidebar(ev);
     }
     // Inline approval-reason input captures typing while open (same pattern).
     if (!impl.approval_reason_run_id.empty() &&
-        (ev.type == InputEvent::Type::KeyDown || ev.type == InputEvent::Type::TextInput)) {
+        (ev.type == InputEvent::Type::KeyDown || ev.type == InputEvent::Type::TextInput ||
+         ev.type == InputEvent::Type::ImeMarkedText || ev.type == InputEvent::Type::ImeUnmark)) {
         return impl.event_sidebar(ev);
     }
 
@@ -1478,7 +1560,27 @@ bool ShellView::handle_event(const InputEvent& ev, Size viewport) {
             return true;
         }
         if (shell::is_cmd_key(ev, 'n')) {
-            (void)st.create_new_thread(st.active_cwd);
+            if (ev.mods.alt) {
+                (void)st.create_new_thread({});  // unassigned chat
+            } else {
+                (void)st.create_new_thread(st.active_cwd);
+            }
+            return true;
+        }
+        if (shell::is_cmd_key(ev, 'o') && ev.mods.shift) {
+            if (st.window) {
+                if (auto dir = st.window->open_folder_dialog(); dir && !dir->empty()) {
+                    (void)select_project(st, std::filesystem::path(*dir), true);
+                }
+            }
+            return true;
+        }
+        if (shell::is_cmd_key(ev, 'i') && !ev.mods.shift && !ev.mods.alt) {
+            if (st.window) {
+                if (auto picked = st.window->open_file_dialog(); picked && !picked->empty()) {
+                    st.push_toast(tr(st, "Import thread", "スレッドをインポート"), *picked);
+                }
+            }
             return true;
         }
         if (shell::is_cmd_key(ev, 'b')) {
@@ -1719,6 +1821,10 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
             hovered ? tk.foreground : (st.sidebar_open ? tk.text_secondary : tk.text_tertiary);
         draw_chrome_button(r, tk, toggle, IconId::SidebarToggle, hovered, fg, false);
         H.sidebar_toggle = toggle;
+        if (hovered) {
+            tooltip_text = tr(st, "Toggle sidebar (⌘B)", "サイドバーを切替 (⌘B)");
+            tooltip_anchor = toggle;
+        }
     }
     x += shell::kTopButtonSize + 2.f;
 
@@ -1730,6 +1836,10 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
                                   : (hovered ? tk.foreground : tk.text_secondary);
         draw_chrome_button(r, tk, back, IconId::ArrowLeft, hovered, fg, false);
         H.nav_back = back;
+        if (hovered) {
+            tooltip_text = tr(st, "Back", "戻る");
+            tooltip_anchor = back;
+        }
     }
     x += shell::kTopButtonSize + 2.f;
 
@@ -1741,6 +1851,10 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
                                   : (hovered ? tk.foreground : tk.text_secondary);
         draw_chrome_button(r, tk, fwd, IconId::ArrowRight, hovered, fg, false);
         H.nav_forward = fwd;
+        if (hovered) {
+            tooltip_text = tr(st, "Forward", "進む");
+            tooltip_anchor = fwd;
+        }
     }
 
     // Divider at the sidebar's right edge when the sidebar is open.
@@ -1749,6 +1863,10 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
     }
 
     // ── Zone C: right dock tabs (drawn first so Zone B can clamp to it) ────
+    H.dock_tab_explorer = H.dock_tab_diff = H.dock_tab_terminal = Rect{};
+    H.dock_add_tab = Rect{};
+    H.dock_open_tabs.clear();
+    H.dock_open_tab_close.clear();
     if (st.right_dock_open && !layout.inspector.empty()) {
         const float zx = layout.inspector.x;
         const float zw = strip.right() - metrics::INSET_GAP - zx;
@@ -1760,63 +1878,87 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
         const float tab_y = strip.y + (strip.h - tab_h) * 0.5f;
         float tx = zx + 10.f;
 
-        auto draw_dock_tab = [&](Rect rc, IconId icon, const char* label, RightTab tab,
-                                 Rect& hit) {
+        auto tab_meta = [&](RightTab tab, IconId& icon, const char*& lbl) {
+            switch (tab) {
+                case RightTab::Explorer:
+                    icon = IconId::Folder; lbl = tr(st, "Files", "ファイル"); break;
+                case RightTab::Diff:
+                    icon = IconId::Diff; lbl = tr(st, "Review", "レビュー"); break;
+                case RightTab::Terminal:
+                    icon = IconId::Terminal; lbl = tr(st, "Terminal", "ターミナル"); break;
+                case RightTab::Plan:
+                    icon = IconId::Layout; lbl = tr(st, "Plan", "プラン"); break;
+                case RightTab::SideChat:
+                    icon = IconId::MessageSquare; lbl = tr(st, "Side chats", "サイドチャット"); break;
+                case RightTab::Browser:
+                    icon = IconId::Window; lbl = tr(st, "Browser", "ブラウザ"); break;
+                case RightTab::Screen:
+                    icon = IconId::Eye; lbl = tr(st, "Screen", "画面"); break;
+                case RightTab::SourceControl:
+                    icon = IconId::GitBranch; lbl = tr(st, "Source control", "ソース管理"); break;
+                case RightTab::Launcher:
+                default:
+                    icon = IconId::Plus; lbl = tr(st, "New tab", "新規タブ"); break;
+            }
+        };
+
+        // Reserve trailing buttons: + launcher + ChevronDown overflow + Close dock.
+        const float close_w = shell::kTopButtonSize;
+        const float overflow_w = 24.f;
+        const float add_w = 24.f;
+        const float trailing_w = add_w + 2.f + overflow_w + 2.f + close_w + 8.f;
+        const float tabs_max_x = strip.right() - metrics::INSET_GAP - trailing_w;
+
+        // Collect tabs from open_right_tabs, ensuring the active non-file tab is visible.
+        std::vector<RightTab> tabs = st.open_right_tabs;
+        if (st.right_tab != RightTab::Preview &&
+            std::find(tabs.begin(), tabs.end(), st.right_tab) == tabs.end()) {
+            tabs.push_back(st.right_tab);
+        }
+        const bool show_close_on_tabs = tabs.size() > 1 || !st.open_files.empty();
+        for (RightTab tab : tabs) {
+            IconId icon = IconId::Plus;
+            const char* lbl = "";
+            tab_meta(tab, icon, lbl);
+            const float label_w = r.measure_text(lbl, metrics::TEXT_UI_SM, FontStyle::Ui).w;
+            const float extra_close = show_close_on_tabs ? 18.f : 0.f;
+            const float w = std::min(8.f + 13.f + 5.f + label_w + extra_close + 8.f, 152.f);
+            if (tx + w > tabs_max_x) break;
+            const Rect rc{tx, tab_y, w, tab_h};
             const bool active = st.right_tab == tab;
             const bool hovered = rc.contains(m);
+            const uint64_t dtab_key = 0xD0C7AB00ull + static_cast<uint64_t>(tab);
+            const float dht = r.animate_value(dtab_key, hovered ? 1.f : 0.f, 18.f);
             if (active) {
                 r.push_quad(rc, chrome.tab_active_bg, shell::kTabRadius, 0.5f,
                             tk.rail_inset_border);
-            } else if (hovered) {
-                r.push_quad(rc, tk.list_hover, shell::kTabRadius);
+            } else if (dht > 0.01f) {
+                r.push_quad(rc, tk.list_hover.mul_alpha(dht), shell::kTabRadius);
             }
-            const Color fg = active ? tk.foreground
-                                    : (hovered ? tk.foreground : tk.text_secondary);
+            const Color fg = active || hovered ? tk.foreground : tk.text_secondary;
             const float icon_x = rc.x + 8.f;
             r.draw_icon(icon, {icon_x, rc.y + (rc.h - 13.f) * 0.5f, 13.f, 13.f}, fg);
             const float label_x = icon_x + 13.f + 5.f;
-            const float label_w = rc.right() - 8.f - label_x;
-            if (label_w > 4.f) {
-                r.push_clipped_text(label, {label_x, rc.y, label_w, rc.h}, metrics::TEXT_UI_SM,
-                                    fg, FontStyle::Ui, true);
+            const float label_max = rc.right() - (show_close_on_tabs ? 22.f : 8.f) - label_x;
+            if (label_max > 4.f) {
+                const std::string shown = shell::ellipsize(r, lbl, label_max,
+                                                           metrics::TEXT_UI_SM, FontStyle::Ui);
+                r.push_clipped_text(shown, {label_x, rc.y, label_max, rc.h},
+                                    metrics::TEXT_UI_SM, fg, FontStyle::Ui, true);
             }
-            hit = rc;
-        };
-
-        // Measure and lay out dock tabs left-to-right.
-        struct DockTabDef {
-            IconId icon;
-            const char* label;
-            RightTab tab;
-        };
-        const DockTabDef defs[] = {
-            {IconId::Folder, "Explorer", RightTab::Explorer},
-            {IconId::Diff, "Diff", RightTab::Diff},
-            {IconId::Terminal, "Terminal", RightTab::Terminal},
-            {IconId::Layout, "Plan", RightTab::Plan},
-            {IconId::Sparkles, "Side chats", RightTab::SideChat},
-        };
-        Rect plan_tab_hit{};       // active-only tab; nothing to switch to
-        Rect side_chat_tab_hit{};  // active-only tab; nothing to switch to
-        Rect* hits_arr[] = {&H.dock_tab_explorer, &H.dock_tab_diff, &H.dock_tab_terminal,
-                            &plan_tab_hit, &side_chat_tab_hit};
-
-        // Reserve trailing buttons: ChevronDown overflow + Close dock.
-        const float close_w = shell::kTopButtonSize;
-        const float overflow_w = 24.f;
-        const float trailing_w = overflow_w + 2.f + close_w + 8.f;
-        const float tabs_max_x = strip.right() - metrics::INSET_GAP - trailing_w;
-
-        for (size_t i = 0; i < 5; ++i) {
-            // Diff/Terminal live in the toolbar; only show them here while active
-            // so file tabs get the room (Synara shows Explorer + file tabs).
-            if (i > 0 && st.right_tab != defs[i].tab) continue;
-            const float label_w =
-                r.measure_text(defs[i].label, metrics::TEXT_UI_SM, FontStyle::Ui).w;
-            const float w = 8.f + 13.f + 5.f + label_w + 8.f;
-            if (tx + w > tabs_max_x) break;
-            const Rect rc{tx, tab_y, w, tab_h};
-            draw_dock_tab(rc, defs[i].icon, defs[i].label, defs[i].tab, *hits_arr[i]);
+            const std::string key = std::to_string(static_cast<int>(tab));
+            H.dock_open_tabs.push_back({rc, key});
+            if (show_close_on_tabs) {
+                const Rect close_rc{rc.right() - 20.f, rc.y + (rc.h - 14.f) * 0.5f, 14.f, 14.f};
+                if (active || hovered) {
+                    r.draw_icon(IconId::Close, close_rc.inset(2.f),
+                                close_rc.contains(m) ? tk.foreground : tk.text_tertiary);
+                }
+                H.dock_open_tab_close.push_back({close_rc, key});
+            }
+            if (tab == RightTab::Explorer) H.dock_tab_explorer = rc;
+            else if (tab == RightTab::Diff) H.dock_tab_diff = rc;
+            else if (tab == RightTab::Terminal) H.dock_tab_terminal = rc;
             tx += w + 2.f;
         }
 
@@ -1856,14 +1998,29 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
             tx += w + 2.f;
         }
 
-        // Trailing: ChevronDown overflow + Close dock button.
+        // Trailing: + launcher + ChevronDown overflow + Close dock button.
         const float trail_x = strip.right() - metrics::INSET_GAP - trailing_w;
-        Rect overflow{trail_x, cy, overflow_w, shell::kTopButtonSize};
+        Rect add_btn{trail_x, cy, add_w, shell::kTopButtonSize};
+        {
+            const bool hovered = add_btn.contains(m);
+            draw_chrome_button(r, tk, add_btn, IconId::Plus, hovered,
+                               hovered ? tk.foreground : tk.text_tertiary, false, 13.f);
+            H.dock_add_tab = add_btn;
+            if (hovered) {
+                tooltip_text = tr(st, "New panel tab", "新しいパネルタブ");
+                tooltip_anchor = add_btn;
+            }
+        }
+        Rect overflow{add_btn.x + add_w + 2.f, cy, overflow_w, shell::kTopButtonSize};
         {
             const bool hovered = overflow.contains(m);
             draw_chrome_button(r, tk, overflow, IconId::ChevronDown, hovered,
                                hovered ? tk.foreground : tk.text_tertiary, false, 13.f);
             H.dock_overflow = overflow;
+            if (hovered) {
+                tooltip_text = tr(st, "Switch panel", "パネルを切替");
+                tooltip_anchor = overflow;
+            }
         }
         Rect close_btn{overflow.x + overflow_w + 2.f, cy, close_w, shell::kTopButtonSize};
         {
@@ -1871,6 +2028,10 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
             draw_chrome_button(r, tk, close_btn, IconId::Close, hovered,
                                hovered ? tk.foreground : tk.text_tertiary, false, 13.f);
             H.dock_close = close_btn;
+            if (hovered) {
+                tooltip_text = tr(st, "Close panel", "パネルを閉じる");
+                tooltip_anchor = close_btn;
+            }
         }
         (void)zw;
     }
@@ -1905,6 +2066,10 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
         draw_chrome_button(r, tk, theme, icon, hovered,
                            hovered ? tk.foreground : tk.text_tertiary, false);
         H.theme_toggle = theme;
+        if (hovered) {
+            tooltip_text = tr(st, "Switch theme", "テーマを切替");
+            tooltip_anchor = theme;
+        }
     }
     rx = theme.x - 2.f;
 
@@ -1916,6 +2081,10 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
                              : (hovered ? tk.foreground : tk.text_tertiary);
         draw_chrome_button(r, tk, split, IconId::SplitPane, hovered, fg, st.right_dock_open);
         H.toolbar_split_pane = split;
+        if (hovered) {
+            tooltip_text = tr(st, "Toggle right panel", "右パネルを切替");
+            tooltip_anchor = split;
+        }
     }
     rx = split.x - 2.f;
 
@@ -1942,10 +2111,25 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
     // Terminal/Diff/SplitPane are right-panel controls and remain available.
     place_optional(IconId::Terminal, H.toolbar_terminal,
                    st.right_dock_open && st.right_tab == RightTab::Terminal);
+    if (!H.toolbar_terminal.empty() && H.toolbar_terminal.contains(m)) {
+        tooltip_text = tr(st, "Terminal", "ターミナル");
+        tooltip_anchor = H.toolbar_terminal;
+    }
     place_optional(IconId::Diff, H.toolbar_diff,
                    st.right_dock_open && st.right_tab == RightTab::Diff);
+    if (!H.toolbar_diff.empty() && H.toolbar_diff.contains(m)) {
+        tooltip_text = tr(st, "Review changes", "変更をレビュー");
+        tooltip_anchor = H.toolbar_diff;
+    }
     if (!minimal_chrome) {
         place_optional(IconId::GitBranch, H.toolbar_git, false);
+        if (!H.toolbar_git.empty() && H.toolbar_git.contains(m)) {
+            const std::string branch = current_branch_chip_text(st);
+            tooltip_text = !branch.empty()
+                               ? (std::string(tr(st, "Branch: ", "ブランチ: ")) + branch)
+                               : std::string(tr(st, "Source control", "ソース管理"));
+            tooltip_anchor = H.toolbar_git;
+        }
     } else {
         // ShellHits is reset each frame; an empty rect also prevents stale
         // click dispatch from treating the hidden git action as visible.
@@ -1974,14 +2158,14 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
         const Rect chip{chip_x, chip_y, chip_w, shell::kProjectChipHeight};
         const bool hovered = chip.contains(m);
         const bool picker_open = project_picker_is_open(st);
+        const float cht = r.animate_value(0x9801EC7Cu, hovered ? 1.f : 0.f, 18.f);
         if (picker_open) {
-            r.push_quad(chip, chrome.tab_active_bg, shell::kProjectChipHeight * 0.5f, 0.5f,
-                        tk.rail_inset_border);
-        } else if (hovered) {
-            r.push_quad(chip, tk.list_hover, shell::kProjectChipHeight * 0.5f);
+            r.push_quad(chip, chrome.tab_active_bg, shell::kProjectChipHeight * 0.5f,
+                        0.5f, tk.rail_inset_border);
         } else {
-            r.push_quad(chip, tk.card_bg, shell::kProjectChipHeight * 0.5f, 0.5f,
-                        tk.rail_inset_border);
+            const Color base_bg = Color::mix(tk.card_bg, tk.list_hover, cht);
+            r.push_quad(chip, base_bg, shell::kProjectChipHeight * 0.5f,
+                        0.5f, tk.rail_inset_border);
         }
         const Color fg = (hovered || picker_open) ? tk.foreground : tk.text_secondary;
         r.draw_icon(IconId::Folder, {chip.x + 9.f, chip.y + (chip.h - 13.f) * 0.5f, 13.f, 13.f},
@@ -2033,12 +2217,15 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
 
         const Rect& pill = e.pill;
         const bool hovered = pill.contains(m);
+        uint64_t tab_hash = 1469598103934665603ull;
+        for (unsigned char ch : e.session_id) { tab_hash ^= ch; tab_hash *= 1099511628211ull; }
+        const float tht = r.animate_value(tab_hash ^ 0x7AB01001ull, hovered ? 1.f : 0.f, 18.f);
 
         if (e.active) {
             r.push_quad(pill, chrome.tab_active_bg, shell::kTabRadius, 0.5f,
                         tk.rail_inset_border);
-        } else if (hovered) {
-            r.push_quad(pill, tk.list_hover, shell::kTabRadius);
+        } else if (tht > 0.01f) {
+            r.push_quad(pill, tk.list_hover.mul_alpha(tht), shell::kTabRadius);
         }
 
         // Provider badge (14x14) or spinner while running. Compact pills drop
@@ -2101,6 +2288,10 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
         draw_chrome_button(r, tk, overflow, IconId::ChevronDown, hovered,
                            hovered ? tk.foreground : tk.text_tertiary, false, 13.f);
         H.tab_overflow = overflow;
+        if (hovered) {
+            tooltip_text = tr(st, "All tabs", "すべてのタブ");
+            tooltip_anchor = overflow;
+        }
     }
 
     Rect new_tab{overflow.x + 24.f + 2.f, cy, shell::kTopButtonSize, shell::kTopButtonSize};
@@ -2114,6 +2305,10 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
         draw_chrome_button(r, tk, new_tab, IconId::Plus, hovered,
                            hovered ? tk.foreground : tk.text_tertiary, false);
         H.new_tab = new_tab;
+        if (hovered) {
+            tooltip_text = tr(st, "New thread (⌘N)", "新規スレッド (⌘N)");
+            tooltip_anchor = new_tab;
+        }
     }
 }
 
@@ -2182,7 +2377,15 @@ bool ShellView::Impl::event_top_strip(const InputEvent& ev) {
             st.toggle_theme();
             return true;
         }
-        // Zone C: right dock tabs.
+        // Zone C: right dock tabs (close buttons first since they sit inside tab rects).
+        if (const auto* key = shell::hit_key(H.dock_open_tab_close, p)) {
+            st.close_right_tab(static_cast<RightTab>(std::atoi(key->c_str())));
+            return true;
+        }
+        if (const auto* key = shell::hit_key(H.dock_open_tabs, p)) {
+            st.open_right_tab(static_cast<RightTab>(std::atoi(key->c_str())));
+            return true;
+        }
         if (H.dock_tab_explorer.contains(p)) {
             toggle_right_tab(st, RightTab::Explorer);
             return true;
@@ -2204,6 +2407,10 @@ bool ShellView::Impl::event_top_strip(const InputEvent& ev) {
             st.preview_file = std::filesystem::path(*key);
             st.right_tab = RightTab::Preview;
             st.right_dock_open = true;
+            return true;
+        }
+        if (H.dock_add_tab.contains(p)) {
+            st.open_right_tab(RightTab::Launcher);
             return true;
         }
         if (H.dock_close.contains(p)) {

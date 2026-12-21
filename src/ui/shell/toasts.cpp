@@ -31,10 +31,17 @@ void ShellView::Impl::render_toasts(IRenderer& r) {
         const Rect card{vp.w - shell::kToastMargin - card_w, y, card_w, card_h};
         y -= shell::kToastGap;
 
+        // Slide in from the right edge + fade on first appearance (keyed per
+        // toast id, so stacked toasts animate independently).
+        const uint64_t appear_key =
+            0x7057000000000000ull ^ (toast.id * 0x9e3779b97f4a7c15ull);
+        const float appear = r.animate_value_from(appear_key, 1.f, 0.f, 26.f);
+        const FadeSlide layer(r, appear, 16.f, 0.f);
+
         const Color accent = toast.is_error ? tk.destructive : tk.success;
         const Color border =
             toast.is_error ? tk.destructive.with_alpha(0.35f) : tk.popover_border;
-        r.push_quad(card, tk.popover_bg, metrics::RADIUS_XL, 1.f, border, 18.f);
+        r.push_quad(card, tk.popover_bg, metrics::RADIUS_XL, 1.f, border, 10.f);
         // Semantic accent stripe on the left edge.
         r.push_quad({card.x + 1.f, card.y + 10.f, 3.f, card.h - 20.f}, accent, 1.5f);
 
