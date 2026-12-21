@@ -533,7 +533,7 @@ size_t marker_queue_count(const std::shared_ptr<SessionStore>& store,
     CHECK(meta.ok);
     size_t count = 0;
     for (const auto& prompt : meta.value().queue) {
-        const auto marker = pr_watch_desktop_wake_event_id(prompt);
+        const auto marker = pr_watch_desktop_wake_event_id(prompt.text);
         if (marker && (event_id.empty() || *marker == event_id)) ++count;
     }
     return count;
@@ -2052,7 +2052,7 @@ TEST(done_and_consume_keep_running_and_bubble_consistent) {
     auto meta = store->load_meta(target.id);
     CHECK(meta.ok);
     CHECK_EQ(meta.value().queue.size(), size_t{1});
-    const std::string prompt = meta.value().queue.front();
+    const std::string prompt = meta.value().queue.front().text;
     CHECK_EQ(pr_watch_desktop_wake_event_id(prompt).value_or(""), event_id);
     size_t optimistic_users = 0;
     for (const auto& turn : runtime->turns) {
