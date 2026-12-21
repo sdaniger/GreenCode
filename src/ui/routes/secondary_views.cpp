@@ -248,7 +248,7 @@ void render_inbox(IRenderer& r, Rect bounds, AppState& state,
     }
     for (const auto& meta : state.sessions) {
         if (shown >= 50) break;
-        if (state.is_ephemeral_draft(meta.id) || meta.archived) continue;
+        if (state.is_ephemeral_draft(meta.id) || meta.archived || is_run_task(meta)) continue;
         const bool empty_untitled = meta.title.empty() && meta.total_usage.input == 0 &&
                                     meta.total_usage.output == 0;
         if (empty_untitled && !meta.unread && !meta.goal.has_value()) continue;

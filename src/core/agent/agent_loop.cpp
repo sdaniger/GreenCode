@@ -539,24 +539,23 @@ ToolOutput run_subagent_call(const std::shared_ptr<DelegateState>& state, const 
     child_meta.parent = state->parent_meta.id;
     child_meta.title = "Subagent: " + role;
     child_meta.mode = child_mode;
+    child_meta.temporary = true;  // the answer lives in the parent; no thread is left behind
     child_cfg.mode = child_mode;
 
     std::shared_ptr<SessionStore> store = state->store;
     if (!store) store = std::make_shared<SessionStore>();
-    AgentSession child(child_cfg, child_meta, store);
+    AgentSession child(child_cfg, child_meta, store, /*ephemeral=*/true);
 
     auto emit_subagent_update = [&](std::string_view status, std::string_view action, uint32_t steps) {
         if (state->events == nullptr || parent_call_id.empty()) return;
         Event up;
         up.kind = Event::Kind::SubagentUpdate;
         up.id = parent_call_id;
-        up.name = child_meta.id;
         up.text = std::string(action);
         Json meta = Json::object();
         meta["role"] = role;
         meta["backend"] = backend;
         meta["model"] = model;
-        meta["session_id"] = child_meta.id;
         meta["branch"] = branch;
         meta["steps"] = static_cast<int64_t>(steps);
         meta["status"] = std::string(status);
@@ -624,8 +623,7 @@ ToolOutput run_subagent_call(const std::shared_ptr<DelegateState>& state, const 
         answer = "Subagent completed without a textual response";
     }
     emit_subagent_update(had_error ? "error" : "completed", "", step_count);
-    std::string header = "[subagent session=" + child_meta.id +
-                         " harness=" + sanitize_subagent_tag(backend) +
+    std::string header = "[subagent harness=" + sanitize_subagent_tag(backend) +
                          " role=" + sanitize_subagent_tag(role) +
                          " steps=" + std::to_string(step_count) +
                          " branch=" + sanitize_subagent_tag(branch) + "]\n";
@@ -702,7 +700,7 @@ std::unique_ptr<ITool> make_spawn_subagent_tool(const std::shared_ptr<DelegateSt
                                                 const char* tool_name) {
     ToolDef definition{
         tool_name,
-        "Run a subagent turn on another harness or native agent (returns its answer and session link). "
+        "Run a subagent turn on another harness or native agent (returns its answer). "
         "Omit model for external harnesses unless overriding their default.",
         tools_internal::make_schema(
             {{"prompt", tools_internal::string_schema()},
@@ -2600,7 +2598,7 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
         // before the send API; this fail-safe prevents any other caller from
         // accidentally creating records or reaching a provider. Keep it before
         // even the in-memory id creation so the rejected generation is inert.
-        if (ephemeral && !AgentSession::is_slash_command(prompt)) {
+        if (ephemeral && !is_temporary() && !AgentSession::is_slash_command(prompt)) {
             emit_turn_error("Unable to send message: the draft has not been persisted");
             return;
         }
@@ -2678,7 +2676,7 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
         // persisted and the model is never called. Frontends share these
         // through AgentSession::is_slash_command / slash_commands().
         if (try_run_slash_command(prompt, meta, store, cfg, permissions)) return;
-        if (ephemeral) {
+        if (ephemeral && !is_temporary()) {
             emit_turn_error("Unable to run command on an unsaved draft");
             return;
         }
@@ -2963,8 +2961,9 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
         // Cooperative cancellation: the in-process atomic plus the
         // cross-process cancel file (MCP stop_thread). A file request also
         // sets the atomic so the Done event reports "cancelled".
-        auto cancel_requested = [this, &meta]() {
+        auto cancel_requested = [this, &meta, ephemeral]() {
             if (cancel_flag_.load(std::memory_order_acquire)) return true;
+            if (ephemeral) return false;  // no other process knows it; looking leaves a lock file
             std::string observation_error;
             const bool file_cancelled = read_cancel_file_fail_closed(meta.id, observation_error);
             if (!observation_error.empty())

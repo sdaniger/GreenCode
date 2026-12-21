@@ -53,6 +53,7 @@ bool route_active(const AppState& st, RouteKind route) {
 ThreadState most_urgent(const AppState& st) {
     ThreadState top = ThreadState::Done;
     for (const auto& m : st.sessions) {
+        if (is_run_task(m)) continue;
         const ThreadState state = thread_state(st, m);
         if (state == ThreadState::NeedsYou || m.unread) top = std::min(top, state);
     }

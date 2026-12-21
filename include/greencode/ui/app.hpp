@@ -338,6 +338,12 @@ public:
     bool any_running() const noexcept;
 };
 
+// A task thread of a parallel run. It is opened from the run itself, so thread
+// lists leave it out unless the user pins it.
+inline bool is_run_task(const SessionMeta& meta) {
+    return meta.orchestration_run_id.has_value() && !meta.pinned;
+}
+
 // The Status pane already lists the plan, so the chat leaves it out.
 inline bool status_pane_open(const AppState& st) {
     return st.right_dock_open && st.right_tab == RightTab::Plan;

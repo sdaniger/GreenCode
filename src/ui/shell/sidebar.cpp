@@ -86,6 +86,7 @@ void partition_snoozed_sessions(const AppState& st, uint64_t now_ms,
     active.clear();
     snoozed.clear();
     for (const auto& meta : st.sessions) {
+        if (is_run_task(meta)) continue;
         if (thread_is_snoozed(meta, now_ms)) {
             snoozed.push_back(&meta);
         } else {

@@ -136,7 +136,8 @@ StepOutcome execute_step(
     SessionMeta meta = SessionMeta::create_new(cwd, step_cfg.model, "native");
     meta.title = step.id;
     meta.mode = cfg.mode;
-    AgentSession agent(step_cfg, meta, store);
+    meta.temporary = true;  // the step's output is returned; no thread is left behind
+    AgentSession agent(step_cfg, meta, store, /*ephemeral=*/true);
     auto started = agent.send_prompt(step.prompt);
     if (!started) {
         outcome.error = started.err;

@@ -76,7 +76,7 @@ std::vector<shell::PaletteEntry> ShellView::Impl::build_palette_entries() const 
         size_t count = 0;
         for (const auto& meta : st.sessions) {
             if (count >= max_rows) break;
-            if (q.empty() && (st.is_ephemeral_draft(meta.id) || meta.temporary)) continue;
+            if (q.empty() && (st.is_ephemeral_draft(meta.id) || meta.temporary || is_run_task(meta))) continue;
             const std::string title = meta.title.empty() ? "New thread" : meta.title;
             if (!matches(title)) continue;
             seen.insert(meta.id);

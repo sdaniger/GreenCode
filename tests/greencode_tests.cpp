@@ -15714,6 +15714,48 @@ TEST(status_pane_sums_changes_and_opens_review) {
     ASSERT_TRUE(file && all);
 }
 
+TEST(run_tasks_stay_out_of_thread_lists) {
+    TestHomeGuard home("gc_run_tasks");
+    ui::AppState st(Config::defaults(), std::make_shared<SessionStore>(2), nullptr);
+    SessionMeta mine = SessionMeta::create_new(home.dir, "m");
+    mine.title = "Mine";
+    SessionMeta task = SessionMeta::create_new(home.dir, "m");
+    task.title = "Run task";
+    task.orchestration_run_id = "run-1";
+    st.sessions = {mine, task};
+    std::vector<const SessionMeta*> active, snoozed;
+    ui::partition_snoozed_sessions(st, unix_time_ms(), active, snoozed);
+    ASSERT_EQ(active.size(), size_t{1});
+    ASSERT_EQ(active[0]->title, "Mine");
+    st.sessions[1].pinned = true;  // the user chose to keep it
+    ui::partition_snoozed_sessions(st, unix_time_ms(), active, snoozed);
+    ASSERT_EQ(active.size(), size_t{2});
+}
+
+TEST(temporary_session_answers_without_leaving_a_thread) {
+    TestHomeGuard home("gc_temporary_turn");
+    const fs::path script = home.dir / "fake-acp.sh";
+    ASSERT_TRUE(side_chat_test_write_fake_acp(script, home.dir / "prompts.log", "child answer", 0));
+    const Config cfg = side_chat_test_config(script);
+    auto store = std::make_shared<SessionStore>(2);
+    SessionMeta meta = SessionMeta::create_new(home.dir, cfg.model, "fake");
+    meta.title = "Subagent: check";
+    meta.temporary = true;
+    AgentSession child(cfg, meta, store, /*ephemeral=*/true);  // how subagents run
+    ASSERT_OK(child.send_prompt("do it"));
+    child.wait_idle();
+    const auto messages = child.messages();
+    ASSERT_EQ(messages.size(), size_t{2});
+    ASSERT_EQ(messages[1].content.at(0).text, "child answer");
+    std::string left;
+    std::error_code ec;
+    for (const auto& entry : fs::recursive_directory_iterator(home.dir, ec))
+        if (entry.path().filename().string().find(meta.id) != std::string::npos)
+            left += entry.path().string() + " ";
+    ASSERT_EQ(left, "");
+    ASSERT_FALSE(store->load_meta(meta.id).ok);
+}
+
 TEST(theme_presets_accents_and_glass_levels) {
     const auto& presets = ui::Theme::presets();
     ASSERT_EQ(presets.size(), size_t{12});

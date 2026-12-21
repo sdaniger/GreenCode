@@ -713,8 +713,9 @@ ToolOutput native_spawn_subagent(const Json& args, const fs::path& cwd, const Co
     SessionMeta child_meta = SessionMeta::create_new(cwd, model, backend);
     child_meta.title = "Subagent: " + role;
     child_meta.mode = child_cfg.mode;
+    child_meta.temporary = true;  // the answer goes back to the caller; no thread is left behind
     auto store = std::make_shared<SessionStore>();
-    AgentSession child(child_cfg, child_meta, store);
+    AgentSession child(child_cfg, child_meta, store, /*ephemeral=*/true);
     auto started = child.send_prompt(prompt);
     if (!started) return ToolOutput{"spawn_subagent: " + started.err, true, {}};
 
@@ -755,7 +756,7 @@ ToolOutput native_spawn_subagent(const Json& args, const fs::path& cwd, const Co
     }
     std::string safe_role = role;
     std::replace(safe_role.begin(), safe_role.end(), ' ', '_');
-    std::string hdr = "[subagent session=" + child_meta.id + " harness=" + backend +
+    std::string hdr = "[subagent harness=" + backend +
                       " role=" + safe_role + " steps=" + std::to_string(steps) + " branch=]\n";
     return ToolOutput{hdr + answer, had_error, {}};
 }
