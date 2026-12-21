@@ -245,6 +245,7 @@ struct ThemePresetInfo {
     uint32_t preview_sidebar;
     uint32_t preview_accent;
     uint32_t preview_glow;
+    bool offered = false;  // finished for the current design and selectable
 };
 
 struct AccentSwatchInfo {
@@ -320,12 +321,19 @@ struct Theme {
     Color ambient_primary = Color::hex(0xf2612d);
     Color ambient_secondary = Color::hex(0x8b5cf6);
 
+    // Text on an accent fill. Only the one next action on screen is filled.
+    Color on_accent() const {
+        return variant == ThemeVariant::Dark ? Color::hex(0x0f1512) : Color::hex(0xffffff);
+    }
     static Theme dark();
     static Theme light();
     static Theme for_variant(ThemeVariant v) { return v == ThemeVariant::Dark ? dark() : light(); }
     static const std::vector<ThemePresetInfo>& presets();
     static const std::vector<AccentSwatchInfo>& accent_swatches();
     static const ThemePresetInfo* find_preset(std::string_view id);
+    // The preset to draw with: `id` itself when it is offered, otherwise the
+    // default for `variant`. A saved older choice stays in the config.
+    static std::string_view offered_preset(std::string_view id, ThemeVariant variant) noexcept;
     static std::string_view counterpart_preset(std::string_view id, ThemeVariant target_variant) noexcept;
     static Theme resolve(
         std::string_view preset_id,

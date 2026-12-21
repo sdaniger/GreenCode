@@ -157,9 +157,9 @@ const char* glass_style_id(GlassStyle s) noexcept {
 const std::vector<ThemePresetInfo>& Theme::presets() {
     static const std::vector<ThemePresetInfo> kPresets = {
         {"greencode-dark", "GreenCode Dark", "GreenCode ダーク", ThemeVariant::Dark,
-         0x151516, 0x1c1c1d, 0x4c9a70, 0x4c9a70},
+         0x151516, 0x1c1c1d, 0x4c9a70, 0x4c9a70, true},
         {"greencode-light", "GreenCode Light", "GreenCode ライト", ThemeVariant::Light,
-         0xf2f2f3, 0xe8e8ea, 0x2b7350, 0x2b7350},
+         0xf2f2f3, 0xe8e8ea, 0x2b7350, 0x2b7350, true},
         // Dark palettes (6)
         {"graphite-ember", "Graphite Ember", "グラファイト", ThemeVariant::Dark,
          0x121215, 0x18181c, 0xf2612d, 0x8b5cf6},
@@ -205,6 +205,12 @@ const ThemePresetInfo* Theme::find_preset(std::string_view id) {
         if (id == p.id) return &p;
     }
     return nullptr;
+}
+
+std::string_view Theme::offered_preset(std::string_view id, ThemeVariant variant) noexcept {
+    const ThemePresetInfo* p = find_preset(id);
+    if (p && p->offered && p->variant == variant) return p->id;
+    return variant == ThemeVariant::Light ? "greencode-light" : "greencode-dark";
 }
 
 std::string_view Theme::counterpart_preset(std::string_view id, ThemeVariant target_variant) noexcept {
@@ -436,18 +442,22 @@ Theme Theme::resolve(
     Theme t = fallback_variant == ThemeVariant::Light ? Theme::light() : Theme::dark();
 
     if (effective_id == "greencode-dark" || effective_id == "greencode-light") {
-        // Neutral greys. Colour is kept for things that need
-        // the user: access level, approvals, failures and diff counts.
+        // Neutral greys. Colour is kept for things that need the user:
+        // access level, approvals, failures and diff counts.
         if (t.variant == ThemeVariant::Dark) {
             apply_dark_surface_palette(
                 t, 0x151516, 0x19191a, 0x1c1c1d, 0x272728, 0xececed,
                 0x4c9a70, 0x6fae8b, 0x4c9a70, 0x4c9a70);
             t.full_access = Color::hex(0xfe8549);
+            t.success = Color::hex(0x46c979);
+            t.destructive = Color::hex(0xf0716d);
         } else {
             apply_light_surface_palette(
                 t, 0xf2f2f3, 0xe8e8ea, 0xfdfdfd, 0x1c1c1e,
                 0x2b7350, 0x2b7350, 0x2b7350, 0x2b7350);
             t.full_access = Color::hex(0xc2500f);
+            t.success = Color::hex(0x16a34a);
+            t.destructive = Color::hex(0xdc2626);
         }
     } else if (effective_id == "emerald-glass") {
         t = Theme::dark();

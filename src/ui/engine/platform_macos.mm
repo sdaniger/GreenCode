@@ -253,10 +253,10 @@ fragment float4 quad_fragment(QuadOut in [[stage_in]]) {
         } else {
             const float ad = max(rounded_box_distance(
                 p - float2(0.0, in.shadow_blur * 0.28), in.half_size, in.radii), 0.0);
-            const float am = exp(-pow(ad / max(in.shadow_blur * 0.55, 1.0), 1.6)) * 0.16;
+            const float am = exp(-pow(ad / max(in.shadow_blur * 0.55, 1.0), 1.6)) * 0.11;
             const float cd = max(rounded_box_distance(
                 p - float2(0.0, min(2.0, in.shadow_blur * 0.12)), in.half_size, in.radii), 0.0);
-            const float cm = exp(-pow(cd / max(in.shadow_blur * 0.16, 0.8), 1.8)) * 0.10;
+            const float cm = exp(-pow(cd / max(in.shadow_blur * 0.16, 0.8), 1.8)) * 0.04;
             result = premultiplied(float4(0.0, 0.0, 0.0, 1.0),
                                    clamp(am + cm, 0.0, 0.26) * content_alpha);
         }
