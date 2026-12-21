@@ -13,6 +13,9 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+
+#include <poll.h>
+#include <unistd.h>
 #include <cstdlib>
 #include <cstring>
 #include <malloc/malloc.h>
@@ -2576,29 +2579,62 @@ void MacPlatformWindow::run_capture(const char* path) {
         }
     };
     settle();
-    // GREENCODE_CAPTURE_INPUT: "x,y" clicks, "x,y>x,y" drags, "=text" types; ';' between.
-    if (const char* script = std::getenv("GREENCODE_CAPTURE_INPUT"); script && on_event_) {
-        std::istringstream steps(script);
-        for (std::string step; std::getline(steps, step, ';');) {
-            InputEvent ev{};
-            Point to{};
-            if (step.rfind('=', 0) == 0) {
-                ev.type = InputEvent::Type::TextInput;
-                ev.text = step.substr(1);
-                on_event_(ev);
-            } else if (const int n = std::sscanf(step.c_str(), "%f,%f>%f,%f", &ev.pos.x, &ev.pos.y,
-                                                 &to.x, &to.y); n >= 2) {
-                ev.type = InputEvent::Type::MouseDown;
-                on_event_(ev);
-                if (n == 4) {
-                    ev.type = InputEvent::Type::MouseMove;
-                    ev.pos = to;
-                    on_event_(ev);
-                }
-                ev.type = InputEvent::Type::MouseUp;
+    // GREENCODE_CAPTURE_INPUT: "x,y" clicks, "x,y>x,y" drags, "=text" types, "^enter" or
+    // "^cmd+enter" presses, "@file.png" draws the frame there; ';' between. "-" reads such
+    // steps from stdin, one a line, and keeps the app running until it closes.
+    auto play = [&](const std::string& step) {
+        InputEvent ev{};
+        Point to{};
+        if (step.rfind('@', 0) == 0) {
+            render_frame();
+            std::printf("%s %s\n", metal_renderer_->write_capture(step.c_str() + 1) ? "drew" : "FAILED", step.c_str() + 1);
+            std::fflush(stdout);
+            return;
+        }
+        if (step.rfind('=', 0) == 0) {
+            ev.type = InputEvent::Type::TextInput;
+            ev.text = step.substr(1);
+            on_event_(ev);
+        } else if (step.rfind('^', 0) == 0) {
+            ev.type = InputEvent::Type::KeyDown;
+            ev.mods.cmd = step.rfind("^cmd+", 0) == 0;
+            const std::string key = step.substr(ev.mods.cmd ? 5 : 1);
+            ev.key = key == "enter" ? KeyCode::Enter : key == "esc" ? KeyCode::Escape : KeyCode::Unknown;
+            on_event_(ev);
+        } else if (const int n = std::sscanf(step.c_str(), "%f,%f>%f,%f", &ev.pos.x, &ev.pos.y,
+                                             &to.x, &to.y); n >= 2) {
+            ev.type = InputEvent::Type::MouseDown;
+            on_event_(ev);
+            if (n == 4) {
+                ev.type = InputEvent::Type::MouseMove;
+                ev.pos = to;
                 on_event_(ev);
             }
-            settle();
+            ev.type = InputEvent::Type::MouseUp;
+            on_event_(ev);
+        }
+        settle();
+    };
+    if (const char* script = std::getenv("GREENCODE_CAPTURE_INPUT"); script && on_event_) {
+        if (std::string_view(script) == "-") {
+            std::string pending;
+            for (char buf[4096];;) {
+                pollfd in{STDIN_FILENO, POLLIN, 0};
+                if (poll(&in, 1, 0) > 0) {
+                    const ssize_t n = read(STDIN_FILENO, buf, sizeof buf);
+                    if (n <= 0) break;
+                    pending.append(buf, static_cast<size_t>(n));
+                }
+                for (size_t nl; (nl = pending.find('\n')) != std::string::npos;) {
+                    const std::string step = pending.substr(0, nl);
+                    pending.erase(0, nl + 1);
+                    play(step);
+                }
+                settle();
+            }
+        } else {
+            std::istringstream steps(script);
+            for (std::string step; std::getline(steps, step, ';');) play(step);
         }
     }
     const bool wrote = metal_renderer_->write_capture(path);
