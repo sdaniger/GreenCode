@@ -29,6 +29,7 @@ struct TreeNode {
     std::filesystem::path path;
     std::string display_name;
     bool is_dir = false;
+    bool is_error = false;
     bool expanded = false;
     bool loaded = false;
     int depth = 0;
@@ -44,6 +45,8 @@ void load_children(TreeNode& node) {
          !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
         entries.push_back(*it);
     }
+    const std::string read_error = ec ? ec.message() : std::string();
+    ec.clear();
     // Sort: directories first, then files, each alphabetically.
     std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
         bool ad = a.is_directory();
@@ -56,9 +59,18 @@ void load_children(TreeNode& node) {
         auto child = std::make_unique<TreeNode>();
         child->path = e.path();
         child->display_name = e.path().filename().string();
-        child->is_dir = e.is_directory(ec);
+        std::error_code type_ec;
+        child->is_dir = e.is_directory(type_ec);
         child->depth = node.depth + 1;
         node.children.push_back(std::move(child));
+    }
+    if (!read_error.empty()) {
+        auto err = std::make_unique<TreeNode>();
+        err->path = node.path;
+        err->display_name = "Cannot open folder: " + read_error;
+        err->is_error = true;
+        err->depth = node.depth + 1;
+        node.children.push_back(std::move(err));
     }
 }
 
@@ -166,6 +178,21 @@ void FileExplorer::render(IRenderer& r, Rect bounds) {
         // rows push the chevron towards the right edge while the label rect
         // shrinks to zero or negative width and disappears — leaving a column
         // of stray ">" glyphs along the panel's right edge.
+        const std::string& line = node->display_name;
+        if (node->is_error) {
+            float e_indent = clamp_tree_indent(node->depth, row.w, kIndentWidth, kIconSize);
+            Rect label_rect = {row.x + 8.f + e_indent + 14.f, row.y,
+                               row.right() - row.x - e_indent - 26.f, kRowHeight};
+            if (label_rect.w > 4.f) {
+                const std::string shown = shell::ellipsize(r, line, label_rect.w,
+                                                           metrics::TEXT_UI_XS, FontStyle::Ui);
+                r.push_clipped_text(shown, label_rect, metrics::TEXT_UI_XS,
+                                    th.destructive, FontStyle::Ui, true);
+            }
+            y += kRowHeight;
+            continue;
+        }
+
         float indent = clamp_tree_indent(node->depth, row.w, kIndentWidth, kIconSize);
 
         // Disclosure triangle for directories.
@@ -233,6 +260,7 @@ bool FileExplorer::handle_event(const InputEvent& ev, Rect bounds) {
             if (idx < 0 || idx >= static_cast<int>(impl.visible.size())) return true;
 
             TreeNode* node = impl.visible[static_cast<size_t>(idx)];
+            if (node->is_error) return true;
             if (node->is_dir) {
                 node->expanded = !node->expanded;
                 impl.needs_rebuild = true;

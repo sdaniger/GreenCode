@@ -58,34 +58,91 @@ struct FilePreview::Impl {
     std::vector<std::string> lines;
     bool loaded = false;
     bool is_binary = false;
+    std::string notice;
     float scroll_y = 0.f;
     float scroll_x = 0.f;
     float char_w = 7.2f;
     size_t max_line_len = 0;
     MediaKind media = MediaKind::None;
 
+    // Text selection (content space: line index + byte offset within the line,
+    // so scrolling never invalidates it).
+    struct SelPos {
+        int line = 0;
+        size_t off = 0;
+        auto operator<=>(const SelPos&) const = default;
+    };
+    SelPos sel_from, sel_to;
+    bool selecting = false;
+    bool has_selection = false;
+    bool focused = false;
+    IRenderer* renderer = nullptr;  // set by render(); used for hit-testing
+
     explicit Impl(AppState& s) : state(s) {}
+
+    void clear_selection() {
+        has_selection = false;
+        selecting = false;
+    }
+
+    SelPos hit_test(Point pos, Rect code_area) const {
+        SelPos out;
+        if (lines.empty() || !renderer) return out;
+        float ly = pos.y - code_area.y + scroll_y;
+        int line = static_cast<int>(ly / kLineHeight);
+        line = std::clamp(line, 0, static_cast<int>(lines.size()) - 1);
+        out.line = line;
+        const float text_x = code_area.x + kLineNumWidth - scroll_x + 8.f;
+        const std::string& ln = lines[static_cast<size_t>(line)];
+        out.off = renderer->char_offset_at_x(ln, kFontSize, FontStyle::Mono, pos.x - text_x);
+        return out;
+    }
+
+    std::string selected_text() const {
+        std::string out;
+        if (!has_selection) return out;
+        const SelPos lo = std::min(sel_from, sel_to);
+        const SelPos hi = std::max(sel_from, sel_to);
+        for (int line = lo.line; line <= hi.line && line < static_cast<int>(lines.size()); ++line) {
+            const std::string& ln = lines[static_cast<size_t>(line)];
+            const size_t s = (line == lo.line) ? std::min(lo.off, ln.size()) : 0;
+            const size_t e = (line == hi.line) ? std::min(hi.off, ln.size()) : ln.size();
+            if (line > lo.line) out += '\n';
+            out += ln.substr(s, e - s);
+        }
+        return out;
+    }
 
     void load() {
         lines.clear();
         loaded = false;
         is_binary = false;
+        notice.clear();
         max_line_len = 0;
         media = media_kind(file_path);
         if (file_path.empty() || media != MediaKind::None) return;
 
+        auto fail = [&](const char* en, const char* ja) {
+            is_binary = true;
+            notice = tr(state, en, ja);
+            loaded = true;
+        };
+
         std::error_code ec;
         auto sz = std::filesystem::file_size(file_path, ec);
-        if (ec || sz > kMaxFileBytes) {
-            is_binary = true;
-            loaded = true;
+        if (ec) {
+            fail("Unable to read file", "ファイルを読み込めません");
+            return;
+        }
+        if (sz > kMaxFileBytes) {
+            fail("File too large to preview (4 MB limit)",
+                 "ファイルが大きすぎてプレビューできません（上限 4 MB）");
             return;
         }
 
         std::ifstream in(file_path, std::ios::binary);
         if (!in) {
-            is_binary = true;
-            loaded = true;
+            fail("Unable to read file", "ファイルを読み込めません");
             return;
         }
 
@@ -95,8 +152,8 @@ struct FilePreview::Impl {
         std::streamsize got = in.gcount();
         for (std::streamsize i = 0; i < got; ++i) {
             if (probe[i] == '\0') {
-                is_binary = true;
-                loaded = true;
+                fail("Binary file — preview unavailable",
+                     "バイナリファイルのためプレビューできません");
                 return;
             }
         }
@@ -120,7 +177,17 @@ void FilePreview::open_file(const std::filesystem::path& path) {
     impl_->file_path = path;
     impl_->scroll_y = 0.f;
     impl_->scroll_x = 0.f;
+    impl_->clear_selection();
     impl_->load();
+}
+
+bool FilePreview::capture_input() const {
+    return impl_->focused || impl_->selecting;
+}
+
+void FilePreview::unfocus() {
+    impl_->focused = false;
+    impl_->clear_selection();
 }
 
 void FilePreview::set_cwd(const std::filesystem::path& cwd) {
@@ -134,6 +201,7 @@ void FilePreview::render(IRenderer& r, Rect bounds) {
     if (bounds.empty()) return;
     auto& th = r.theme();
     auto& impl = *impl_;
+    impl.renderer = &r;
 
     // Measure mono char width.
     Size m = r.measure_text("M", kFontSize, FontStyle::Mono);
@@ -175,7 +243,11 @@ void FilePreview::render(IRenderer& r, Rect bounds) {
     }
 
     if (impl.is_binary) {
-        r.push_clipped_text("Binary file — preview unavailable",
+        if (impl.notice.empty()) {
+            impl.notice = tr(impl.state, "Binary file — preview unavailable",
+                             "バイナリファイルのためプレビューできません");
+        }
+        r.push_clipped_text(impl.notice,
                             code_area.inset(16.f), metrics::TEXT_UI_SM,
                             th.text_tertiary, FontStyle::Ui, true);
         r.pop_clip();
@@ -214,6 +286,21 @@ void FilePreview::render(IRenderer& r, Rect bounds) {
         Rect text_clip = {code_area.x + kLineNumWidth, ly,
                           code_area.w - kLineNumWidth, kLineHeight};
         r.push_clip(text_clip);
+        if (impl.has_selection) {
+            const auto lo = std::min(impl.sel_from, impl.sel_to);
+            const auto hi = std::max(impl.sel_from, impl.sel_to);
+            if (line_idx >= lo.line && line_idx <= hi.line) {
+                const size_t s = (line_idx == lo.line) ? std::min(lo.off, line.size()) : 0;
+                const size_t e = (line_idx == hi.line) ? std::min(hi.off, line.size()) : line.size();
+                if (s < e) {
+                    const std::string_view lv(line);
+                    const float x0 = tx + 8.f + r.measure_text(lv.substr(0, s), kFontSize, FontStyle::Mono).w;
+                    const float x1 = tx + 8.f + r.measure_text(lv.substr(0, e), kFontSize, FontStyle::Mono).w;
+                    r.push_quad(Rect{x0, ly + 1.f, x1 - x0, kLineHeight - 2.f},
+                                th.accent.with_alpha(0.25f), 3.f);
+                }
+            }
+        }
         Color tc = syntax_tint_color(line, th);
         r.push_text(line, {tx + 8.f, ly + 2.f}, kFontSize, tc, FontStyle::Mono);
         r.pop_clip();
@@ -256,6 +343,50 @@ bool FilePreview::handle_event(const InputEvent& ev, Rect bounds) {
     if (code_area.empty()) return false;
 
     switch (ev.type) {
+        case InputEvent::Type::MouseDown: {
+            if (ev.button != 0) return false;
+            if (!code_area.contains(ev.pos)) {
+                impl.focused = false;
+                return false;
+            }
+            if (impl.file_path.empty() || impl.media != MediaKind::None) return false;
+            if (!impl.loaded) impl.load();
+            if (impl.is_binary || impl.lines.empty()) return false;
+            impl.focused = true;
+            impl.selecting = true;
+            impl.sel_from = impl.sel_to = impl.hit_test(ev.pos, code_area);
+            impl.has_selection = false;
+            return true;
+        }
+
+        case InputEvent::Type::MouseMove: {
+            if (!impl.selecting) return false;
+            impl.sel_to = impl.hit_test(ev.pos, code_area);
+            if (!(impl.sel_from == impl.sel_to)) impl.has_selection = true;
+            return true;
+        }
+
+        case InputEvent::Type::MouseUp: {
+            const bool was = impl.selecting;
+            impl.selecting = false;
+            return was;
+        }
+
+        case InputEvent::Type::KeyDown: {
+            if (!impl.focused) return false;
+            if (ev.mods.cmd && ev.key == KeyCode::Char && ev.codepoint == 'c' && impl.has_selection) {
+                const std::string text = impl.selected_text();
+                if (!text.empty() && impl.state.window) impl.state.window->clipboard_set(text);
+                return true;
+            }
+            if (ev.key == KeyCode::Escape && impl.has_selection) {
+                impl.clear_selection();
+                return true;
+            }
+            if (!ev.mods.cmd) impl.has_selection = false;
+            return false;
+        }
+
         case InputEvent::Type::Scroll: {
             if (!code_area.contains(ev.pos)) return false;
             if (ev.mods.shift || ev.mods.cmd) {

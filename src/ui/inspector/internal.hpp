@@ -215,6 +215,12 @@ public:
     void set_cwd(const std::filesystem::path& cwd);
     void restart();
     void clear_screen();
+    size_t tab_count() const;
+    size_t active_tab_index() const;
+    void new_tab();
+    void close_tab(size_t idx);
+    void select_tab(size_t idx);
+    void set_send_to_chat_callback(std::function<void(const std::string&)> cb);
 
     void render(IRenderer& r, Rect bounds);
     // `window` supplies the clipboard for Cmd+C / Cmd+V.
@@ -253,8 +259,34 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// DiffViewer: git status + diff with commit/push actions.
+// DiffViewer: Synara-style Review workbench (side-by-side / unified diff).
 // ---------------------------------------------------------------------------
+
+enum class DiffScope : uint8_t { Uncommitted, Staged, LastCommit };
+
+struct DiffLine {
+    enum class Kind : uint8_t { Context, Added, Removed, Hunk, Header, Meta, Gap };
+    Kind kind = Kind::Context;
+    std::string text;
+    int old_lineno = 0;
+    int new_lineno = 0;
+    int gap_start = 0;  // 1-based new line number where gap starts
+    int gap_count = 0;  // number of omitted unmodified lines
+};
+
+struct SplitRow {
+    enum class Kind : uint8_t { Context, Added, Removed, Changed, Hunk, Meta, Gap };
+    Kind kind = Kind::Context;
+    int old_line = 0;
+    int new_line = 0;
+    std::string left;
+    std::string right;
+    int gap_start = 0;
+    int gap_count = 0;
+};
+
+std::vector<DiffLine> parse_unified_diff_lines(const std::string& diff_text);
+std::vector<SplitRow> build_split_rows(const std::vector<DiffLine>& lines);
 
 class DiffViewer {
 public:
@@ -263,9 +295,52 @@ public:
 
     void set_cwd(const std::filesystem::path& cwd);
     void refresh();
+    void select_file(std::string_view rel_path);
+    void set_split_mode(bool split);
+    bool split_mode() const;
+    void set_scope(DiffScope scope);
+    DiffScope scope() const;
+    void set_load_all(bool load_all);
+    bool is_partial() const;
+    size_t hunk_count() const;
+    void expand_gap(std::string_view rel_path, int gap_start, int gap_count);
+    const std::vector<SplitRow>& split_rows_for_selected() const;
+    const std::vector<DiffLine>& diff_lines_for_selected() const;
 
     void render(IRenderer& r, Rect bounds);
     bool handle_event(const InputEvent& ev, Rect bounds);
+
+    // Text selection keeps capturing drag/key events outside the pane.
+    bool capture_input() const;
+    void unfocus();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// ---------------------------------------------------------------------------
+// SourceControl: dedicated git workbench (stage/unstage/commit/sync/worktree).
+// ---------------------------------------------------------------------------
+
+class SourceControl {
+public:
+    explicit SourceControl(greencode::ui::AppState& state);
+    ~SourceControl();
+
+    void set_cwd(const std::filesystem::path& cwd);
+    void refresh();
+    void set_open_diff_callback(std::function<void(const std::string&)> cb);
+
+    size_t staged_count() const;
+    size_t unstaged_count() const;
+    bool stage_file(std::string_view rel_path);
+    bool unstage_file(std::string_view rel_path);
+    bool commit(std::string_view message);
+
+    void render(IRenderer& r, Rect bounds);
+    bool handle_event(const InputEvent& ev, Rect bounds);
+    bool capture_input() const;
 
 private:
     struct Impl;
@@ -303,6 +378,10 @@ public:
 
     void render(IRenderer& r, Rect bounds);
     bool handle_event(const InputEvent& ev, Rect bounds);
+
+    // Text selection keeps capturing drag/key events outside the pane.
+    bool capture_input() const;
+    void unfocus();
 
 private:
     struct Impl;
