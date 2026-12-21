@@ -6,6 +6,7 @@
 #include <utility>
 
 namespace greencode::ui {
+static_assert(sizeof(QuadCmd) == 128, "QuadCmd must match Metal shader layout (128 bytes)");
 namespace {
 
 char ascii_lower(char c) {
@@ -120,6 +121,28 @@ void ArenaRenderer::begin_frame(Size viewport) {
     atlas_.set_raster_scale(scale_factor_);
     arena_.reset_for_frame(viewport_);
     batches_.clear();
+    alpha_stack_.clear();
+    alpha_stack_.push_back(1.f);
+    translate_stack_.clear();
+    translate_stack_.push_back(Point{0.f, 0.f});
+    ++frame_counter_;
+    has_active_transitions_ = false;
+    continuous_animation_ = false;
+    if (animation_time_ <= 0.f || prev_anim_time_ <= 0.f) {
+        dt_ = 0.f;
+    } else {
+        dt_ = std::clamp(animation_time_ - prev_anim_time_, 0.001f, 0.05f);
+    }
+    prev_anim_time_ = animation_time_;
+    if (frame_counter_ % 120 == 0 && !anim_values_.empty()) {
+        for (auto it = anim_values_.begin(); it != anim_values_.end();) {
+            if (frame_counter_ - it->second.last_frame > 180) {
+                it = anim_values_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
 }
 
 void ArenaRenderer::record_batch(bool is_glyph, uint32_t start, uint32_t count) noexcept {
@@ -148,13 +171,35 @@ void ArenaRenderer::set_theme(ThemeVariant variant) {
     theme_ = Theme::for_variant(variant);
 }
 
+void ArenaRenderer::set_theme_resolved(const Theme& resolved) {
+    theme_ = resolved;
+}
+
 void ArenaRenderer::release_unused_memory() {
     arena_.shrink_to_fit_idle();
     atlas_.release_unused_memory();
 }
 
+Color ArenaRenderer::layer_color(Color c) const noexcept {
+    const float a = layer_alpha();
+    if (a >= 1.f) return c;
+    if (a <= 0.f) return c.with_alpha(0.f);
+    return c.mul_alpha(a);
+}
+
+Rect ArenaRenderer::layer_rect(Rect r) const noexcept {
+    const Point o = layer_offset();
+    if (o.x == 0.f && o.y == 0.f) return r;
+    return {r.x + o.x, r.y + o.y, r.w, r.h};
+}
+
+Point ArenaRenderer::layer_point(Point p) const noexcept {
+    const Point o = layer_offset();
+    return {p.x + o.x, p.y + o.y};
+}
+
 void ArenaRenderer::push_clip(Rect r) {
-    arena_.push_clip(r);
+    arena_.push_clip(layer_rect(r));
 }
 
 void ArenaRenderer::pop_clip() {
@@ -163,6 +208,23 @@ void ArenaRenderer::pop_clip() {
 
 Rect ArenaRenderer::current_clip() const noexcept {
     return arena_.current_clip();
+}
+
+void ArenaRenderer::push_alpha(float alpha) {
+    const float next = alpha_stack_.back() * std::clamp(alpha, 0.f, 1.f);
+    alpha_stack_.push_back(next);
+}
+
+void ArenaRenderer::pop_alpha() {
+    if (alpha_stack_.size() > 1) alpha_stack_.pop_back();
+}
+
+void ArenaRenderer::push_translate(Point offset) {
+    translate_stack_.push_back(layer_point(offset));
+}
+
+void ArenaRenderer::pop_translate() {
+    if (translate_stack_.size() > 1) translate_stack_.pop_back();
 }
 
 void ArenaRenderer::push_quad(
@@ -175,13 +237,13 @@ void ArenaRenderer::push_quad(
     push_quad_radii(bounds, fill, Radii::all(radius), border_width, border, shadow_blur);
 }
 
-void ArenaRenderer::push_quad_radii(
+void ArenaRenderer::emit_quad_radii(
     Rect bounds,
     Color fill,
     Radii radii,
     float border_width,
     Color border,
-    float shadow_blur) {
+    float shadow_blur) noexcept {
     if (bounds.empty()) return;
     QuadCmd command{};
     command.x = bounds.x;
@@ -193,7 +255,9 @@ void ArenaRenderer::push_quad_radii(
     command.clip_w = current_clip().w;
     command.clip_h = current_clip().h;
     command.fill = fill;
+    command.fill_bottom = fill;
     command.border = border;
+    command.glow_color = {};
     command.radii = radii;
     command.border_width = std::max(0.f, border_width);
     command.shadow_blur = std::max(0.f, shadow_blur);
@@ -204,6 +268,22 @@ void ArenaRenderer::push_quad_radii(
     record_batch(false, start, 1);
 }
 
+void ArenaRenderer::push_quad_radii(
+    Rect bounds,
+    Color fill,
+    Radii radii,
+    float border_width,
+    Color border,
+    float shadow_blur) {
+    emit_quad_radii(
+        layer_rect(bounds),
+        layer_color(fill),
+        radii,
+        border_width,
+        layer_color(border),
+        shadow_blur);
+}
+
 void ArenaRenderer::push_ring(
     Rect bounds,
     float stroke_width,
@@ -211,6 +291,9 @@ void ArenaRenderer::push_ring(
     Color arc_color,
     float progress_01) {
     if (bounds.empty() || stroke_width <= 0.f) return;
+    bounds = layer_rect(bounds);
+    track_color = layer_color(track_color);
+    arc_color = layer_color(arc_color);
     QuadCmd command{};
     command.x = bounds.x;
     command.y = bounds.y;
@@ -232,13 +315,19 @@ void ArenaRenderer::push_ring(
 
 void ArenaRenderer::push_line(Point a, Point b, float thickness, Color color) {
     if (thickness <= 0.f) return;
+    a = layer_point(a);
+    b = layer_point(b);
+    color = layer_color(color);
     const float dx = b.x - a.x;
     const float dy = b.y - a.y;
     if (std::abs(dx) + std::abs(dy) <= 0.0001f) {
-        push_quad(
+        emit_quad_radii(
             {a.x - thickness * 0.5f, a.y - thickness * 0.5f, thickness, thickness},
             color,
-            thickness * 0.5f);
+            Radii::all(thickness * 0.5f),
+            0.f,
+            Color{},
+            0.f);
         return;
     }
 
@@ -259,7 +348,7 @@ void ArenaRenderer::push_line(Point a, Point b, float thickness, Color color) {
                 thickness,
             };
         }
-        push_quad(bounds, color);
+        emit_quad_radii(bounds, color, {}, 0.f, Color{}, 0.f);
         return;
     }
 
@@ -280,16 +369,179 @@ void ArenaRenderer::push_line(Point a, Point b, float thickness, Color color) {
     record_batch(false, start, 1);
 }
 
+void ArenaRenderer::push_surface(
+    Rect bounds,
+    Color fill_top,
+    Color fill_bottom,
+    Radii radii,
+    float border_width,
+    Color border,
+    float top_highlight_alpha,
+    float shadow_blur,
+    Color glow_color) {
+    if (bounds.empty()) return;
+    bounds = layer_rect(bounds);
+    fill_top = layer_color(fill_top);
+    fill_bottom = layer_color(fill_bottom);
+    border = layer_color(border);
+    glow_color = layer_color(glow_color);
+    QuadCmd command{};
+    command.x = bounds.x;
+    command.y = bounds.y;
+    command.w = bounds.w;
+    command.h = bounds.h;
+    command.clip_x = current_clip().x;
+    command.clip_y = current_clip().y;
+    command.clip_w = current_clip().w;
+    command.clip_h = current_clip().h;
+    command.fill = fill_top;
+    command.fill_bottom = fill_bottom;
+    command.border = border;
+    command.glow_color = glow_color;
+    command.radii = radii;
+    command.border_width = std::max(0.f, border_width);
+    command.shadow_blur = std::max(0.f, shadow_blur);
+    command.ring_progress = std::clamp(top_highlight_alpha, 0.f, 1.f);
+    command.kind = QUAD_KIND_SURFACE;
+    const uint32_t start = static_cast<uint32_t>(arena_.quads.size());
+    arena_.quads.push_back(command);
+    record_batch(false, start, 1);
+}
+
+void ArenaRenderer::push_radial_glow(Rect bounds, Color center_color) {
+    if (bounds.empty() || center_color.a <= 0.f) return;
+    bounds = layer_rect(bounds);
+    center_color = layer_color(center_color);
+    if (center_color.a <= 0.f) return;
+    QuadCmd command{};
+    command.x = bounds.x;
+    command.y = bounds.y;
+    command.w = bounds.w;
+    command.h = bounds.h;
+    command.clip_x = current_clip().x;
+    command.clip_y = current_clip().y;
+    command.clip_w = current_clip().w;
+    command.clip_h = current_clip().h;
+    command.fill = center_color;
+    command.fill_bottom = center_color;
+    command.border = {};
+    command.glow_color = {};
+    command.radii = {};
+    command.border_width = 0.f;
+    command.shadow_blur = 0.f;
+    command.ring_progress = 0.f;
+    command.kind = QUAD_KIND_RADIAL_GLOW;
+    const uint32_t start = static_cast<uint32_t>(arena_.quads.size());
+    arena_.quads.push_back(command);
+    record_batch(false, start, 1);
+}
+
+void ArenaRenderer::push_dot_grid(
+    Rect bounds,
+    Color dot_color,
+    float spacing,
+    float dot_radius) {
+    if (bounds.empty() || dot_color.a <= 0.f) return;
+    bounds = layer_rect(bounds);
+    dot_color = layer_color(dot_color);
+    if (dot_color.a <= 0.f) return;
+    QuadCmd command{};
+    command.x = bounds.x;
+    command.y = bounds.y;
+    command.w = bounds.w;
+    command.h = bounds.h;
+    command.clip_x = current_clip().x;
+    command.clip_y = current_clip().y;
+    command.clip_w = current_clip().w;
+    command.clip_h = current_clip().h;
+    command.fill = dot_color;
+    command.fill_bottom = dot_color;
+    command.border = {};
+    command.glow_color = {};
+    command.radii = {};
+    command.border_width = std::max(4.f, spacing);
+    command.shadow_blur = 0.f;
+    command.ring_progress = std::max(0.4f, dot_radius);
+    command.kind = QUAD_KIND_DOT_GRID;
+    const uint32_t start = static_cast<uint32_t>(arena_.quads.size());
+    arena_.quads.push_back(command);
+    record_batch(false, start, 1);
+}
+
+float ArenaRenderer::animate_value(uint64_t key, float target, float speed) {
+    auto it = anim_values_.find(key);
+    if (it == anim_values_.end() || dt_ <= 0.f) {
+        anim_values_[key] = {target, frame_counter_};
+        return target;
+    }
+    AnimEntry& entry = it->second;
+    entry.last_frame = frame_counter_;
+    if (std::fabs(entry.value - target) <= 0.003f) {
+        entry.value = target;
+        return target;
+    }
+    const float k = 1.f - std::exp(-std::max(0.1f, speed) * dt_);
+    entry.value += (target - entry.value) * k;
+    has_active_transitions_ = true;
+    return entry.value;
+}
+
+float ArenaRenderer::animate_value_from(
+    uint64_t key,
+    float target,
+    float initial,
+    float speed) {
+    auto it = anim_values_.find(key);
+    if (it == anim_values_.end()) {
+        if (std::fabs(initial - target) <= 0.003f) {
+            anim_values_[key] = {target, frame_counter_};
+            return target;
+        }
+        anim_values_[key] = {initial, frame_counter_};
+        has_active_transitions_ = true;
+        return initial;
+    }
+    return animate_value(key, target, speed);
+}
+
 void ArenaRenderer::push_text(
     std::string_view utf8,
     Point pos,
     float size_px,
     Color color,
     FontStyle style) {
+    pos = layer_point(pos);
+    color = layer_color(color);
     const uint32_t start = static_cast<uint32_t>(arena_.glyphs.size());
     atlas_.shape_and_emit(utf8, pos, size_px, color, style, current_clip(), arena_.glyphs);
     const uint32_t count = static_cast<uint32_t>(arena_.glyphs.size()) - start;
     record_batch(true, start, count);
+}
+
+void ArenaRenderer::push_shimmer_text(
+    std::string_view utf8,
+    Point pos,
+    float size_px,
+    Color base_color,
+    Color peak_color,
+    float sweep_x,
+    float sweep_width,
+    FontStyle style) {
+    pos = layer_point(pos);
+    sweep_x = layer_point({sweep_x, 0.f}).x;
+    const float inv_w = 1.f / std::max(sweep_width, 8.f);
+    const uint32_t start = static_cast<uint32_t>(arena_.glyphs.size());
+    atlas_.shape_and_emit(utf8, pos, size_px, base_color, style, current_clip(), arena_.glyphs);
+    const size_t end = arena_.glyphs.size();
+    for (size_t i = start; i < end; ++i) {
+        GlyphCmd& g = arena_.glyphs[i];
+        const float d = ((g.x + g.w * 0.5f) - sweep_x) * inv_w;
+        const float t = std::exp(-d * d * 2.2f);
+        g.color = layer_color(Color::mix(base_color, peak_color, t));
+    }
+    const uint32_t count = static_cast<uint32_t>(end) - start;
+    record_batch(true, start, count);
+    if (count > 0) request_animation_tick();
 }
 
 void ArenaRenderer::push_clipped_text(
@@ -352,9 +604,16 @@ void ArenaRenderer::draw_provider_badge(
         asset = "grok";
     } else if (is_any(provider_id, {"omp"})) {
         tint = theme_.purple;
+    } else if (is_any(provider_id, {"kiro"})) {
+        asset = "kiro";
     }
     const uint32_t start = static_cast<uint32_t>(arena_.glyphs.size());
-    if (atlas_.emit_icon(asset, bounds, tint, current_clip(), arena_.glyphs)) {
+    if (atlas_.emit_icon(
+            asset,
+            layer_rect(bounds),
+            layer_color(tint),
+            current_clip(),
+            arena_.glyphs)) {
         record_batch(true, start, 1);
         return;
     }
@@ -392,7 +651,7 @@ void ArenaRenderer::draw_provider_badge(
         return;
     }
 
-    if (is_any(provider_id, {"google", "gemini"})) {
+    if (is_any(provider_id, {"google", "gemini", "gemini-cli"})) {
         // Gemini 4-point star sparkle
         const Color blue = Color::hex(0x4285f4);
         const Color violet = Color::hex(0x8b5cf6);
@@ -433,14 +692,182 @@ void ArenaRenderer::draw_provider_badge(
         return;
     }
 
-    const Color emerald = Color::hex(0x00a240);
-    pen.polyline(
-        {{0.50f, 0.12f}, {0.86f, 0.50f}, {0.50f, 0.88f}, {0.14f, 0.50f}, {0.50f, 0.12f}},
-        0.055f,
-        emerald);
-    pen.line(0.50f, 0.27f, 0.50f, 0.73f, 0.035f, emerald.with_alpha(0.85f));
-    pen.line(0.27f, 0.50f, 0.73f, 0.50f, 0.035f, emerald.with_alpha(0.85f));
-    pen.circle(0.50f, 0.50f, 0.035f, emerald);
+    if (is_any(provider_id, {"deepseek", "dsh"})) {
+        const Color blue = Color::hex(0x4d6bfe);
+        pen.circle(0.46f, 0.54f, 0.28f, blue);
+        pen.polyline({{0.68f, 0.50f}, {0.88f, 0.34f}, {0.86f, 0.62f}, {0.68f, 0.56f}}, 0.09f, blue);
+        pen.circle(0.36f, 0.46f, 0.055f, Color::hex(0xffffff));
+        return;
+    }
+    if (is_any(provider_id, {"openrouter"})) {
+        const Color indigo = Color::hex(0x6366f1);
+        pen.line(0.18f, 0.50f, 0.54f, 0.50f, 0.10f, indigo);
+        pen.line(0.54f, 0.50f, 0.80f, 0.26f, 0.10f, indigo);
+        pen.line(0.54f, 0.50f, 0.80f, 0.74f, 0.10f, indigo);
+        pen.circle(0.20f, 0.50f, 0.09f, indigo);
+        pen.circle(0.80f, 0.26f, 0.09f, indigo);
+        pen.circle(0.80f, 0.74f, 0.09f, indigo);
+        return;
+    }
+    if (is_any(provider_id, {"groq"})) {
+        const Color orange = Color::hex(0xf55036);
+        pen.circle_outline(0.50f, 0.50f, 0.34f, 0.11f, orange);
+        pen.line(0.50f, 0.50f, 0.78f, 0.50f, 0.11f, orange);
+        return;
+    }
+    if (is_any(provider_id, {"together"})) {
+        const Color blue = Color::hex(0x3b82f6);
+        pen.circle_outline(0.38f, 0.50f, 0.22f, 0.09f, blue);
+        pen.circle_outline(0.62f, 0.50f, 0.22f, 0.09f, Color::hex(0x60a5fa));
+        return;
+    }
+    if (is_any(provider_id, {"fireworks"})) {
+        const Color violet = Color::hex(0x8b5cf6);
+        pen.line(0.50f, 0.14f, 0.50f, 0.86f, 0.09f, violet);
+        pen.line(0.14f, 0.50f, 0.86f, 0.50f, 0.09f, violet);
+        pen.line(0.24f, 0.24f, 0.76f, 0.76f, 0.08f, violet);
+        pen.line(0.76f, 0.24f, 0.24f, 0.76f, 0.08f, violet);
+        return;
+    }
+    if (is_any(provider_id, {"cerebras"})) {
+        const Color amber = Color::hex(0xf97316);
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                pen.quad(0.18f + c * 0.23f, 0.18f + r * 0.23f, 0.16f, 0.16f, amber, 0.03f);
+        return;
+    }
+    if (is_any(provider_id, {"moonshot", "kimi"})) {
+        const Color fg = Color::hex(0xe4e4e7);
+        pen.circle(0.50f, 0.50f, 0.34f, fg);
+        pen.circle(0.62f, 0.42f, 0.27f, theme_.card_bg);
+        return;
+    }
+    if (is_any(provider_id, {"zai", "zhipu"})) {
+        const Color sky = Color::hex(0x38bdf8);
+        pen.polyline({{0.20f, 0.24f}, {0.80f, 0.24f}, {0.20f, 0.76f}, {0.80f, 0.76f}}, 0.11f, sky);
+        return;
+    }
+    if (is_any(provider_id, {"dashscope", "qwen", "qwen-code"})) {
+        const Color violet = Color::hex(0x7c3aed);
+        pen.circle_outline(0.48f, 0.48f, 0.30f, 0.10f, violet);
+        pen.line(0.56f, 0.56f, 0.82f, 0.82f, 0.11f, Color::hex(0xa78bfa));
+        return;
+    }
+    if (is_any(provider_id, {"minimax"})) {
+        const Color pink = Color::hex(0xec4899);
+        pen.polyline({{0.16f, 0.76f}, {0.30f, 0.24f}, {0.50f, 0.62f}, {0.70f, 0.24f}, {0.84f, 0.76f}},
+                     0.10f, pink);
+        return;
+    }
+    if (is_any(provider_id, {"cohere"})) {
+        pen.circle(0.36f, 0.38f, 0.20f, Color::hex(0x39d98a));
+        pen.circle(0.64f, 0.62f, 0.20f, Color::hex(0xd18ee2));
+        return;
+    }
+    if (is_any(provider_id, {"perplexity"})) {
+        const Color teal = Color::hex(0x20b2aa);
+        pen.polyline({{0.50f, 0.14f}, {0.84f, 0.50f}, {0.50f, 0.86f}, {0.16f, 0.50f}, {0.50f, 0.14f}},
+                     0.09f, teal);
+        pen.line(0.50f, 0.14f, 0.50f, 0.86f, 0.08f, teal);
+        return;
+    }
+    if (is_any(provider_id, {"azure"})) {
+        const Color az = Color::hex(0x0078d4);
+        pen.polyline({{0.16f, 0.78f}, {0.48f, 0.18f}, {0.84f, 0.78f}, {0.42f, 0.78f}}, 0.12f, az);
+        return;
+    }
+    if (is_any(provider_id, {"bedrock"})) {
+        const Color am = Color::hex(0xff9900);
+        pen.quad(0.18f, 0.20f, 0.64f, 0.14f, am, 0.04f);
+        pen.quad(0.18f, 0.43f, 0.64f, 0.14f, Color::hex(0xfbbf24), 0.04f);
+        pen.quad(0.18f, 0.66f, 0.64f, 0.14f, am, 0.04f);
+        return;
+    }
+    if (is_any(provider_id, {"vertex"})) {
+        const Color vblue = Color::hex(0x4285f4);
+        pen.polyline({{0.50f, 0.18f}, {0.82f, 0.76f}, {0.18f, 0.76f}, {0.50f, 0.18f}}, 0.09f, vblue);
+        pen.circle(0.50f, 0.18f, 0.08f, Color::hex(0x34a853));
+        pen.circle(0.82f, 0.76f, 0.08f, vblue);
+        pen.circle(0.18f, 0.76f, 0.08f, Color::hex(0x38bdf8));
+        return;
+    }
+    if (is_any(provider_id, {"github-models", "copilot"})) {
+        const Color col = is_any(provider_id, {"copilot"}) ? Color::hex(0x8b5cf6) : Color::hex(0xc4b5fd);
+        pen.quad(0.16f, 0.28f, 0.68f, 0.44f, col, 0.20f);
+        pen.circle(0.36f, 0.50f, 0.09f, Color::hex(0x18181b));
+        pen.circle(0.64f, 0.50f, 0.09f, Color::hex(0x18181b));
+        return;
+    }
+    if (is_any(provider_id, {"nvidia"})) {
+        const Color grn = Color::hex(0x76b900);
+        pen.circle_outline(0.50f, 0.50f, 0.32f, 0.10f, grn);
+        pen.circle(0.50f, 0.50f, 0.12f, grn);
+        return;
+    }
+    if (is_any(provider_id, {"huggingface", "hf"})) {
+        const Color gold = Color::hex(0xffd21e);
+        pen.circle(0.50f, 0.50f, 0.34f, gold);
+        pen.circle(0.38f, 0.42f, 0.055f, Color::hex(0x18181b));
+        pen.circle(0.62f, 0.42f, 0.055f, Color::hex(0x18181b));
+        pen.line(0.36f, 0.62f, 0.64f, 0.62f, 0.06f, Color::hex(0x18181b));
+        return;
+    }
+    if (is_any(provider_id, {"vercel"})) {
+        const Color fg = Color::hex(0xe4e4e7);
+        pen.polyline({{0.50f, 0.18f}, {0.84f, 0.80f}, {0.16f, 0.80f}, {0.50f, 0.18f}}, 0.11f, fg);
+        return;
+    }
+    if (is_any(provider_id, {"cloudflare"})) {
+        const Color cf = Color::hex(0xf38020);
+        pen.quad(0.16f, 0.46f, 0.68f, 0.28f, cf, 0.14f);
+        pen.circle(0.42f, 0.42f, 0.19f, cf);
+        pen.circle(0.62f, 0.48f, 0.14f, cf);
+        return;
+    }
+    if (is_any(provider_id, {"lmstudio", "llamacpp", "vllm", "localai", "litellm"})) {
+        const Color col = is_any(provider_id, {"lmstudio"})   ? Color::hex(0x38bdf8)
+                          : is_any(provider_id, {"llamacpp"}) ? Color::hex(0x22c55e)
+                          : is_any(provider_id, {"vllm"})     ? Color::hex(0xeab308)
+                          : is_any(provider_id, {"litellm"})  ? Color::hex(0x14b8a6)
+                                                              : Color::hex(0xa855f7);
+        pen.quad(0.16f, 0.18f, 0.68f, 0.64f, col.with_alpha(0.22f), 0.16f);
+        pen.polyline({{0.32f, 0.36f}, {0.48f, 0.50f}, {0.32f, 0.64f}}, 0.09f, col);
+        pen.line(0.54f, 0.64f, 0.72f, 0.64f, 0.09f, col);
+        return;
+    }
+
+    if (provider_id.empty() || is_any(provider_id, {"native", "greencode"})) {
+        const Color emerald = Color::hex(0x00a240);
+        pen.polyline(
+            {{0.50f, 0.12f}, {0.86f, 0.50f}, {0.50f, 0.88f}, {0.14f, 0.50f}, {0.50f, 0.12f}},
+            0.055f,
+            emerald);
+        pen.line(0.50f, 0.27f, 0.50f, 0.73f, 0.035f, emerald.with_alpha(0.85f));
+        pen.line(0.27f, 0.50f, 0.73f, 0.50f, 0.035f, emerald.with_alpha(0.85f));
+        pen.circle(0.50f, 0.50f, 0.035f, emerald);
+        return;
+    }
+
+    // Deterministic clean monogram badge for remaining built-in & custom providers.
+    static constexpr uint32_t kPalette[] = {
+        0x3b82f6, 0x8b5cf6, 0x10b981, 0xf59e0b, 0xec4899, 0x06b6d4, 0xf97316, 0x6366f1,
+    };
+    uint32_t hash = 2166136261u;
+    for (char ch : provider_id) {
+        hash ^= static_cast<unsigned char>(ch);
+        hash *= 16777619u;
+    }
+    const Color accent = Color::hex(kPalette[hash % 8]);
+    pen.quad(0.10f, 0.10f, 0.80f, 0.80f, accent.with_alpha(0.22f), 0.22f);
+    char ch = provider_id.front();
+    if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
+    const std::string letter(1, ch);
+    const float side = std::min(bounds.w, bounds.h);
+    const float font_sz = std::max(8.f, side * 0.56f);
+    const Size ts = measure_text(letter, font_sz, FontStyle::UiSemiBold);
+    const float lx = bounds.x + (bounds.w - ts.w) * 0.5f;
+    const float ly = bounds.y + (bounds.h - line_height(font_sz, FontStyle::UiSemiBold)) * 0.5f;
+    push_text(letter, {lx, ly}, font_sz, accent, FontStyle::UiSemiBold);
 }
 
 }  // namespace greencode::ui

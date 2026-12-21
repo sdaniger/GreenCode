@@ -148,12 +148,14 @@ struct alignas(16) QuadCmd {
     float x, y, w, h;
     float clip_x, clip_y, clip_w, clip_h;
     Color fill;
+    Color fill_bottom;      // bottom color for vertical gradient (QUAD_KIND_SURFACE)
     Color border;
+    Color glow_color;       // custom shadow/focus-halo color (a==0 => macOS dark drop shadow)
     Radii radii;
     float border_width = 0.f;
     float shadow_blur = 0.f;
-    float ring_progress = 0.f;  // 0..1 when kind == 1
-    uint32_t kind = 0;          // 0 = SDF rounded rect + border + shadow, 1 = circular progress ring
+    float ring_progress = 0.f;  // 0..1 for Ring; top_highlight_alpha (0..1) for Surface
+    uint32_t kind = 0;          // 0=rounded rect, 1=ring, 2=segment, 3=surface, 4=radial glow
 };
 
 struct alignas(16) GlyphCmd {
@@ -214,15 +216,45 @@ inline constexpr float TEXT_UI_XL = 18.2f;
 inline constexpr float TEXT_UI_SM = 12.f;
 inline constexpr float TEXT_UI_XS = 11.f;
 inline constexpr float TEXT_UI_2XS = 10.f;
-inline constexpr float TEXT_CHAT = 13.f;
-inline constexpr float TEXT_CHAT_CODE = 12.f;
-inline constexpr float TEXT_CHAT_SM = 11.2f;
-inline constexpr float TEXT_CHAT_DISPLAY = 20.8f;
+inline constexpr float TEXT_CHAT = 14.f;
+inline constexpr float TEXT_CHAT_CODE = 12.5f;
+inline constexpr float TEXT_CHAT_SM = 12.f;
+inline constexpr float TEXT_CHAT_DISPLAY = 24.f;
 }  // namespace metrics
 
 enum class ThemeVariant : uint8_t {
     Dark,
     Light,
+};
+
+enum class GlassStyle : uint8_t {
+    Solid,
+    Frosted,
+    Liquid,
+};
+
+GlassStyle parse_glass_style(std::string_view s) noexcept;
+const char* glass_style_id(GlassStyle s) noexcept;
+
+struct ThemePresetInfo {
+    const char* id;
+    const char* name_en;
+    const char* name_ja;
+    ThemeVariant variant;
+    uint32_t preview_bg;
+    uint32_t preview_sidebar;
+    uint32_t preview_accent;
+    uint32_t preview_glow;
+};
+
+struct AccentSwatchInfo {
+    const char* id;
+    const char* name_en;
+    const char* name_ja;
+    uint32_t dark_rgb;
+    uint32_t light_rgb;
+    uint32_t dark_focus_rgb;
+    uint32_t light_focus_rgb;
 };
 
 struct Theme {
@@ -283,9 +315,23 @@ struct Theme {
     Color open_btn_bg;
     Color open_btn_border;
 
+    // Glass & ambient aurora tokens
+    GlassStyle glass_style = GlassStyle::Frosted;
+    Color ambient_primary = Color::hex(0xf2612d);
+    Color ambient_secondary = Color::hex(0x8b5cf6);
+
     static Theme dark();
     static Theme light();
     static Theme for_variant(ThemeVariant v) { return v == ThemeVariant::Dark ? dark() : light(); }
+    static const std::vector<ThemePresetInfo>& presets();
+    static const std::vector<AccentSwatchInfo>& accent_swatches();
+    static const ThemePresetInfo* find_preset(std::string_view id);
+    static std::string_view counterpart_preset(std::string_view id, ThemeVariant target_variant) noexcept;
+    static Theme resolve(
+        std::string_view preset_id,
+        ThemeVariant fallback_variant,
+        std::string_view accent_override = "theme",
+        GlassStyle glass = GlassStyle::Frosted);
 };
 
 enum class FontStyle : uint8_t {
@@ -358,6 +404,20 @@ enum class IconId : uint16_t {
     Ellipsis,
     Pin,
     Archive,
+    Star,
+    StarFilled,
+    Bug,
+    Zap,
+    Fork,
+    AlertCircle,
+    RotateCcw,
+    Window,
+    Sliders,
+    Columns,
+    MessageSquare,
+    Code,
+    DiffBadge,
+    Undo,
 };
 
 enum class CursorStyle : uint8_t {
@@ -406,6 +466,7 @@ struct InputEvent {
         Resize,
         AppearanceChanged,
         OpenUrl,
+        FileDrop,
     };
 
     Type type = Type::MouseMove;
@@ -417,6 +478,7 @@ struct InputEvent {
     uint32_t codepoint = 0;  // lowercase ASCII or Unicode scalar when key == Char
     Modifiers mods;
     std::string text;        // UTF-8 for TextInput / ImeMarkedText / OpenUrl
+    std::vector<std::string> dropped_paths;  // for FileDrop
     Size size;               // for Resize
     bool dark_appearance = true;
 };
@@ -432,6 +494,7 @@ public:
 
     virtual const Theme& theme() const noexcept = 0;
     virtual void set_theme(ThemeVariant variant) = 0;
+    virtual void set_theme_resolved(const Theme& resolved) { set_theme(resolved.variant); }
     virtual Size viewport() const noexcept = 0;
     virtual float scale_factor() const noexcept = 0;
     virtual float animation_time() const noexcept = 0;
@@ -445,8 +508,78 @@ public:
     virtual void push_ring(Rect bounds, float stroke_width, Color track_color, Color arc_color, float progress_01) = 0;
     virtual void push_line(Point a, Point b, float thickness, Color color) = 0;
 
+    virtual void push_surface(
+        Rect bounds,
+        Color fill_top,
+        Color fill_bottom,
+        Radii radii,
+        float border_width = 0.f,
+        Color border = {},
+        float top_highlight_alpha = 0.f,
+        float shadow_blur = 0.f,
+        Color glow_color = {}) {
+        (void)fill_bottom;
+        (void)top_highlight_alpha;
+        (void)glow_color;
+        push_quad_radii(bounds, fill_top, radii, border_width, border, shadow_blur);
+    }
+    virtual void push_radial_glow(Rect bounds, Color center_color) {
+        (void)bounds;
+        (void)center_color;
+    }
+    virtual void push_dot_grid(
+        Rect bounds,
+        Color dot_color,
+        float spacing = 22.f,
+        float dot_radius = 1.0f) {
+        (void)bounds;
+        (void)dot_color;
+        (void)spacing;
+        (void)dot_radius;
+    }
+    virtual float animate_value(uint64_t key, float target, float speed = 16.f) {
+        (void)key;
+        (void)speed;
+        return target;
+    }
+    // Like animate_value, but the first frame starts from `initial` instead of
+    // snapping to `target`, so an overlay can play an entrance transition the
+    // frame it opens. Keys should be fresh per open (epoch-keyed).
+    virtual float animate_value_from(uint64_t key, float target, float initial, float speed = 16.f) {
+        (void)key;
+        (void)initial;
+        (void)speed;
+        return target;
+    }
+
+    // Lightweight layer transforms for entrance transitions: nested alpha
+    // multiplies every emitted color, nested translate offsets every emitted
+    // geometry/clip. Default no-ops keep headless/test renderers unchanged.
+    virtual void push_alpha(float alpha) { (void)alpha; }
+    virtual void pop_alpha() {}
+    virtual void push_translate(Point offset) { (void)offset; }
+    virtual void pop_translate() {}
+    // Keeps the platform animation timer ticking for continuous effects that
+    // are not value transitions (e.g. a smoothly breathing text caret). The
+    // platform may run these at a lower cadence than transitions.
+    virtual void request_animation_tick() {}
+
     virtual void push_text(std::string_view utf8, Point pos, float size_px, Color color, FontStyle style = FontStyle::Ui) = 0;
     virtual void push_clipped_text(std::string_view utf8, Rect box, float size_px, Color color, FontStyle style = FontStyle::Ui, bool center_v = true) = 0;
+    virtual void push_shimmer_text(
+        std::string_view utf8,
+        Point pos,
+        float size_px,
+        Color base_color,
+        Color peak_color,
+        float sweep_x,
+        float sweep_width,
+        FontStyle style = FontStyle::Ui) {
+        (void)peak_color;
+        (void)sweep_x;
+        (void)sweep_width;
+        push_text(utf8, pos, size_px, base_color, style);
+    }
 
     virtual Size measure_text(std::string_view utf8, float size_px, FontStyle style = FontStyle::Ui) = 0;
     virtual float line_height(float size_px, FontStyle style = FontStyle::Ui) = 0;
@@ -481,6 +614,7 @@ public:
     virtual void set_animating(bool active) = 0;
     virtual void set_cursor(CursorStyle style) = 0;
     virtual void set_ime_rect(Rect r) = 0;
+    virtual void discard_ime_marked_text() {}
     virtual void begin_window_drag() = 0;
     virtual void set_window_title(std::string_view title) = 0;
 
@@ -513,6 +647,55 @@ public:
     // Overlay a native image/video view at `rect` (logical, top-left origin).
     // Empty path hides it. Re-called every frame; same path just moves it.
     virtual void show_media(std::string_view /*path*/, Rect /*rect*/, bool /*video*/) {}
+
+    // Window capture ("Attach window" in the '+' menu).
+    struct CapturableWindow {
+        uint32_t window_id = 0;
+        std::string owner;
+        std::string title;
+    };
+    virtual std::vector<CapturableWindow> list_capturable_windows() { return {}; }
+    virtual std::optional<ImageAttachment> capture_window_image(uint32_t /*window_id*/) {
+        return std::nullopt;
+    }
+
+    // Voice input recording (macOS AVAudioRecorder; 16 kHz mono WAV).
+    virtual bool voice_recording_active() const { return false; }
+    virtual Result<void> start_voice_recording(const std::filesystem::path& /*wav_path*/) {
+        return Result<void>::failure("Voice recording is unavailable on this platform");
+    }
+    virtual Result<std::filesystem::path> stop_voice_recording() {
+        return Result<std::filesystem::path>::failure("Not recording");
+    }
+
+    // Embedded native browser pane (macOS WKWebView).
+    struct BrowserState {
+        std::string url;
+        std::string title;
+        bool loading = false;
+        bool can_go_back = false;
+        bool can_go_forward = false;
+    };
+    virtual void show_browser(bool /*visible*/, Rect /*rect*/) {}
+    virtual void browser_navigate(std::string_view /*url*/) {}
+    virtual void browser_back() {}
+    virtual void browser_forward() {}
+    virtual void browser_reload() {}
+    virtual BrowserState browser_state() const { return {}; }
+    virtual std::optional<ImageAttachment> browser_screenshot() { return std::nullopt; }
+    virtual std::string browser_eval_js(std::string_view /*script*/) { return {}; }
+
+    // Live Computer Use screen viewer overlay (macOS).
+    struct ScreenOverlay {
+        uint64_t frame_seq = 0;
+        std::string jpeg_bytes;
+        Rect rect{};
+        bool has_marker = false;
+        float marker_nx = 0.f;
+        float marker_ny = 0.f;
+        bool paused = false;
+    };
+    virtual void show_screen_frame(const ScreenOverlay& /*overlay*/) {}
 
     virtual void release_unused_memory() = 0;
     virtual void quit() = 0;

@@ -279,8 +279,8 @@ bool is_apple_line_break(UniChar c) {
 
 struct FontAtlas::Impl {
     static constexpr uint32_t INITIAL_WIDTH = 1024;
-    static constexpr uint32_t ATLAS_HEIGHT = 1024;
-    static constexpr uint32_t MAX_WIDTH = 2048;
+    static constexpr uint32_t ATLAS_HEIGHT = 4096;
+    static constexpr uint32_t MAX_WIDTH = 4096;
 #ifdef __APPLE__
     static constexpr int SCRATCH_SIZE = 128;
 #endif
@@ -491,9 +491,15 @@ struct FontAtlas::Impl {
                 return true;
             }
             if (attempt == 0 && expand_atlas()) continue;
-            if (attempt == 1) {
-                // Atlas is full at max width: reset glyph cache so active glyphs re-rasterize
+            if (attempt <= 1) {
+                // Atlas is full and cannot grow further (or is still full after
+                // growing): reset so active glyphs re-rasterize. Must also run
+                // when attempt == 0 and expansion is exhausted — otherwise the
+                // loop breaks here and every later glyph fails forever.
+                // icon_cache holds atlas coordinates too, so it must be dropped
+                // alongside glyph_cache or icons keep sampling stale texels.
                 glyph_cache.clear();
+                icon_cache.clear();
                 std::fill(pixels.begin(), pixels.end(), uint8_t{0});
                 shelf_x = 0;
                 shelf_y = 0;

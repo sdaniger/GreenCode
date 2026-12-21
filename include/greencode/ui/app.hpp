@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -17,6 +18,7 @@
 #include "greencode/core/session.hpp"
 #include "greencode/core/workspace_meta.hpp"
 #include "greencode/ui/engine.hpp"
+#include "greencode/ui/i18n.hpp"
 
 namespace greencode::ui {
 
@@ -33,7 +35,7 @@ enum class RouteKind : uint8_t {
 };
 
 // How a submit behaves while a turn is in flight: Default follows the
-// `follow_up` config setting ("queue" unless set to "steer"); Steer and
+// `follow_up` config setting ("steer" unless set to "queue"); Steer and
 // Queue are the explicit modifier choices (⌘⇧⏎ / ⌘⌥⏎).
 enum class FollowUp : uint8_t { Default, Steer, Queue };
 
@@ -44,6 +46,10 @@ enum class RightTab : uint8_t {
     Preview,
     Plan,
     SideChat,
+    Launcher,
+    Browser,
+    Screen,
+    SourceControl,
 };
 
 enum class SettingsTab : uint8_t {
@@ -98,6 +104,21 @@ struct WorkLogEntry {
     uint64_t started_ms = 0;
     uint64_t finished_ms = 0;
     bool note = false;  // assistant narration between tool calls; the text is in `summary`
+    bool is_subagent = false;
+    std::string subagent_role;
+    std::string subagent_backend;
+    std::string subagent_model;
+    std::string subagent_session_id;
+    std::string subagent_branch;
+    std::string subagent_status_line;  // live current action while running
+    uint32_t subagent_steps = 0;
+};
+
+struct TurnFileEdit {
+    std::string path;   // display path (relative to cwd when inside workspace)
+    int additions = 0;
+    int deletions = 0;
+    std::string diff;   // optional inline unified diff snippet (fallback outside git)
 };
 
 struct TranscriptTurn {
@@ -113,6 +134,9 @@ struct TranscriptTurn {
     uint64_t duration_ms = 0;
     std::string error;  // why the turn failed, shown inline under the reply
     uint32_t image_count = 0;  // user turn: attached images (display chip)
+    uint64_t timestamp_ms = 0;  // unix ms when the turn started / completed
+    std::vector<TurnFileEdit> edited_files;
+    bool edited_files_expanded = true;
 };
 
 struct ThreadRuntime {
@@ -165,6 +189,7 @@ public:
     std::vector<std::string> nav_history;
     size_t nav_cursor = 0;
     uint64_t location_generation = 0;  // every applied route/thread change, including back/forward
+    uint64_t providers_revision = 0;   // bumped when keys, URLs, custom providers/harnesses change
 
     // Panes
     bool sidebar_open = true;
@@ -194,6 +219,8 @@ public:
     std::filesystem::path active_cwd;
     std::map<std::string, bool> collapsed_projects;
     std::map<std::string, bool> expanded_projects;
+    std::set<std::string> pinned_projects;  // normalized path_key() strings
+    bool desktop_state_loaded = false;
 
     // Live Thread Runtimes (bounded; evicts inactive transcripts)
     std::map<std::string, std::shared_ptr<ThreadRuntime>> runtimes;
@@ -201,13 +228,27 @@ public:
     std::vector<ToastItem> toasts;
     uint64_t next_toast_id = 1;
 
-    // Right-dock file tabs (one per opened file); preview_file is the active one.
+    // Right-dock tabs and file tabs (one per opened file); preview_file is the active one.
+    std::vector<RightTab> open_right_tabs = {RightTab::Launcher};
     std::vector<std::filesystem::path> open_files;
     std::optional<std::filesystem::path> preview_file;
+    std::optional<std::string> pending_diff_file;
+    // Cross-pane handoffs into ChatView composer (drained in ChatView::render).
+    std::optional<std::string> pending_composer_insert;
+    std::vector<ImageAttachment> pending_composer_images;
+
+    void open_right_tab(RightTab tab);
+    void close_right_tab(RightTab tab);
 
     void reload_sessions();
     void add_project(const std::filesystem::path& dir);
+    void toggle_pin_project(const std::filesystem::path& dir);
+    bool is_project_pinned(const std::filesystem::path& dir) const;
+    void load_desktop_state(bool restore_session = true);
+    void save_desktop_state() const;
     bool is_ephemeral_draft(const std::string& session_id) const;
+    bool is_temporary_draft(const std::string& session_id) const;
+    void set_draft_temporary(const std::string& session_id, bool temporary);
     // Synara-style empty-draft landing: thread tabs, sidebar/environment and
     // right-panel controls plus the centered composer remain, while active
     // thread-scoped title/handoff/project/git/open-in chrome is suppressed.
@@ -220,6 +261,9 @@ public:
     // Draft-aware metadata write used by all desktop UI mutators. For a draft
     // it updates only AppState-owned memory; persisted sessions use the store.
     Result<void> save_session_meta(const SessionMeta& meta);
+    // Saves cfg to disk and surfaces a toast on failure so settings changes
+    // never vanish silently.
+    bool save_config();
     // Memory-only discard; never calls SessionStore::delete_session.
     void discard_ephemeral_draft(const std::string& session_id);
     void navigate(RouteKind r, const std::string& session_id = "");
@@ -234,6 +278,7 @@ public:
     std::shared_ptr<Orchestrator> ensure_orchestrator();
     std::string launch_pipeline_orchestration(const std::string& goal);
     std::string launch_fanout_orchestration(const std::string& goal);
+    std::string launch_orchestration_plan(const OrchestrationPlan& plan);
     void open_thread(const std::string& session_id);
     void close_tab(const std::string& session_id);
     std::shared_ptr<ThreadRuntime> active_runtime();
@@ -248,10 +293,11 @@ public:
     bool send_user_prompt(const std::string& text, std::vector<ImageAttachment> images = {},
                           FollowUp follow_up = FollowUp::Default);
     // Pops the last queued follow-up off the active thread (removing its
-    // optimistic transcript bubble) and returns the text for the composer
-    // draft; nullopt when there is no active thread or the queue is empty.
-    std::optional<std::string> recall_last_queued();
+    // optimistic transcript bubble) and returns the text + images for the
+    // composer draft; nullopt when there is no active thread or the queue is empty.
+    std::optional<QueuedTurn> recall_last_queued();
     void cancel_active_turn();
+    bool undo_turn_edits(size_t turn_idx);
     void answer_permission(Decision d);
     void answer_question(std::string answer);
     bool start_goal_turn(const std::string& criteria);
@@ -273,6 +319,11 @@ public:
     bool poll_agent_events();
     bool any_running() const noexcept;
 };
+
+inline bool is_ja(const AppState& st) noexcept { return is_ja(st.cfg); }
+inline const char* tr(const AppState& st, const char* en, const char* ja_s) noexcept {
+    return tr(st.cfg, en, ja_s);
+}
 
 // Native /side and /btw parsing and the single-consumer composer handoff used
 // by the desktop shell and ChatView. Invalid commands return an engaged optional
@@ -387,6 +438,7 @@ public:
 
     void render_overlays(IRenderer& r, Size viewport);
     bool handle_event(const InputEvent& ev, Size viewport);
+    bool has_blocking_overlay() const;
 
 private:
     struct Impl;
@@ -472,6 +524,8 @@ public:
         bool video = false;
     };
     MediaView media_view() const;
+    Rect browser_rect() const;
+    PlatformWindow::ScreenOverlay screen_overlay() const;
 
 private:
     struct Impl;

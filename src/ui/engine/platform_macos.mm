@@ -7,6 +7,7 @@
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
+#import <WebKit/WebKit.h>
 
 #include <algorithm>
 #include <atomic>
@@ -19,6 +20,7 @@
 
 @class GCAppDelegate;
 @class GCAccessibilityElement;
+@class GCBrowserNavDelegate;
 @class GCMetalView;
 @class GCWindow;
 @class GCWindowDelegate;
@@ -34,7 +36,9 @@ struct QuadCmd {
     float4 bounds;
     float4 clip;
     float4 fill;
+    float4 fill_bottom;
     float4 border;
+    float4 glow_color;
     float4 radii;
     float border_width;
     float shadow_blur;
@@ -59,7 +63,9 @@ struct QuadOut {
     float2 center;
     float2 half_size;
     float4 fill;
+    float4 fill_bottom;
     float4 border;
+    float4 glow_color;
     float4 radii;
     float4 clip;
     float border_width;
@@ -68,6 +74,7 @@ struct QuadOut {
     float kind;
     float2 segment_a;
     float2 segment_b;
+    float4 rect_bounds;
 };
 
 struct GlyphOut {
@@ -105,7 +112,9 @@ vertex QuadOut quad_vertex(
     const float2 corner = unit_corner(vertex_id);
     QuadOut out;
     out.fill = command.fill;
+    out.fill_bottom = command.fill_bottom;
     out.border = command.border;
+    out.glow_color = command.glow_color;
     out.radii = command.radii;
     out.clip = command.clip;
     out.border_width = command.border_width;
@@ -114,6 +123,8 @@ vertex QuadOut quad_vertex(
     out.kind = float(command.kind);
     out.segment_a = float2(0.0);
     out.segment_b = float2(0.0);
+    out.rect_bounds = float4(command.bounds.x, command.bounds.y,
+                             max(command.bounds.z, 1.0), max(command.bounds.w, 1.0));
 
     if (command.kind == 2) {
         const float2 a = command.bounds.xy;
@@ -126,10 +137,16 @@ vertex QuadOut quad_vertex(
         out.half_size = (high - low) * 0.5;
         out.segment_a = a;
         out.segment_b = b;
+    } else if (command.kind == 4 || command.kind == 5) {
+        const float2 low = command.bounds.xy;
+        const float2 high = command.bounds.xy + command.bounds.zw;
+        out.point = mix(low, high, corner);
+        out.center = command.bounds.xy + command.bounds.zw * 0.5;
+        out.half_size = command.bounds.zw * 0.5;
     } else {
         const float expand = command.kind == 1
             ? command.border_width * 0.5 + 2.0
-            : command.shadow_blur * 2.0 + max(2.0, command.border_width + 2.0);
+            : command.shadow_blur * 2.2 + max(2.0, command.border_width + 2.0);
         const float2 low = command.bounds.xy - expand;
         const float2 high = command.bounds.xy + command.bounds.zw + expand;
         out.point = mix(low, high, corner);
@@ -177,14 +194,33 @@ fragment float4 quad_fragment(QuadOut in [[stage_in]]) {
     const float aa = max(0.0001, max(fwidth(in.point.x), fwidth(in.point.y)));
     const float2 p = in.point - in.center;
 
-    if (in.kind > 1.5) {
+    if (in.kind > 4.5) {
+        const float spacing = max(in.border_width, 4.0);
+        const float dot_r = max(in.ring_progress, 0.4);
+        const float2 local = in.point - in.rect_bounds.xy;
+        const float2 cell = fract(local / spacing) * spacing - spacing * 0.5;
+        const float dot_d = length(cell) - dot_r;
+        const float dot_mask = 1.0 - smoothstep(-aa, aa, dot_d);
+        const float2 np = p / max(in.half_size, float2(1.0));
+        const float vignette = smoothstep(1.02, 0.18, length(np));
+        return premultiplied(in.fill, dot_mask * vignette);
+    }
+
+    if (in.kind > 3.5) {
+        const float2 np = p / max(in.half_size, float2(1.0));
+        const float d = length(np);
+        const float m = pow(clamp(1.0 - d, 0.0, 1.0), 2.2);
+        return premultiplied(in.fill, m);
+    }
+
+    if (in.kind > 1.5 && in.kind < 2.5) {
         const float distance = segment_distance(in.point, in.segment_a, in.segment_b);
         const float half_stroke = in.border_width * 0.5;
         const float mask = 1.0 - smoothstep(half_stroke - aa, half_stroke + aa, distance);
         return premultiplied(in.fill, mask);
     }
 
-    if (in.kind > 0.5) {
+    if (in.kind > 0.5 && in.kind < 1.5) {
         const float radius = max(0.0, min(in.half_size.x, in.half_size.y) -
                                       in.border_width * 0.5 - 1.0);
         const float distance = abs(length(p) - radius) - in.border_width * 0.5;
@@ -204,15 +240,38 @@ fragment float4 quad_fragment(QuadOut in [[stage_in]]) {
 
     const float distance = rounded_box_distance(p, in.half_size, in.radii);
     const float outer_mask = 1.0 - smoothstep(-aa, aa, distance);
+    // Layer alpha reaches here through fill/border alpha; use it to fade the
+    // black drop shadow and top sheen together with the surface itself.
+    const float content_alpha = clamp(max(max(in.fill.a, in.fill_bottom.a), in.border.a), 0.0, 1.0);
     float4 result = float4(0.0);
     if (in.shadow_blur > 0.0) {
-        const float shadow_distance = rounded_box_distance(
-            p - float2(0.0, in.shadow_blur * 0.25), in.half_size, in.radii);
-        const float shadow_mask = 1.0 - smoothstep(
-            -in.shadow_blur, in.shadow_blur, shadow_distance);
-        result = premultiplied(float4(0.0, 0.0, 0.0, 0.24), shadow_mask);
+        if (in.glow_color.a > 0.0) {
+            const float gd = max(distance, 0.0);
+            const float gm = exp(-pow(gd / max(in.shadow_blur * 0.45, 0.5), 1.55));
+            result = premultiplied(in.glow_color, gm * (1.0 - outer_mask * 0.85));
+        } else {
+            const float ad = max(rounded_box_distance(
+                p - float2(0.0, in.shadow_blur * 0.28), in.half_size, in.radii), 0.0);
+            const float am = exp(-pow(ad / max(in.shadow_blur * 0.55, 1.0), 1.6)) * 0.16;
+            const float cd = max(rounded_box_distance(
+                p - float2(0.0, min(2.0, in.shadow_blur * 0.12)), in.half_size, in.radii), 0.0);
+            const float cm = exp(-pow(cd / max(in.shadow_blur * 0.16, 0.8), 1.8)) * 0.10;
+            result = premultiplied(float4(0.0, 0.0, 0.0, 1.0),
+                                   clamp(am + cm, 0.0, 0.26) * content_alpha);
+        }
     }
-    result = over(premultiplied(in.fill, outer_mask), result);
+    const float v = clamp((in.point.y - in.rect_bounds.y) / max(in.rect_bounds.w, 1.0), 0.0, 1.0);
+    const float4 surface_fill = in.kind > 2.5 ? mix(in.fill, in.fill_bottom, v) : in.fill;
+    result = over(premultiplied(surface_fill, outer_mask), result);
+    if (in.kind > 2.5 && in.ring_progress > 0.0) {
+        const float bw = max(in.border_width, 0.5);
+        const float rim_outer = 1.0 - smoothstep(-aa, aa, distance + bw);
+        const float rim_inner = 1.0 - smoothstep(-aa, aa, distance + bw + 1.0);
+        const float rim_band = max(0.0, rim_outer - rim_inner);
+        const float top_edge = smoothstep(0.10, 0.0, v);
+        const float spec_a = clamp(in.ring_progress * rim_band * top_edge * content_alpha, 0.0, 0.14);
+        result = over(float4(spec_a, spec_a, spec_a, spec_a), result);
+    }
     if (in.border_width > 0.0 && in.border.a > 0.0) {
         const float inner_mask = 1.0 - smoothstep(-aa, aa, distance + in.border_width);
         const float border_mask = outer_mask * (1.0 - inner_mask);
@@ -618,6 +677,7 @@ public:
     void set_animating(bool active) override;
     void set_cursor(CursorStyle style) override;
     void set_ime_rect(Rect r) override;
+    void discard_ime_marked_text() override;
     void begin_window_drag() override;
     void set_window_title(std::string_view title) override;
     void set_accessibility_nodes(std::vector<AccessibilityNode> nodes) override;
@@ -631,11 +691,25 @@ public:
     std::optional<std::string> open_file_dialog() override;
     void open_url_external(std::string_view url) override;
     void show_media(std::string_view path, Rect rect, bool video) override;
+    std::vector<CapturableWindow> list_capturable_windows() override;
+    std::optional<ImageAttachment> capture_window_image(uint32_t window_id) override;
+    bool voice_recording_active() const override;
+    Result<void> start_voice_recording(const std::filesystem::path& output_wav) override;
+    Result<std::filesystem::path> stop_voice_recording() override;
+    void show_browser(bool visible, Rect rect) override;
+    void browser_navigate(std::string_view url) override;
+    void browser_back() override;
+    void browser_forward() override;
+    void browser_reload() override;
+    BrowserState browser_state() const override;
+    std::optional<ImageAttachment> browser_screenshot() override;
+    std::string browser_eval_js(std::string_view script) override;
+    void show_screen_frame(const ScreenOverlay& overlay) override;
     void release_unused_memory() override;
     void quit() override;
 
     bool handle_event(const InputEvent& event);
-    void update_appearance(bool dark);
+    void update_appearance(bool dark, GlassStyle glass = GlassStyle::Frosted);
     void render_frame();
     void handle_resize(Size size);
     void layout_traffic_lights();
@@ -649,6 +723,16 @@ private:
     GCMetalView* view_ = nil;
     NSView* media_view_ = nil;
     std::string media_path_;
+    AVAudioRecorder* audio_recorder_ = nil;
+    std::filesystem::path audio_path_;
+    WKWebView* browser_view_ = nil;
+    GCBrowserNavDelegate* browser_delegate_ = nil;
+    std::string pending_browser_url_;
+    NSView* screen_host_ = nil;
+    NSImageView* screen_image_view_ = nil;
+    CAShapeLayer* screen_marker_layer_ = nil;
+    uint64_t last_screen_seq_ = 0;
+    CGSize last_screen_image_size_ = CGSizeZero;
     GCWindowDelegate* window_delegate_ = nil;
     GCAppDelegate* app_delegate_ = nil;
     NSTimer* tick_timer_ = nil;
@@ -692,6 +776,9 @@ private:
     NSRect _ime_rect;
     NSTrackingArea* _tracking_area;
     BOOL _animating;
+    BOOL _transition_animating;
+    BOOL _caret_animating;
+    BOOL _caret_skip_phase;
     NSMutableArray<GCAccessibilityElement*>* _accessibility_elements;
     // Current snapshot membership is keyed by the publisher's stable identifier.
     // These dictionaries are retained across snapshots so unrelated value/focus
@@ -712,7 +799,10 @@ private:
 @property(nonatomic, assign) void* ownerContext;
 @property(nonatomic, strong) NSEvent* lastMouseDownEvent;
 - (void)setAnimating:(BOOL)active;
+- (void)setTransitionAnimating:(BOOL)active;
+- (void)setCaretAnimating:(BOOL)active;
 - (void)setImeRect:(NSRect)rect;
+- (void)discardMarkedTextState;
 - (BOOL)systemIsDark;
 - (void)layoutTrafficLights;
 - (void)setAccessibilityNodes:(const std::vector<greencode::ui::AccessibilityNode>&)nodes;
@@ -755,6 +845,10 @@ private:
 // Set only while the publisher is replacing the value from a fresh snapshot.
 // External AX writes are not allowed to diverge from the actual composer.
 @property(nonatomic, assign) BOOL applyingSnapshot;
+@end
+
+@interface GCBrowserNavDelegate : NSObject <WKNavigationDelegate>
+@property(nonatomic, assign) void* ownerContext;
 @end
 
 @interface GCWindowDelegate : NSObject <NSWindowDelegate>
@@ -992,6 +1086,7 @@ KeyCode key_code_for_event(NSEvent* event) {
         _accessibility_has_viewport_size = NO;
         _accessibility_focused_element = nil;
         _accessibility_posting_focus_notification = NO;
+        [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
         [self updateTrackingAreas];
     }
     return self;
@@ -1405,6 +1500,40 @@ KeyCode key_code_for_event(NSEvent* event) {
     return NO;
 }
 
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    NSPasteboard* pb = [sender draggingPasteboard];
+    if ([pb canReadObjectForClasses:@[[NSURL class]]
+                            options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}]) {
+        return NSDragOperationCopy;
+    }
+    return NSDragOperationNone;
+}
+
+- (BOOL)prepareForDragOperation:(id<NSDraggingInfo>)sender {
+    (void)sender;
+    return YES;
+}
+
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    greencode::ui::MacPlatformWindow* owner = [self owner];
+    if (!owner) return NO;
+    NSPasteboard* pb = [sender draggingPasteboard];
+    NSArray<NSURL*>* urls = [pb readObjectsForClasses:@[[NSURL class]]
+                                              options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    if (!urls || urls.count == 0) return NO;
+    greencode::ui::InputEvent input{};
+    input.type = greencode::ui::InputEvent::Type::FileDrop;
+    const NSPoint pt = [self convertPoint:[sender draggingLocation] fromView:nil];
+    input.pos = {static_cast<float>(pt.x), static_cast<float>(self.bounds.size.height - pt.y)};
+    for (NSURL* url in urls) {
+        if (url.fileURL && url.path.length > 0) {
+            input.dropped_paths.push_back(greencode::ui::string_from_ns(url.path));
+        }
+    }
+    if (input.dropped_paths.empty()) return NO;
+    return owner->handle_event(input) ? YES : NO;
+}
+
 - (void)updateTrackingAreas {
     [super updateTrackingAreas];
     if (_tracking_area) {
@@ -1507,27 +1636,61 @@ KeyCode key_code_for_event(NSEvent* event) {
     return static_cast<greencode::ui::MacPlatformWindow*>(self.ownerContext);
 }
 
-- (void)setAnimating:(BOOL)active {
-    if (_animating == active) return;
-    _animating = active;
-    if (active) {
+- (void)syncAnimationTimer {
+    const BOOL need_timer = _animating || _transition_animating || _caret_animating;
+    if (need_timer && !_animation_timer) {
         __weak GCMetalView* weak_self = self;
         _animation_timer = [NSTimer timerWithTimeInterval:1.0 / 60.0
                                                   repeats:YES
                                                     block:^(NSTimer* timer) {
+            (void)timer;
             GCMetalView* strong_self = weak_self;
-            if (strong_self) [strong_self requestOwnerRedraw];
+            if (!strong_self) return;
+            // Caret-only animation (e.g. a breathing text cursor) runs at
+            // 30 Hz so an idle focused input does not force a 60 fps render.
+            if (!strong_self->_animating && !strong_self->_transition_animating) {
+                strong_self->_caret_skip_phase = !strong_self->_caret_skip_phase;
+                if (strong_self->_caret_skip_phase) return;
+            }
+            [strong_self requestOwnerRedraw];
         }];
         [[NSRunLoop mainRunLoop] addTimer:_animation_timer forMode:NSRunLoopCommonModes];
-    } else {
+    } else if (!need_timer && _animation_timer) {
         [_animation_timer invalidate];
         _animation_timer = nil;
     }
 }
 
+- (void)setAnimating:(BOOL)active {
+    if (_animating == active) return;
+    _animating = active;
+    [self syncAnimationTimer];
+}
+
+- (void)setTransitionAnimating:(BOOL)active {
+    if (_transition_animating == active) return;
+    _transition_animating = active;
+    [self syncAnimationTimer];
+}
+
+- (void)setCaretAnimating:(BOOL)active {
+    if (_caret_animating == active) return;
+    _caret_animating = active;
+    [self syncAnimationTimer];
+}
+
 - (void)setImeRect:(NSRect)rect {
+    if (NSEqualRects(_ime_rect, rect)) return;
     _ime_rect = rect;
     [self.inputContext invalidateCharacterCoordinates];
+}
+
+- (void)discardMarkedTextState {
+    if (_marked_text || _marked_range.location != NSNotFound) {
+        [self.inputContext discardMarkedText];
+        _marked_text = nil;
+        _marked_range = NSMakeRange(NSNotFound, 0);
+    }
 }
 
 - (BOOL)systemIsDark {
@@ -1561,6 +1724,9 @@ KeyCode key_code_for_event(NSEvent* event) {
 
 - (void)mouseDown:(NSEvent*)event {
     self.lastMouseDownEvent = event;
+    if ([self hasMarkedText]) {
+        [self.inputContext handleEvent:event];
+    }
     [self.window makeFirstResponder:self];
     [self sendMouseEvent:greencode::ui::InputEvent::Type::MouseDown event:event button:0];
 }
@@ -1667,10 +1833,11 @@ KeyCode key_code_for_event(NSEvent* event) {
     input.codepoint = greencode::ui::first_codepoint(event.charactersIgnoringModifiers);
     input.mods = greencode::ui::modifiers_from_flags(event.modifierFlags);
     input.text = greencode::ui::string_from_ns(event.characters);
-    owner->handle_event(input);
+    const bool handled = owner->handle_event(input);
     const bool printable = input.key == greencode::ui::KeyCode::Char ||
                            input.key == greencode::ui::KeyCode::Space;
-    if (printable && !input.mods.cmd && !input.mods.ctrl) {
+    if (!input.mods.cmd &&
+        ((printable && !input.mods.ctrl) || (!handled && input.mods.ctrl))) {
         [self interpretKeyEvents:@[event]];
     }
 }
@@ -1680,6 +1847,15 @@ KeyCode key_code_for_event(NSEvent* event) {
                          ? [string string]
                          : string;
     if (!text) return;
+
+    NSUInteger location = replacementRange.location;
+    if (location == NSNotFound) location = _marked_range.location;
+    if (location == NSNotFound) location = _selected_range.location;
+    if (location == NSNotFound) location = 0;
+    _marked_text = nil;
+    _marked_range = NSMakeRange(NSNotFound, 0);
+    _selected_range = NSMakeRange(0, 0);
+
     greencode::ui::MacPlatformWindow* owner = [self owner];
     if (owner) {
         greencode::ui::InputEvent input{};
@@ -1688,14 +1864,6 @@ KeyCode key_code_for_event(NSEvent* event) {
         input.codepoint = greencode::ui::first_codepoint(text);
         owner->handle_event(input);
     }
-
-    NSUInteger location = replacementRange.location;
-    if (location == NSNotFound) location = _selected_range.location;
-    if (location == NSNotFound) location = _marked_range.location;
-    if (location == NSNotFound) location = 0;
-    _selected_range = NSMakeRange(location + text.length, 0);
-    _marked_text = nil;
-    _marked_range = NSMakeRange(NSNotFound, 0);
 }
 
 - (void)insertText:(id)string {
@@ -1705,21 +1873,34 @@ KeyCode key_code_for_event(NSEvent* event) {
 - (void)setMarkedText:(id)string
         selectedRange:(NSRange)selectedRange
      replacementRange:(NSRange)replacementRange {
-    if ([string isKindOfClass:[NSAttributedString class]]) {
-        _marked_text = [string mutableCopy];
+    NSString* plain = [string isKindOfClass:[NSAttributedString class]]
+                          ? [string string]
+                          : (string ?: @"");
+    if (plain.length == 0) {
+        _marked_text = nil;
+        _marked_range = NSMakeRange(NSNotFound, 0);
+        const NSUInteger loc = replacementRange.location != NSNotFound
+                                   ? replacementRange.location
+                                   : (_selected_range.location != NSNotFound ? _selected_range.location : 0);
+        _selected_range = NSMakeRange(loc, 0);
     } else {
-        _marked_text = [[NSMutableAttributedString alloc] initWithString:string ?: @""];
+        _marked_text = [string isKindOfClass:[NSAttributedString class]]
+                           ? [string mutableCopy]
+                           : [[NSMutableAttributedString alloc] initWithString:plain];
+        const NSUInteger loc = replacementRange.location != NSNotFound
+                                   ? replacementRange.location
+                                   : (_marked_range.location != NSNotFound
+                                          ? _marked_range.location
+                                          : (_selected_range.location != NSNotFound ? _selected_range.location : 0));
+        _marked_range = NSMakeRange(loc, _marked_text.length);
+        _selected_range = NSMakeRange(loc + selectedRange.location, selectedRange.length);
     }
-    _marked_range = replacementRange.location == NSNotFound ? _selected_range : replacementRange;
-    _selected_range = NSMakeRange(
-        _marked_range.location == NSNotFound ? NSNotFound : _marked_range.location + selectedRange.location,
-        selectedRange.length);
 
     greencode::ui::MacPlatformWindow* owner = [self owner];
     if (owner) {
         greencode::ui::InputEvent input{};
         input.type = greencode::ui::InputEvent::Type::ImeMarkedText;
-        input.text = greencode::ui::string_from_ns(_marked_text.string);
+        input.text = greencode::ui::string_from_ns(plain);
         owner->handle_event(input);
     }
 }
@@ -1740,7 +1921,7 @@ KeyCode key_code_for_event(NSEvent* event) {
 }
 
 - (NSRange)markedRange {
-    return _marked_text ? _marked_range : NSMakeRange(NSNotFound, 0);
+    return (_marked_text && _marked_text.length > 0) ? _marked_range : NSMakeRange(NSNotFound, 0);
 }
 
 - (BOOL)hasMarkedText {
@@ -1750,15 +1931,23 @@ KeyCode key_code_for_event(NSEvent* event) {
 - (NSAttributedString*)attributedSubstringForProposedRange:(NSRange)range
                                                actualRange:(NSRangePointer)actualRange {
     if (actualRange) *actualRange = NSMakeRange(0, 0);
-    if (!_marked_text) return [[NSAttributedString alloc] initWithString:@""];
-    const NSRange intersection = NSIntersectionRange(range, NSMakeRange(0, _marked_text.length));
-    if (intersection.length == 0) return [[NSAttributedString alloc] initWithString:@""];
+    if (!_marked_text || _marked_text.length == 0 || _marked_range.location == NSNotFound) {
+        return nil;
+    }
+    const NSRange intersection = NSIntersectionRange(range, _marked_range);
+    if (intersection.length == 0) return nil;
+    const NSRange local = NSMakeRange(intersection.location - _marked_range.location, intersection.length);
     if (actualRange) *actualRange = intersection;
-    return [_marked_text attributedSubstringFromRange:intersection];
+    return [_marked_text attributedSubstringFromRange:local];
 }
 
 - (NSArray<NSAttributedStringKey>*)validAttributesForMarkedText {
-    return @[NSFontAttributeName, NSForegroundColorAttributeName];
+    return @[
+        NSUnderlineStyleAttributeName,
+        NSMarkedClauseSegmentAttributeName,
+        NSFontAttributeName,
+        NSForegroundColorAttributeName,
+    ];
 }
 
 - (NSRect)firstRectForCharacterRange:(NSRange)range actualRange:(NSRangePointer)actualRange {
@@ -1841,6 +2030,31 @@ KeyCode key_code_for_event(NSEvent* event) {
     [super sendEvent:event];
 }
 
+@end
+
+@implementation GCBrowserNavDelegate
+- (void)notifyOwner {
+    if (!self.ownerContext) return;
+    auto* ctx = static_cast<greencode::ui::MacPlatformWindow*>(self.ownerContext);
+    ctx->request_redraw();
+    ctx->wake_event_loop();
+}
+- (void)webView:(WKWebView*)webView didStartProvisionalNavigation:(WKNavigation*)nav {
+    (void)webView; (void)nav;
+    [self notifyOwner];
+}
+- (void)webView:(WKWebView*)webView didFinishNavigation:(WKNavigation*)nav {
+    (void)webView; (void)nav;
+    [self notifyOwner];
+}
+- (void)webView:(WKWebView*)webView didFailNavigation:(WKNavigation*)nav withError:(NSError*)err {
+    (void)webView; (void)nav; (void)err;
+    [self notifyOwner];
+}
+- (void)webView:(WKWebView*)webView didFailProvisionalNavigation:(WKNavigation*)nav withError:(NSError*)err {
+    (void)webView; (void)nav; (void)err;
+    [self notifyOwner];
+}
 @end
 
 @implementation GCWindowDelegate
@@ -2058,6 +2272,20 @@ MacPlatformWindow::~MacPlatformWindow() {
         CFRelease(redraw_observer_);
         redraw_observer_ = nullptr;
     }
+    if (audio_recorder_) {
+        [audio_recorder_ stop];
+        audio_recorder_ = nil;
+    }
+    if (browser_view_) {
+        browser_view_.navigationDelegate = nil;
+        [browser_view_ stopLoading];
+        [browser_view_ removeFromSuperview];
+        browser_view_ = nil;
+    }
+    if (browser_delegate_) {
+        browser_delegate_.ownerContext = nullptr;
+        browser_delegate_ = nil;
+    }
     if (app_delegate_) {
         if (NSApp.delegate == app_delegate_) [NSApp setDelegate:nil];
         app_delegate_.ownerContext = nullptr;
@@ -2173,6 +2401,20 @@ void MacPlatformWindow::run(
         redraw_observer_ = nullptr;
     }
     if (NSApp.delegate == app_delegate_) [NSApp setDelegate:nil];
+    if (audio_recorder_) {
+        [audio_recorder_ stop];
+        audio_recorder_ = nil;
+    }
+    if (browser_view_) {
+        browser_view_.navigationDelegate = nil;
+        [browser_view_ stopLoading];
+        [browser_view_ removeFromSuperview];
+        browser_view_ = nil;
+    }
+    if (browser_delegate_) {
+        browser_delegate_.ownerContext = nullptr;
+        browser_delegate_ = nil;
+    }
     if (app_delegate_) {
         app_delegate_.ownerContext = nullptr;
         app_delegate_ = nil;
@@ -2181,7 +2423,8 @@ void MacPlatformWindow::run(
 
 bool MacPlatformWindow::handle_event(const InputEvent& event) {
     if (event.type == InputEvent::Type::AppearanceChanged) {
-        update_appearance(event.dark_appearance);
+        update_appearance(event.dark_appearance,
+                          renderer_ ? renderer_->theme().glass_style : GlassStyle::Frosted);
     }
     if (event.type == InputEvent::Type::MouseMove ||
         event.type == InputEvent::Type::MouseDown ||
@@ -2196,14 +2439,33 @@ bool MacPlatformWindow::handle_event(const InputEvent& event) {
     return handled;
 }
 
-void MacPlatformWindow::update_appearance(bool dark) {
+void MacPlatformWindow::update_appearance(bool dark, GlassStyle glass) {
     if (!window_) return;
     NSAppearanceName name = dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua;
     if (![window_.appearance.name isEqualToString:name]) {
         window_.appearance = [NSAppearance appearanceNamed:name];
     }
-    if (vibrancy_view_ && vibrancy_view_.appearance != window_.appearance) {
-        vibrancy_view_.appearance = window_.appearance;
+    if (vibrancy_view_) {
+        if (vibrancy_view_.appearance != window_.appearance) {
+            vibrancy_view_.appearance = window_.appearance;
+        }
+        NSVisualEffectMaterial want_material = NSVisualEffectMaterialSidebar;
+        switch (glass) {
+            case GlassStyle::Solid:
+                want_material = NSVisualEffectMaterialUnderWindowBackground;
+                break;
+            case GlassStyle::Frosted:
+                want_material = NSVisualEffectMaterialSidebar;
+                break;
+            case GlassStyle::Liquid:
+                // HUDWindow is dark-biased on macOS; use Popover for airy light glass.
+                want_material = dark ? NSVisualEffectMaterialHUDWindow
+                                     : NSVisualEffectMaterialPopover;
+                break;
+        }
+        if (vibrancy_view_.material != want_material) {
+            vibrancy_view_.material = want_material;
+        }
     }
 }
 
@@ -2231,8 +2493,13 @@ void MacPlatformWindow::render_frame() {
     renderer_->set_animation_time(static_cast<float>(CACurrentMediaTime() - animation_start_));
     renderer_->begin_frame(viewport);
     if (on_render_) on_render_(*renderer_, viewport);
+    const bool has_transitions = renderer_->has_active_transitions();
+    if (view_) {
+        [view_ setTransitionAnimating:(has_transitions ? YES : NO)];
+        [view_ setCaretAnimating:(renderer_->has_continuous_animation() ? YES : NO)];
+    }
     const bool is_dark = renderer_->theme().variant == ThemeVariant::Dark;
-    update_appearance(is_dark);
+    update_appearance(is_dark, renderer_->theme().glass_style);
     metal_renderer_->render(
         renderer_->arena(), renderer_->batches(), renderer_->atlas(), viewport, scale, is_dark);
 }
@@ -2286,6 +2553,18 @@ void MacPlatformWindow::set_ime_rect(Rect r) {
     } else {
         dispatch_async(dispatch_get_main_queue(), ^{
             [view setImeRect:rect];
+        });
+    }
+}
+
+void MacPlatformWindow::discard_ime_marked_text() {
+    GCMetalView* view = view_;
+    if (!view) return;
+    if ([NSThread isMainThread]) {
+        [view discardMarkedTextState];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [view discardMarkedTextState];
         });
     }
 }
@@ -2419,6 +2698,333 @@ void MacPlatformWindow::show_media(std::string_view path, Rect rect, bool video)
     const CGFloat h = window_.contentView.bounds.size.height;
     const NSRect frame = NSMakeRect(rect.x, h - rect.y - rect.h, rect.w, rect.h);
     if (!NSEqualRects(media_view_.frame, frame)) media_view_.frame = frame;
+}
+
+void MacPlatformWindow::show_browser(bool visible, Rect rect) {
+    if (!visible || rect.empty()) {
+        if (browser_view_) {
+            browser_view_.hidden = YES;
+            if ([window_.firstResponder isKindOfClass:[NSView class]] &&
+                [(NSView*)window_.firstResponder isDescendantOf:browser_view_]) {
+                [window_ makeFirstResponder:view_];
+            }
+        }
+        return;
+    }
+    if (!browser_view_) {
+        WKWebViewConfiguration* config = [[WKWebViewConfiguration alloc] init];
+        browser_view_ = [[WKWebView alloc] initWithFrame:NSZeroRect configuration:config];
+        browser_delegate_ = [[GCBrowserNavDelegate alloc] init];
+        browser_delegate_.ownerContext = this;
+        browser_view_.navigationDelegate = browser_delegate_;
+        [window_.contentView addSubview:browser_view_ positioned:NSWindowAbove relativeTo:view_];
+        if (!pending_browser_url_.empty()) {
+            NSString* url_str = string_from_view(pending_browser_url_);
+            NSURL* ns_url = [NSURL URLWithString:url_str];
+            if (ns_url) [browser_view_ loadRequest:[NSURLRequest requestWithURL:ns_url]];
+        }
+    }
+    const CGFloat h = window_.contentView.bounds.size.height;
+    const NSRect frame = NSMakeRect(rect.x, h - rect.y - rect.h, rect.w, rect.h);
+    if (!NSEqualRects(browser_view_.frame, frame)) browser_view_.frame = frame;
+    if (browser_view_.hidden) browser_view_.hidden = NO;
+}
+
+void MacPlatformWindow::browser_navigate(std::string_view url) {
+    size_t start = 0;
+    size_t end = url.size();
+    while (start < end && (url[start] == ' ' || url[start] == '\t' || url[start] == '\n' || url[start] == '\r')) ++start;
+    while (end > start && (url[end - 1] == ' ' || url[end - 1] == '\t' || url[end - 1] == '\n' || url[end - 1] == '\r')) --end;
+    if (start == end) return;
+    std::string normalized(url.substr(start, end - start));
+    if (normalized.find("://") == std::string::npos && normalized.rfind("about:", 0) != 0) {
+        if (normalized.rfind("localhost", 0) == 0 ||
+            normalized.rfind("127.0.0.1", 0) == 0 ||
+            normalized.rfind("[::1]", 0) == 0) {
+            normalized.insert(0, "http://");
+        } else {
+            normalized.insert(0, "https://");
+        }
+    }
+    pending_browser_url_ = normalized;
+    if (browser_view_) {
+        NSString* url_str = string_from_view(normalized);
+        NSURL* ns_url = [NSURL URLWithString:url_str];
+        if (ns_url) [browser_view_ loadRequest:[NSURLRequest requestWithURL:ns_url]];
+    }
+    request_redraw();
+}
+
+void MacPlatformWindow::browser_back() {
+    if (browser_view_ && browser_view_.canGoBack) {
+        [browser_view_ goBack];
+        request_redraw();
+    }
+}
+
+void MacPlatformWindow::browser_forward() {
+    if (browser_view_ && browser_view_.canGoForward) {
+        [browser_view_ goForward];
+        request_redraw();
+    }
+}
+
+void MacPlatformWindow::browser_reload() {
+    if (browser_view_) {
+        [browser_view_ reload];
+        request_redraw();
+    }
+}
+
+PlatformWindow::BrowserState MacPlatformWindow::browser_state() const {
+    BrowserState out;
+    if (!browser_view_) {
+        out.url = pending_browser_url_;
+        return out;
+    }
+    out.url = string_from_ns(browser_view_.URL.absoluteString);
+    if (out.url.empty()) out.url = pending_browser_url_;
+    out.title = string_from_ns(browser_view_.title);
+    out.loading = browser_view_.isLoading ? true : false;
+    out.can_go_back = browser_view_.canGoBack ? true : false;
+    out.can_go_forward = browser_view_.canGoForward ? true : false;
+    return out;
+}
+
+std::optional<ImageAttachment> MacPlatformWindow::browser_screenshot() {
+    if (!browser_view_ || ![NSThread isMainThread]) return std::nullopt;
+    __block BOOL done = NO;
+    __block NSImage* captured = nil;
+    WKSnapshotConfiguration* cfg = [[WKSnapshotConfiguration alloc] init];
+    [browser_view_ takeSnapshotWithConfiguration:cfg
+                               completionHandler:^(NSImage* snapshotImage, NSError* error) {
+                                   if (!error && snapshotImage) captured = snapshotImage;
+                                   done = YES;
+                               }];
+    const double deadline = CACurrentMediaTime() + 3.0;
+    while (!done && CACurrentMediaTime() < deadline) {
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                                 beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    }
+    if (!done || !captured) return std::nullopt;
+    return encode_image_attachment(captured, "browser-screenshot.png");
+}
+
+std::string MacPlatformWindow::browser_eval_js(std::string_view script) {
+    if (!browser_view_ || script.empty() || ![NSThread isMainThread]) return {};
+    __block BOOL done = NO;
+    __block NSString* result_str = nil;
+    NSString* js = string_from_view(script);
+    [browser_view_ evaluateJavaScript:js
+                    completionHandler:^(id result, NSError* error) {
+                        if (!error && result && result != [NSNull null]) {
+                            result_str = [result description];
+                        }
+                        done = YES;
+                    }];
+    const double deadline = CACurrentMediaTime() + 3.0;
+    while (!done && CACurrentMediaTime() < deadline) {
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                                 beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    }
+    if (!done || !result_str) return {};
+    return string_from_ns(result_str);
+}
+
+std::vector<PlatformWindow::CapturableWindow> MacPlatformWindow::list_capturable_windows() {
+    std::vector<CapturableWindow> out;
+    @autoreleasepool {
+        CFArrayRef list = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID);
+        if (!list) return out;
+        const pid_t self_pid = ::getpid();
+        NSArray* arr = (__bridge NSArray*)list;
+        for (NSDictionary* info in arr) {
+            if (out.size() >= 20) break;
+            NSNumber* layer = info[(__bridge NSString*)kCGWindowLayer];
+            if (!layer || layer.intValue != 0) continue;
+            NSNumber* pid = info[(__bridge NSString*)kCGWindowOwnerPID];
+            if (pid && pid.intValue == self_pid) continue;
+            NSDictionary* bounds = info[(__bridge NSString*)kCGWindowBounds];
+            const double w = bounds ? [bounds[@"Width"] doubleValue] : 0.0;
+            const double h = bounds ? [bounds[@"Height"] doubleValue] : 0.0;
+            if (w < 100.0 || h < 80.0) continue;
+            NSNumber* wid = info[(__bridge NSString*)kCGWindowNumber];
+            NSString* owner = info[(__bridge NSString*)kCGWindowOwnerName];
+            NSString* name = info[(__bridge NSString*)kCGWindowName];
+            if (!wid) continue;
+            CapturableWindow cw;
+            cw.window_id = wid.unsignedIntValue;
+            cw.owner = owner ? string_from_ns(owner) : std::string();
+            cw.title = name ? string_from_ns(name) : std::string();
+            if (cw.owner.empty() && cw.title.empty()) continue;
+            out.push_back(std::move(cw));
+        }
+        CFRelease(list);
+    }
+    return out;
+}
+
+std::optional<ImageAttachment> MacPlatformWindow::capture_window_image(uint32_t window_id) {
+    if (window_id == 0) return std::nullopt;
+    std::filesystem::path tmp;
+    @autoreleasepool {
+        NSString* path = [NSTemporaryDirectory()
+            stringByAppendingPathComponent:[NSString stringWithFormat:@"gc-win-%u-%d.png", window_id, ::getpid()]];
+        tmp = string_from_ns(path);
+        NSTask* task = [[NSTask alloc] init];
+        task.launchPath = @"/usr/sbin/screencapture";
+        task.arguments = @[@"-l", [NSString stringWithFormat:@"%u", window_id], @"-x", @"-o", path];
+        @try {
+            [task launch];
+            [task waitUntilExit];
+        } @catch (NSException*) {
+            return std::nullopt;
+        }
+        if (task.terminationStatus != 0) {
+            std::error_code ec;
+            std::filesystem::remove(tmp, ec);
+            return std::nullopt;
+        }
+    }
+    auto img = load_image_file(tmp);
+    std::error_code ec;
+    std::filesystem::remove(tmp, ec);
+    return img;
+}
+
+bool MacPlatformWindow::voice_recording_active() const {
+    return audio_recorder_ != nil && audio_recorder_.recording;
+}
+
+Result<void> MacPlatformWindow::start_voice_recording(const std::filesystem::path& output_wav) {
+    if (voice_recording_active()) return Result<void>::success();
+    const AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+    if (status == AVAuthorizationStatusDenied || status == AVAuthorizationStatusRestricted) {
+        return Result<void>::failure("Microphone permission denied");
+    }
+    if (status == AVAuthorizationStatusNotDetermined) {
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
+            (void)granted;
+        }];
+        return Result<void>::failure("Microphone permission requested; click again after allowing");
+    }
+    std::error_code ec;
+    if (!output_wav.parent_path().empty()) std::filesystem::create_directories(output_wav.parent_path(), ec);
+    NSURL* url = [NSURL fileURLWithPath:string_from_view(output_wav.string())];
+    NSDictionary* settings = @{
+        AVFormatIDKey: @(kAudioFormatLinearPCM),
+        AVSampleRateKey: @16000.0,
+        AVNumberOfChannelsKey: @1,
+        AVLinearPCMBitDepthKey: @16,
+        AVLinearPCMIsFloatKey: @NO,
+        AVLinearPCMIsBigEndianKey: @NO,
+    };
+    NSError* err = nil;
+    AVAudioRecorder* rec = [[AVAudioRecorder alloc] initWithURL:url settings:settings error:&err];
+    if (!rec || err) return Result<void>::failure("Could not initialize audio recorder");
+    if (![rec record]) return Result<void>::failure("Could not start recording");
+    audio_recorder_ = rec;
+    audio_path_ = output_wav;
+    return Result<void>::success();
+}
+
+Result<std::filesystem::path> MacPlatformWindow::stop_voice_recording() {
+    if (!audio_recorder_) return Result<std::filesystem::path>::failure("Not recording");
+    [audio_recorder_ stop];
+    audio_recorder_ = nil;
+    std::filesystem::path out = std::move(audio_path_);
+    audio_path_.clear();
+    std::error_code ec;
+    if (!out.empty() && std::filesystem::is_regular_file(out, ec) &&
+        std::filesystem::file_size(out, ec) > 44) {
+        return Result<std::filesystem::path>::success(std::move(out));
+    }
+    return Result<std::filesystem::path>::failure("Recording empty");
+}
+
+void MacPlatformWindow::show_screen_frame(const ScreenOverlay& overlay) {
+    if (overlay.rect.empty() || overlay.jpeg_bytes.empty()) {
+        if (screen_host_) {
+            screen_host_.hidden = YES;
+        }
+        return;
+    }
+    if (!screen_host_) {
+        screen_host_ = [[NSView alloc] initWithFrame:NSZeroRect];
+        screen_host_.wantsLayer = YES;
+        screen_host_.layer.backgroundColor = [NSColor colorWithCalibratedWhite:0.06 alpha:1.0].CGColor;
+        screen_host_.layer.cornerRadius = 10.0;
+        screen_host_.layer.masksToBounds = YES;
+        screen_host_.layer.borderWidth = 1.0;
+        screen_host_.layer.borderColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.08].CGColor;
+
+        screen_image_view_ = [[NSImageView alloc] initWithFrame:NSZeroRect];
+        screen_image_view_.imageScaling = NSImageScaleProportionallyUpOrDown;
+        screen_image_view_.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [screen_host_ addSubview:screen_image_view_];
+
+        screen_marker_layer_ = [CAShapeLayer layer];
+        screen_marker_layer_.fillColor = [NSColor colorWithCalibratedRed:0.95 green:0.38 blue:0.18 alpha:0.22].CGColor;
+        screen_marker_layer_.strokeColor = [NSColor colorWithCalibratedRed:0.95 green:0.38 blue:0.18 alpha:0.95].CGColor;
+        screen_marker_layer_.lineWidth = 2.0;
+        screen_marker_layer_.hidden = YES;
+        [screen_host_.layer addSublayer:screen_marker_layer_];
+
+        [window_.contentView addSubview:screen_host_ positioned:NSWindowAbove relativeTo:view_];
+    }
+
+    if (overlay.frame_seq != last_screen_seq_) {
+        NSData* data = [NSData dataWithBytes:overlay.jpeg_bytes.data() length:overlay.jpeg_bytes.size()];
+        NSImage* img = data ? [[NSImage alloc] initWithData:data] : nil;
+        if (img) {
+            screen_image_view_.image = img;
+            last_screen_image_size_ = img.size;
+            last_screen_seq_ = overlay.frame_seq;
+        }
+    }
+
+    screen_host_.hidden = NO;
+    const CGFloat h = window_.contentView.bounds.size.height;
+    const NSRect host_frame = NSMakeRect(overlay.rect.x, h - overlay.rect.y - overlay.rect.h,
+                                         overlay.rect.w, overlay.rect.h);
+    if (!NSEqualRects(screen_host_.frame, host_frame)) {
+        screen_host_.frame = host_frame;
+        screen_image_view_.frame = screen_host_.bounds;
+    }
+    screen_host_.layer.borderColor = overlay.paused
+        ? [NSColor colorWithCalibratedRed:0.96 green:0.71 blue:0.29 alpha:0.85].CGColor
+        : [NSColor colorWithCalibratedWhite:1.0 alpha:0.08].CGColor;
+    screen_host_.layer.borderWidth = overlay.paused ? 1.5 : 1.0;
+
+    if (overlay.has_marker && last_screen_image_size_.width > 0 && last_screen_image_size_.height > 0) {
+        const CGFloat bw = screen_host_.bounds.size.width;
+        const CGFloat bh = screen_host_.bounds.size.height;
+        const CGFloat img_aspect = last_screen_image_size_.width / last_screen_image_size_.height;
+        const CGFloat box_aspect = (bh > 0) ? (bw / bh) : 1.0;
+        CGFloat draw_w = bw, draw_h = bh, draw_x = 0, draw_y = 0;
+        if (img_aspect > box_aspect) {
+            draw_w = bw;
+            draw_h = bw / img_aspect;
+            draw_y = (bh - draw_h) * 0.5;
+        } else {
+            draw_h = bh;
+            draw_w = bh * img_aspect;
+            draw_x = (bw - draw_w) * 0.5;
+        }
+        // CoreAnimation layer coordinates on macOS NSView are bottom-left origin.
+        const CGFloat mx = draw_x + overlay.marker_nx * draw_w;
+        const CGFloat my = draw_y + (1.0 - overlay.marker_ny) * draw_h;
+        const CGFloat r = 12.0;
+        CGMutablePathRef path = CGPathCreateMutable();
+        CGPathAddEllipseInRect(path, nullptr, CGRectMake(mx - r, my - r, r * 2.0, r * 2.0));
+        screen_marker_layer_.path = path;
+        CGPathRelease(path);
+        screen_marker_layer_.hidden = NO;
+    } else {
+        screen_marker_layer_.hidden = YES;
+    }
 }
 
 void MacPlatformWindow::release_unused_memory() {

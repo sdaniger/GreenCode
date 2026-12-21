@@ -161,6 +161,7 @@ if(APPLE)
         "-framework ImageIO"
         "-framework AppKit"
         "-framework UniformTypeIdentifiers"
+        "-framework ScreenCaptureKit"
     )
 endif()
 
@@ -220,6 +221,7 @@ if(APPLE)
         "-framework CoreGraphics"
         "-framework Foundation"
         "-framework UniformTypeIdentifiers"
+        "-framework WebKit"
     )
 endif()
 
@@ -242,11 +244,13 @@ set(GREENCODE_UI_SOURCES
     src/ui/chat/composer.cpp
     src/ui/chat/model_picker.cpp
     src/ui/chat/chat_view.cpp
+    src/ui/chat/selection.cpp
     src/ui/inspector/pty.cpp
     src/ui/inspector/vt100.cpp
     src/ui/inspector/terminal_view.cpp
     src/ui/inspector/file_explorer.cpp
     src/ui/inspector/diff_viewer.cpp
+    src/ui/inspector/source_control.cpp
     src/ui/inspector/file_preview.cpp
     src/ui/inspector/inspector_dock.cpp
     src/ui/routes/settings_view.cpp
@@ -263,6 +267,13 @@ enable_testing()
 add_executable(greencode_tests
     tests/greencode_tests.cpp
     src/ui/shell/pr_watch_desktop.cpp
+    src/ui/inspector/pty.cpp
+    src/ui/inspector/terminal_view.cpp
+    src/ui/inspector/file_explorer.cpp
+    src/ui/inspector/diff_viewer.cpp
+    src/ui/inspector/source_control.cpp
+    src/ui/inspector/file_preview.cpp
+    src/ui/inspector/inspector_dock.cpp
 )
 target_link_libraries(greencode_tests PRIVATE greencode_ui_engine greencode_core)
 foreach(shard RANGE 3)

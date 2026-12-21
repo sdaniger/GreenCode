@@ -11,6 +11,7 @@
 	<key>CFBundleShortVersionString</key><string>@VERSION@</string>
 	<key>CFBundleVersion</key><string>@VERSION@</string>
 	<key>NSHighResolutionCapable</key><true/>
+	<key>NSMicrophoneUsageDescription</key><string>GreenCode uses the microphone for voice input in the chat composer.</string>
 	<!-- greencode://new?prompt=… opens a draft, greencode://thread/ID a thread, greencode://open?path=… a folder -->
 	<key>CFBundleURLTypes</key>
 	<array>

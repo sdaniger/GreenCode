@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "greencode/ui/engine.hpp"
@@ -15,6 +16,9 @@ namespace greencode::ui {
 inline constexpr uint32_t QUAD_KIND_ROUNDED_RECT = 0;
 inline constexpr uint32_t QUAD_KIND_RING = 1;
 inline constexpr uint32_t QUAD_KIND_SEGMENT = 2;
+inline constexpr uint32_t QUAD_KIND_SURFACE = 3;
+inline constexpr uint32_t QUAD_KIND_RADIAL_GLOW = 4;
+inline constexpr uint32_t QUAD_KIND_DOT_GRID = 5;
 
 // Alpha coverage of assets/harness/<name>.svg drawn at w x h device pixels, rows top-down.
 // False when the asset is missing or the platform cannot render SVG.
@@ -111,6 +115,7 @@ public:
 
     const Theme& theme() const noexcept override { return theme_; }
     void set_theme(ThemeVariant variant) override;
+    void set_theme_resolved(const Theme& resolved) override;
     Size viewport() const noexcept override { return viewport_; }
     float scale_factor() const noexcept override { return scale_factor_; }
     float animation_time() const noexcept override { return animation_time_; }
@@ -118,6 +123,10 @@ public:
     void push_clip(Rect r) override;
     void pop_clip() override;
     Rect current_clip() const noexcept override;
+    void push_alpha(float alpha) override;
+    void pop_alpha() override;
+    void push_translate(Point offset) override;
+    void pop_translate() override;
 
     void push_quad(
         Rect bounds,
@@ -140,12 +149,46 @@ public:
         Color arc_color,
         float progress_01) override;
     void push_line(Point a, Point b, float thickness, Color color) override;
+    void push_surface(
+        Rect bounds,
+        Color fill_top,
+        Color fill_bottom,
+        Radii radii,
+        float border_width = 0.f,
+        Color border = {},
+        float top_highlight_alpha = 0.f,
+        float shadow_blur = 0.f,
+        Color glow_color = {}) override;
+    void push_radial_glow(Rect bounds, Color center_color) override;
+    void push_dot_grid(
+        Rect bounds,
+        Color dot_color,
+        float spacing = 22.f,
+        float dot_radius = 1.0f) override;
+    float animate_value(uint64_t key, float target, float speed = 16.f) override;
+    float animate_value_from(
+        uint64_t key,
+        float target,
+        float initial,
+        float speed = 16.f) override;
+    void request_animation_tick() override { continuous_animation_ = true; }
+    bool has_active_transitions() const noexcept { return has_active_transitions_; }
+    bool has_continuous_animation() const noexcept { return continuous_animation_; }
 
     void push_text(
         std::string_view utf8,
         Point pos,
         float size_px,
         Color color,
+        FontStyle style = FontStyle::Ui) override;
+    void push_shimmer_text(
+        std::string_view utf8,
+        Point pos,
+        float size_px,
+        Color base_color,
+        Color peak_color,
+        float sweep_x,
+        float sweep_width,
         FontStyle style = FontStyle::Ui) override;
     void push_clipped_text(
         std::string_view utf8,
@@ -185,7 +228,31 @@ private:
     Size viewport_;
     float scale_factor_ = 1.f;
     float animation_time_ = 0.f;
+    float prev_anim_time_ = 0.f;
+    float dt_ = 0.f;
+    uint64_t frame_counter_ = 0;
+    bool has_active_transitions_ = false;
+    bool continuous_animation_ = false;
+    struct AnimEntry {
+        float value = 0.f;
+        uint64_t last_frame = 0;
+    };
+    std::unordered_map<uint64_t, AnimEntry> anim_values_;
+    std::vector<float> alpha_stack_{1.f};
+    std::vector<Point> translate_stack_{Point{0.f, 0.f}};
 
+    float layer_alpha() const noexcept { return alpha_stack_.back(); }
+    Point layer_offset() const noexcept { return translate_stack_.back(); }
+    Color layer_color(Color c) const noexcept;
+    Rect layer_rect(Rect r) const noexcept;
+    Point layer_point(Point p) const noexcept;
+    void emit_quad_radii(
+        Rect bounds,
+        Color fill,
+        Radii radii,
+        float border_width,
+        Color border,
+        float shadow_blur) noexcept;
     void record_batch(bool is_glyph, uint32_t start, uint32_t count) noexcept;
 };
 
