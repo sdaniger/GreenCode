@@ -48,6 +48,12 @@ struct GitStatus {
     std::vector<GitFileChange> files;
 };
 
+struct PullRequest {
+    int number = 0;
+    std::string url;
+    std::string title;
+};
+
 struct GitCommitInfo {
     std::string hash;
     std::string short_hash;
@@ -77,7 +83,18 @@ Result<void> stage_all(const std::filesystem::path& dir);
 Result<void> stage_file(const std::filesystem::path& dir, std::string_view file_path);
 Result<void> unstage_file(const std::filesystem::path& dir, std::string_view file_path);
 Result<std::string> commit(const std::filesystem::path& dir, std::string_view message);
+// Pushes the current branch, setting an upstream of the same name when it has none.
 Result<std::string> push(const std::filesystem::path& dir);
+bool has_remote(const std::filesystem::path& dir);
+// Branch that pull requests go to: the remote's HEAD, else main or master.
+std::string default_branch(const std::filesystem::path& dir);
+// Unused branch name made from a commit message.
+std::string branch_name_for(const std::filesystem::path& dir, std::string_view message);
+// Open pull request of `branch`, if there is one. `runner` runs `gh`.
+Result<std::optional<PullRequest>> find_pull_request(const std::filesystem::path& dir, const std::string& branch,
+                                                     const CommandRunner& runner = {});
+// Pushes the current branch and returns its open pull request, creating it if needed.
+Result<PullRequest> open_pull_request(const std::filesystem::path& dir, const CommandRunner& runner = {});
 Result<std::string> pull(const std::filesystem::path& dir);
 Result<void> checkout(const std::filesystem::path& dir, std::string_view branch, bool create = false);
 Result<int> restore_files(const std::filesystem::path& dir, const std::vector<std::string>& paths);

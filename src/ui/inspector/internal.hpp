@@ -331,6 +331,7 @@ public:
 
     void set_cwd(const std::filesystem::path& cwd);
     void refresh();
+    bool poll();  // picks up finished git work; true when something changed
     void set_open_diff_callback(std::function<void(const std::string&)> cb);
 
     size_t staged_count() const;

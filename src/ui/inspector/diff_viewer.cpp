@@ -284,6 +284,7 @@ struct DiffViewer::Impl {
     Rect hit_next_hunk{};
     Rect hit_mode_toggle{};
     Rect hit_scope{};
+    Rect hit_commit{};
     Rect hit_refresh{};
     Rect hit_load_all{};
     Rect hit_jumper_card{};
@@ -755,7 +756,7 @@ void DiffViewer::render(IRenderer& r, Rect bounds) {
 
     impl.hit_summary = impl.hit_find_toggle = impl.hit_find_input = Rect{};
     impl.hit_prev_hunk = impl.hit_next_hunk = impl.hit_mode_toggle = Rect{};
-    impl.hit_scope = impl.hit_refresh = impl.hit_load_all = Rect{};
+    impl.hit_commit = impl.hit_scope = impl.hit_refresh = impl.hit_load_all = Rect{};
     impl.hit_jumper_card = impl.hit_scope_card = Rect{};
     impl.hit_jumper_rows.clear();
     impl.hit_scope_rows.clear();
@@ -782,7 +783,7 @@ void DiffViewer::render(IRenderer& r, Rect bounds) {
     const std::string files_lbl = impl.cards.size() == 1 ? tr(st, " file", " ファイル")
                                                          : tr(st, " files", " ファイル");
     const std::string add_str = "+" + std::to_string(total_add);
-    const std::string del_str = "-" + std::to_string(total_del);
+    const std::string del_str = total_del > 0 ? "-" + std::to_string(total_del) : "";
     const float nw = r.measure_text(n_str + files_lbl, metrics::TEXT_UI_XS, FontStyle::UiMedium).w;
     const float aw = r.measure_text(add_str, metrics::TEXT_UI_XS, FontStyle::Mono).w;
     const float dw = r.measure_text(del_str, metrics::TEXT_UI_XS, FontStyle::Mono).w;
@@ -810,6 +811,17 @@ void DiffViewer::render(IRenderer& r, Rect bounds) {
 
     // Right toolbar: scope pill + grouped middle action pill [Refresh ↑ ↓ Search Split].
     float rx = tb.right() - 8.f;
+    // Reviewing ends in a commit, so the way there is always in reach.
+    if (const char* label = tr(st, "Commit…", "コミット…"); !impl.cards.empty() && impl.scope == DiffScope::Uncommitted) {
+        const float w = r.measure_text(label, metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 17.f;
+        if (rx - w > impl.hit_summary.right() + 164.f) {
+            impl.hit_commit = {rx - w, tb.y + 5.f, w, 24.f};
+            r.push_quad(impl.hit_commit, impl.hit_commit.contains(impl.mouse) ? th.list_active : th.btn_secondary_bg, 7.f);
+            r.push_clipped_text(label, {impl.hit_commit.x + 8.f, impl.hit_commit.y, w - 8.f, 24.f},
+                                metrics::TEXT_UI_XS, th.foreground, FontStyle::UiMedium, true);
+            rx = impl.hit_commit.x - 6.f;
+        }
+    }
     const char* sc_lbl = scope_label(st, impl.scope);
     const float sc_w = std::min(104.f, r.measure_text(sc_lbl, metrics::TEXT_UI_XS, FontStyle::Ui).w + 22.f);
     if (rx - sc_w > impl.hit_summary.right() + 158.f) {
@@ -1209,6 +1221,10 @@ bool DiffViewer::handle_event(const InputEvent& ev, Rect bounds) {
         if (impl.hit_summary.contains(ev.pos)) {
             impl.jumper_open = !impl.jumper_open;
             impl.scope_open = false;
+            return true;
+        }
+        if (impl.hit_commit.contains(ev.pos)) {
+            impl.state.open_right_tab(RightTab::SourceControl);
             return true;
         }
         if (impl.hit_scope.contains(ev.pos)) {

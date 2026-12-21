@@ -1884,7 +1884,7 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
             tabs.push_back(st.right_tab);
         }
         const bool show_close_on_tabs = tabs.size() > 1 || !st.open_files.empty();
-        for (RightTab tab : tabs) {
+        auto tab_width = [&](RightTab tab) {
             IconId icon = IconId::Plus;
             const char* lbl = "";
             tab_meta(tab, icon, lbl);
@@ -1892,10 +1892,29 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
             const float label_w =
                 std::ceil(r.measure_text(lbl, metrics::TEXT_UI_SM, FontStyle::Ui).w) + 1.f;
             const float extra_close = show_close_on_tabs ? 18.f : 0.f;
-            const float w = std::min(8.f + 13.f + 5.f + label_w + extra_close + 8.f, 152.f);
-            if (tx + w > tabs_max_x) break;
-            const Rect rc{tx, tab_y, w, tab_h};
+            return std::min(8.f + 13.f + 5.f + label_w + extra_close + 8.f, 152.f);
+        };
+        auto file_width = [&](const std::string& name) {
+            const float label_w = r.measure_text(name, metrics::TEXT_UI_SM, FontStyle::Ui).w;
+            return std::min(8.f + 13.f + 5.f + label_w + 22.f + 8.f, 160.f);
+        };
+        // Tabs that do not fit stay in the overflow menu, but never the open one:
+        // its room is kept until it is drawn.
+        float reserved = st.right_tab != RightTab::Preview ? tab_width(st.right_tab) + 2.f
+                         : st.preview_file ? file_width(shell::path_basename(*st.preview_file)) + 2.f
+                                           : 0.f;
+        auto fits = [&](float w, bool active) {
+            if (active) reserved = 0.f;
+            return tx + w + reserved <= tabs_max_x;
+        };
+        for (RightTab tab : tabs) {
+            IconId icon = IconId::Plus;
+            const char* lbl = "";
+            tab_meta(tab, icon, lbl);
+            const float w = tab_width(tab);
             const bool active = st.right_tab == tab;
+            if (!fits(w, active)) continue;
+            const Rect rc{tx, tab_y, w, tab_h};
             const bool hovered = rc.contains(m);
             const uint64_t dtab_key = 0xD0C7AB00ull + static_cast<uint64_t>(tab);
             const float dht = r.animate_value(dtab_key, hovered ? 1.f : 0.f, 18.f);
@@ -1935,12 +1954,10 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
         // One tab per opened file (Synara-style), each with its own close button.
         for (const auto& file : st.open_files) {
             const std::string name = shell::path_basename(file);
-            const float label_w =
-                r.measure_text(name, metrics::TEXT_UI_SM, FontStyle::Ui).w;
-            const float w = std::min(8.f + 13.f + 5.f + label_w + 22.f + 8.f, 160.f);
-            if (tx + w > tabs_max_x) break;
-            const Rect rc{tx, tab_y, w, tab_h};
+            const float w = file_width(name);
             const bool active = st.right_tab == RightTab::Preview && st.preview_file == file;
+            if (!fits(w, active)) continue;
+            const Rect rc{tx, tab_y, w, tab_h};
             const bool hovered = rc.contains(m);
             if (active) {
                 r.push_quad(rc, chrome.tab_active_bg, shell::kTabRadius, 0.5f,

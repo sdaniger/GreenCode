@@ -15189,6 +15189,109 @@ TEST(mixed_text_wraps_by_its_drawn_width) {
     ASSERT_EQ(ui::shell::relative_to("/tmp/apple/a.py", "/tmp/app"), std::string("/tmp/apple/a.py"));
 }
 
+TEST(new_branch_is_pushed_and_becomes_one_pull_request) {
+    TestHomeGuard home("gc_pr");
+    const fs::path repo = home.dir / "repo";
+    const fs::path remote = home.dir / "remote.git";
+    auto run = [&](std::vector<std::string> args) { return git::run_command(repo, args).exit_code; };
+    ASSERT_EQ(git::run_command(home.dir, {"git", "init", "-q", "--bare", "-b", "main", remote.string()}).exit_code, 0);
+    ASSERT_EQ(git::run_command(home.dir, {"git", "init", "-q", "-b", "main", repo.string()}).exit_code, 0);
+    run({"git", "config", "user.email", "t@example.com"});
+    run({"git", "config", "user.name", "Test"});
+    write_file(repo / "a.txt", "one\n");
+    ASSERT_TRUE(git::stage_all(repo).ok);
+    ASSERT_TRUE(git::commit(repo, "init").ok);
+    ASSERT_FALSE(git::has_remote(repo));
+    ASSERT_FALSE(git::push(repo).ok);  // says there is no remote
+    run({"git", "remote", "add", "origin", remote.string()});
+    ASSERT_TRUE(git::push(repo).ok);
+    ASSERT_EQ(git::default_branch(repo), std::string("main"));
+
+    ASSERT_EQ(git::branch_name_for(repo, "Fix: Save, twice!\n\nbody"), std::string("fix-save-twice"));
+    ASSERT_TRUE(git::branch_name_for(repo, "保存を直す").rfind("change-", 0) == 0);
+
+    int created = 0;
+    std::vector<std::string> create_args;
+    git::CommandRunner gh = [&](const fs::path&, const std::vector<std::string>& args, int) {
+        git::CommandResult res;
+        res.exit_code = 0;
+        if (args[2] == "list") {
+            res.stdout_str = created ? R"([{"number":7,"title":"Fix save","url":"https://github.com/o/r/pull/7"}])" : "[]";
+        } else {
+            ++created;
+            create_args = args;
+            res.stdout_str = "https://github.com/o/r/pull/7\n";
+        }
+        return res;
+    };
+    ASSERT_FALSE(git::open_pull_request(repo, gh).ok);  // never from main
+
+    // Cut from origin/main, so it tracks main: the push must still go to its own name.
+    ASSERT_EQ(run({"git", "checkout", "-q", "-b", "fix-save", "--track", "origin/main"}), 0);
+    ASSERT_FALSE(git::open_pull_request(repo, gh).ok);  // no commits yet
+    ASSERT_EQ(created, 0);
+    write_file(repo / "a.txt", "two\n");
+    ASSERT_TRUE(git::stage_all(repo).ok);
+    ASSERT_TRUE(git::commit(repo, "Fix save\n\nWhy it broke").ok);
+    auto pr = git::open_pull_request(repo, gh);
+    ASSERT_TRUE(pr.ok);
+    ASSERT_EQ(pr.value().number, 7);
+    ASSERT_EQ(create_args[8], std::string("Fix save"));
+    ASSERT_EQ(create_args[10], std::string("Why it broke"));
+    auto rev = [&](const fs::path& dir, const char* ref) { return git::run_command(dir, {"git", "rev-parse", ref}).stdout_str; };
+    ASSERT_EQ(rev(remote, "fix-save"), rev(repo, "HEAD"));
+    ASSERT_TRUE(rev(remote, "main") != rev(repo, "HEAD"));
+
+    write_file(repo / "a.txt", "three\n");
+    ASSERT_TRUE(git::stage_all(repo).ok);
+    ASSERT_TRUE(git::commit(repo, "Follow up").ok);
+    ASSERT_TRUE(git::open_pull_request(repo, gh).ok);
+    ASSERT_EQ(created, 1);  // the second round only pushes
+    ASSERT_EQ(rev(remote, "fix-save"), rev(repo, "HEAD"));
+}
+
+TEST(source_control_commits_in_the_background_and_offers_the_next_step) {
+    TestHomeGuard home("gc_sc_bg");
+    const fs::path repo = home.dir / "repo";
+    ASSERT_EQ(git::run_command(home.dir, {"git", "init", "-q", "-b", "main", repo.string()}).exit_code, 0);
+    git::run_command(repo, {"git", "config", "user.email", "t@example.com"});
+    git::run_command(repo, {"git", "config", "user.name", "Test"});
+    write_file(repo / "a.txt", "one\n");
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState st(Config::defaults(), store, nullptr);
+    ui::inspector::SourceControl sc(st);
+    sc.set_cwd(repo);
+    MockUiRenderer renderer;
+    const ui::Rect bounds{0.f, 0.f, 380.f, 600.f};
+    sc.render(renderer, bounds);
+    ASSERT_FALSE(renderer.has_text_containing("create PR"));  // no remote, no request
+    ASSERT_TRUE(sc.commit("first"));
+    for (int i = 0; i < 500 && !sc.poll(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    ASSERT_EQ(sc.unstaged_count(), size_t{0});
+    ASSERT_FALSE(st.toasts.back().is_error);
+
+    git::run_command(repo, {"git", "remote", "add", "origin", (home.dir / "missing.git").string()});
+    write_file(repo / "a.txt", "two\n");
+    sc.refresh();
+    renderer.clear_frame();
+    sc.render(renderer, bounds);
+    ASSERT_TRUE(renderer.has_text_containing("Commit and create PR"));
+
+    // A push that cannot work says why, and keeps saying it in the pane.
+    ui::InputEvent click;
+    click.type = ui::InputEvent::Type::MouseDown;
+    const auto push = renderer.box_of("Push");
+    ASSERT_TRUE(push.has_value());
+    click.pos = {push->x + 2.f, push->y + 4.f};
+    ASSERT_TRUE(sc.handle_event(click, bounds));
+    for (int i = 0; i < 500 && !sc.poll(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    st.toasts.clear();
+    renderer.clear_frame();
+    sc.render(renderer, bounds);
+    ASSERT_TRUE(renderer.has_text_containing("Push failed"));
+    ASSERT_TRUE(renderer.has_text_containing("missing.git"));
+}
+
 TEST(file_explorer_reports_unreadable_folder_instead_of_empty) {
     TestHomeGuard home("gc_explorer_error");
     fs::create_directories(home.dir / "locked");

@@ -1,7 +1,10 @@
 #include "internal.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
+#include <mutex>
+#include <thread>
 
 #include "../shell/internal.hpp"
 #include "greencode/core/git.hpp"
@@ -11,7 +14,7 @@ namespace greencode::ui::inspector {
 namespace {
 
 constexpr float kBarH = 38.f;
-constexpr float kCommitH = 66.f;
+constexpr float kCommitH = 78.f;
 constexpr float kSectionH = 26.f;
 constexpr float kRowH = 26.f;
 constexpr float kPad = 10.f;
@@ -50,11 +53,11 @@ Color status_color(char ch, const Theme& th) {
 
 void draw_small_btn(IRenderer& r, Rect rc, const char* label, const Theme& th,
                     bool primary, bool enabled, bool hovered) {
-    const Color bg = !enabled ? th.btn_secondary_bg.with_alpha(0.5f)
-                              : (primary ? (hovered ? th.accent : th.btn_primary_bg)
+    const Color bg = !enabled ? th.btn_secondary_bg
+                              : (primary ? Color::mix(th.accent, th.on_accent(), hovered ? 0.10f : 0.f)
                                          : (hovered ? th.list_hover : th.btn_secondary_bg));
     const Color fg = !enabled ? th.text_tertiary
-                              : (primary ? th.btn_primary_fg : th.foreground);
+                              : (primary ? th.on_accent() : th.foreground);
     r.push_quad(rc, bg, metrics::RADIUS_SM, primary ? 0.f : 1.f, th.border);
     const float tw = r.measure_text(label, metrics::TEXT_UI_XS, FontStyle::UiMedium).w;
     r.push_clipped_text(label, {rc.x + std::max(3.f, (rc.w - tw) * 0.5f), rc.y, rc.w - 4.f, rc.h},
@@ -78,6 +81,27 @@ struct SourceControl::Impl {
     Point mouse{};
     std::function<void(const std::string&)> on_open_diff;
 
+    // Git and gh work that may wait for hooks or the network runs off the UI thread.
+    enum class Op { Commit, Pull, Push, Sync, PullRequest, Lookup };
+    struct Job {
+        std::mutex mu;
+        bool done = false;
+        Op op{};
+        std::filesystem::path cwd;
+        bool committed = false;
+        std::string detail;
+        std::string error;
+        std::optional<git::PullRequest> pr;
+    };
+    std::shared_ptr<Job> job;     // what the user asked for; one at a time
+    std::shared_ptr<Job> lookup;  // quiet search for the branch's pull request
+    std::string lookup_key;
+    uint64_t lookup_ms = 0;
+    std::string last_error;       // stays until the next action; a toast is gone too soon
+    std::optional<git::PullRequest> pr;
+    bool has_remote = false;
+    std::string base_branch;
+
     Rect hit_pull{};
     Rect hit_push{};
     Rect hit_sync{};
@@ -85,6 +109,8 @@ struct SourceControl::Impl {
     Rect hit_input{};
     Rect hit_generate{};
     Rect hit_commit{};
+    Rect hit_request{};
+    Rect hit_pr{};
     Rect hit_staged_hdr{};
     Rect hit_changes_hdr{};
     std::vector<std::pair<Rect, std::string>> hit_unstage;
@@ -104,11 +130,147 @@ struct SourceControl::Impl {
         if (res.ok && res.value().is_repo) {
             status = std::move(res.value());
             has_status = true;
+            has_remote = git::has_remote(cwd);
+            base_branch = has_remote ? git::default_branch(cwd) : std::string{};
+            look_up_pull_request();
         } else {
             has_status = false;
             status = {};
             if (!res.ok) status_error = res.err;
         }
+    }
+
+    bool on_base() const { return status.branch == base_branch; }
+
+    // The request that started the thread says what the change is for: its first sentence.
+    std::string generate_message() const {
+        const auto rt = state.runtimes.find(state.active_session_id);
+        if (rt != state.runtimes.end() && rt->second) {
+            for (const auto& turn : rt->second->turns) {
+                if (turn.kind != TranscriptTurn::Kind::User) continue;
+                std::string text = turn.text.substr(0, turn.text.find('\n'));
+                for (const char* stop : {"。", ". "}) text = text.substr(0, text.find(stop));
+                if (!text.empty() && text.back() == '.') text.pop_back();
+                // Too long for a subject line, a command, or a quoted diff: name the files instead.
+                if (text.empty() || text.size() > 200 || text[0] == '`' || text[0] == '/') break;
+                return text;
+            }
+        }
+        return generate_commit_message(status);
+    }
+
+    void look_up_pull_request() {
+        const std::string key = cwd.string() + "\n" + status.branch;
+        const uint64_t now = unix_time_ms();
+        if (key != lookup_key) pr.reset();
+        else if (now - lookup_ms < 60000) return;
+        lookup_key = key;
+        lookup_ms = now;
+        lookup.reset();
+        if (has_remote && !on_base() && !status.upstream.empty()) lookup = launch(Op::Lookup, {});
+    }
+
+    std::shared_ptr<Job> launch(Op op, std::string message) {
+        auto j = std::make_shared<Job>();
+        j->op = op;
+        j->cwd = cwd;
+        const bool stage = staged_files().empty();
+        const bool dirty = !status.files.empty();
+        const bool new_branch = op == Op::PullRequest && on_base();
+        std::thread([j, win = state.window, branch = status.branch, message = std::move(message), stage, dirty, new_branch] {
+            const auto& dir = j->cwd;
+            std::string error, detail;
+            std::optional<git::PullRequest> found;
+            bool committed = false;
+            auto step = [&](auto res) {
+                if (!res.ok) error = res.err;
+                return res.ok;
+            };
+            auto commit = [&] {
+                if (stage && !step(git::stage_all(dir))) return false;
+                return committed = step(git::commit(dir, message));
+            };
+            switch (j->op) {
+                case Op::Commit:
+                    commit();
+                    detail = message;
+                    break;
+                case Op::Pull: step(git::pull(dir)); break;
+                case Op::Push: step(git::push(dir)); break;
+                case Op::Sync: (void)(step(git::pull(dir)) && step(git::push(dir))); break;
+                case Op::PullRequest: {
+                    if (new_branch) {
+                        std::string subject = message;
+                        if (!dirty) {
+                            if (auto last = git::log(dir, 1); last.ok && !last.value().empty()) subject = last.value()[0].subject;
+                        }
+                        if (!step(git::checkout(dir, git::branch_name_for(dir, subject), true))) break;
+                    }
+                    if (dirty && !commit()) break;
+                    auto res = git::open_pull_request(dir);
+                    if (!res.ok) { error = res.err; break; }
+                    found = res.value();
+                    detail = found->url;
+                    break;
+                }
+                case Op::Lookup:
+                    // Quiet: without gh or a GitHub remote there is simply nothing to show.
+                    if (auto res = git::find_pull_request(dir, branch); res.ok) found = res.value();
+                    break;
+            }
+            {
+                std::lock_guard lock(j->mu);
+                j->error = std::move(error);
+                j->detail = std::move(detail);
+                j->pr = std::move(found);
+                j->committed = committed;
+                j->done = true;
+            }
+            if (win) win->request_redraw();
+        }).detach();
+        return j;
+    }
+
+    void start(Op op, std::string message = {}) {
+        if (job || !has_status) return;
+        last_error.clear();
+        job = launch(op, std::move(message));
+    }
+
+    bool collect() {
+        bool changed = false;
+        if (lookup) {
+            std::lock_guard lock(lookup->mu);
+            if (lookup->done) { pr = lookup->pr; changed = true; }
+        }
+        if (changed) lookup.reset();
+        if (!job) return changed;
+        {
+            std::lock_guard lock(job->mu);
+            if (!job->done) return changed;
+        }
+        const auto j = std::exchange(job, nullptr);
+        const bool ok = j->error.empty();
+        const char* title = "";
+        switch (j->op) {
+            case Op::Commit: title = ok ? tr(state, "Committed", "コミットしました") : tr(state, "Commit failed", "コミットに失敗しました"); break;
+            case Op::Pull: title = ok ? tr(state, "Pulled", "Pull しました") : tr(state, "Pull failed", "Pull に失敗しました"); break;
+            case Op::Push: title = ok ? tr(state, "Pushed", "Push しました") : tr(state, "Push failed", "Push に失敗しました"); break;
+            case Op::Sync: title = ok ? tr(state, "Synced", "同期しました") : tr(state, "Sync failed", "同期に失敗しました"); break;
+            case Op::PullRequest:
+                title = ok ? tr(state, "Pull request is ready", "PR を用意しました")
+                      : j->committed ? tr(state, "Committed, but no pull request", "コミット済みですが、PR は作れませんでした")
+                                     : tr(state, "Could not create the pull request", "PR を作成できませんでした");
+                break;
+            case Op::Lookup: break;
+        }
+        state.push_toast(title, ok ? j->detail : j->error, !ok);
+        if (j->cwd != cwd) return true;
+        last_error = ok ? std::string{} : std::string(title) + "\n" + j->error;
+        if (j->committed) { commit_msg.clear(); commit_marked.clear(); }
+        do_refresh();
+        if (j->pr) { pr = j->pr; lookup.reset(); }
+        return true;
     }
 
     std::vector<const git::GitFileChange*> staged_files() const {
@@ -148,10 +310,13 @@ void SourceControl::set_cwd(const std::filesystem::path& cwd) {
     if (impl_->cwd == cwd) return;
     impl_->cwd = cwd;
     impl_->scroll = 0.f;
+    impl_->last_error.clear();
+    impl_->commit_msg.clear();  // written for the other folder's changes
     impl_->do_refresh();
 }
 
 void SourceControl::refresh() { impl_->do_refresh(); }
+bool SourceControl::poll() { return impl_->collect(); }
 
 void SourceControl::set_open_diff_callback(std::function<void(const std::string&)> cb) {
     impl_->on_open_diff = std::move(cb);
@@ -190,22 +355,7 @@ bool SourceControl::commit(std::string_view message) {
             true);
         return false;
     }
-    if (impl_->staged_files().empty()) {
-        auto st = git::stage_all(impl_->cwd);
-        if (!st.ok) {
-            impl_->state.push_toast(tr(impl_->state, "Stage failed", "ステージに失敗しました"), st.err, true);
-            return false;
-        }
-    }
-    auto res = git::commit(impl_->cwd, message);
-    if (!res.ok) {
-        impl_->state.push_toast(tr(impl_->state, "Commit failed", "コミットに失敗しました"), res.err, true);
-        return false;
-    }
-    impl_->state.push_toast(tr(impl_->state, "Committed", "コミットしました"), std::string(message));
-    impl_->commit_msg.clear();
-    impl_->commit_marked.clear();
-    impl_->do_refresh();
+    impl_->start(Impl::Op::Commit, std::string(message));
     return true;
 }
 
@@ -216,7 +366,7 @@ void SourceControl::render(IRenderer& r, Rect bounds) {
     const AppState& st = impl.state;
 
     impl.hit_pull = impl.hit_push = impl.hit_sync = impl.hit_merge_back = Rect{};
-    impl.hit_input = impl.hit_generate = impl.hit_commit = Rect{};
+    impl.hit_input = impl.hit_generate = impl.hit_commit = impl.hit_request = impl.hit_pr = Rect{};
     impl.hit_staged_hdr = impl.hit_changes_hdr = Rect{};
     impl.hit_unstage.clear();
     impl.hit_stage.clear();
@@ -248,10 +398,9 @@ void SourceControl::render(IRenderer& r, Rect bounds) {
     const float bw = std::min(bounds.w * 0.44f,
                               r.measure_text(branch, metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 24.f);
     const Rect bp{bounds.x + kPad, bar.y + 8.f, bw, 22.f};
-    r.push_quad(bp, th.accent.with_alpha(0.14f), metrics::RADIUS_SM);
-    r.draw_icon(IconId::GitBranch, {bp.x + 5.f, bp.y + 4.f, 13.f, 13.f}, th.accent);
+    r.draw_icon(IconId::GitBranch, {bp.x + 2.f, bp.y + 4.f, 13.f, 13.f}, th.text_tertiary);
     r.push_clipped_text(branch, {bp.x + 21.f, bp.y, std::max(8.f, bp.w - 25.f), bp.h},
-                        metrics::TEXT_UI_XS, th.accent, FontStyle::UiMedium, true);
+                        metrics::TEXT_UI_XS, th.foreground, FontStyle::UiMedium, true);
 
     float ax = bp.right() + 6.f;
     if (impl.status.ahead > 0) {
@@ -264,21 +413,42 @@ void SourceControl::render(IRenderer& r, Rect bounds) {
         r.push_text(s, {ax, bar.y + 12.f}, metrics::TEXT_UI_XS, th.warning, FontStyle::Mono);
     }
 
+    // One filled button at a time: whichever step comes next.
+    const bool dirty = !impl.status.files.empty();
+    const bool busy = impl.job != nullptr;
+    const bool can_push = impl.has_remote && !busy;
     float rx = bounds.right() - kPad;
     const float sync_w = 46.f, push_w = 46.f, pull_w = 42.f;
     if (bounds.w >= 260.f) {
         impl.hit_sync = {rx - sync_w, bar.y + 7.f, sync_w, 24.f};
-        draw_small_btn(r, impl.hit_sync, tr(st, "Sync", "同期"), th, false, true,
+        draw_small_btn(r, impl.hit_sync, tr(st, "Sync", "同期"), th, false, can_push,
                        impl.hit_sync.contains(impl.mouse));
         rx = impl.hit_sync.x - 4.f;
     }
     impl.hit_push = {rx - push_w, bar.y + 7.f, push_w, 24.f};
-    draw_small_btn(r, impl.hit_push, tr(st, "Push", "Push"), th, impl.status.ahead > 0, true,
+    draw_small_btn(r, impl.hit_push, tr(st, "Push", "Push"), th,
+                   !dirty && impl.status.ahead > 0 && (impl.pr || impl.on_base()), can_push,
                    impl.hit_push.contains(impl.mouse));
     rx = impl.hit_push.x - 4.f;
     impl.hit_pull = {rx - pull_w, bar.y + 7.f, pull_w, 24.f};
-    draw_small_btn(r, impl.hit_pull, tr(st, "Pull", "Pull"), th, impl.status.behind > 0, true,
+    draw_small_btn(r, impl.hit_pull, tr(st, "Pull", "Pull"), th, false, can_push,
                    impl.hit_pull.contains(impl.mouse));
+
+    if (impl.pr) {
+        impl.hit_pr = {bounds.x, y, bounds.w, 28.f};
+        if (impl.hit_pr.contains(impl.mouse)) r.push_quad(impl.hit_pr, th.list_hover);
+        const std::string num = "PR #" + std::to_string(impl.pr->number);
+        const float nw = r.measure_text(num, metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 1.f;
+        r.push_clipped_text(num, {bounds.x + kPad + 2.f, y, nw, 28.f}, metrics::TEXT_UI_XS, th.foreground,
+                            FontStyle::UiMedium, true);
+        const float tx = bounds.x + kPad + nw + 10.f;
+        const float tw = std::max(0.f, bounds.right() - kPad - 18.f - tx);
+        r.push_clipped_text(shell::ellipsize(r, impl.pr->title, tw, metrics::TEXT_UI_XS, FontStyle::Ui), {tx, y, tw, 28.f},
+                            metrics::TEXT_UI_XS, th.text_secondary, FontStyle::Ui, true);
+        r.draw_icon(IconId::ExternalOpen, {bounds.right() - kPad - 13.f, y + 8.f, 12.f, 12.f}, th.text_tertiary);
+        y += 28.f;
+        r.push_quad({bounds.x, y - 1.f, bounds.w, 1.f}, th.surface_divider);
+    }
 
     // Worktree merge-back banner
     if (impl.is_worktree_branch()) {
@@ -298,17 +468,25 @@ void SourceControl::render(IRenderer& r, Rect bounds) {
     // Commit box
     const Rect commit_area{bounds.x, y, bounds.w, kCommitH};
     y += kCommitH;
-    impl.hit_input = {bounds.x + kPad, commit_area.y + 8.f, bounds.w - 2.f * kPad, 28.f};
+    const float gen_w = r.measure_text(tr(st, "Generate", "生成"), metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 16.f;
+    impl.hit_generate = {bounds.right() - kPad - gen_w, commit_area.y + 8.f, gen_w, 28.f};
+    impl.hit_input = {bounds.x + kPad, commit_area.y + 8.f, impl.hit_generate.x - 6.f - bounds.x - kPad, 28.f};
     r.push_quad(impl.hit_input, impl.msg_focused ? th.editor_bg : th.code_block_bg,
                 metrics::RADIUS_SM, 1.f, impl.msg_focused ? th.border_focus : th.border);
     const std::string commit_disp = impl.commit_msg + impl.commit_marked;
+    const Rect msg = impl.hit_input.inset(8.f, 0.f);
     if (commit_disp.empty() && !impl.msg_focused) {
-        r.push_clipped_text(tr(st, "Commit message…", "コミットメッセージ…"),
-                            impl.hit_input.inset(8.f, 0.f), metrics::TEXT_UI_SM,
+        r.push_clipped_text(tr(st, "Commit message…", "コミットメッセージ…"), msg, metrics::TEXT_UI_SM,
                             th.text_tertiary, FontStyle::Ui, true);
     } else {
-        r.push_clipped_text(commit_disp, impl.hit_input.inset(8.f, 0.f),
-                            metrics::TEXT_UI_SM, th.foreground, FontStyle::Ui, true);
+        // While typing, a long message keeps its end (the caret) in view.
+        const float tw = r.measure_text(commit_disp, metrics::TEXT_UI_SM, FontStyle::Ui).w + 2.f;
+        const float shift = impl.msg_focused ? std::max(0.f, tw - msg.w) : 0.f;
+        r.push_clip(msg);
+        r.push_clipped_text(commit_disp, {msg.x - shift, msg.y, tw + 4.f, msg.h}, metrics::TEXT_UI_SM,
+                            th.foreground, FontStyle::Ui, true);
+        if (impl.msg_focused) r.push_quad({msg.x - shift + tw - 1.f, msg.y + 7.f, 1.f, msg.h - 14.f}, th.foreground);
+        r.pop_clip();
     }
     if (impl.msg_focused && impl.state.window) {
         impl.state.window->set_ime_rect(impl.hit_input);
@@ -316,19 +494,52 @@ void SourceControl::render(IRenderer& r, Rect bounds) {
 
     const auto staged = impl.staged_files();
     const auto unstaged = impl.unstaged_files();
-    const bool can_commit = !impl.commit_msg.empty() && !impl.status.files.empty();
-    const float gen_w = 72.f;
-    impl.hit_generate = {bounds.x + kPad, commit_area.y + 40.f, gen_w, 22.f};
-    draw_small_btn(r, impl.hit_generate, tr(st, "Generate", "生成"), th, false,
-                   !impl.status.files.empty(), impl.hit_generate.contains(impl.mouse));
-    const float commit_w = std::max(80.f, bounds.w - 2.f * kPad - gen_w - 6.f);
-    impl.hit_commit = {impl.hit_generate.right() + 6.f, commit_area.y + 40.f, commit_w, 22.f};
-    const char* commit_lbl = staged.empty()
-                                 ? tr(st, "Commit all", "すべてコミット")
-                                 : tr(st, "Commit staged", "ステージ済みをコミット");
-    draw_small_btn(r, impl.hit_commit, commit_lbl, th, can_commit, can_commit,
-                   impl.hit_commit.contains(impl.mouse));
+    const bool can_commit = !busy && !impl.commit_msg.empty() && dirty;
+    draw_small_btn(r, impl.hit_generate, tr(st, "Generate", "生成"), th, false, dirty,
+                   impl.hit_generate.contains(impl.mouse));
+    // Clean and already proposed, or clean on the base branch with nothing unpushed: no request to make.
+    const bool can_request = impl.has_remote && impl.status.branch != "(detached)" &&
+                             (dirty || (!impl.pr && (!impl.on_base() || impl.status.ahead > 0)));
+    const Rect actions{bounds.x + kPad, commit_area.y + 42.f, bounds.w - 2.f * kPad, 28.f};
+    const float commit_w = can_request ? (dirty ? std::floor((actions.w - 6.f) * 0.42f) : 0.f) : actions.w;
+    impl.hit_commit = {actions.x, actions.y, commit_w, actions.h};
+    if (can_request) {
+        const float rx0 = commit_w > 0.f ? impl.hit_commit.right() + 6.f : actions.x;
+        impl.hit_request = {rx0, actions.y, actions.right() - rx0, actions.h};
+    }
+    const bool requesting = busy && impl.job->op == Impl::Op::PullRequest;
+    if (commit_w > 0.f) {
+        const char* commit_lbl = busy && !requesting ? tr(st, "Working…", "実行中…")
+                                 : staged.empty()    ? tr(st, "Commit all", "すべてコミット")
+                                                     : tr(st, "Commit staged", "ステージ済みをコミット");
+        draw_small_btn(r, impl.hit_commit, commit_lbl, th, can_commit && !can_request, can_commit,
+                       impl.hit_commit.contains(impl.mouse));
+    }
+    if (can_request) {
+        const char* label = requesting ? tr(st, "Working…", "実行中…")
+                            : !dirty   ? tr(st, "Push and create PR", "プッシュして PR を作成")
+                            : impl.pr  ? tr(st, "Commit and update PR", "コミットして PR を更新")
+                                       : tr(st, "Commit and create PR", "コミットして PR を作成");
+        const bool ready = !busy && (can_commit || !dirty);
+        draw_small_btn(r, impl.hit_request, label, th, ready, ready, impl.hit_request.contains(impl.mouse));
+    }
 
+    if (!impl.last_error.empty()) {
+        size_t from = 0;
+        int rows = 6;
+        for (int n = 0; rows > 0 && from < impl.last_error.size(); ++n) {
+            const size_t nl = std::min(impl.last_error.find('\n', from), impl.last_error.size());
+            const std::string_view line = std::string_view(impl.last_error).substr(from, nl - from);
+            for (const ByteSpan& part : r.wrap_text(line, bounds.w - 2.f * kPad, metrics::TEXT_UI_XS, FontStyle::Ui)) {
+                if (rows-- <= 0) break;
+                r.push_clipped_text(line.substr(part.start, part.end - part.start), {bounds.x + kPad, y, bounds.w - 2.f * kPad, 18.f},
+                                    metrics::TEXT_UI_XS, n == 0 ? th.destructive : th.text_secondary, FontStyle::Ui, true);
+                y += 18.f;
+            }
+            from = nl + 1;
+        }
+        y += 6.f;
+    }
     r.push_quad({bounds.x, y, bounds.w, 1.f}, th.surface_divider);
     y += 1.f;
 
@@ -359,7 +570,6 @@ void SourceControl::render(IRenderer& r, Rect bounds) {
                                       : (f->untracked ? '?' : f->worktree_status);
             const Color col = status_color(sc, th);
             const Rect pill{row.x + 12.f, row.y + 5.f, 16.f, 16.f};
-            r.push_quad(pill, col.with_alpha(0.18f), 4.f);
             r.push_clipped_text(std::string(1, sc), pill, metrics::TEXT_UI_2XS, col,
                                 FontStyle::UiBold, true);
             const Rect act{row.right() - 28.f, row.y + 3.f, 20.f, 20.f};
@@ -424,38 +634,20 @@ bool SourceControl::handle_event(const InputEvent& ev, Rect bounds) {
         impl.msg_focused = impl.hit_input.contains(ev.pos);
         if (!impl.msg_focused) impl.commit_marked.clear();
         if (impl.msg_focused) return true;
-        if (impl.hit_pull.contains(ev.pos)) {
-            auto res = git::pull(impl.cwd);
-            if (res.ok) {
-                impl.state.push_toast(tr(impl.state, "Pulled", "Pull しました"), res.value());
-                impl.do_refresh();
-            } else {
-                impl.state.push_toast(tr(impl.state, "Pull failed", "Pull に失敗しました"), res.err, true);
-            }
+        if (impl.hit_pr.contains(ev.pos)) {
+            if (impl.pr && impl.state.window) impl.state.window->open_url_external(impl.pr->url);
             return true;
         }
-        if (impl.hit_push.contains(ev.pos)) {
-            auto res = git::push(impl.cwd);
-            if (res.ok) {
-                impl.state.push_toast(tr(impl.state, "Pushed", "Push しました"), res.value());
-                impl.do_refresh();
-            } else {
-                impl.state.push_toast(tr(impl.state, "Push failed", "Push に失敗しました"), res.err, true);
-            }
-            return true;
+        if (impl.has_remote) {
+            if (impl.hit_pull.contains(ev.pos)) { impl.start(Impl::Op::Pull); return true; }
+            if (impl.hit_push.contains(ev.pos)) { impl.start(Impl::Op::Push); return true; }
+            if (impl.hit_sync.contains(ev.pos)) { impl.start(Impl::Op::Sync); return true; }
         }
-        if (impl.hit_sync.contains(ev.pos)) {
-            auto pl = git::pull(impl.cwd);
-            if (!pl.ok) {
-                impl.state.push_toast(tr(impl.state, "Sync failed", "同期に失敗しました"), pl.err, true);
-                return true;
-            }
-            auto ps = git::push(impl.cwd);
-            if (ps.ok) {
-                impl.state.push_toast(tr(impl.state, "Synced", "同期しました"));
-                impl.do_refresh();
+        if (impl.hit_request.contains(ev.pos)) {
+            if (!impl.status.files.empty() && impl.commit_msg.find_first_not_of(" \t\r\n") == std::string::npos) {
+                (void)commit({});  // says that a message is needed
             } else {
-                impl.state.push_toast(tr(impl.state, "Push failed", "Push に失敗しました"), ps.err, true);
+                impl.start(Impl::Op::PullRequest, impl.commit_msg);
             }
             return true;
         }
@@ -479,7 +671,7 @@ bool SourceControl::handle_event(const InputEvent& ev, Rect bounds) {
             return true;
         }
         if (impl.hit_generate.contains(ev.pos)) {
-            impl.commit_msg = generate_commit_message(impl.status);
+            impl.commit_msg = impl.generate_message();
             return true;
         }
         if (impl.hit_commit.contains(ev.pos)) {

@@ -1,8 +1,11 @@
 #include "greencode/core/git.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
+#include <cctype>
 #include <cstring>
+#include <ctime>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -14,6 +17,8 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#include "greencode/core/json.hpp"
 
 namespace greencode::git {
 
@@ -443,11 +448,121 @@ Result<std::string> commit(const std::filesystem::path& dir, std::string_view me
 }
 
 Result<std::string> push(const std::filesystem::path& dir) {
-    auto result = run_command(dir, {"git", "push"});
+    const std::string branch = current_branch(dir);
+    if (branch.empty() || branch == "HEAD") {
+        return Result<std::string>::failure("git push failed: check out a branch first");
+    }
+    // A branch cut from origin/main tracks main; plain `git push` refuses that too.
+    const std::string merge = trim(run_command(dir, {"git", "config", "branch." + branch + ".merge"}).stdout_str);
+    std::vector<std::string> args = {"git", "push"};
+    if (merge != "refs/heads/" + branch) {
+        std::string remote = trim(run_command(dir, {"git", "config", "branch." + branch + ".remote"}).stdout_str);
+        if (remote.empty() || remote == ".") {
+            const auto remotes = split_lines(run_command(dir, {"git", "remote"}).stdout_str);
+            if (remotes.empty()) return Result<std::string>::failure("git push failed: this repository has no remote");
+            remote = std::find(remotes.begin(), remotes.end(), "origin") != remotes.end() ? "origin" : remotes.front();
+        }
+        args.insert(args.end(), {"-u", remote, "HEAD"});
+    }
+    auto result = run_command(dir, args, 300);
     if (result.exit_code != 0) {
         return Result<std::string>::failure("git push failed: " + result.stderr_str);
     }
     return Result<std::string>::success(std::move(result.stdout_str));
+}
+
+bool has_remote(const std::filesystem::path& dir) {
+    return !trim(run_command(dir, {"git", "remote"}).stdout_str).empty();
+}
+
+std::string default_branch(const std::filesystem::path& dir) {
+    const std::string head = trim(run_command(dir, {"git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"}).stdout_str);
+    if (head.rfind("origin/", 0) == 0) return head.substr(7);
+    for (const char* name : {"main", "master"}) {
+        if (run_command(dir, {"git", "rev-parse", "--verify", "-q", std::string("refs/heads/") + name}).exit_code == 0) return name;
+    }
+    return "main";
+}
+
+std::string branch_name_for(const std::filesystem::path& dir, std::string_view message) {
+    std::string base;
+    for (const char c : message.substr(0, message.find('\n'))) {
+        if (base.size() >= 40) break;
+        if (std::isalnum(static_cast<unsigned char>(c))) base += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        else if (!base.empty() && base.back() != '-') base += '-';
+    }
+    while (!base.empty() && base.back() == '-') base.pop_back();
+    // Japanese titles leave only a stray word or nothing.
+    if (base.size() < 6) {
+        char stamp[32];
+        const std::time_t now = std::time(nullptr);
+        std::tm local{};
+        localtime_r(&now, &local);
+        std::strftime(stamp, sizeof stamp, "change-%m%d-%H%M", &local);
+        base = stamp;
+    }
+    std::string name = base;
+    for (int n = 2; run_command(dir, {"git", "rev-parse", "--verify", "-q", "refs/heads/" + name}).exit_code == 0; ++n) {
+        name = base + "-" + std::to_string(n);
+    }
+    return name;
+}
+
+namespace {
+CommandResult run_gh(const std::filesystem::path& dir, std::vector<std::string> args, const CommandRunner& runner) {
+    args.insert(args.begin(), "gh");
+    auto result = runner ? runner(dir, args, 60) : run_command(dir, args, 60);
+    if (result.exit_code == 127 && result.stderr_str.empty()) {
+        result.stderr_str = "install the GitHub CLI (gh) and run `gh auth login`";
+    }
+    return result;
+}
+}  // namespace
+
+Result<std::optional<PullRequest>> find_pull_request(const std::filesystem::path& dir, const std::string& branch,
+                                                     const CommandRunner& runner) {
+    using Out = Result<std::optional<PullRequest>>;
+    const auto res = run_gh(dir, {"pr", "list", "--head", branch, "--state", "open", "--limit", "1",
+                                  "--json", "number,title,url"}, runner);
+    if (res.exit_code != 0) return Out::failure("gh pr list failed: " + trim(res.stderr_str));
+    const auto list = Json::parse(res.stdout_str);
+    if (!list || !list->is_array()) return Out::failure("gh returned an unreadable list");
+    if (list->as_array().empty()) return Out::success(std::nullopt);
+    const Json& row = list->as_array().front();
+    return Out::success(PullRequest{static_cast<int>(row.get_int("number")), row.get_str("url"), row.get_str("title")});
+}
+
+Result<PullRequest> open_pull_request(const std::filesystem::path& dir, const CommandRunner& runner) {
+    using Out = Result<PullRequest>;
+    const std::string branch = current_branch(dir);
+    const std::string base = default_branch(dir);
+    if (branch == base) return Out::failure("a pull request needs its own branch, not " + base);
+
+    if (auto pushed = push(dir); !pushed.ok) return Out::failure(pushed.err);
+    auto existing = find_pull_request(dir, branch, runner);
+    if (!existing.ok) return Out::failure(existing.err);
+    if (existing.value()) return Out::success(std::move(*existing.value()));
+
+    // One commit names the request by itself; several are listed under the first.
+    std::string range = "refs/remotes/origin/" + base;
+    if (run_command(dir, {"git", "rev-parse", "--verify", "-q", range}).exit_code != 0) range = "refs/heads/" + base;
+    const auto subjects = split_lines(run_command(dir, {"git", "log", "--reverse", "--format=%s", range + "..HEAD"}).stdout_str);
+    if (subjects.empty()) return Out::failure("nothing to propose: " + branch + " has no commits that " + base + " lacks");
+    std::string body;
+    if (subjects.size() == 1) {
+        body = trim(run_command(dir, {"git", "log", "-1", "--format=%b"}).stdout_str);
+    } else {
+        for (const auto& subject : subjects) body += "- " + subject + "\n";
+    }
+    const auto res = run_gh(dir, {"pr", "create", "--base", base, "--head", branch, "--title", subjects.front(), "--body", body}, runner);
+    if (res.exit_code != 0) return Out::failure("gh pr create failed: " + trim(res.stderr_str));
+    PullRequest pr;
+    pr.title = subjects.front();
+    for (const auto& line : split_lines(res.stdout_str)) {
+        if (line.rfind("https://", 0) == 0) pr.url = trim(line);
+    }
+    if (const size_t slash = pr.url.rfind('/'); slash != std::string::npos) pr.number = std::atoi(pr.url.c_str() + slash + 1);
+    return Out::success(std::move(pr));
 }
 
 Result<std::string> pull(const std::filesystem::path& dir) {

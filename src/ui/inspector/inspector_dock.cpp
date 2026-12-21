@@ -246,6 +246,8 @@ struct InspectorDock::Impl {
     std::filesystem::path last_preview_path;
     bool diff_shown = false;       // Review was on screen last frame
     uint64_t diff_revision = 0;    // files_revision the diff was read at
+    bool git_shown = false;        // the same for Source control
+    uint64_t git_revision = 0;
     Rect hit_save{};
     InspectorDock::MediaView media;
     Rect browser_area{};
@@ -465,6 +467,7 @@ bool InspectorDock::editing() const {
 }
 
 bool InspectorDock::poll_terminal() {
+    if (impl_->source_control.poll()) return true;
     if (impl_->state.right_tab != RightTab::Terminal) return false;
     if (!impl_->state.right_dock_open) return false;
     return impl_->terminal.poll();
@@ -623,6 +626,7 @@ void InspectorDock::render(IRenderer& r, Rect bounds) {
     }
 
     impl.diff_shown = impl.diff_shown && state.right_tab == RightTab::Diff;
+    impl.git_shown = impl.git_shown && state.right_tab == RightTab::SourceControl;
 
     // --- Active pane content ---
     if (!view_area.empty()) {
@@ -844,6 +848,11 @@ void InspectorDock::render(IRenderer& r, Rect bounds) {
                 }
                 break;
             case RightTab::SourceControl:
+                if (!impl.git_shown || impl.git_revision != state.files_revision) {
+                    impl.git_shown = true;
+                    impl.git_revision = state.files_revision;
+                    impl.source_control.refresh();
+                }
                 impl.source_control.render(r, view_area);
                 break;
             case RightTab::Browser: {
