@@ -207,6 +207,15 @@ std::string build_system_prompt(const Config& cfg, const std::filesystem::path& 
         if (!prompt.empty()) prompt += "\n\n";
         prompt += *cfg.append_system_prompt;
     }
+    if (cfg.computer_use && operating_system() == "macOS") {
+        prompt += "\n\n# Computer use\n"
+                  "The computer tool is available on macOS. Start with create_display for an isolated virtual display; "
+                  "use list_displays and use_display only when the user explicitly asks to operate a physical display. "
+                  "Pass the returned display_id to every target action. Read the latest screenshot before choosing "
+                  "coordinates: coordinates are pixels in that image, including after zoom, not display points. "
+                  "Mutating actions return a fresh screenshot by default; use screenshot:false only when the next "
+                  "step does not need visual confirmation. Never claim an action succeeded without checking its result.\n";
+    }
     return prompt;
 }
 

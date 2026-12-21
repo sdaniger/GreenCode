@@ -61,14 +61,19 @@ ToolOutput ToolRegistry::invoke(std::string_view name, const Json& input, ToolCo
     if (tools_internal::cancelled(ctx)) return tools_internal::tool_error("Tool cancelled: " + std::string(name));
 
     try {
+        const std::string validation_error = tool->validation_error(input);
+        if (!validation_error.empty()) return tools_internal::tool_error(validation_error);
         if (ctx.permissions != nullptr) {
-            if (ctx.events == nullptr && ctx.permissions->mode() == PermissionMode::Ask && tool->is_mutating())
+            const bool mutating = tool->is_mutating_call(input);
+            if (ctx.events == nullptr && ctx.permissions->mode() == PermissionMode::Ask && mutating)
                 return tools_internal::tool_error("Permission request for " + std::string(name) + " has no event queue");
             EventQueue local_events;
             EventQueue& events = ctx.events != nullptr ? *ctx.events : local_events;
+            const std::string permission_key = tool->permission_key(input);
             const Decision decision = ctx.permissions->authorize(
-                name, tool->summarize_call(input), tool->is_mutating(), events,
-                ctx.cancel_flag != nullptr ? *ctx.cancel_flag : never_cancelled);
+                name, tool->summarize_call(input), mutating, events,
+                ctx.cancel_flag != nullptr ? *ctx.cancel_flag : never_cancelled,
+                permission_key);
             if (decision == Decision::Deny)
                 return tools_internal::tool_error("Permission denied for tool: " + std::string(name));
         }

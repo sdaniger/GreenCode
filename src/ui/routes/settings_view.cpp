@@ -930,7 +930,7 @@ void render_permissions(IRenderer& r, Rect column, AppState& state, float& y) {
             save_cfg(st);
         });
         draw_row_text(r, row, "Let agents use the computer",
-                      "Screenshots, clicks and typing on a private virtual display (new threads)",
+                      "Screenshots, clicks and typing on an explicitly selected display (new threads)",
                       0.f, 80.f);
         draw_toggle(r, row.right() - kCardPadX, row.y + row.h * 0.5f, cfg.computer_use);
 

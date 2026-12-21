@@ -1,5 +1,7 @@
 #include "computer.hpp"
 
+#include "internal.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -14,21 +16,27 @@ namespace greencode::computer {
 const char* action_to_string(Action a) noexcept {
     switch (a) {
         case Action::CreateDisplay: return "create_display";
+        case Action::UseDisplay:    return "use_display";
         case Action::EndDisplay:    return "end_display";
         case Action::ListDisplays:  return "list_displays";
         case Action::LaunchApp:     return "launch_app";
         case Action::ListWindows:   return "list_windows";
         case Action::Screenshot:    return "screenshot";
         case Action::Zoom:          return "zoom";
+        case Action::CursorPosition: return "cursor_position";
         case Action::LeftClick:     return "left_click";
         case Action::RightClick:    return "right_click";
         case Action::DoubleClick:   return "double_click";
+        case Action::TripleClick:   return "triple_click";
         case Action::MiddleClick:   return "middle_click";
         case Action::MouseMove:     return "mouse_move";
         case Action::LeftClickDrag: return "left_click_drag";
+        case Action::LeftMouseDown: return "left_mouse_down";
+        case Action::LeftMouseUp:   return "left_mouse_up";
         case Action::Scroll:        return "scroll";
         case Action::Type:          return "type";
         case Action::Key:           return "key";
+        case Action::HoldKey:       return "hold_key";
         case Action::Wait:          return "wait";
         case Action::Unknown:       return "unknown";
     }
@@ -38,21 +46,29 @@ const char* action_to_string(Action a) noexcept {
 Action action_from_string(std::string_view s) noexcept {
     static const std::map<std::string_view, Action> kMap = {
         {"create_display", Action::CreateDisplay},
+        {"use_display", Action::UseDisplay},
         {"end_display", Action::EndDisplay},
         {"list_displays", Action::ListDisplays},
         {"launch_app", Action::LaunchApp},
         {"list_windows", Action::ListWindows},
         {"screenshot", Action::Screenshot},
         {"zoom", Action::Zoom},
+        {"cursor_position", Action::CursorPosition},
         {"left_click", Action::LeftClick},
         {"right_click", Action::RightClick},
         {"double_click", Action::DoubleClick},
+        {"triple_click", Action::TripleClick},
         {"middle_click", Action::MiddleClick},
         {"mouse_move", Action::MouseMove},
         {"left_click_drag", Action::LeftClickDrag},
+        {"left_mouse_down", Action::LeftMouseDown},
+        {"left_mouse_up", Action::LeftMouseUp},
+        {"mouse_down", Action::LeftMouseDown},
+        {"mouse_up", Action::LeftMouseUp},
         {"scroll", Action::Scroll},
         {"type", Action::Type},
         {"key", Action::Key},
+        {"hold_key", Action::HoldKey},
         {"wait", Action::Wait},
     };
     const auto it = kMap.find(s);
@@ -65,6 +81,24 @@ bool action_is_mutating(Action a) noexcept {
         case Action::Zoom:
         case Action::ListDisplays:
         case Action::ListWindows:
+        case Action::CursorPosition:
+        case Action::Wait:
+            return false;
+        case Action::Unknown:
+            // Fail closed for malformed calls: unknown actions must not bypass
+            // the permission prompt.
+            return true;
+        default:
+            return true;
+    }
+}
+
+bool action_requires_display(Action a) noexcept {
+    switch (a) {
+        case Action::CreateDisplay:
+        case Action::ListDisplays:
+        case Action::Wait:
+        case Action::Unknown:
             return false;
         default:
             return true;
@@ -90,14 +124,6 @@ constexpr uint16_t kVK_Tab        = 0x30;
 constexpr uint16_t kVK_Space      = 0x31;
 constexpr uint16_t kVK_Delete     = 0x33;  // BackSpace
 constexpr uint16_t kVK_Escape     = 0x35;
-constexpr uint16_t kVK_Command    = 0x37;
-constexpr uint16_t kVK_Shift      = 0x38;
-constexpr uint16_t kVK_CapsLock   = 0x39;
-constexpr uint16_t kVK_Option     = 0x3A;
-constexpr uint16_t kVK_Control    = 0x3B;
-constexpr uint16_t kVK_RightShift = 0x3C;
-constexpr uint16_t kVK_RightOption= 0x3D;
-constexpr uint16_t kVK_RightControl=0x3E;
 constexpr uint16_t kVK_Function   = 0x3F;
 constexpr uint16_t kVK_F17        = 0x40;
 constexpr uint16_t kVK_VolumeUp   = 0x48;
@@ -228,6 +254,19 @@ const std::map<std::string, KeyDef>& named_keys() {
         {"f10",        { "F10",        kVK_F10,          "" }},
         {"f11",        { "F11",        kVK_F11,          "" }},
         {"f12",        { "F12",        kVK_F12,          "" }},
+        {"f13",        { "F13",        kVK_F13,          "" }},
+        {"f14",        { "F14",        kVK_F14,          "" }},
+        {"f15",        { "F15",        kVK_F15,          "" }},
+        {"f16",        { "F16",        kVK_F16,          "" }},
+        {"f17",        { "F17",        kVK_F17,          "" }},
+        {"f18",        { "F18",        kVK_F18,          "" }},
+        {"f19",        { "F19",        kVK_F19,          "" }},
+        {"f20",        { "F20",        kVK_F20,          "" }},
+        {"fn",         { "Function",   kVK_Function,     "" }},
+        {"volumeup",   { "VolumeUp",   kVK_VolumeUp,     "" }},
+        {"volumedown", { "VolumeDown", kVK_VolumeDown,   "" }},
+        {"mute",       { "Mute",       kVK_Mute,         "" }},
+        {"help",       { "Help",       kVK_Help,         "" }},
         {"minus",      { "minus",      kVK_Minus,        "-" }},
         {"equal",      { "equal",      kVK_Equal,        "=" }},
         {"comma",      { "comma",      kVK_Comma,        "," }},
@@ -265,9 +304,85 @@ std::optional<uint64_t> modifier_flag(std::string_view name) {
     return std::nullopt;
 }
 
+uint16_t modifier_keycode(uint64_t flag) {
+    if (flag == mod::kCommand) return 0x37;
+    if (flag == mod::kShift) return 0x38;
+    if (flag == mod::kControl) return 0x3B;
+    if (flag == mod::kAlternate) return 0x3A;
+    if (flag == mod::kAlphaShift) return 0x39;
+    return 0;
+}
+
 }  // namespace
 
-KeyCombo parse_key_combo(std::string_view combo) {
+std::optional<uint64_t> parse_modifiers(std::string_view text) {
+    if (text.empty()) return uint64_t{0};
+    uint64_t modifiers = 0;
+    size_t start = 0;
+    while (start <= text.size()) {
+        const size_t plus = text.find('+', start);
+        const size_t end = plus == std::string_view::npos ? text.size() : plus;
+        if (end == start) return std::nullopt;
+        const auto flag = modifier_flag(text.substr(start, end - start));
+        if (!flag.has_value()) return std::nullopt;
+        modifiers |= *flag;
+        if (plus == std::string_view::npos) break;
+        start = plus + 1;
+    }
+    return modifiers;
+}
+
+bool parse_arguments(std::string_view text, std::vector<std::string>& out,
+                     std::string* error) {
+    out.clear();
+    std::string current;
+    char quote = 0;
+    bool escaped = false;
+    bool started = false;
+    for (const char c : text) {
+        if (escaped) {
+            current.push_back(c);
+            escaped = false;
+            started = true;
+            continue;
+        }
+        if (c == '\\' && quote != '\'') {
+            escaped = true;
+            started = true;
+            continue;
+        }
+        if (quote != 0) {
+            if (c == quote) quote = 0;
+            else current.push_back(c);
+            started = true;
+            continue;
+        }
+        if (c == '\'' || c == '"') {
+            quote = c;
+            started = true;
+            continue;
+        }
+        if (std::isspace(static_cast<unsigned char>(c))) {
+            if (started) {
+                out.push_back(std::move(current));
+                current.clear();
+                started = false;
+            }
+            continue;
+        }
+        current.push_back(c);
+        started = true;
+    }
+    if (escaped || quote != 0) {
+        if (error) *error = escaped ? "trailing escape in arguments" : "unmatched quote in arguments";
+        out.clear();
+        return false;
+    }
+    if (started) out.push_back(std::move(current));
+    return true;
+}
+
+KeyCombo parse_key_combo(std::string_view combo, bool allow_modifier_only) {
     KeyCombo result;
     if (combo.empty()) {
         result.error = "empty key combo";
@@ -285,6 +400,28 @@ KeyCombo parse_key_combo(std::string_view combo) {
         }
         parts.emplace_back(combo.substr(start, plus - start));
         start = plus + 1;
+    }
+
+    if (allow_modifier_only) {
+        uint64_t held = 0;
+        uint16_t last_keycode = 0;
+        bool all_modifiers = true;
+        for (const auto& part : parts) {
+            const auto flag = modifier_flag(part);
+            if (!flag.has_value()) {
+                all_modifiers = false;
+                break;
+            }
+            held |= *flag;
+            last_keycode = modifier_keycode(*flag);
+        }
+        if (all_modifiers && last_keycode != 0) {
+            result.keycode = last_keycode;
+            result.modifiers = held;
+            result.modifier_only = true;
+            result.valid = true;
+            return result;
+        }
     }
 
     uint64_t modifiers = 0;
@@ -343,7 +480,12 @@ KeyCombo parse_key_combo(std::string_view combo) {
     if (letter_it != letters.end() && lower_key.size() == 1) {
         result.keycode = letter_it->second;
         result.modifiers = modifiers;
-        result.unicode_text = lower_key;
+        result.unicode_text = key_part;
+        result.printable = true;
+        if (key_part.size() == 1 &&
+            std::isupper(static_cast<unsigned char>(key_part[0]))) {
+            result.modifiers |= mod::kShift;
+        }
         result.valid = true;
         return result;
     }
@@ -373,6 +515,7 @@ KeyCombo parse_key_combo(std::string_view combo) {
             result.keycode = code;
             result.modifiers = modifiers;
             result.unicode_text = key_part;
+            result.printable = true;
             result.valid = true;
             return result;
         }
@@ -414,7 +557,7 @@ bool parse_point(const Json& j, Point& out) {
     if (!x.is_number() || !y.is_number()) return false;
     out.x = x.as_double();
     out.y = y.as_double();
-    return true;
+    return std::isfinite(out.x) && std::isfinite(out.y);
 }
 
 }  // namespace
@@ -433,38 +576,57 @@ ParsedArgs parse_args(const Json& input) {
         return result;
     }
 
-    // display_id (optional for most actions)
+    // A target display must be explicit. In particular, omitting display_id
+    // must never silently capture or control the user's main display.
     if (input.contains("display_id")) {
         const Json& d = input["display_id"];
-        if (d.is_number()) {
-            result.display_id = static_cast<uint32_t>(d.as_uint());
-            result.has_display_id = true;
-        } else {
-            result.error = "computer: 'display_id' must be an integer";
+        const double value = d.as_double(-1.0);
+        if (!d.is_number() || value < 0.0 || value > 4294967295.0 ||
+            std::floor(value) != value) {
+            result.error = "computer: 'display_id' must be a non-negative integer";
             return result;
         }
+        result.display_id = static_cast<uint32_t>(value);
+        result.has_display_id = true;
+    }
+    if (action_requires_display(result.action) && !result.has_display_id) {
+        result.error = std::string("computer: '") + action_to_string(result.action) +
+                       "' requires 'display_id'";
+        if (result.action == Action::UseDisplay) {
+            result.error += " returned by list_displays";
+        } else {
+            result.error += " (create_display, or list_displays + use_display first)";
+        }
+        return result;
     }
 
-    switch (result.action) {
-        case Action::CreateDisplay:
+    if (result.action == Action::CreateDisplay) {
+        result.has_custom_size = input.contains("width") || input.contains("height");
+        if ((input.contains("width") && !input["width"].is_number()) ||
+            (input.contains("height") && !input["height"].is_number())) {
+            result.error = "computer: width/height must be numbers";
+        } else {
             result.width = input.get_int("width", 1280);
             result.height = input.get_int("height", 800);
             if (result.width <= 0 || result.height <= 0 || result.width > 7680 || result.height > 4320) {
                 result.error = "computer: width/height out of range (1..7680 x 1..4320)";
             }
-            break;
-
-        case Action::EndDisplay:
-        case Action::ListWindows:
-            if (!result.has_display_id) {
-                result.error = std::string("computer: '") + action_to_string(result.action) +
-                               "' requires 'display_id'";
-            }
-            break;
-
-        default:
-            break;
+        }
     }
+
+    // Agent Screen returns a fresh screenshot after actions by default. Wait,
+    // cursor_position and the explicit screenshot/zoom actions handle their
+    // own output and therefore do not use this flag in the backend.
+    if (input.contains("screenshot") && !input["screenshot"].is_bool()) {
+        result.error = "computer: 'screenshot' must be a boolean";
+        return result;
+    }
+    result.screenshot = input.get_bool("screenshot", true);
+    if (input.contains("new") && !input["new"].is_bool()) {
+        result.error = "computer: 'new' must be a boolean";
+        return result;
+    }
+    result.new_display = input.get_bool("new", false);
 
     // launch_app specific
     if (result.action == Action::LaunchApp) {
@@ -477,19 +639,34 @@ ParsedArgs parse_args(const Json& input) {
             }
             result.arguments = input.get_str("arguments");
             result.open_target = input.get_str("open");
+            std::string argument_error;
+            if (result.error.empty() &&
+                !parse_arguments(result.arguments, result.argument_list, &argument_error)) {
+                result.error = "computer: " + argument_error;
+            }
         }
     }
 
-    // Coordinate-based actions
-    if (result.action == Action::LeftClick || result.action == Action::RightClick ||
-        result.action == Action::DoubleClick || result.action == Action::MiddleClick ||
-        result.action == Action::MouseMove || result.action == Action::Scroll) {
+    // Click actions need an explicit target. Mouse move/scroll and the
+    // separate mouse-down/up actions may omit it to use the last cursor
+    // position, which is needed for manual drags.
+    const bool click_requires_coordinate =
+        result.action == Action::LeftClick || result.action == Action::RightClick ||
+        result.action == Action::DoubleClick || result.action == Action::TripleClick ||
+        result.action == Action::MiddleClick;
+    const bool pointer_accepts_coordinate = click_requires_coordinate ||
+        result.action == Action::MouseMove || result.action == Action::Scroll ||
+        result.action == Action::LeftMouseDown || result.action == Action::LeftMouseUp;
+    if (pointer_accepts_coordinate && input.contains("coordinate")) {
         if (!parse_point(input["coordinate"], result.coordinate)) {
             result.error = std::string("computer: '") + action_to_string(result.action) +
-                           "' requires 'coordinate': [x, y]";
+                           "' has invalid 'coordinate'; expected [x, y]";
         } else {
             result.has_coordinate = true;
         }
+    } else if (click_requires_coordinate) {
+        result.error = std::string("computer: '") + action_to_string(result.action) +
+                       "' requires 'coordinate': [x, y]";
     }
 
     if (result.action == Action::LeftClickDrag) {
@@ -503,6 +680,19 @@ ParsedArgs parse_args(const Json& input) {
         }
     }
 
+    // For pointer actions, text carries held modifiers (Agent Screen's
+    // xdotool-style "cmd+shift" convention), not text to type.
+    if (pointer_accepts_coordinate || result.action == Action::LeftClickDrag) {
+        const std::string modifier_text = input.get_str("text");
+        const auto modifiers = parse_modifiers(modifier_text);
+        if (!modifiers.has_value()) {
+            result.error = "computer: invalid held modifiers '" + modifier_text +
+                           "' (use e.g. cmd+shift)";
+        } else {
+            result.modifiers = *modifiers;
+        }
+    }
+
     if (result.action == Action::Zoom) {
         const Json& region = input["region"];
         if (!region.is_array() || region.size() != 4) {
@@ -510,19 +700,18 @@ ParsedArgs parse_args(const Json& input) {
         } else {
             bool ok = true;
             for (int i = 0; i < 4; ++i) {
-                if (!region.at(static_cast<size_t>(i)).is_number()) { ok = false; break; }
-                result.region[i] = region.at(static_cast<size_t>(i)).as_int();
+                const Json& value = region.at(static_cast<size_t>(i));
+                const double number = value.as_double(0.0);
+                if (!value.is_number() || std::floor(number) != number) { ok = false; break; }
+                result.region[i] = static_cast<int64_t>(number);
             }
             if (!ok) {
-                result.error = "computer: zoom 'region' values must be numbers";
+                result.error = "computer: zoom 'region' values must be integers";
             } else if (result.region[2] <= result.region[0] || result.region[3] <= result.region[1]) {
                 result.error = "computer: zoom region must have x1>x0 and y1>y0";
             } else {
                 result.has_region = true;
             }
-        }
-        if (!result.has_display_id && result.error.empty()) {
-            result.error = "computer: zoom requires 'display_id'";
         }
     }
 
@@ -534,39 +723,139 @@ ParsedArgs parse_args(const Json& input) {
             result.error = "computer: scroll_direction must be up|down|left|right";
         }
         result.scroll_amount = input.get_int("scroll_amount", 3);
-        if (result.scroll_amount <= 0) result.scroll_amount = 3;
-        if (result.scroll_amount > 100) result.scroll_amount = 100;
+        if (result.scroll_amount <= 0 || result.scroll_amount > 100) {
+            result.error = "computer: scroll_amount must be in 1..100";
+        }
     }
 
     if (result.action == Action::Type) {
         result.text = input.get_str("text");
         if (result.text.empty()) {
             result.error = "computer: type requires non-empty 'text'";
+        } else if (tools_internal::binary_bytes(result.text)) {
+            result.error = "computer: type 'text' must be valid UTF-8 without control bytes";
         }
     }
 
-    if (result.action == Action::Key) {
+    if (result.action == Action::Key || result.action == Action::HoldKey) {
         result.text = input.get_str("text");
         if (result.text.empty()) {
-            result.error = "computer: key requires non-empty 'text' (e.g. \"cmd+s\")";
+            result.error = std::string("computer: ") + action_to_string(result.action) +
+                           " requires non-empty 'text' (e.g. \"cmd+s\")";
         } else {
-            const KeyCombo combo = parse_key_combo(result.text);
+            const KeyCombo combo = parse_key_combo(
+                result.text, result.action == Action::HoldKey);
             if (!combo.valid) {
                 result.error = "computer: " + combo.error;
             }
         }
     }
 
-    if (result.action == Action::Wait) {
-        result.wait_duration = input["duration"].as_double(0.0);
-        if (result.wait_duration <= 0.0) {
-            result.error = "computer: wait requires positive 'duration' (seconds)";
-        } else if (result.wait_duration > 10.0) {
-            result.wait_duration = 10.0;
+    if (result.action == Action::HoldKey && result.error.empty()) {
+        if (input.contains("duration") && !input["duration"].is_number()) {
+            result.error = "computer: hold_key 'duration' must be a number";
+        } else {
+            result.hold_duration = input["duration"].as_double(1.0);
+            if (!std::isfinite(result.hold_duration) || result.hold_duration <= 0.0) {
+                result.error = "computer: hold_key requires positive 'duration' (seconds)";
+            } else if (result.hold_duration > 10.0) {
+                result.hold_duration = 10.0;
+            }
+        }
+    }
+
+    if (result.action == Action::Wait && result.error.empty()) {
+        if (input.contains("duration") && !input["duration"].is_number()) {
+            result.error = "computer: wait 'duration' must be a number";
+        } else {
+            result.wait_duration = input["duration"].as_double(0.0);
+            if (!std::isfinite(result.wait_duration) || result.wait_duration <= 0.0) {
+                result.error = "computer: wait requires positive 'duration' (seconds)";
+            } else if (result.wait_duration > 30.0) {
+                result.wait_duration = 30.0;
+            }
         }
     }
 
     return result;
+}
+
+ToolDef make_tool_definition() {
+    using tools_internal::boolean_schema;
+    using tools_internal::integer_schema;
+    using tools_internal::make_object;
+    using tools_internal::string_array;
+    using tools_internal::string_schema;
+
+    ToolDef def;
+    def.name = "computer";
+    def.description =
+        "See and drive macOS apps on an explicitly selected display. Use create_display "
+        "for a private virtual display, or list_displays followed by use_display to attach "
+        "a physical display, then pass its display_id to every target action. Coordinates are pixels in the "
+        "most recent returned screenshot, from its top-left corner. zoom returns a new "
+        "image coordinate space. Actions: create_display {width?,height?,new?}; use_display "
+        "{display_id}; end_display; list_displays; launch_app {app,arguments?,open?}; "
+        "list_windows; screenshot; "
+        "zoom {region:[x0,y0,x1,y1]}; cursor_position; left_click/right_click/double_click/"
+        "triple_click/middle_click {coordinate:[x,y]}; mouse_move; left_click_drag "
+        "{start_coordinate,coordinate}; left_mouse_down/left_mouse_up (coordinate optional "
+        "to use the current cursor); scroll {coordinate?,scroll_direction,scroll_amount?}; "
+        "type {text}; key {text:\"cmd+s\" style}; hold_key {text,duration?}; wait {duration}. "
+        "Pointer actions accept held modifiers in text, such as \"cmd+shift\". Pointer, "
+        "keyboard, and launch actions return a fresh screenshot unless screenshot:false; "
+        "display selection, wait and cursor_position "
+        "return text only. Named keys use real key events and type sends Unicode text. "
+        "Physical displays are used only when explicitly selected; there is no implicit "
+        "main-display or real-HID fallback.";
+
+    Json coordinate = make_object({
+        {"type", Json("array")},
+        {"items", make_object({{"type", Json("number")}})},
+        {"description", Json("[x, y] in the latest screenshot image's pixels")},
+    });
+    Json region = make_object({
+        {"type", Json("array")},
+        {"items", integer_schema()},
+        {"description", Json("[x0, y0, x1, y1] in the latest screenshot image's pixels")},
+    });
+    Json action = make_object({
+        {"type", Json("string")},
+        {"enum", string_array({
+            "create_display", "use_display", "end_display", "list_displays", "launch_app",
+            "list_windows", "screenshot", "zoom", "cursor_position", "left_click",
+            "right_click", "double_click", "triple_click", "middle_click", "mouse_move",
+            "left_click_drag", "left_mouse_down", "left_mouse_up", "scroll", "type",
+            "key", "hold_key", "wait"})},
+    });
+
+    Json::Object props;
+    props["action"] = std::move(action);
+    props["display_id"] = integer_schema();
+    props["width"] = integer_schema();
+    props["height"] = integer_schema();
+    props["app"] = string_schema();
+    props["arguments"] = string_schema();
+    props["open"] = string_schema();
+    props["coordinate"] = coordinate;
+    props["start_coordinate"] = coordinate;
+    props["region"] = std::move(region);
+    props["text"] = string_schema();
+    props["scroll_direction"] = make_object({
+        {"type", Json("string")},
+        {"enum", string_array({"up", "down", "left", "right"})},
+    });
+    props["scroll_amount"] = integer_schema();
+    props["duration"] = make_object({{"type", Json("number")}});
+    props["screenshot"] = boolean_schema();
+    props["new"] = boolean_schema();
+
+    def.schema = make_object({
+        {"type", Json("object")},
+        {"properties", Json(std::move(props))},
+        {"required", string_array({"action"})},
+    });
+    return def;
 }
 
 }  // namespace greencode::computer

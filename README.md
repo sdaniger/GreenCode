@@ -122,6 +122,31 @@ cooperative `stop_thread` over saved threads), and `update` (show current commit
 The desktop binary accepts `--cwd <dir>` and `greencode://` links
 (`greencode://open?path=…`, `greencode://new?prompt=…`, `greencode://thread/ID`).
 
+### Computer use (macOS)
+
+Enable `computer_use` in Settings or with `greencode-cli config set computer_use true` (new
+threads), then use the native `computer` tool. `greencode-cli mcp-computer` exposes the same
+tool over newline-delimited MCP JSON-RPC for Codex, Vibe, and other MCP clients.
+
+The normal flow is `create_display` → `launch_app` / `screenshot` → pointer or keyboard
+actions → `end_display`. `create_display` reuses the latest virtual display owned by the
+current agent session; pass `new: true` for an additional one (up to four per session), or
+when requesting different dimensions. Display state and attachment are session-scoped. To operate a physical display, first call
+`list_displays`, then explicitly `use_display` with its ID. Unattached physical displays are
+rejected, and there is no implicit main-display or real-HID fallback.
+
+Coordinates are pixels in the latest returned screenshot, including zoomed images. Pointer,
+keyboard, and launch actions return a fresh screenshot and its geometry metadata by default;
+pass `screenshot: false` to omit it. The common Agent Screen/Codex actions are available:
+`cursor_position`, clicks (including `triple_click`), `mouse_move`, `left_click_drag`,
+`left_mouse_down` / `left_mouse_up`, `scroll`, `type`, `key`, `hold_key`, `wait`, and `zoom`.
+Pointer actions accept held modifiers such as `text: "cmd+shift"`.
+
+Accessibility and Screen Recording permission are required for the corresponding operations.
+Virtual displays use Apple's private `CGVirtualDisplay` API and may be unavailable on some
+macOS versions. This is the screenshot/coordinate computer-use surface; Agent Screen's AX
+element-tree, collaborative takeover, and input-queue tools are not currently exposed.
+
 ### Slash commands
 
 Commands the agent core handles itself — no model call, no persisted user message —

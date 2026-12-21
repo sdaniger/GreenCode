@@ -2493,6 +2493,64 @@ TEST(tools_permission_denied_in_readonly) {
     ASSERT_FALSE(read_result.is_error);
 }
 
+TEST(tools_permission_uses_input_aware_mutability) {
+    class ClassifiedTool final : public ITool {
+    public:
+        ToolDef definition() const override {
+            return ToolDef{"classified", "test tool", Json::object()};
+        }
+        bool is_mutating() const noexcept override { return true; }
+        bool is_mutating_call(const Json& input) const override {
+            return input.get_bool("mutating", true);
+        }
+        std::string summarize_call(const Json&) const override { return "classified"; }
+        ToolOutput execute(const Json&, ToolContext&) override {
+            return ToolOutput{"ok", false, {}};
+        }
+    };
+
+    ToolTestEnv env("gc_tools_input_aware_permission");
+    ToolRegistry registry;
+    registry.register_tool(std::make_unique<ClassifiedTool>());
+    env.permissions.set_mode(PermissionMode::ReadOnly);
+
+    auto read_result = registry.invoke("classified", make_input({{"mutating", false}}), env.ctx);
+    ASSERT_FALSE(read_result.is_error);
+    auto write_result = registry.invoke("classified", make_input({{"mutating", true}}), env.ctx);
+    ASSERT_TRUE(write_result.is_error);
+    ASSERT_TRUE(write_result.content.find("Permission denied") != std::string::npos);
+}
+
+TEST(computer_permission_keys_are_action_scoped) {
+    auto tool = computer::make_computer_tool();
+    Json screenshot = make_input({{"action", "screenshot"}, {"display_id", 1}});
+    Json click = make_input({{"action", "left_click"}, {"display_id", 1}});
+    ASSERT_EQ(tool->permission_key(screenshot), "computer:screenshot");
+    ASSERT_EQ(tool->permission_key(click), "computer:left_click");
+
+    PermissionEngine permissions(PermissionMode::Ask);
+    permissions.allow_always(tool->permission_key(screenshot));
+    ASSERT_TRUE(permissions.is_always_allowed("computer:screenshot"));
+    ASSERT_FALSE(permissions.is_always_allowed("computer:left_click"));
+    EventQueue events;
+    std::atomic<bool> cancel{false};
+    const Decision decision = permissions.authorize(
+        "computer", "screenshot", true, events, cancel, "computer:screenshot");
+    ASSERT_TRUE(decision == Decision::Allow);
+}
+
+TEST(computer_validation_precedes_permission_prompt) {
+    ToolTestEnv env("gc_computer_validation_before_permission");
+    ToolRegistry registry;
+    registry.register_tool(computer::make_computer_tool());
+    env.permissions.set_mode(PermissionMode::Ask);
+    const auto result = registry.invoke(
+        "computer", make_input({{"action", "left_click"}}), env.ctx);
+    ASSERT_TRUE(result.is_error);
+    ASSERT_TRUE(result.content.find("display_id") != std::string::npos);
+    ASSERT_TRUE(env.events.drain().empty());
+}
+
 TEST(tools_secret_redaction_in_output) {
     ToolTestEnv env("gc_tools_redact");
     Config cfg = Config::defaults();
@@ -2515,12 +2573,12 @@ TEST(tools_secret_redaction_in_output) {
 TEST(computer_action_strings_roundtrip) {
     using computer::Action;
     const Action all[] = {
-        Action::CreateDisplay, Action::EndDisplay, Action::ListDisplays,
+        Action::CreateDisplay, Action::UseDisplay, Action::EndDisplay, Action::ListDisplays,
         Action::LaunchApp, Action::ListWindows, Action::Screenshot,
-        Action::Zoom, Action::LeftClick, Action::RightClick,
-        Action::DoubleClick, Action::MiddleClick, Action::MouseMove,
-        Action::LeftClickDrag, Action::Scroll, Action::Type,
-        Action::Key, Action::Wait,
+        Action::Zoom, Action::CursorPosition, Action::LeftClick, Action::RightClick,
+        Action::DoubleClick, Action::TripleClick, Action::MiddleClick, Action::MouseMove,
+        Action::LeftClickDrag, Action::LeftMouseDown, Action::LeftMouseUp,
+        Action::Scroll, Action::Type, Action::Key, Action::HoldKey, Action::Wait,
     };
     for (const Action a : all) {
         const char* s = computer::action_to_string(a);
@@ -2537,13 +2595,18 @@ TEST(computer_action_mutating_flags) {
     ASSERT_FALSE(computer::action_is_mutating(Action::Zoom));
     ASSERT_FALSE(computer::action_is_mutating(Action::ListDisplays));
     ASSERT_FALSE(computer::action_is_mutating(Action::ListWindows));
+    ASSERT_FALSE(computer::action_is_mutating(Action::CursorPosition));
+    ASSERT_FALSE(computer::action_is_mutating(Action::Wait));
     ASSERT_TRUE(computer::action_is_mutating(Action::LeftClick));
+    ASSERT_TRUE(computer::action_is_mutating(Action::TripleClick));
+    ASSERT_TRUE(computer::action_is_mutating(Action::LeftMouseDown));
+    ASSERT_TRUE(computer::action_is_mutating(Action::LeftMouseUp));
     ASSERT_TRUE(computer::action_is_mutating(Action::Type));
     ASSERT_TRUE(computer::action_is_mutating(Action::Key));
+    ASSERT_TRUE(computer::action_is_mutating(Action::HoldKey));
     ASSERT_TRUE(computer::action_is_mutating(Action::CreateDisplay));
     ASSERT_TRUE(computer::action_is_mutating(Action::LaunchApp));
     ASSERT_TRUE(computer::action_is_mutating(Action::Scroll));
-    ASSERT_TRUE(computer::action_is_mutating(Action::Wait));
 }
 
 TEST(computer_parse_args_missing_action) {
@@ -2569,6 +2632,7 @@ TEST(computer_parse_args_create_display_defaults) {
     ASSERT_TRUE(args.action == computer::Action::CreateDisplay);
     ASSERT_EQ(args.width, 1280);
     ASSERT_EQ(args.height, 800);
+    ASSERT_FALSE(args.has_custom_size);
 }
 
 TEST(computer_parse_args_create_display_custom_size) {
@@ -2580,6 +2644,7 @@ TEST(computer_parse_args_create_display_custom_size) {
     ASSERT_TRUE(args.error.empty());
     ASSERT_EQ(args.width, 1920);
     ASSERT_EQ(args.height, 1080);
+    ASSERT_TRUE(args.has_custom_size);
 }
 
 TEST(computer_parse_args_create_display_invalid_size) {
@@ -2744,6 +2809,20 @@ TEST(computer_parse_args_scroll_direction_validation) {
     ASSERT_TRUE(args.error.find("scroll_direction") != std::string::npos);
 }
 
+TEST(computer_parse_args_scroll_rejects_nonpositive_amount) {
+    Json input = Json::object();
+    input["action"] = "scroll";
+    input["display_id"] = 1;
+    Json coord = Json::array();
+    coord.push_back(100);
+    coord.push_back(100);
+    input["coordinate"] = coord;
+    input["scroll_amount"] = 0;
+    const auto args = computer::parse_args(input);
+    ASSERT_FALSE(args.error.empty());
+    ASSERT_TRUE(args.error.find("scroll_amount") != std::string::npos);
+}
+
 TEST(computer_parse_args_scroll_ok) {
     Json input = Json::object();
     input["action"] = "scroll";
@@ -2767,6 +2846,14 @@ TEST(computer_parse_args_type_requires_text) {
     const auto args = computer::parse_args(input);
     ASSERT_FALSE(args.error.empty());
     ASSERT_TRUE(args.error.find("text") != std::string::npos);
+}
+
+TEST(computer_parse_args_type_rejects_invalid_utf8) {
+    Json input = make_input({{"action", "type"}, {"display_id", 1}});
+    input["text"] = std::string("\xF0\x28\x8C\x28", 4);
+    const auto args = computer::parse_args(input);
+    ASSERT_FALSE(args.error.empty());
+    ASSERT_TRUE(args.error.find("UTF-8") != std::string::npos);
 }
 
 TEST(computer_parse_args_key_validates_combo) {
@@ -2797,13 +2884,13 @@ TEST(computer_parse_args_wait_duration) {
     ASSERT_EQ(args.wait_duration, 2.5);
 }
 
-TEST(computer_parse_args_wait_clamped_to_10) {
+TEST(computer_parse_args_wait_clamped_to_30) {
     Json input = Json::object();
     input["action"] = "wait";
     input["duration"] = 60.0;
     const auto args = computer::parse_args(input);
     ASSERT_TRUE(args.error.empty());
-    ASSERT_EQ(args.wait_duration, 10.0);
+    ASSERT_EQ(args.wait_duration, 30.0);
 }
 
 TEST(computer_parse_args_wait_rejects_nonpositive) {
@@ -2814,12 +2901,127 @@ TEST(computer_parse_args_wait_rejects_nonpositive) {
     ASSERT_FALSE(args.error.empty());
 }
 
+TEST(computer_parse_args_requires_explicit_display) {
+    Json screenshot = make_input({{"action", "screenshot"}});
+    ASSERT_FALSE(computer::parse_args(screenshot).error.empty());
+
+    Json point = Json::array();
+    point.push_back(10);
+    point.push_back(20);
+    Json click = make_input({{"action", "left_click"}, {"coordinate", point}});
+    const auto click_args = computer::parse_args(click);
+    ASSERT_FALSE(click_args.error.empty());
+    ASSERT_TRUE(click_args.error.find("display_id") != std::string::npos);
+
+    Json wait = make_input({{"action", "wait"}, {"duration", 0.01}});
+    ASSERT_TRUE(computer::parse_args(wait).error.empty());
+    Json list = make_input({{"action", "list_displays"}});
+    ASSERT_TRUE(computer::parse_args(list).error.empty());
+    Json missing_use = make_input({{"action", "use_display"}});
+    ASSERT_FALSE(computer::parse_args(missing_use).error.empty());
+    Json use = make_input({{"action", "use_display"}, {"display_id", 1}});
+    ASSERT_TRUE(computer::parse_args(use).error.empty());
+    Json create = make_input({{"action", "create_display"}, {"new", true}});
+    ASSERT_TRUE(computer::parse_args(create).error.empty());
+    ASSERT_TRUE(computer::parse_args(create).new_display);
+}
+
+TEST(computer_parse_args_agent_screen_common_actions) {
+    Json point = Json::array();
+    point.push_back(10);
+    point.push_back(20);
+    Json triple = make_input({{"action", "triple_click"}, {"display_id", 7}, {"coordinate", point}});
+    const auto triple_args = computer::parse_args(triple);
+    ASSERT_TRUE(triple_args.error.empty());
+    ASSERT_TRUE(triple_args.action == computer::Action::TripleClick);
+
+    Json down = make_input({{"action", "left_mouse_down"}, {"display_id", 7}});
+    const auto down_args = computer::parse_args(down);
+    ASSERT_TRUE(down_args.error.empty());
+    ASSERT_FALSE(down_args.has_coordinate);
+
+    Json up = make_input({{"action", "left_mouse_up"}, {"display_id", 7}});
+    ASSERT_TRUE(computer::parse_args(up).error.empty());
+
+    Json cursor = make_input({{"action", "cursor_position"}, {"display_id", 7}});
+    ASSERT_TRUE(computer::parse_args(cursor).error.empty());
+
+    Json hold = make_input({{"action", "hold_key"}, {"display_id", 7},
+                            {"text", "shift+a"}, {"duration", 99.0}, {"screenshot", false}});
+    const auto hold_args = computer::parse_args(hold);
+    ASSERT_TRUE(hold_args.error.empty());
+    ASSERT_EQ(hold_args.hold_duration, 10.0);
+    ASSERT_FALSE(hold_args.screenshot);
+}
+
+TEST(computer_parse_modifiers_and_arguments) {
+    const auto modifiers = computer::parse_modifiers("cmd+shift");
+    ASSERT_TRUE(modifiers.has_value());
+    ASSERT_EQ(*modifiers, computer::mod::kCommand | computer::mod::kShift);
+    ASSERT_EQ(*computer::parse_modifiers(""), 0u);
+    ASSERT_FALSE(computer::parse_modifiers("hyper").has_value());
+
+    std::vector<std::string> arguments;
+    std::string error;
+    ASSERT_TRUE(computer::parse_arguments("--name \"hello world\" '' plain\\ value", arguments, &error));
+    ASSERT_EQ(arguments.size(), 4u);
+    ASSERT_EQ(arguments[0], "--name");
+    ASSERT_EQ(arguments[1], "hello world");
+    ASSERT_EQ(arguments[2], "");
+    ASSERT_EQ(arguments[3], "plain value");
+    ASSERT_FALSE(computer::parse_arguments("\"unterminated", arguments, &error));
+    ASSERT_FALSE(error.empty());
+}
+
+TEST(computer_definition_exposes_shared_parity_schema) {
+    const ToolDef def = computer::make_tool_definition();
+    ASSERT_EQ(def.name, "computer");
+    const auto& actions = def.schema["properties"]["action"]["enum"].as_array();
+    bool has_triple = false;
+    bool has_hold = false;
+    bool has_cursor = false;
+    for (const auto& action : actions) {
+        has_triple |= action.as_string() == "triple_click";
+        has_hold |= action.as_string() == "hold_key";
+        has_cursor |= action.as_string() == "cursor_position";
+    }
+    ASSERT_TRUE(has_triple);
+    ASSERT_TRUE(has_hold);
+    ASSERT_TRUE(has_cursor);
+    ASSERT_EQ(def.schema["properties"]["screenshot"]["type"].as_string(), "boolean");
+    ASSERT_TRUE(def.schema["properties"]["coordinate"]["description"].as_string().find("screenshot") != std::string::npos);
+}
+
 TEST(computer_key_combo_simple_letter) {
     const auto combo = computer::parse_key_combo("s");
     ASSERT_TRUE(combo.valid);
     ASSERT_EQ(combo.keycode, 0x01);  // kVK_S
     ASSERT_EQ(combo.modifiers, 0u);
     ASSERT_EQ(combo.unicode_text, "s");
+}
+
+TEST(computer_key_combo_uppercase_adds_shift) {
+    const auto upper = computer::parse_key_combo("A");
+    ASSERT_TRUE(upper.valid);
+    ASSERT_TRUE(upper.printable);
+    ASSERT_EQ(upper.unicode_text, "A");
+    ASSERT_EQ(upper.modifiers, computer::mod::kShift);
+
+    const auto cmd_upper = computer::parse_key_combo("cmd+A");
+    ASSERT_TRUE(cmd_upper.valid);
+    ASSERT_EQ(cmd_upper.modifiers, computer::mod::kCommand | computer::mod::kShift);
+}
+
+TEST(computer_key_combo_named_keys_use_keycodes) {
+    const auto return_key = computer::parse_key_combo("Return");
+    ASSERT_TRUE(return_key.valid);
+    ASSERT_FALSE(return_key.printable);
+    ASSERT_EQ(return_key.keycode, 0x24);
+    const auto escape = computer::parse_key_combo("Escape");
+    ASSERT_FALSE(escape.printable);
+    const auto f13 = computer::parse_key_combo("F13");
+    ASSERT_TRUE(f13.valid);
+    ASSERT_EQ(f13.keycode, 0x69);
 }
 
 TEST(computer_key_combo_cmd_s) {
@@ -2929,6 +3131,19 @@ TEST(computer_key_combo_empty_error) {
 TEST(computer_key_combo_modifier_only_error) {
     const auto combo = computer::parse_key_combo("cmd");
     ASSERT_FALSE(combo.valid);
+}
+
+TEST(computer_hold_key_allows_modifier_only) {
+    const auto combo = computer::parse_key_combo("cmd+shift", true);
+    ASSERT_TRUE(combo.valid);
+    ASSERT_TRUE(combo.modifier_only);
+    ASSERT_EQ(combo.modifiers, computer::mod::kCommand | computer::mod::kShift);
+    ASSERT_FALSE(computer::parse_key_combo("cmd", false).valid);
+
+    Json input = make_input({{"action", "hold_key"}, {"display_id", 1},
+                             {"text", "cmd"}, {"duration", 0.1}});
+    const auto args = computer::parse_args(input);
+    ASSERT_TRUE(args.error.empty());
 }
 
 TEST(computer_screenshot_scale_no_downscale) {
@@ -3066,6 +3281,22 @@ TEST(context_build_system_prompt_custom_system_prompt) {
     std::string prompt = build_system_prompt(cfg, project);
     ASSERT_TRUE(prompt.find("You are a custom assistant.") != std::string::npos);
     ASSERT_TRUE(prompt.find("Always be helpful.") != std::string::npos);
+}
+
+TEST(context_computer_use_prompt_has_coordinate_contract) {
+    TestHomeGuard home("gc_context_computer");
+    fs::path project = home.dir / "project";
+    fs::create_directories(project);
+    Config cfg = Config::defaults();
+    cfg.computer_use = true;
+    cfg.context_files = false;
+    cfg.skills_enabled = false;
+    cfg.rules_enabled = false;
+    const std::string prompt = build_system_prompt(cfg, project);
+    ASSERT_TRUE(prompt.find("Computer use") != std::string::npos);
+    ASSERT_TRUE(prompt.find("create_display") != std::string::npos);
+    ASSERT_TRUE(prompt.find("pixels in that image") != std::string::npos);
+    ASSERT_TRUE(prompt.find("use_display") != std::string::npos);
 }
 
 TEST(context_estimate_tokens) {

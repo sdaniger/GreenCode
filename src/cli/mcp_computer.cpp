@@ -79,8 +79,12 @@ void handle_message(ComputerMcpServer& srv, const std::string& line) {
         if (!arguments.is_object()) arguments = Json::object();
 
         ToolOutput out;
-        if (ITool* tool = srv.registry ? srv.registry->find("computer") : nullptr) {
-            out = tool->execute(arguments, srv.ctx);
+        if (srv.registry && srv.registry->find("computer") != nullptr) {
+            // Use the same registry path as native agent calls so cancellation,
+            // configuration checks, validation and redaction are not bypassed.
+            // This explicitly launched server uses Full mode; native sessions
+            // still apply their own Ask/ReadOnly permission policy.
+            out = srv.registry->invoke("computer", arguments, srv.ctx);
         } else {
             out = ToolOutput{"computer tool is not registered (enable computer_use in config)", true, {}};
         }
@@ -107,9 +111,12 @@ void handle_message(ComputerMcpServer& srv, const std::string& line) {
 int run_mcp_computer_server(const CliOptions& opts, const Config& cfg) {
     ComputerMcpServer srv;
     srv.cfg = cfg;
-    // Force-enable computer_use so the tool is registered regardless of the
-    // user's config file; launching this subcommand is explicit consent.
+    // Force-enable only this explicit server's computer tool. Launching the
+    // subcommand is consent to expose it; individual actions still require an
+    // explicit display_id and the backend never falls back to the real HID.
     srv.cfg.computer_use = true;
+    srv.cfg.no_tools = false;
+    srv.cfg.tools = {"computer"};
     srv.registry = ToolRegistry::create_default(srv.cfg);
 
     ITool* computer = srv.registry ? srv.registry->find("computer") : nullptr;

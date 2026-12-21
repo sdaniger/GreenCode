@@ -31,14 +31,17 @@ Decision PermissionEngine::authorize(
     std::string_view summary,
     bool is_mutating,
     EventQueue& events,
-    const std::atomic<bool>& cancel_flag) {
+    const std::atomic<bool>& cancel_flag,
+    std::string_view permission_key) {
     if (cancel_flag.load(std::memory_order_acquire)) return Decision::Deny;
     const PermissionMode current = mode();
     if (current == PermissionMode::Full) return Decision::Allow;
     if (current == PermissionMode::ReadOnly || current == PermissionMode::Plan)
         return is_mutating ? Decision::Deny : Decision::Allow;
     if (!is_mutating) return Decision::Allow;
-    if (is_always_allowed(tool_name)) return Decision::Allow;
+    const std::string allow_key = permission_key.empty()
+        ? std::string(tool_name) : std::string(permission_key);
+    if (is_always_allowed(allow_key)) return Decision::Allow;
 
     auto reply = std::make_shared<std::promise<Decision>>();
     std::future<Decision> future = reply->get_future();
@@ -50,6 +53,7 @@ Decision PermissionEngine::authorize(
     request.input = Json::object();
     request.input["tool"] = request.name;
     request.input["summary"] = request.text;
+    request.input["permission_key"] = allow_key;
     request.permission_reply = std::move(reply);
     events.push(std::move(request));
 
@@ -58,7 +62,7 @@ Decision PermissionEngine::authorize(
     }
     if (cancel_flag.load(std::memory_order_acquire)) return Decision::Deny;
     const Decision decision = future.get();
-    if (decision == Decision::Always) allow_always(tool_name);
+    if (decision == Decision::Always) allow_always(allow_key);
     return decision;
 }
 

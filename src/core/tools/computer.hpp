@@ -23,21 +23,27 @@ namespace greencode::computer {
 
 enum class Action : uint8_t {
     CreateDisplay,
+    UseDisplay,
     EndDisplay,
     ListDisplays,
     LaunchApp,
     ListWindows,
     Screenshot,
     Zoom,
+    CursorPosition,
     LeftClick,
     RightClick,
     DoubleClick,
+    TripleClick,
     MiddleClick,
     MouseMove,
     LeftClickDrag,
+    LeftMouseDown,
+    LeftMouseUp,
     Scroll,
     Type,
     Key,
+    HoldKey,
     Wait,
     Unknown,
 };
@@ -45,6 +51,10 @@ enum class Action : uint8_t {
 const char* action_to_string(Action a) noexcept;
 Action action_from_string(std::string_view s) noexcept;
 bool action_is_mutating(Action a) noexcept;
+// Whether the action addresses an already selected display. create_display,
+// list_displays and wait are display-independent; use_display requires the ID
+// returned by list_displays.
+bool action_requires_display(Action a) noexcept;
 
 // ---------------------------------------------------------------------------
 // Key combos (xdotool-style, e.g. "cmd+shift+t", "Return", "Escape")
@@ -63,7 +73,11 @@ constexpr uint64_t kCommand    = 1ULL << 20;
 struct KeyCombo {
     uint16_t keycode = 0;       // macOS virtual keycode
     uint64_t modifiers = 0;     // CGEventFlags-style modifier mask
-    std::string unicode_text;   // Non-empty when the key is a printable char
+    std::string unicode_text;   // Non-empty when the key has a text representation
+    // True only for a single printable character, not a named key such as
+    // Return or Escape. The backend uses real key events for named keys.
+    bool printable = false;
+    bool modifier_only = false;  // hold_key may hold cmd/shift/etc. directly
     bool valid = false;
     std::string error;
 };
@@ -72,18 +86,28 @@ struct KeyCombo {
 // "space", "Escape", "Tab", "BackSpace", "Up"/"Down"/"Left"/"Right", "F1".."F12",
 // or a single printable character. Returns a KeyCombo with valid=false and an
 // error message when the combo cannot be understood.
-KeyCombo parse_key_combo(std::string_view combo);
+KeyCombo parse_key_combo(std::string_view combo, bool allow_modifier_only = false);
+
+// Parses held modifiers used by clicks, mouse moves and scrolls, for example
+// "cmd+shift". An empty string is valid and means no modifiers.
+std::optional<uint64_t> parse_modifiers(std::string_view text);
+
+// Splits launch_app's argument string with shell-like whitespace, quote and
+// backslash handling. Returns false for an unmatched quote or trailing escape.
+bool parse_arguments(std::string_view text, std::vector<std::string>& out,
+                     std::string* error = nullptr);
 
 // ---------------------------------------------------------------------------
 // Coordinate scaling
 // ---------------------------------------------------------------------------
 
 // Screenshots are downscaled so the long side is <= kMaxScreenshotDimension.
-// The model sees the downscaled image and returns coordinates in that space;
-// we scale them back up to display-local logical points.
+// The model sees the downscaled image and returns coordinates in that image's
+// pixel space, from the image's top-left corner. The backend maps them back to
+// display-local logical points using the metadata from the latest screenshot.
 constexpr int kMaxScreenshotDimension = 1280;
 
-// Computes the scale factor applied when downscalling an image of (width,height)
+// Computes the scale factor applied when downscaling an image of (width,height)
 // so its long side is <= kMaxScreenshotDimension. Returns 1.0 when no downscale
 // is needed. The returned value S means: model_coord = display_coord * S.
 double screenshot_scale(int width, int height) noexcept;
@@ -105,21 +129,27 @@ struct ParsedArgs {
     std::string error;
 
     // Common optional args
-    uint32_t display_id = 0;          // 0 = main display / omitted
-    bool has_display_id = false;
-    Point coordinate;                 // For click/move/scroll actions
-    Point start_coordinate;           // For drag
+    uint32_t display_id = 0;          // 0 explicitly selects the main display
+    bool has_display_id = false;      // required by action_requires_display actions
+    Point coordinate;                 // Screenshot-image pixels for pointer actions
+    Point start_coordinate;           // For drag, in the same image space
     bool has_coordinate = false;
     bool has_start_coordinate = false;
-    int64_t region[4] = {0, 0, 0, 0}; // For zoom: [x0,y0,x1,y1]
+    int64_t region[4] = {0, 0, 0, 0}; // For zoom: [x0,y0,x1,y1] in image pixels
     bool has_region = false;
-    std::string text;                 // For type/key
+    std::string text;                 // For type/key/hold_key; held modifiers for pointer actions
     std::string app;                  // For launch_app
-    std::string arguments;            // For launch_app
+    std::string arguments;            // For launch_app (raw text)
+    std::vector<std::string> argument_list;  // Parsed argv for launch_app
     std::string open_target;          // For launch_app (file/URL)
     std::string scroll_direction;     // For scroll
     int64_t scroll_amount = 3;
-    double wait_duration = 0;         // For wait
+    double wait_duration = 0;         // For wait (seconds, clamped to 30)
+    double hold_duration = 1.0;       // For hold_key (seconds, clamped to 10)
+    bool screenshot = true;           // Return a fresh image after an action
+    bool new_display = false;         // create_display: force another virtual display
+    bool has_custom_size = false;     // width or height was explicitly supplied
+    uint64_t modifiers = 0;           // Held modifiers for pointer actions
     int64_t width = 1280;             // For create_display
     int64_t height = 800;
 };
@@ -147,6 +177,10 @@ void open_privacy_settings(std::string_view kind);
 // ---------------------------------------------------------------------------
 // Tool factory
 // ---------------------------------------------------------------------------
+
+// Shared model-facing definition, used by both the macOS backend and the
+// non-macOS stub so schema and documentation cannot drift apart.
+ToolDef make_tool_definition();
 
 // Creates the `computer` ITool instance. On non-macOS platforms this returns a
 // tool whose execute() always fails with "computer use is only supported on macOS".

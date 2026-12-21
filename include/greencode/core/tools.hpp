@@ -33,7 +33,8 @@ public:
         std::string_view summary,
         bool is_mutating,
         EventQueue& events,
-        const std::atomic<bool>& cancel_flag);
+        const std::atomic<bool>& cancel_flag,
+        std::string_view permission_key = "");
 
 private:
     std::atomic<PermissionMode> mode_;
@@ -67,6 +68,24 @@ public:
     virtual ~ITool() = default;
     virtual ToolDef definition() const = 0;
     virtual bool is_mutating() const noexcept = 0;
+    // Some tools (notably computer) contain both read-only and mutating
+    // operations behind one name. The registry uses this input-aware hook for
+    // authorization while retaining is_mutating() as the conservative default.
+    virtual bool is_mutating_call(const Json& input) const {
+        (void)input;
+        return is_mutating();
+    }
+    // Optional allowlist scope within one tool name. Empty preserves the
+    // legacy per-tool behavior; computer uses this to separate actions.
+    virtual std::string permission_key(const Json& input) const {
+        (void)input;
+        return {};
+    }
+    // Optional cheap validation before an Ask-mode permission card is shown.
+    virtual std::string validation_error(const Json& input) const {
+        (void)input;
+        return {};
+    }
     virtual std::string summarize_call(const Json& input) const = 0;
     virtual ToolOutput execute(const Json& input, ToolContext& ctx) = 0;
 };
