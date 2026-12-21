@@ -4220,6 +4220,11 @@ public:
     void push_quad_radii(ui::Rect, ui::Color, ui::Radii, float, ui::Color, float) override {
         ++quad_count;
     }
+    void push_glass(ui::Rect, ui::Color, float, ui::Color border, float) override {
+        ++quad_count;
+        glass_border = border;
+    }
+    ui::Color glass_border{};
     void push_ring(ui::Rect, float, ui::Color, ui::Color, float) override { ++ring_count; }
     void push_dot_grid(ui::Rect, ui::Color, float, float) override { ++dot_grid_count; }
     int dot_grid_count = 0;
@@ -15558,9 +15563,63 @@ TEST(ui_motion_helpers_and_layer_transforms) {
     ASSERT_TRUE(std::fabs(ln.w - 20.f) < 1e-5f && std::fabs(ln.h - 30.f) < 1e-5f);
 }
 
+TEST(glass_panes_split_batches_and_turn_opaque_when_solid) {
+    ui::ArenaRenderer r;
+    const ui::Color tint = ui::Color::hex(0x202020).with_alpha(0.7f);
+    auto draw = [&](ui::GlassStyle style) {
+        r.set_theme_resolved(ui::Theme::resolve("greencode-dark", ui::ThemeVariant::Dark, "theme", style));
+        r.begin_frame({400.f, 300.f});
+        r.push_quad({0.f, 0.f, 50.f, 50.f}, tint);
+        r.push_glass({10.f, 10.f, 80.f, 40.f}, tint, 8.f, tint);
+        r.push_quad({20.f, 20.f, 10.f, 10.f}, tint);
+        return std::count_if(r.batches().begin(), r.batches().end(),
+                             [](const auto& b) { return b.is_glass; });
+    };
+    // The blur samples what is beneath, so nothing may merge across the pane.
+    ASSERT_EQ(draw(ui::GlassStyle::Frosted), 1);
+    ASSERT_EQ(r.batches().size(), size_t{3});
+    ASSERT_TRUE(r.batches()[1].is_glass);
+    ASSERT_EQ(draw(ui::GlassStyle::Solid), 0);
+    ASSERT_TRUE(std::fabs(r.arena().quads[1].fill.a - 1.f) < 1e-5f);
+}
+
+TEST(sidebar_lists_threads_by_state_once) {
+    TestHomeGuard home("gc_sidebar_states");
+    Config cfg = Config::defaults();
+    cfg.ui_language = "en";
+    ui::AppState st(cfg, std::make_shared<SessionStore>(2), nullptr);
+    st.active_cwd = home.dir;
+    std::vector<std::string> ids;
+    for (const char* title : {"plain", "unread", "running", "asking"}) {
+        SessionMeta m = SessionMeta::create_new(home.dir, cfg.model);
+        m.title = title;
+        m.unread = std::string_view(title) == "unread";
+        ids.push_back(m.id);
+        st.sessions.push_back(m);
+    }
+    st.ensure_runtime(ids[2])->running = true;
+    st.ensure_runtime(ids[3])->running = true;  // waiting for an answer outranks running
+    st.ensure_runtime(ids[3])->pending_permission.emplace();
+
+    ui::ShellView shell(st);
+    MockUiRenderer r;
+    ui::Rect main_rc, insp_rc;
+    shell.render_frame(r, r.vp, main_rc, insp_rc);
+    std::vector<std::string> shown;
+    for (const auto& hit : shell.accessibility_snapshot().hits.sidebar_threads) shown.push_back(hit.key);
+    ASSERT_TRUE((shown == std::vector<std::string>{ids[3], ids[2], ids[1], ids[0]}));
+    ASSERT_TRUE(r.has_text_containing("Needs you"));
+    ASSERT_TRUE(r.has_text_containing("Ready to review"));
+
+    st.ensure_runtime(ids[2])->running = false;
+    r.clear_frame();
+    shell.render_frame(r, r.vp, main_rc, insp_rc);
+    ASSERT_FALSE(r.has_text_containing("Running"));  // empty sections disappear
+}
+
 TEST(theme_presets_accents_and_glass_levels) {
     const auto& presets = ui::Theme::presets();
-    ASSERT_EQ(presets.size(), size_t{10});
+    ASSERT_EQ(presets.size(), size_t{12});
     size_t dark_count = 0;
     size_t light_count = 0;
     std::set<std::string> ids;
@@ -15572,8 +15631,8 @@ TEST(theme_presets_accents_and_glass_levels) {
         ASSERT_TRUE(t.variant == p.variant);
         ASSERT_TRUE(t.glass_style == ui::GlassStyle::Frosted);
     }
-    ASSERT_EQ(dark_count, size_t{6});
-    ASSERT_EQ(light_count, size_t{4});
+    ASSERT_EQ(dark_count, size_t{7});
+    ASSERT_EQ(light_count, size_t{5});
 
     // Distinct palettes across presets
     const ui::Theme emerald = ui::Theme::resolve("emerald-glass", ui::ThemeVariant::Dark);
@@ -15586,6 +15645,10 @@ TEST(theme_presets_accents_and_glass_levels) {
     ASSERT_TRUE(sand.variant == ui::ThemeVariant::Light);
 
     // Dark <-> Light counterpart mapping
+    ASSERT_EQ(std::string(ui::Theme::counterpart_preset("greencode-dark", ui::ThemeVariant::Light)),
+              std::string("greencode-light"));
+    ASSERT_EQ(std::string(ui::Theme::counterpart_preset("greencode-light", ui::ThemeVariant::Dark)),
+              std::string("greencode-dark"));
     ASSERT_EQ(std::string(ui::Theme::counterpart_preset("midnight-ocean", ui::ThemeVariant::Light)),
               std::string("sky-mist"));
     ASSERT_EQ(std::string(ui::Theme::counterpart_preset("emerald-glass", ui::ThemeVariant::Light)),
@@ -15762,7 +15825,7 @@ TEST(chat_synara_edited_files_card_and_inline_file_chips) {
         ui::ArenaRenderer ar;
         ar.begin_frame({200.f, 200.f});
         ar.draw_icon(ic, {10.f, 10.f, 16.f, 16.f}, ui::Color::hex(0xffffff));
-        ASSERT_TRUE(!ar.arena().quads.empty());
+        ASSERT_TRUE(!ar.arena().quads.empty() || !ar.arena().glyphs.empty());
     }
 
     // 2. Local spy renderer records drawn text positions & icons without altering MockUiRenderer.
@@ -16012,20 +16075,17 @@ TEST(synara_parity_composer_order_full_access_worklog_and_sidebar_time) {
     ASSERT_TRUE(mock.has_text_containing("Effort:"));
     ctx.hovered_effort_bar = -1;
 
-    // 3. Full access mode renders the warm orange accent seam quad cleanly.
-    st.set_active_mode(PermissionMode::Full);
-    mock.clear_frame();
-    ui::chat::layout_composer(mock, ctx, bounds);
-    const size_t q_full_before = mock.quad_count;
-    ui::chat::render_composer(mock, ctx, bounds);
-    const size_t full_quads = mock.quad_count - q_full_before;
-    st.set_active_mode(PermissionMode::Ask);
-    mock.clear_frame();
-    ui::chat::layout_composer(mock, ctx, bounds);
-    const size_t q_ask_before = mock.quad_count;
-    ui::chat::render_composer(mock, ctx, bounds);
-    const size_t ask_quads = mock.quad_count - q_ask_before;
-    ASSERT_TRUE(full_quads == ask_quads + 1);
+    // 3. Full access mode warms the composer's edge.
+    auto edge_in = [&](PermissionMode mode) {
+        st.set_active_mode(mode);
+        mock.clear_frame();
+        ui::chat::layout_composer(mock, ctx, bounds);
+        ui::chat::render_composer(mock, ctx, bounds);
+        return mock.glass_border;
+    };
+    const ui::Color full_edge = edge_in(PermissionMode::Full);
+    const ui::Color ask_edge = edge_in(PermissionMode::Ask);
+    ASSERT_TRUE(full_edge.r - full_edge.b > ask_edge.r - ask_edge.b + 0.05f);
 
     // 4. measure_work_log reserves extra height (+26px) when context usage > 80%.
     ui::TranscriptTurn asst_t;

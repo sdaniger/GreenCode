@@ -84,6 +84,10 @@ inline constexpr int kUsageRingMax = 3;
 inline constexpr uint64_t kUsageRefreshMs = 5000;
 
 // Sidebar (Synara proportions)
+// The chat and the right dock are separate plates resting on the window glass.
+inline constexpr float kPlateGap = 8.f;
+inline constexpr float kPlateRadius = 11.f;
+
 inline constexpr float kSidebarPadX = 10.f;
 inline constexpr float kSidebarHeaderHeight = 40.f;
 inline constexpr float kSidebarRowHeight = 28.f;
@@ -388,7 +392,7 @@ inline FrameLayout compute_layout(const AppState& st, Size viewport) {
     L.inspector_open = st.right_dock_open;
 
     const float card_y = metrics::TOP_BAR_HEIGHT;
-    const float card_h = viewport.h - metrics::TOP_BAR_HEIGHT - metrics::INSET_GAP;
+    const float card_h = viewport.h - metrics::TOP_BAR_HEIGHT - kPlateGap;
 
     // Sidebar: flush against the rail, rounded TL+BL only, INSET_GAP at bottom.
     float sidebar_w = 0.f;
@@ -403,15 +407,15 @@ inline FrameLayout compute_layout(const AppState& st, Size viewport) {
 
     // Unified card: starts exactly where the sidebar ends (zero gap).
     const float card_x = metrics::RAIL_WIDTH + (st.sidebar_open ? sidebar_w : 0.f);
-    const float card_w = viewport.w - card_x - metrics::INSET_GAP;
+    const float card_w = viewport.w - card_x - kPlateGap;
     L.card = {card_x, card_y, std::max(0.f, card_w), card_h};
 
-    // Split card into main + inspector with zero gap (1px hairline drawn at seam).
+    // Split into main + inspector plates with the window glass showing between.
     if (st.right_dock_open && card_w > 0.f) {
         float inspector_w = std::clamp(st.right_dock_width, metrics::INSPECTOR_MIN_WIDTH,
                                        metrics::INSPECTOR_MAX_WIDTH);
         const float card_right = card_x + card_w;
-        const float max_split = card_w - metrics::MAIN_CONTENT_MIN_WIDTH;
+        const float max_split = card_w - metrics::MAIN_CONTENT_MIN_WIDTH - kPlateGap;
         if (max_split >= metrics::INSPECTOR_MIN_WIDTH) {
             // Wide enough for a side-by-side split; the dock keeps at least its
             // usable min width (identical to the legacy behavior whenever the
@@ -437,12 +441,13 @@ inline FrameLayout compute_layout(const AppState& st, Size viewport) {
             L.inspector = {card_right - inspector_w, card_y, inspector_w, card_h};
             L.inspector_overlay = true;
         }
-        L.inspector_seam = {L.inspector.x - kInspectorResizeSeam * 0.5f, card_y,
+        const float seam_center = L.inspector.x - (L.inspector_overlay ? 0.f : kPlateGap * 0.5f);
+        L.inspector_seam = {seam_center - kInspectorResizeSeam * 0.5f, card_y,
                             kInspectorResizeSeam, card_h};
     }
 
     const float main_right =
-        (L.inspector.empty() || L.inspector_overlay) ? card_x + card_w : L.inspector.x;
+        (L.inspector.empty() || L.inspector_overlay) ? card_x + card_w : L.inspector.x - kPlateGap;
     L.main = {card_x, card_y, std::max(0.f, main_right - card_x), card_h};
     return L;
 }

@@ -36,10 +36,9 @@ constexpr float kUserMaxWidthCap = 520.f;
 constexpr float kUserBubbleRadius = 18.f;
 constexpr float kUserImageChipH = 24.f;
 constexpr float kActionH = 22.f;
-constexpr float kEditedCardRadius = 12.f;
 constexpr float kEditedHeaderH = 56.f;
 constexpr float kEditedRowH = 42.f;
-constexpr float kEditedPadX = 16.f;
+constexpr float kEditedPadX = 2.f;
 constexpr size_t kInlineDiffMaxLines = 24;
 
 std::string edited_diff_key(size_t turn_idx, const std::string& path) {
@@ -447,10 +446,9 @@ void render_edited_files_card(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& 
     const Rect card{origin.x, origin.y, col_w, card_h};
     if (card.bottom() < view.y || card.y > view.y + view.h) return;
 
-    const Color card_bg = Color::mix(tk.content_bg, tk.foreground, dark ? 0.025f : 0.018f);
     const Color add_fg = diff_add_fg(tk);
     const Color del_fg = diff_del_fg(tk);
-    r.push_quad(card, card_bg, kEditedCardRadius, 1.f, tk.border);
+    r.push_quad({card.x, card.y, card.w, 1.f}, tk.border);
 
     int total_add = 0;
     int total_del = 0;
@@ -559,7 +557,7 @@ void render_edited_files_card(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& 
             rx = fbtn.x - 10.f;
 
             const std::string add_s = "+" + std::to_string(f.additions);
-            const std::string del_s = "-" + std::to_string(f.deletions);
+            const std::string del_s = f.deletions > 0 ? "-" + std::to_string(f.deletions) : "";
             const float del_w = text_width(r, del_s, 13.f, FontStyle::Ui);
             const float add_w = text_width(r, add_s, 13.f, FontStyle::Ui);
             const float stat_y = rcy - nat_line_h(r, 13.f, FontStyle::Ui) * 0.5f;
@@ -596,7 +594,7 @@ void render_edited_files_card(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& 
             if (dbox.bottom() >= view.y && dbox.y <= view.y + view.h) {
                 if (is_last_row) {
                     r.push_quad_radii(dbox, tk.code_block_bg,
-                                      Radii{0.f, 0.f, kEditedCardRadius - 1.f, kEditedCardRadius - 1.f});
+                                      Radii::all(6.f));
                 } else {
                     r.push_quad(dbox, tk.code_block_bg, 0.f);
                 }
@@ -942,7 +940,6 @@ void render_hero(IRenderer& r, ChatCtx& ctx, Rect area) {
     const std::string prefix = ja ? "" : "What should we do in ";
     const std::string suffix = ja ? " で何をしますか？" : "?";
 
-    const float emblem = 40.f;
     const float title_size = 21.f;
     const float pre_w = text_width(r, prefix, title_size, FontStyle::UiMedium);
     const float proj_w = text_width(r, dir, title_size, FontStyle::UiMedium);
@@ -950,20 +947,13 @@ void render_hero(IRenderer& r, ChatCtx& ctx, Rect area) {
     const float total_title_w = pre_w + proj_w + suf_w;
     const float title_h = nat_line_h(r, title_size, FontStyle::UiMedium);
 
-    const float total_h = emblem + 18.f + title_h;
+    const float total_h = title_h;
     float y = area.y + std::max(24.f, (area.h - total_h) * 0.5f - 48.f);
 
-    // Quiet monochrome architectural mark (Codex / Synara restraint: no glow,
-    // no gradient bevel, no colored shadow), resting on the halftone dot canvas.
     const bool dark = tk.variant == ThemeVariant::Dark;
     if (ctx.state.cfg.empty_canvas_pattern) {
         r.push_dot_grid(area, tk.foreground.with_alpha(dark ? 0.065f : 0.075f), 22.f, 1.0f);
     }
-    Rect em{cx - emblem * 0.5f, y, emblem, emblem};
-    r.push_quad(em, tk.foreground.with_alpha(dark ? 0.045f : 0.035f), 11.f, 1.f, tk.border);
-    r.draw_icon(IconId::Terminal, em.inset(11.f), tk.text_secondary);
-    y += emblem + 18.f;
-
     // Inline prompt heading with clickable project name (hover highlight + underline).
     const float tx0 = cx - total_title_w * 0.5f;
     if (!prefix.empty()) {
@@ -1002,11 +992,10 @@ std::string subagent_backend_label(std::string_view backend) {
     return Config::harness_display_name(std::string(backend));
 }
 
-constexpr float kSubagentCardRadius = 12.f;
 constexpr float kSubagentHeaderH = 34.f;
 constexpr float kSubagentRowH = 44.f;
 constexpr float kSubagentStatusH = 24.f;
-constexpr float kSubagentPadX = 14.f;
+constexpr float kSubagentPadX = 2.f;
 constexpr size_t kSubagentPreviewMaxLines = 16;
 
 float measure_subagent_preview_h(IRenderer& r, const WorkLogEntry& e, float col_w) {
@@ -1048,10 +1037,6 @@ void render_subagent_cards(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& t, 
     const bool dark = tk.variant == ThemeVariant::Dark;
     const Rect card{origin.x, origin.y, col_w, card_h};
     if (card.bottom() < view.y || card.y > view.y + view.h) return;
-
-    const Color card_bg = Color::mix(tk.content_bg, tk.foreground, dark ? 0.025f : 0.018f);
-    r.push_quad(card, card_bg, kSubagentCardRadius, 1.f, tk.border);
-
     float ry = card.y;
     const bool ja = is_ja(ctx.state);
     if (subs.size() >= 2) {
@@ -1156,7 +1141,7 @@ void render_subagent_cards(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& t, 
             } else if (e.is_error) {
                 r.draw_icon(IconId::AlertCircle, sicon, tk.destructive);
             } else {
-                r.draw_icon(IconId::Check, sicon, diff_add_fg(tk));
+                r.draw_icon(IconId::Check, sicon, tk.text_secondary);
             }
             x = sicon.right() + 9.f;
 
@@ -1165,15 +1150,17 @@ void render_subagent_cards(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& t, 
             r.draw_provider_badge(backend, Rect{x, rcy - 7.f, 14.f, 14.f}, bcol);
             x += 14.f + 8.f;
 
-            const char* tag_lbl = "Subagent";
-            const float tag_tw = text_width(r, tag_lbl, metrics::TEXT_UI_2XS, FontStyle::UiMedium);
-            const Rect tag_rc{x, rcy - 9.f, tag_tw + 12.f, 18.f};
-            r.push_quad(tag_rc, tk.foreground.with_alpha(dark ? 0.065f : 0.055f), 9.f, 0.5f,
-                        tk.border_light);
-            draw_text(r, tag_lbl, tag_rc.x + 6.f,
-                      tag_rc.y + (tag_rc.h - nat_line_h(r, metrics::TEXT_UI_2XS, FontStyle::UiMedium)) * 0.5f,
-                      metrics::TEXT_UI_2XS, tk.text_secondary, FontStyle::UiMedium);
-            x = tag_rc.right() + 8.f;
+            if (subs.size() == 1) {  // several share one "Subagents" heading instead
+                const char* tag_lbl = "Subagent";
+                const float tag_tw = text_width(r, tag_lbl, metrics::TEXT_UI_2XS, FontStyle::UiMedium);
+                const Rect tag_rc{x, rcy - 9.f, tag_tw + 12.f, 18.f};
+                r.push_quad(tag_rc, tk.foreground.with_alpha(dark ? 0.065f : 0.055f), 9.f, 0.5f,
+                            tk.border_light);
+                draw_text(r, tag_lbl, tag_rc.x + 6.f,
+                          tag_rc.y + (tag_rc.h - nat_line_h(r, metrics::TEXT_UI_2XS, FontStyle::UiMedium)) * 0.5f,
+                          metrics::TEXT_UI_2XS, tk.text_secondary, FontStyle::UiMedium);
+                x = tag_rc.right() + 8.f;
+            }
 
             const std::string role_lbl = !e.subagent_role.empty()
                 ? e.subagent_role
@@ -1218,7 +1205,7 @@ void render_subagent_cards(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& t, 
             if (pbox.bottom() >= view.y && pbox.y <= view.y + view.h) {
                 if (is_last) {
                     r.push_quad_radii(pbox, tk.code_block_bg,
-                                      Radii{0.f, 0.f, kSubagentCardRadius - 1.f, kSubagentCardRadius - 1.f});
+                                      Radii::all(6.f));
                 } else {
                     r.push_quad(pbox, tk.code_block_bg, 0.f);
                 }
@@ -1354,26 +1341,29 @@ void render_transcript(IRenderer& r, ChatCtx& ctx, Rect area) {
 
     // Viewport-culled emission: only turns intersecting the visible scroll
     // viewport produce renderer commands (blocks/lines cull further inside).
-    r.push_clip(area);
+    // Scrolled text runs on beneath the composer glass to the plate's edge.
+    const Rect view{area.x, area.y, area.w,
+                    std::max(area.h, ctx.tray_rect.bottom() + 14.f - area.y)};
+    r.push_clip(view);
     float y = area.y + kContentPadTop - ctx.scroll_y;
     for (size_t i = 0; i < n; ++i) {
         const TurnLayout& L = ctx.turn_layouts[i];
-        if (y + L.height >= area.y && y <= area.y + area.h) {
-            render_turn(r, ctx, i, Point{col_x, y}, col_w, area, recovery);
+        if (y + L.height >= view.y && y <= view.bottom()) {
+            render_turn(r, ctx, i, Point{col_x, y}, col_w, view, recovery);
         }
         y += L.height + kTurnGap;
-        if (y > area.y + area.h + kTurnGap) break;
+        if (y > view.bottom() + kTurnGap) break;
     }
     r.pop_clip();
 
     // Soft scroll edge fade (top & bottom) so scrolled transcript text tapers smoothly.
     const Color fade_bg = r.theme().chat_surface_bg.with_alpha(1.f);
     if (ctx.scroll_y > 2.f) {
-        r.push_surface({area.x, area.y, area.w, 16.f}, fade_bg, fade_bg.with_alpha(0.f),
+        r.push_surface({area.x + 12.f, area.y, area.w - 24.f, 16.f}, fade_bg, fade_bg.with_alpha(0.f),
                        Radii{}, 0.f, Color{}, 0.f, 0.f);
     }
     if (ctx.scroll_y < max_scroll - 1.f) {
-        r.push_surface({area.x, area.bottom() - 20.f, area.w, 20.f}, fade_bg.with_alpha(0.f),
+        r.push_surface({view.x + 12.f, view.bottom() - 20.f, view.w - 24.f, 20.f}, fade_bg.with_alpha(0.f),
                        fade_bg, Radii{}, 0.f, Color{}, 0.f, 0.f);
     }
 

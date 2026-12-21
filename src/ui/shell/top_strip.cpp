@@ -1135,46 +1135,13 @@ void ShellView::render_frame(IRenderer& r, Size viewport, Rect& out_main_rect,
     // Outer shell backdrop: translucent graphite behind everything.
     r.push_quad({0.f, 0.f, viewport.w, viewport.h}, chrome.rail_shell_bg);
 
-    const bool dark = tk.variant == ThemeVariant::Dark;
-    // Sidebar inset panel: crisp flat frosted sheet, flush against the rail.
-    if (!L.sidebar.empty()) {
-        r.push_quad_radii(L.sidebar, chrome.rail_panel_bg,
-                          Radii{metrics::INSET_RADIUS, 0.f, 0.f, metrics::INSET_RADIUS}, 0.5f,
-                          tk.rail_inset_border);
-    }
-
-    // Unified main+inspector card: quiet flat sheet with hairline border (no
-    // gradient bevel or black shadow bleeding onto the frosted rail/sidebar).
-    if (!L.card.empty()) {
-        const Radii card_radii = st.sidebar_open
-                                     ? Radii{0.f, metrics::INSET_RADIUS, metrics::INSET_RADIUS, 0.f}
-                                     : Radii::all(metrics::INSET_RADIUS);
-        r.push_quad_radii(L.card, chrome.chat_surface_bg, card_radii, 0.5f, tk.rail_inset_border);
-        if (st.cfg.ambient_glow) {
-            const float ga = dark ? 0.026f : 0.032f;
-            const float gb = dark ? 0.018f : 0.022f;
-            r.push_clip(L.card);
-            r.push_radial_glow(
-                {L.card.x - L.card.w * 0.12f, L.card.y - 160.f,
-                 L.card.w * 0.85f, 460.f},
-                tk.ambient_primary.with_alpha(ga));
-            r.push_radial_glow(
-                {L.card.x + L.card.w * 0.28f, L.card.y - 190.f,
-                 L.card.w * 0.88f, 490.f},
-                tk.ambient_secondary.with_alpha(gb));
-            r.pop_clip();
-        }
-    }
-
-    // Crisp 1px vertical hairline along the sidebar/card flush seam.
-    if (st.sidebar_open && !L.card.empty()) {
-        r.push_quad({L.card.x, L.card.y, 1.f, L.card.h}, chrome.surface_divider);
-    }
-
-    // Crisp 1px vertical hairline along the main/inspector split (zero gap).
-    if (!L.inspector.empty()) {
-        r.push_quad({L.inspector.x, L.card.y, 1.f, L.card.h}, chrome.surface_divider);
-    }
+    // The rail and sidebar sit straight on the window glass; only reading
+    // surfaces get a plate.
+    auto plate = [&](Rect rc) {
+        r.push_quad(rc, chrome.chat_surface_bg, shell::kPlateRadius, 0.5f, tk.rail_inset_border, 6.f);
+    };
+    if (!L.main.empty()) plate(L.main);
+    if (!L.inspector.empty() && !L.inspector_overlay) plate(L.inspector);
 
     impl.render_top_strip(r);
     impl.render_rail(r);
@@ -2283,7 +2250,7 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
     const float after_tabs_x = std::min(tx, tabs_right - shell::kTabStripTrailingWidth);
 
     Rect overflow{after_tabs_x, cy, 24.f, shell::kTopButtonSize};
-    if (after_tabs_x >= tabs_left - 0.5f && overflow.x + 24.f <= tabs_right + 0.5f) {
+    if (!st.tabs.empty() && after_tabs_x >= tabs_left - 0.5f && overflow.x + 24.f <= tabs_right + 0.5f) {
         const bool hovered = overflow.contains(m);
         draw_chrome_button(r, tk, overflow, IconId::ChevronDown, hovered,
                            hovered ? tk.foreground : tk.text_tertiary, false, 13.f);

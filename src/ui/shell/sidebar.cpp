@@ -288,8 +288,12 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
         const auto rit = st.runtimes.find(meta.id);
         if (rit != st.runtimes.end() && rit->second) running = rit->second->running;
         const bool snoozed = thread_is_snoozed(meta, now_ms);
-        if (running) {
-            r.draw_icon(IconId::Spinner, badge_rc, tk.accent, r.animation_time() * 1.6f);
+        const bool needs_user = rit != st.runtimes.end() && rit->second &&
+                                (rit->second->pending_permission || rit->second->pending_question);
+        if (needs_user) {
+            r.draw_icon(IconId::AlertCircle, badge_rc, tk.warning);
+        } else if (running) {
+            r.draw_icon(IconId::Spinner, badge_rc, tk.text_secondary, r.animation_time() * 1.6f);
         } else {
             r.draw_provider_badge(provider, badge_rc, accent);
         }
@@ -664,6 +668,25 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
     hide_empty_drafts(snoozed_ptrs);
     group_sessions(st, active_ptrs, groups, unassigned);
 
+    // Threads that want attention are lifted out of their project or Chats and
+    // listed first, each once.
+    enum { kNeeds, kRunning, kReview, kStateCount };
+    std::vector<const SessionMeta*> by_state[kStateCount];
+    auto lift_by_state = [&](std::vector<const SessionMeta*>& threads) {
+        std::erase_if(threads, [&](const SessionMeta* m) {
+            const auto it = st.runtimes.find(m->id);
+            const ThreadRuntime* rt = it != st.runtimes.end() ? it->second.get() : nullptr;
+            int state = m->unread ? kReview : kStateCount;
+            if (rt && (rt->pending_permission || rt->pending_question)) state = kNeeds;
+            else if (rt && rt->running) state = kRunning;
+            if (state == kStateCount || !thread_visible(*m)) return false;
+            by_state[state].push_back(m);
+            return true;
+        });
+    };
+    for (auto& g : groups) lift_by_state(g.threads);
+    lift_by_state(unassigned);
+
     // Chats footer, pinned to the sidebar bottom like Synara. Measured first so
     // the scrolling sections above are clipped to end where it starts.
     std::vector<const SessionMeta*> visible_chats;
@@ -710,6 +733,16 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
     const size_t b_app_ch = H.sidebar_approval_choices.size();
     r.push_clip(body_clip);
     y = scroll_top - sidebar_scroll;
+
+    const char* state_titles[kStateCount] = {tr(st, "Needs you", "要確認"),
+                                             tr(st, "Running", "実行中"),
+                                             tr(st, "Ready to review", "レビュー待ち")};
+    for (int state = 0; state < kStateCount; ++state) {
+        if (by_state[state].empty()) continue;
+        render_section_header(state_titles[state]);
+        for (const SessionMeta* m : by_state[state]) render_thread_row(x, w, *m);
+        y += 8.f;
+    }
 
     // Projects section.
     render_section_header(tr(st, "Projects", "プロジェクト"));

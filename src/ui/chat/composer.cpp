@@ -908,7 +908,7 @@ void render_permission_banner(IRenderer& r, ChatCtx& ctx, const PendingPermissio
     const float appear = appear_progress(r, ctx.permission_appear, kAppearPermission, 32.f);
     const FadeSlide layer(r, appear, 0.f, 2.f);
     r.push_surface(b, tk.popover_bg, tk.popover_bg, Radii::all(12.f), 1.f,
-                   tk.border_heavy, 0.f, 8.f);
+                   tk.border, 0.f, 3.f);
 
     const float cy = b.y + b.h * 0.5f;
     const float size = metrics::TEXT_UI_SM;
@@ -920,9 +920,12 @@ void render_permission_banner(IRenderer& r, ChatCtx& ctx, const PendingPermissio
     auto pill_w = [&](const char* label) {
         return text_width(r, label, size, FontStyle::UiMedium) + 2.f * pad_x;
     };
-    const float w_allow = pill_w("Allow");
-    const float w_always = pill_w("Always");
-    const float w_deny = pill_w("Deny");
+    const char* allow_lbl = tr(ctx.state, "Allow", "許可");
+    const char* always_lbl = tr(ctx.state, "Always", "常に許可");
+    const char* deny_lbl = tr(ctx.state, "Deny", "拒否");
+    const float w_allow = pill_w(allow_lbl);
+    const float w_always = pill_w(always_lbl);
+    const float w_deny = pill_w(deny_lbl);
     Rect allow{b.x + b.w - 10.f - w_allow, cy - pill_h * 0.5f, w_allow, pill_h};
     Rect always{allow.x - 6.f - w_always, cy - pill_h * 0.5f, w_always, pill_h};
     Rect deny{always.x - 6.f - w_deny, cy - pill_h * 0.5f, w_deny, pill_h};
@@ -935,10 +938,9 @@ void render_permission_banner(IRenderer& r, ChatCtx& ctx, const PendingPermissio
                   FontStyle::UiMedium);
         ctx.add_hit(rc, kind);
     };
-    draw_pill(allow, "Allow", tk.btn_primary_bg, tk.btn_primary_fg, Color{}, HitKind::PermAllow);
-    draw_pill(always, "Always", tk.btn_secondary_bg, tk.foreground, Color{}, HitKind::PermAlways);
-    draw_pill(deny, "Deny", Color::mix(tk.card_bg, tk.destructive, 0.10f), tk.destructive,
-              tk.destructive.with_alpha(0.5f), HitKind::PermDeny);
+    draw_pill(allow, allow_lbl, tk.btn_primary_bg, tk.btn_primary_fg, Color{}, HitKind::PermAllow);
+    draw_pill(always, always_lbl, tk.btn_secondary_bg, tk.foreground, Color{}, HitKind::PermAlways);
+    draw_pill(deny, deny_lbl, tk.btn_secondary_bg, tk.foreground, Color{}, HitKind::PermDeny);
 
     // Left: shield + tool name + summary.
     float x = b.x + 12.f;
@@ -2105,7 +2107,7 @@ void render_project_context(IRenderer& r, ChatCtx& ctx) {
     const char* wt_lbl = tr(ctx.state, "Worktree", "Worktree");
     float wt_w = branch.empty() ? 0.f
                                 : text_width(r, wt_lbl, metrics::TEXT_UI_XS,
-                                             FontStyle::UiMedium) + 30.f;
+                                             FontStyle::UiMedium) + 35.f;
     auto project_width = [&]() {
         const float left_gaps = gap * (1.f + (branch_w > 0.f ? 1.f : 0.f));
         const float right_gaps = (temp_w > 0.f && wt_w > 0.f) ? gap : 0.f;
@@ -2263,21 +2265,16 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     const Color tray_border = full_access
                                   ? Color::mix(ct.composer_tray_border, tk.full_access, 0.30f)
                                   : ct.composer_tray_border;
-    r.push_quad(tray, ct.composer_tray_bg, metrics::RADIUS_COMPOSER_TRAY, 1.f, tray_border);
+    // One pane of glass over the transcript; the text field has no box of its own.
+    const float focus_t = r.animate_value(0xC04905E1ull, c.focused ? 1.f : 0.f, 16.f);
+    r.push_glass(tray, ct.composer_inner_bg.with_alpha(dark ? 0.74f : 0.70f), 15.f,
+                 Color::mix(tray_border, tk.foreground.with_alpha(dark ? 0.20f : 0.17f), focus_t),
+                 16.f);
+    ctx.add_hit(tray, HitKind::ComposerArea);  // clicks must not reach the transcript below
 
     // --- Minimal-draft computer / project / branch context row ---
     render_project_context(r, ctx);
 
-    // --- Inner composer surface: flat fill, quiet neutral focus border + subtle lift ---
-    const float focus_t = r.animate_value(0xC04905E1ull, c.focused ? 1.f : 0.f, 16.f);
-    const Color focused_rim = tk.foreground.with_alpha(dark ? 0.22f : 0.18f);
-    const Color rim_col = Color::mix(tk.border_light, focused_rim, focus_t);
-    r.push_surface(card, ct.composer_inner_bg, ct.composer_inner_bg,
-                   Radii::all(metrics::RADIUS_COMPOSER), 1.f, rim_col, 0.f, 4.f * focus_t);
-    if (full_access) {
-        r.push_quad(Rect{card.x + 12.f, card.bottom() - 0.75f, card.w - 24.f, 1.5f},
-                    tk.full_access.with_alpha(dark ? 0.82f : 0.88f), 0.75f);
-    }
     ctx.add_hit(card, HitKind::ComposerArea);  // lowest priority: added first
 
     // --- Text area ---
@@ -2358,6 +2355,14 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
         }
     }
 
+    // Where the text sharing the button row ends, so the key hint can stay clear.
+    float row_text_right = c.text_x;
+    if (!lines->empty()) {
+        const LineGeom& last = lines->back();
+        row_text_right += text_width(r, disp.substr(last.start, last.end - last.start),
+                                     metrics::TEXT_CHAT, FontStyle::Ui);
+    }
+
     // Ghost placeholder (+ Tab pill on a fresh thread).
     if (c.text.empty() && !c.ime_active) {
         // Synara: a started thread asks for follow-ups; a fresh one explains @ and /.
@@ -2375,6 +2380,7 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
                                   : tr(ctx.state, "Do anything in GreenCode", "GreenCode で何でも依頼...")));
         draw_text(r, kPlaceholder, c.text_x, c.text_y + (c.line_h - nat) * 0.5f, metrics::TEXT_CHAT,
                   tk.text_tertiary, FontStyle::Ui);
+        row_text_right = c.text_x + text_width(r, kPlaceholder, metrics::TEXT_CHAT, FontStyle::Ui);
     }
 
     // --- Attached-image chips row (between text area and bottom row) ---
@@ -2421,19 +2427,15 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     const bool show_submit_pill = running && has_text;
 
     const float hint_right = show_submit_pill ? submit_pill.x - 10.f : mic_btn.x - 6.f;
-    const float hint_left = attach_btn.right() + 8.f + (ctx.has_plan ? 28.f : 0.f);
-    if (running && hint_right - hint_left > 44.f) {
+    if (running) {
         const std::string hint =
             steer_default ? tr(ctx.state, "Enter steers · ⌘⇧↵ queues", "Enter でステア · ⌘⇧↵ でキュー")
                           : tr(ctx.state, "Enter queues · ⌘⇧↵ steers", "Enter でキュー · ⌘⇧↵ でステア");
-        const std::string shown =
-            truncate_to_width(r, hint, metrics::TEXT_UI_XS, FontStyle::Ui, hint_right - hint_left);
-        if (!shown.empty()) {
-            const float hw = text_width(r, shown, metrics::TEXT_UI_XS, FontStyle::Ui);
+        const float hx = hint_right - text_width(r, hint, metrics::TEXT_UI_XS, FontStyle::Ui);
+        if (hx >= row_text_right + 12.f) {
             const float hy =
                 row_y + (kBottomRowH - nat_line_h(r, metrics::TEXT_UI_XS, FontStyle::Ui)) * 0.5f;
-            draw_text(r, shown, hint_right - hw, hy, metrics::TEXT_UI_XS, tk.text_tertiary,
-                      FontStyle::Ui);
+            draw_text(r, hint, hx, hy, metrics::TEXT_UI_XS, tk.text_tertiary, FontStyle::Ui);
         }
     }
 
@@ -2479,9 +2481,7 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
             r.draw_icon(IconId::SendUp, send_btn.inset(8.f), tk.btn_primary_fg);
         } else {
             // Empty: muted disabled fill matching the active theme.
-            const Color empty_bg = dark
-                                       ? Color::hex(0x323238)
-                                       : Color::hex(0xe4e4e7);
+            const Color empty_bg = tk.foreground.with_alpha(0.09f);
             r.push_quad(send_btn, Color::mix(empty_bg, tk.foreground, 0.04f * send_ht), kBottomRowH * 0.5f);
             r.draw_icon(IconId::SendUp, send_btn.inset(8.f), tk.text_tertiary);
         }
