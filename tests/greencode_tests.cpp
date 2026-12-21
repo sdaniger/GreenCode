@@ -14470,7 +14470,7 @@ TEST(right_tab_plan_and_side_chat_switch) {
     ASSERT_TRUE(renderer.has_text_containing("Review"));
     ASSERT_TRUE(renderer.has_text_containing("Files"));
     ASSERT_TRUE(renderer.has_text_containing("Terminal"));
-    ASSERT_TRUE(renderer.has_text_containing("Plan"));
+    ASSERT_TRUE(renderer.has_text_containing("Status"));
     ASSERT_TRUE(renderer.has_text_containing("Side chats"));
 
     auto sc_box = renderer.box_of("Side chats");
@@ -14484,7 +14484,7 @@ TEST(right_tab_plan_and_side_chat_switch) {
     renderer.clear_frame();
     shell.render_frame(renderer, vp, main_r, insp_r);
     shell.render_overlays(renderer, vp);
-    auto plan_box = renderer.box_of("Plan");
+    auto plan_box = renderer.box_of("Status");
     ASSERT_TRUE(plan_box.has_value());
     ASSERT_TRUE(click(plan_box->x + plan_box->w * 0.5f, plan_box->y + plan_box->h * 0.5f));
     ASSERT_TRUE(state.right_dock_open);
@@ -15617,6 +15617,103 @@ TEST(sidebar_lists_threads_by_state_once) {
     ASSERT_FALSE(r.has_text_containing("Running"));  // empty sections disappear
 }
 
+TEST(background_turns_end_as_review_or_failed_and_toasts_open_them) {
+    TestHomeGuard home("gc_background_done");
+    auto store = std::make_shared<SessionStore>(2);
+    SessionMeta meta = SessionMeta::create_new(home.dir, "zzunknownprovider/model-x");
+    meta.title = "Behind";
+    ASSERT_OK(store->save_meta(meta));
+    Config cfg = Config::defaults();
+    cfg.ui_language = "en";
+    ui::AppState st(cfg, store, nullptr);
+    st.active_cwd = home.dir;
+    st.reload_sessions();
+    st.open_thread(meta.id);
+    auto rt = st.ensure_runtime(meta.id);
+    auto finish = [&](const char* error, const char* how) {
+        rt->running = true;
+        rt->turns.push_back({});
+        rt->turns.back().kind = ui::TranscriptTurn::Kind::Assistant;
+        Event ev;
+        ev.id = meta.id;
+        if (*error) {
+            ev.kind = Event::Kind::Error;
+            ev.text = error;
+            rt->agent->events().push(ev);
+        }
+        ev.kind = Event::Kind::Done;
+        ev.text = how;
+        rt->agent->events().push(ev);
+        st.poll_agent_events();
+        return ui::thread_state(st, meta.id);
+    };
+
+    // On screen: seen as it happens, so nothing is left to review.
+    ASSERT_TRUE(finish("", "") == ui::ThreadState::Done);
+    ASSERT_TRUE(st.toasts.empty());
+
+    st.navigate(ui::RouteKind::Home);
+    ASSERT_TRUE(finish("", "cancelled") == ui::ThreadState::Done);
+    ASSERT_TRUE(st.toasts.empty());
+    ASSERT_TRUE(finish("", "") == ui::ThreadState::Review);
+    ASSERT_EQ(st.toasts.size(), size_t{1});
+    ASSERT_TRUE(st.toasts.back().state == ui::ThreadState::Review);
+
+    // One toast per failure, and the state survives a restart.
+    ASSERT_TRUE(finish("boom", "") == ui::ThreadState::Failed);
+    ASSERT_EQ(st.toasts.size(), size_t{2});
+    ASSERT_TRUE(st.toasts.back().is_error);
+    auto saved = store->load_meta(meta.id);
+    ASSERT_OK(saved);
+    ASSERT_TRUE(saved.value().failed && saved.value().unread);
+
+    // Opening it from the sidebar marks it seen but it still reads as failed
+    // until a later turn succeeds.
+    st.open_thread(meta.id);
+    ASSERT_TRUE(ui::thread_state(st, meta.id) == ui::ThreadState::Failed);
+    ASSERT_TRUE(finish("", "") == ui::ThreadState::Done);
+}
+
+TEST(status_pane_sums_changes_and_opens_review) {
+    TestHomeGuard home("gc_status_pane");
+    Config cfg = Config::defaults();
+    cfg.ui_language = "en";
+    ui::AppState st(cfg, std::make_shared<SessionStore>(2), nullptr);
+    SessionMeta meta = SessionMeta::create_new(home.dir, cfg.model);
+    st.sessions.push_back(meta);
+    st.active_session_id = meta.id;
+    st.route = ui::RouteKind::Thread;
+    auto rt = st.ensure_runtime(meta.id);
+    for (int i = 0; i < 2; ++i) {
+        rt->turns.push_back({});
+        rt->turns.back().kind = ui::TranscriptTurn::Kind::Assistant;
+        rt->turns.back().edited_files = {{"src/a.cpp", 3, 1, ""}};
+    }
+    st.open_right_tab(ui::RightTab::Plan);
+    ui::InspectorDock dock(st);
+    MockUiRenderer r;
+    const ui::Rect bounds{0.f, 0.f, 360.f, 640.f};
+    dock.render(r, bounds);
+    ASSERT_TRUE(r.has_text_containing("+6"));  // same file twice is one row
+    ASSERT_TRUE(r.has_text_containing("a.cpp"));
+    ASSERT_TRUE(r.has_text_containing("Review changes"));
+
+    // Click down the pane: the file row opens that file, the button everything.
+    bool file = false, all = false;
+    for (float y = 0.f; y < 640.f; y += 6.f) {
+        st.right_tab = ui::RightTab::Plan;
+        st.pending_diff_file.reset();
+        ui::InputEvent ev;
+        ev.type = ui::InputEvent::Type::MouseDown;
+        ev.button = 0;
+        ev.pos = {180.f, y};
+        (void)dock.handle_event(ev, bounds);
+        if (st.right_tab != ui::RightTab::Diff) continue;
+        (st.pending_diff_file == "src/a.cpp" ? file : all) = true;
+    }
+    ASSERT_TRUE(file && all);
+}
+
 TEST(theme_presets_accents_and_glass_levels) {
     const auto& presets = ui::Theme::presets();
     ASSERT_EQ(presets.size(), size_t{12});
@@ -15733,24 +15830,24 @@ TEST(settings_appearance_studio_interactions) {
         return ui::handle_settings_event(ev, bounds, state);
     };
 
+    // Older palettes are not offered, but a saved one survives and is drawn
+    // with the default of the same variant.
+    state.cfg.color_theme = "midnight-ocean";
+    ASSERT_EQ(std::string(ui::Theme::offered_preset("midnight-ocean", ui::ThemeVariant::Dark)),
+              std::string("greencode-dark"));
+    ASSERT_EQ(std::string(ui::Theme::offered_preset("greencode-dark", ui::ThemeVariant::Light)),
+              std::string("greencode-light"));
     render();
-    ASSERT_TRUE(click_text("Midnight Ocean"));
+    ASSERT_FALSE(renderer.has_text_containing("Midnight Ocean"));
     ASSERT_EQ(state.cfg.color_theme, std::string("midnight-ocean"));
-    ASSERT_TRUE(state.theme_variant == ui::ThemeVariant::Dark);
 
     render();
-    ASSERT_TRUE(click_text("Sky Mist"));
-    ASSERT_EQ(state.cfg.color_theme, std::string("sky-mist"));
+    ASSERT_TRUE(click_text("Light"));
     ASSERT_TRUE(state.theme_variant == ui::ThemeVariant::Light);
 
     render();
     ASSERT_TRUE(click_text("Liquid Glass"));
     ASSERT_EQ(state.cfg.glass_style, std::string("liquid"));
-
-    render();
-    const bool glow_before = state.cfg.ambient_glow;
-    ASSERT_TRUE(click_text("Ambient aurora glow"));
-    ASSERT_EQ(state.cfg.ambient_glow, !glow_before);
 
     reset_settings_ui_state();
 }
@@ -15937,7 +16034,6 @@ TEST(chat_synara_edited_files_card_and_inline_file_chips) {
 
     // Inline file chips: Code icon emitted, OpenLink hits exist for both paths, not for ctx.mouse.
     ASSERT_TRUE(spy.saw_icon(ui::IconId::Code));
-    ASSERT_TRUE(spy.saw_icon(ui::IconId::DiffBadge));
     ASSERT_TRUE(spy.saw_icon(ui::IconId::Undo));
     bool hit_file_link = false;
     bool hit_app_path = false;
@@ -15976,7 +16072,7 @@ TEST(chat_synara_edited_files_card_and_inline_file_chips) {
     // Card summary & row text.
     ASSERT_TRUE(spy.has_text_containing("Edited 2 files"));
     ASSERT_TRUE(spy.has_text_containing("+28"));
-    ASSERT_TRUE(spy.has_text_containing("-0"));
+    ASSERT_FALSE(spy.has_text_containing("-0"));
     ASSERT_TRUE(spy.has_text_containing("Undo"));
     ASSERT_TRUE(spy.has_text_containing("Review"));
     ASSERT_TRUE(spy.has_text_containing("include/greencode/ui/engine.hpp"));

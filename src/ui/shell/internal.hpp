@@ -902,12 +902,12 @@ bool session_is_empty_draft(const AppState& st, const SessionMeta& meta);
 // toast confirms). Toasts without a registered action render and behave
 // exactly as before.
 // ---------------------------------------------------------------------------
-enum class ToastActionKind : uint8_t { UnsnoozeThread };
+enum class ToastActionKind : uint8_t { UnsnoozeThread, OpenThread };
 
 struct ToastAction {
     ToastActionKind kind = ToastActionKind::UnsnoozeThread;
     std::string label;      // button label ("Undo")
-    std::string target_id;  // session id for UnsnoozeThread
+    std::string target_id;  // session id
 };
 
 void toast_set_action(AppState& st, uint64_t toast_id, ToastAction action);

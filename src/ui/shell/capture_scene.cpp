@@ -73,8 +73,25 @@ void load_capture_scene(AppState& st, std::string_view scene) {
     reply.edited_files = {{"src/core/session.cpp", 38, 14, ""},
                           {"src/ui/shell/app_state.cpp", 9, 7, ""},
                           {"tests/session_tests.cpp", 45, 0, ""}};
-    if (scene == "done") {
+    if (scene == "done" || scene == "failed") {
         rt->turns = {ask, reply};
+        // Narrow captures keep the pane closed, as the app itself would.
+        const char* width = std::getenv("GREENCODE_CAPTURE_WIDTH");
+        if (!width || std::atof(width) >= 1240.0) st.open_right_tab(RightTab::Plan);
+        if (scene == "failed") {
+            TranscriptTurn broken;
+            broken.kind = TranscriptTurn::Kind::Assistant;
+            broken.text = "Running the full test suite before the commit.";
+            broken.error = "Connection to the model was lost after 3 attempts\nHTTP 529: overloaded";
+            rt->turns.push_back(ask);
+            rt->turns.push_back(broken);
+            for (auto& m : st.sessions) {
+                if (m.id == "scene-main") m.failed = true;
+                if (m.id == "scene-csv") m.failed = true;  // unread, so listed on top
+            }
+            st.push_toast(thread_state_label(st, ThreadState::Review), "Tidy the settings screen");
+            st.toasts.back().state = ThreadState::Review;
+        }
         return;
     }
     // "working": an approval is pending while two of three helpers still run.
@@ -85,6 +102,12 @@ void load_capture_scene(AppState& st, std::string_view scene) {
         scene_agent("a1", "Fix the save path", "claude", "Saves now go through a temporary file", 112, false),
         scene_agent("a2", "Add regression tests", "codex", "Checking restore after an interrupted save", 128, true),
         scene_agent("a3", "Check old files", "opencode", "Reading files from older versions", 48, true)};
+    WorkLogEntry plan;
+    plan.id = "plan";
+    plan.tool_name = "Plan";
+    plan.running = false;
+    plan.output = "[x] Find the cause\n[~] Fix it in parallel\n[ ] Review the changes\n[ ] Commit and open a PR";
+    live.work_logs.insert(live.work_logs.begin(), plan);
     rt->turns = {ask, reply, ask, live};
     rt->running = true;
     PendingPermission pending;

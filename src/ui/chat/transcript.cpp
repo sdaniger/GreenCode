@@ -28,17 +28,23 @@ std::string first_error_summary(const std::string& raw) {
     return line;
 }
 
+// Related rows sit on one faint tone without an outline; nothing nests in it.
+constexpr float kGroupRadius = 10.f;
+Color group_surface(const Theme& tk) {
+    return tk.foreground.with_alpha(tk.variant == ThemeVariant::Dark ? 0.035f : 0.028f);
+}
+
 // kColumnMax, kTurnGap, kContentPadTop, kUserPadX/Y, kThinkingStripH and
 // kErrorPad live in internal.hpp: selection.cpp hit-testing shares them.
 constexpr float kContentPadBottom = 28.f;
 constexpr float kUserMaxWidthRatio = 0.78f;
 constexpr float kUserMaxWidthCap = 520.f;
-constexpr float kUserBubbleRadius = 18.f;
+constexpr float kUserBubbleRadius = 10.f;
 constexpr float kUserImageChipH = 24.f;
 constexpr float kActionH = 22.f;
-constexpr float kEditedHeaderH = 56.f;
-constexpr float kEditedRowH = 42.f;
-constexpr float kEditedPadX = 2.f;
+constexpr float kEditedHeaderH = 44.f;
+constexpr float kEditedRowH = 34.f;
+constexpr float kEditedPadX = 14.f;
 constexpr size_t kInlineDiffMaxLines = 24;
 
 std::string edited_diff_key(size_t turn_idx, const std::string& path) {
@@ -128,21 +134,33 @@ float measure_edited_files_card(IRenderer& r, ChatCtx& ctx, const TranscriptTurn
     return h;
 }
 // Recovery-button strip reserved at the bottom of the LAST error annotation:
-// 20px buttons with an 8px bottom inset (the gap above them is kErrorPad).
-constexpr float kErrorBtnH = 20.f;
+// 24px buttons with an 8px bottom inset (the gap above them is kErrorPad).
+constexpr float kErrorBtnH = 24.f;
 constexpr float kErrorBtnPadX = 8.f;
 constexpr float kErrorBtnGap = 6.f;
 
-float error_actions_height(IRenderer& r, float inner_w, bool can_recall) {
-    const char* labels_with_recall[] = {"Copy error", "Edit & resend", "Retry",
-                                        "Change model", "Continue task"};
-    const char* labels_no_recall[] = {"Copy error", "Change model", "Continue task"};
-    const char** labels = can_recall ? labels_with_recall : labels_no_recall;
-    const size_t count = can_recall ? 5 : 3;
+struct ErrorAction {
+    HitKind kind;
+    int slot;  // index within hovered_error_action's five per turn
+    const char* label;
+};
+
+// Left to right, most useful first.
+std::vector<ErrorAction> error_actions(const AppState& st, bool can_recall) {
+    std::vector<ErrorAction> out;
+    if (can_recall) out.push_back({HitKind::ErrorRetry, 2, tr(st, "Retry", "再試行")});
+    out.push_back({HitKind::ErrorContinue, 3, tr(st, "Continue task", "作業を続ける")});
+    if (can_recall) out.push_back({HitKind::ErrorRecall, 0, tr(st, "Edit & resend", "編集して再送")});
+    out.push_back({HitKind::ErrorChangeModel, 4, tr(st, "Change model", "モデルを変更")});
+    out.push_back({HitKind::ErrorCopy, 1, tr(st, "Copy error", "エラーをコピー")});
+    return out;
+}
+
+float error_actions_height(IRenderer& r, const AppState& st, float inner_w, bool can_recall) {
     float x = 0.f;
     int rows = 1;
-    for (size_t i = 0; i < count; ++i) {
-        const float w = text_width(r, labels[i], metrics::TEXT_UI_XS, FontStyle::UiMedium) +
+    for (const ErrorAction& action : error_actions(st, can_recall)) {
+        const float w = text_width(r, action.label, metrics::TEXT_UI_SM, FontStyle::UiMedium) +
                         2.f * kErrorBtnPadX;
         if (x > 0.f && x + w > inner_w) {
             ++rows;
@@ -150,8 +168,7 @@ float error_actions_height(IRenderer& r, float inner_w, bool can_recall) {
         }
         x += w + kErrorBtnGap;
     }
-    return static_cast<float>(rows) * kErrorBtnH +
-           static_cast<float>(std::max(0, rows - 1)) * 4.f + 8.f;
+    return static_cast<float>(rows) * (kErrorBtnH + 4.f) + 4.f;
 }
 
 // Label + width of the "N images" chip shown on user turns with attachments.
@@ -176,6 +193,7 @@ uint64_t turn_content_hash(ChatCtx& ctx, const TranscriptTurn& t, size_t idx, bo
     h ^= static_cast<uint64_t>(t.work_logs_expanded) << 8;
     h ^= static_cast<uint64_t>(t.edited_files_expanded) << 15;
     h ^= static_cast<uint64_t>(running && last) << 9;
+    h ^= static_cast<uint64_t>(status_pane_open(ctx.state)) << 19;
     h ^= static_cast<uint64_t>(ctx.expanded_thinking.count(idx) != 0) << 10;
     h ^= static_cast<uint64_t>(ctx.expanded_error_details.count(idx) != 0) << 14;
     h ^= static_cast<uint64_t>(running && last && t.text.empty()) << 11;
@@ -362,7 +380,7 @@ void ensure_turn_layout(IRenderer& r, ChatCtx& ctx, size_t idx, float col_w,
         eh += kErrorPad;
         if (is_last_error) {
             const float inner_w = std::max(60.f, col_w - 2.f * kErrorPad);
-            eh += error_actions_height(r, inner_w, can_recall);
+            eh += error_actions_height(r, ctx.state, inner_w, can_recall);
         }
         L.error_h = eh;
         y += L.error_h;
@@ -398,8 +416,7 @@ void render_thinking(IRenderer& r, ChatCtx& ctx, TranscriptTurn& t, size_t idx, 
             r.draw_icon(IconId::Spinner, Rect{x, cy - icon * 0.5f, icon, icon},
                         tk.text_tertiary, ctx.anim_t * 1.15f);
             x += icon + 6.f;
-            draw_shimmer_label(r, label, x, ty, metrics::TEXT_CHAT_SM, FontStyle::UiMedium,
-                               tk.text_tertiary, tk.foreground.with_alpha(0.92f), ctx.anim_t);
+            draw_text(r, label, x, ty, metrics::TEXT_CHAT_SM, tk.text_secondary, FontStyle::UiMedium);
         } else {
             draw_text(r, label, x, ty, metrics::TEXT_CHAT_SM,
                       Color::mix(tk.text_tertiary, tk.foreground, ht * 0.85f), FontStyle::UiMedium);
@@ -448,7 +465,7 @@ void render_edited_files_card(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& 
 
     const Color add_fg = diff_add_fg(tk);
     const Color del_fg = diff_del_fg(tk);
-    r.push_quad({card.x, card.y, card.w, 1.f}, tk.border);
+    r.push_quad(card, group_surface(tk), kGroupRadius);
 
     int total_add = 0;
     int total_del = 0;
@@ -474,12 +491,12 @@ void render_edited_files_card(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& 
 
         const char* review_lbl = tr(ctx.state, "Review", "レビュー");
         const float rev_tw = text_width(r, review_lbl, 13.f, FontStyle::UiMedium);
-        const float rev_w = rev_tw + 28.f;
-        const Rect rev_btn{rx - rev_w, hcy - 15.f, rev_w, 30.f};
+        const float rev_w = rev_tw + 22.f;
+        const Rect rev_btn{rx - rev_w, hcy - 13.f, rev_w, 26.f};
         const bool rev_hov = rev_btn.intersect(view).contains(ctx.mouse);
         const float rht = r.animate_value(0xED17F100ull ^ (idx * 31u), rev_hov ? 1.f : 0.f, 22.f);
         r.push_quad(rev_btn, tk.foreground.with_alpha((dark ? 0.045f : 0.04f) + rht * 0.05f),
-                    8.f, 1.f, tk.border_heavy);
+                    6.f, 1.f, tk.border_heavy);
         draw_text(r, review_lbl, rev_btn.x + (rev_btn.w - rev_tw) * 0.5f,
                   rev_btn.y + (rev_btn.h - nat_line_h(r, 13.f, FontStyle::UiMedium)) * 0.5f,
                   13.f, tk.foreground, FontStyle::UiMedium);
@@ -501,24 +518,23 @@ void render_edited_files_card(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& 
         ctx.add_hit_clipped(undo_btn, view, HitKind::EditedFilesUndo, static_cast<uint32_t>(idx));
         rx = undo_btn.x - 8.f;
 
-        // Left: diff badge + stacked title and +A -D totals.
-        r.draw_icon(IconId::DiffBadge, Rect{card.x + kEditedPadX, hcy - 8.f, 16.f, 16.f},
-                    tk.text_tertiary);
-        const float tx = card.x + kEditedPadX + 16.f + 12.f;
+        // Left: title, then the totals on the same line.
         const std::string title = is_ja(ctx.state)
             ? std::to_string(t.edited_files.size()) + " 個のファイルを編集"
             : (t.edited_files.size() == 1
                    ? std::string("Edited 1 file")
                    : "Edited " + std::to_string(t.edited_files.size()) + " files");
-        const float title_lh = nat_line_h(r, 13.5f, FontStyle::UiMedium);
-        const float stat_lh = nat_line_h(r, 12.5f, FontStyle::UiMedium);
-        const float stack_y = hcy - (title_lh + 2.f + stat_lh) * 0.5f;
-        draw_text(r, title, tx, stack_y, 13.5f, tk.foreground, FontStyle::UiMedium);
+        float tx = card.x + kEditedPadX;
+        draw_text(r, title, tx, hcy - nat_line_h(r, 13.5f, FontStyle::UiMedium) * 0.5f, 13.5f,
+                  tk.foreground, FontStyle::UiMedium);
+        tx += text_width(r, title, 13.5f, FontStyle::UiMedium) + 12.f;
+        const float stat_y = hcy - nat_line_h(r, 12.5f, FontStyle::Ui) * 0.5f;
         const std::string add_s = "+" + std::to_string(total_add);
-        const std::string del_s = "-" + std::to_string(total_del);
-        draw_text(r, add_s, tx, stack_y + title_lh + 2.f, 12.5f, add_fg, FontStyle::UiMedium);
-        const float add_w = text_width(r, add_s, 12.5f, FontStyle::UiMedium);
-        draw_text(r, del_s, tx + add_w + 8.f, stack_y + title_lh + 2.f, 12.5f, del_fg, FontStyle::UiMedium);
+        draw_text(r, add_s, tx, stat_y, 12.5f, add_fg, FontStyle::Ui);
+        if (total_del > 0)
+            draw_text(r, "-" + std::to_string(total_del),
+                      tx + text_width(r, add_s, 12.5f, FontStyle::Ui) + 6.f, stat_y, 12.5f, del_fg,
+                      FontStyle::Ui);
 
         const Rect header_toggle{card.x, hy, std::max(0.f, rx - card.x), kEditedHeaderH};
         ctx.add_hit_clipped(header_toggle, view, HitKind::EditedFilesToggle, static_cast<uint32_t>(idx));
@@ -533,8 +549,8 @@ void render_edited_files_card(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& 
         const bool is_last_row = (fi + 1 == t.edited_files.size());
         const bool row_vis = !(ry + kEditedRowH < view.y || ry > view.y + view.h);
         if (row_vis) {
-            r.push_line(Point{card.x + 1.f, ry}, Point{card.right() - 1.f, ry}, 1.f,
-                        fi == 0 ? tk.border : tk.border_light);
+            r.push_line(Point{card.x + kEditedPadX, ry}, Point{card.right() - kEditedPadX, ry}, 1.f,
+                        tk.border_light);
             const float rcy = ry + kEditedRowH * 0.5f;
 
             // Right controls packed right-to-left.
@@ -548,28 +564,27 @@ void render_edited_files_card(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& 
                                 static_cast<uint32_t>(idx), f.path);
             rx = fchev.x - 6.f;
 
-            const Rect fbtn{rx - 24.f, rcy - 12.f, 24.f, 24.f};
-            const bool fbtn_hov = fbtn.intersect(view).contains(ctx.mouse);
-            r.draw_icon(IconId::Folder, Rect{fbtn.x + 5.f, fbtn.y + 5.f, 14.f, 14.f},
-                        fbtn_hov ? tk.foreground : tk.text_tertiary);
-            ctx.add_hit_clipped(fbtn, view, HitKind::EditedFileReveal,
-                                static_cast<uint32_t>(idx), f.path);
-            rx = fbtn.x - 10.f;
-
             const std::string add_s = "+" + std::to_string(f.additions);
             const std::string del_s = f.deletions > 0 ? "-" + std::to_string(f.deletions) : "";
             const float del_w = text_width(r, del_s, 13.f, FontStyle::Ui);
             const float add_w = text_width(r, add_s, 13.f, FontStyle::Ui);
             const float stat_y = rcy - nat_line_h(r, 13.f, FontStyle::Ui) * 0.5f;
             draw_text(r, del_s, rx - del_w, stat_y, 13.f, del_fg, FontStyle::Ui);
-            rx -= del_w + 6.f;
+            if (del_w > 0.f) rx -= del_w + 6.f;
             draw_text(r, add_s, rx - add_w, stat_y, 13.f, add_fg, FontStyle::Ui);
-            rx -= add_w + 14.f;
+            rx -= add_w + 8.f;
 
-            // Left: </> icon + relative path (underline on hover only).
-            r.draw_icon(IconId::Code, Rect{card.x + kEditedPadX, rcy - 7.f, 14.f, 14.f},
-                        tk.text_tertiary);
-            const float px = card.x + kEditedPadX + 14.f + 10.f;
+            const Rect fbtn{rx - 24.f, rcy - 12.f, 24.f, 24.f};
+            const bool fbtn_hov = fbtn.intersect(view).contains(ctx.mouse);
+            if (Rect{card.x, ry, card.w, kEditedRowH}.intersect(view).contains(ctx.mouse))
+                r.draw_icon(IconId::Folder, Rect{fbtn.x + 5.f, fbtn.y + 5.f, 14.f, 14.f},
+                            fbtn_hov ? tk.foreground : tk.text_tertiary);
+            ctx.add_hit_clipped(fbtn, view, HitKind::EditedFileReveal,
+                                static_cast<uint32_t>(idx), f.path);
+            rx = fbtn.x - 8.f;
+
+            // Left: relative path (underline on hover only).
+            const float px = card.x + kEditedPadX;
             const float avail_w = std::max(40.f, rx - px);
             const std::string shown_path = ellipsize_text(r, f.path, avail_w, 13.5f, FontStyle::Ui);
             const float path_w = text_width(r, shown_path, 13.5f, FontStyle::Ui);
@@ -662,7 +677,7 @@ void render_turn(IRenderer& r, ChatCtx& ctx, size_t idx, Point origin, float col
         const Rect row_hover_rc{origin.x, origin.y, col_w, L.height};
         const bool user_hov = row_hover_rc.intersect(view).contains(ctx.mouse);
         const float uht = r.animate_value(0x05E2C099ull ^ (idx * 131u), user_hov ? 1.f : 0.f, 20.f);
-        r.push_quad(card, tk.user_msg_bg, kUserBubbleRadius, 0.5f, tk.border_light);
+        r.push_quad(card, tk.user_msg_bg, kUserBubbleRadius);
         if (!t.text.empty() && card.x - 26.f >= origin.x) {
             const Rect copy_btn{card.x - 26.f, card.y + (card.h - kActionH) * 0.5f, kActionH, kActionH};
             const bool copy_hov = copy_btn.intersect(view).contains(ctx.mouse);
@@ -725,8 +740,8 @@ void render_turn(IRenderer& r, ChatCtx& ctx, size_t idx, Point origin, float col
             }
         }
         const float wy = cy - nat_line_h(r, 13.f, FontStyle::UiMedium) * 0.5f;
-        draw_shimmer_label(r, wait_lbl, origin.x + 2.f + sp + 7.f, wy, 13.f, FontStyle::UiMedium,
-                           tk.text_tertiary, tk.foreground.with_alpha(0.92f), ctx.anim_t);
+        draw_text(r, wait_lbl, origin.x + 2.f + sp + 7.f, wy, 13.f, tk.text_secondary,
+                  FontStyle::UiMedium);
     }
     if (!t.thinking.empty() && L.thinking_h > 0.f) {
         render_thinking(r, ctx, t, idx, Point{origin.x, origin.y + L.thinking_y}, col_w, view, L);
@@ -748,13 +763,11 @@ void render_turn(IRenderer& r, ChatCtx& ctx, size_t idx, Point origin, float col
     ctx.sel_render_turn = std::string::npos;
     ctx.sel_render_block = std::string::npos;
     if (L.worklog_live && !t.text.empty() && L.streaming_tip.x >= 0.f) {
-        r.request_animation_tick();
-        const float pulse = 0.28f + 0.60f * (0.5f + 0.5f * std::sin(ctx.anim_t * 4.8f));
         const float d = 6.5f;
         const float ox = origin.x + L.streaming_tip.x;
         const float oy = origin.y + L.streaming_tip.y;
         if (oy + d >= view.y && oy <= view.y + view.h) {
-            r.push_quad(Rect{ox, oy, d, d}, tk.foreground.with_alpha(pulse), d * 0.5f);
+            r.push_quad(Rect{ox, oy, d, d}, tk.text_tertiary, d * 0.5f);
         }
     }
     if (L.edited_files_y >= 0.f && !t.edited_files.empty()) {
@@ -763,9 +776,9 @@ void render_turn(IRenderer& r, ChatCtx& ctx, size_t idx, Point origin, float col
     }
     if (L.error_y >= 0.f) {
         const Rect box{origin.x, origin.y + L.error_y, col_w, L.error_h};
-        r.push_quad(box, tk.destructive.with_alpha(0.06f), metrics::RADIUS_MD, 1.f, tk.destructive.with_alpha(0.28f));
+        r.push_quad({box.x, box.y, box.w, 1.f}, tk.border);
         float ey = box.y + kErrorPad;
-        r.draw_icon(IconId::AlertCircle, Rect{box.x + kErrorPad, ey + 2.f, 15.f, 15.f}, tk.destructive);
+        draw_thread_state(r, ThreadState::Failed, Rect{box.x + kErrorPad, ey + 2.f, 14.f, 14.f});
         draw_text(r, tr(ctx.state, "Task interrupted", "タスクが中断されました"),
                   box.x + kErrorPad + 22.f, ey + 1.f, metrics::TEXT_CHAT_SM, tk.foreground, FontStyle::UiSemiBold);
         ey += 24.f;
@@ -825,59 +838,40 @@ void render_turn(IRenderer& r, ChatCtx& ctx, size_t idx, Point origin, float col
             const bool can_recall = recovery.anchor_valid &&
                                     recovery.user_turn != std::string::npos &&
                                     recovery.user_turn < rt->turns.size();
-            const float btn_size = metrics::TEXT_UI_XS;
-            struct ErrBtn {
-                const char* label;
-                HitKind kind;
-                std::string payload;
-                int slot;
-                bool primary;
-            };
-            std::vector<ErrBtn> btns;
-            btns.push_back({"Copy error", HitKind::ErrorCopy, t.error, 1, false});
-            if (can_recall) {
-                btns.push_back({"Edit & resend", HitKind::ErrorRecall, rt->turns[recovery.user_turn].text, 0, false});
-                btns.push_back({"Retry", HitKind::ErrorRetry, rt->turns[recovery.user_turn].text, 2, false});
-            }
-            btns.push_back({"Change model", HitKind::ErrorChangeModel, "", 4, false});
-            btns.push_back({"Continue task", HitKind::ErrorContinue, "", 3, true});
-
-            // Pack right-to-left, wrapping upward if the card is narrow.
-            float x = box.x + box.w - kErrorPad;
-            float row_y = box.y + box.h - 8.f - kErrorBtnH;
-            const float min_x = box.x + kErrorPad;
-            for (const ErrBtn& eb : btns) {
-                const float tw = text_width(r, eb.label, btn_size, FontStyle::UiMedium);
+            const std::vector<ErrorAction> actions = error_actions(ctx.state, can_recall);
+            const float left = box.x + kErrorPad;
+            const float inner_w = std::max(60.f, col_w - 2.f * kErrorPad);
+            float x = left;
+            float by = box.bottom() - error_actions_height(r, ctx.state, inner_w, can_recall);
+            for (const ErrorAction& action : actions) {
+                const float tw = text_width(r, action.label, metrics::TEXT_UI_SM, FontStyle::UiMedium);
                 const float w = tw + 2.f * kErrorBtnPadX;
-                if (x < box.x + box.w - kErrorPad && x - w < min_x) {
-                    x = box.x + box.w - kErrorPad;
-                    row_y -= (kErrorBtnH + 4.f);
+                if (x > left && x + w > left + inner_w) {
+                    x = left;
+                    by += kErrorBtnH + 4.f;
                 }
-                x -= w;
-                const Rect btn{x, row_y, w, kErrorBtnH};
-                x -= kErrorBtnGap;
-                const bool hot = ctx.hovered_error_action == static_cast<int>(idx) * 5 + eb.slot;
-                const bool is_change_model = (eb.kind == HitKind::ErrorChangeModel);
-                const uint64_t ekey = 0xE8800000ull ^ (idx * 31u + static_cast<uint64_t>(eb.slot));
-                const float eht = r.animate_value(ekey, hot ? 1.f : 0.f, 22.f);
-                if (eb.primary) {
-                    r.push_quad(btn,
-                                Color::mix(tk.destructive.with_alpha(0.16f), tk.destructive.with_alpha(0.26f), eht),
-                                metrics::RADIUS_SM, 1.f, tk.destructive.with_alpha(0.38f));
-                } else if (is_change_model) {
-                    r.push_quad(btn, Color::mix(tk.btn_secondary_bg, tk.list_hover, eht),
-                                metrics::RADIUS_SM, 1.f, tk.border);
-                } else {
-                    r.push_quad(btn, Color::mix(tk.foreground.with_alpha(0.04f), tk.list_hover, eht),
-                                metrics::RADIUS_SM, eht > 0.05f ? 0.5f : 0.f, tk.border.mul_alpha(eht));
-                }
-                draw_text(r, eb.label, btn.x + (btn.w - tw) * 0.5f,
-                          btn.y + (btn.h - nat_line_h(r, btn_size, FontStyle::UiMedium)) * 0.5f,
-                          btn_size,
-                          eb.primary ? tk.destructive
-                                     : (is_change_model || hot ? tk.foreground : tk.text_secondary),
+                const Rect btn{x, by, w, kErrorBtnH};
+                x += w + kErrorBtnGap;
+                const bool first = &action == &actions.front();
+                const bool hot = ctx.hovered_error_action == static_cast<int>(idx) * 5 + action.slot;
+                const float eht = r.animate_value(
+                    0xE8800000ull ^ (idx * 31u + static_cast<uint64_t>(action.slot)), hot ? 1.f : 0.f, 22.f);
+                // Recovering is the next step, unless a new message is being typed.
+                const bool next = first && !ctx.state.composer_has_text;
+                r.push_quad(btn, next    ? Color::mix(tk.accent, tk.on_accent(), 0.10f * eht)
+                                 : first ? Color::mix(tk.btn_secondary_bg, tk.list_hover, eht)
+                                         : tk.list_hover.mul_alpha(eht),
+                            6.f, first && !next ? 1.f : 0.f, tk.border_heavy);
+                draw_text(r, action.label, btn.x + kErrorBtnPadX,
+                          btn.y + (btn.h - nat_line_h(r, metrics::TEXT_UI_SM, FontStyle::UiMedium)) * 0.5f,
+                          metrics::TEXT_UI_SM,
+                          next ? tk.on_accent() : first || hot ? tk.foreground : tk.text_secondary,
                           FontStyle::UiMedium);
-                ctx.add_hit_clipped(btn, view, eb.kind, static_cast<uint32_t>(idx), eb.payload);
+                std::string payload;
+                if (action.kind == HitKind::ErrorCopy) payload = t.error;
+                if (action.kind == HitKind::ErrorRetry || action.kind == HitKind::ErrorRecall)
+                    payload = rt->turns[recovery.user_turn].text;
+                ctx.add_hit_clipped(btn, view, action.kind, static_cast<uint32_t>(idx), std::move(payload));
             }
         }
     }
@@ -993,10 +987,23 @@ std::string subagent_backend_label(std::string_view backend) {
 }
 
 constexpr float kSubagentHeaderH = 34.f;
-constexpr float kSubagentRowH = 44.f;
-constexpr float kSubagentStatusH = 24.f;
-constexpr float kSubagentPadX = 2.f;
+constexpr float kSubagentPadX = 14.f;
 constexpr size_t kSubagentPreviewMaxLines = 16;
+
+std::string subagent_title(const WorkLogEntry& e) {
+    if (!e.subagent_role.empty()) return e.subagent_role;
+    return !e.summary.empty() ? e.summary : subagent_backend_label(e.subagent_backend);
+}
+
+// Second line of a row: what it is doing now, or what came out of it.
+std::string subagent_detail(const WorkLogEntry& e) {
+    if (e.running) return e.subagent_status_line;
+    const std::string result = first_error_summary(e.output);
+    if (!result.empty()) return result;
+    return e.summary == subagent_title(e) ? std::string{} : e.summary;
+}
+
+float subagent_row_h(const WorkLogEntry& e) { return subagent_detail(e).empty() ? 40.f : 54.f; }
 
 float measure_subagent_preview_h(IRenderer& r, const WorkLogEntry& e, float col_w) {
     const float mono_lh = nat_line_h(r, metrics::TEXT_UI_XS, FontStyle::Mono) + 3.f;
@@ -1022,8 +1029,7 @@ float measure_subagent_cards(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& t
     if (subs.empty()) return 0.f;
     float h = (subs.size() >= 2) ? kSubagentHeaderH : 0.f;
     for (const WorkLogEntry* e : subs) {
-        h += kSubagentRowH;
-        if (e->running && !e->subagent_status_line.empty()) h += kSubagentStatusH;
+        h += subagent_row_h(*e);
         if (ctx.expanded_outputs.count(e->id) != 0) h += measure_subagent_preview_h(r, *e, col_w);
     }
     return h;
@@ -1034,9 +1040,9 @@ void render_subagent_cards(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& t, 
     const auto subs = collect_subagents(t);
     if (subs.empty() || card_h <= 0.f) return;
     const Theme& tk = r.theme();
-    const bool dark = tk.variant == ThemeVariant::Dark;
     const Rect card{origin.x, origin.y, col_w, card_h};
     if (card.bottom() < view.y || card.y > view.y + view.h) return;
+    r.push_quad(card, group_surface(tk), kGroupRadius);
     float ry = card.y;
     const bool ja = is_ja(ctx.state);
     if (subs.size() >= 2) {
@@ -1055,10 +1061,9 @@ void render_subagent_cards(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& t, 
                     ? std::to_string(running_n) + " 件実行中"
                     : std::to_string(running_n) + " running";
                 const float rw = text_width(r, rs, metrics::TEXT_UI_XS, FontStyle::UiMedium);
-                draw_shimmer_label(r, rs, card.right() - kSubagentPadX - rw,
-                                   hcy - nat_line_h(r, metrics::TEXT_UI_XS, FontStyle::UiMedium) * 0.5f,
-                                   metrics::TEXT_UI_XS, FontStyle::UiMedium,
-                                   tk.text_tertiary, tk.foreground.with_alpha(0.92f), ctx.anim_t);
+                draw_text(r, rs, card.right() - kSubagentPadX - rw,
+                          hcy - nat_line_h(r, metrics::TEXT_UI_XS, FontStyle::UiMedium) * 0.5f,
+                          metrics::TEXT_UI_XS, tk.text_secondary, FontStyle::UiMedium);
             }
         }
         ry += kSubagentHeaderH;
@@ -1070,16 +1075,17 @@ void render_subagent_cards(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& t, 
         const bool expanded = ctx.expanded_outputs.count(e.id) != 0;
         const bool is_last = (si + 1 == subs.size());
         const bool draw_top_rule = (si > 0 || subs.size() >= 2);
-        const bool has_status = e.running && !e.subagent_status_line.empty();
+        const std::string detail = subagent_detail(e);
+        const float row_h = subagent_row_h(e);
 
-        if (ry + kSubagentRowH >= view.y && ry <= view.y + view.h) {
+        if (ry + row_h >= view.y && ry <= view.y + view.h) {
             if (draw_top_rule) {
-                r.push_line(Point{card.x + 1.f, ry}, Point{card.right() - 1.f, ry}, 1.f,
-                            si == 0 ? tk.border : tk.border_light);
+                r.push_line(Point{card.x + kSubagentPadX, ry}, Point{card.right() - kSubagentPadX, ry}, 1.f,
+                            tk.border_light);
             }
-            const float rcy = ry + kSubagentRowH * 0.5f;
+            const float rcy = detail.empty() ? ry + row_h * 0.5f : ry + 19.f;  // first line
 
-            // Right side packed right-to-left: [chevron] [Open ↗] [steps · duration]
+            // Right side packed right-to-left: [chevron] [Open ↗] [steps · duration] [agent]
             float rx = card.right() - kSubagentPadX + 4.f;
             const Rect chev_btn{rx - 22.f, rcy - 11.f, 22.f, 22.f};
             const bool chev_hov = chev_btn.intersect(view).contains(ctx.mouse);
@@ -1094,8 +1100,7 @@ void render_subagent_cards(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& t, 
                 const float ow = text_width(r, open_lbl, metrics::TEXT_UI_XS, FontStyle::UiMedium) + 14.f;
                 const Rect obtn{rx - ow, rcy - 11.f, ow, 22.f};
                 const bool ohov = obtn.intersect(view).contains(ctx.mouse);
-                r.push_quad(obtn, tk.foreground.with_alpha(ohov ? 0.10f : 0.045f), 6.f, 1.f,
-                            ohov ? tk.border_heavy : tk.border);
+                if (ohov) r.push_quad(obtn, tk.list_hover, 6.f);
                 draw_text(r, open_lbl, obtn.x + 7.f,
                           obtn.y + (obtn.h - nat_line_h(r, metrics::TEXT_UI_XS, FontStyle::UiMedium)) * 0.5f,
                           metrics::TEXT_UI_XS, ohov ? tk.foreground : tk.text_secondary,
@@ -1124,80 +1129,52 @@ void render_subagent_cards(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& t, 
             if (!meta_txt.empty()) {
                 const float mw = text_width(r, meta_txt, metrics::TEXT_UI_XS, FontStyle::Ui);
                 const float my = rcy - nat_line_h(r, metrics::TEXT_UI_XS, FontStyle::Ui) * 0.5f;
-                if (e.running) {
-                    draw_shimmer_label(r, meta_txt, rx - mw, my, metrics::TEXT_UI_XS, FontStyle::Ui,
-                                       tk.text_tertiary, tk.foreground.with_alpha(0.90f), ctx.anim_t);
-                } else {
-                    draw_text(r, meta_txt, rx - mw, my, metrics::TEXT_UI_XS, tk.text_tertiary, FontStyle::Ui);
-                }
+                draw_text(r, meta_txt, rx - mw, my, metrics::TEXT_UI_XS, tk.text_tertiary, FontStyle::Ui);
                 rx -= mw + 12.f;
             }
 
-            // Left side: [status icon] [badge] [Subagent pill] [role] [harness]
-            float x = card.x + kSubagentPadX;
-            const Rect sicon{x, rcy - 6.5f, 13.f, 13.f};
-            if (e.running) {
-                r.draw_icon(IconId::Spinner, sicon, tk.text_secondary, ctx.anim_t * 1.15f);
-            } else if (e.is_error) {
-                r.draw_icon(IconId::AlertCircle, sicon, tk.destructive);
-            } else {
-                r.draw_icon(IconId::Check, sicon, tk.text_secondary);
-            }
-            x = sicon.right() + 9.f;
-
             const std::string backend = e.subagent_backend.empty() ? "native" : e.subagent_backend;
-            const Color bcol = subagent_backend_color(tk, backend);
-            r.draw_provider_badge(backend, Rect{x, rcy - 7.f, 14.f, 14.f}, bcol);
-            x += 14.f + 8.f;
-
-            if (subs.size() == 1) {  // several share one "Subagents" heading instead
-                const char* tag_lbl = "Subagent";
-                const float tag_tw = text_width(r, tag_lbl, metrics::TEXT_UI_2XS, FontStyle::UiMedium);
-                const Rect tag_rc{x, rcy - 9.f, tag_tw + 12.f, 18.f};
-                r.push_quad(tag_rc, tk.foreground.with_alpha(dark ? 0.065f : 0.055f), 9.f, 0.5f,
-                            tk.border_light);
-                draw_text(r, tag_lbl, tag_rc.x + 6.f,
-                          tag_rc.y + (tag_rc.h - nat_line_h(r, metrics::TEXT_UI_2XS, FontStyle::UiMedium)) * 0.5f,
-                          metrics::TEXT_UI_2XS, tk.text_secondary, FontStyle::UiMedium);
-                x = tag_rc.right() + 8.f;
-            }
-
-            const std::string role_lbl = !e.subagent_role.empty()
-                ? e.subagent_role
-                : (!e.summary.empty() ? e.summary : subagent_backend_label(backend));
             const std::string harness_lbl = subagent_backend_label(backend);
             const float hw = text_width(r, harness_lbl, metrics::TEXT_UI_XS, FontStyle::Ui);
-            const bool show_harness = (rx - x > hw + 68.f);
-            const float role_max = std::max(28.f, rx - x - (show_harness ? hw + 10.f : 0.f));
-            const std::string role_shown = ellipsize_text(r, role_lbl, role_max, 13.f, FontStyle::UiMedium);
-            const float rw = text_width(r, role_shown, 13.f, FontStyle::UiMedium);
-            draw_text(r, role_shown, x, rcy - nat_line_h(r, 13.f, FontStyle::UiMedium) * 0.5f,
-                      13.f, tk.foreground, FontStyle::UiMedium);
-            x += rw + 8.f;
-            if (show_harness && x + hw <= rx) {
-                draw_text(r, harness_lbl, x, rcy - nat_line_h(r, metrics::TEXT_UI_XS, FontStyle::Ui) * 0.5f,
+            if (rx - card.x > hw + 200.f) {
+                rx -= hw;
+                draw_text(r, harness_lbl, rx, rcy - nat_line_h(r, metrics::TEXT_UI_XS, FontStyle::Ui) * 0.5f,
                           metrics::TEXT_UI_XS, tk.text_tertiary, FontStyle::Ui);
+                rx -= 6.f;
+            }
+            rx -= 13.f;
+            r.draw_provider_badge(backend, Rect{rx, rcy - 6.5f, 13.f, 13.f},
+                                  subagent_backend_color(tk, backend));
+            rx -= 12.f;
+
+            // Left side: [state mark] ["Subagent" when alone] [role], detail underneath
+            float x = card.x + kSubagentPadX;
+            draw_thread_state(r, e.running    ? ThreadState::Running
+                                 : e.is_error ? ThreadState::Failed
+                                              : ThreadState::Done,
+                              Rect{x, rcy - 6.5f, 13.f, 13.f});
+            x += 13.f + 10.f;
+            const float text_x = x;
+            if (subs.size() == 1) {  // several share one "Subagents" heading instead
+                const char* tag = tr(ctx.state, "Subagent", "サブエージェント");
+                draw_text(r, tag, x, rcy - nat_line_h(r, 13.f, FontStyle::Ui) * 0.5f, 13.f,
+                          tk.text_tertiary, FontStyle::Ui);
+                x += text_width(r, tag, 13.f, FontStyle::Ui) + 8.f;
+            }
+            draw_text(r, ellipsize_text(r, subagent_title(e), std::max(28.f, rx - x), 13.f, FontStyle::UiMedium),
+                      x, rcy - nat_line_h(r, 13.f, FontStyle::UiMedium) * 0.5f, 13.f, tk.foreground,
+                      FontStyle::UiMedium);
+            if (!detail.empty()) {
+                draw_text(r, ellipsize_text(r, detail, std::max(40.f, card.right() - kSubagentPadX - text_x),
+                                            metrics::TEXT_UI_SM, FontStyle::Ui),
+                          text_x, ry + 29.f, metrics::TEXT_UI_SM, tk.text_secondary, FontStyle::Ui);
             }
 
             // Clicking the left row body also toggles preview expansion.
-            const Rect row_hit{card.x, ry, std::max(0.f, rx - card.x), kSubagentRowH};
+            const Rect row_hit{card.x, ry, std::max(0.f, rx - card.x), row_h};
             ctx.add_hit_clipped(row_hit, view, HitKind::ToggleToolOutput, 0, e.id);
         }
-        ry += kSubagentRowH;
-
-        if (has_status) {
-            if (ry + kSubagentStatusH >= view.y && ry <= view.y + view.h) {
-                r.push_quad(Rect{card.x + kSubagentPadX + 5.f, ry + 2.f, 2.f, kSubagentStatusH - 6.f},
-                            tk.border_heavy, 1.f);
-                const std::string snip = ellipsize_text(
-                    r, e.subagent_status_line, std::max(40.f, col_w - 2.f * kSubagentPadX - 18.f),
-                    metrics::TEXT_UI_XS, FontStyle::Mono);
-                draw_text(r, snip, card.x + kSubagentPadX + 16.f,
-                          ry + (kSubagentStatusH - nat_line_h(r, metrics::TEXT_UI_XS, FontStyle::Mono)) * 0.5f - 1.f,
-                          metrics::TEXT_UI_XS, tk.text_tertiary, FontStyle::Mono);
-            }
-            ry += kSubagentStatusH;
-        }
+        ry += row_h;
 
         if (expanded) {
             const float ph = measure_subagent_preview_h(r, e, col_w);

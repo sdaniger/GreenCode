@@ -1,5 +1,5 @@
-// Toast stack: bottom-right floating cards with semantic accent stripes,
-// subtle shadow, close buttons, and 4s auto-expiry (pruned by
+// Toast stack: bottom-right floating notes with the thread's state mark,
+// close buttons, and 4s auto-expiry (pruned by
 // AppState::poll_agent_events; expired toasts are also skipped here).
 
 #include "internal.hpp"
@@ -26,7 +26,7 @@ void ShellView::Impl::render_toasts(IRenderer& r) {
         ++shown;
 
         const float card_w = std::min(shell::kToastWidth, vp.w - 2.f * shell::kToastMargin);
-        const float card_h = toast.detail.empty() ? 54.f : 74.f;
+        const float card_h = toast.detail.empty() ? 38.f : 58.f;
         y -= card_h;
         const Rect card{vp.w - shell::kToastMargin - card_w, y, card_w, card_h};
         y -= shell::kToastGap;
@@ -38,12 +38,14 @@ void ShellView::Impl::render_toasts(IRenderer& r) {
         const float appear = r.animate_value_from(appear_key, 1.f, 0.f, 26.f);
         const FadeSlide layer(r, appear, 16.f, 0.f);
 
-        const Color accent = toast.is_error ? tk.destructive : tk.success;
-        const Color border =
-            toast.is_error ? tk.destructive.with_alpha(0.35f) : tk.popover_border;
-        r.push_quad(card, tk.popover_bg, metrics::RADIUS_XL, 1.f, border, 10.f);
-        // Semantic accent stripe on the left edge.
-        r.push_quad({card.x + 1.f, card.y + 10.f, 3.f, card.h - 20.f}, accent, 1.5f);
+        r.push_quad(card, tk.popover_bg, metrics::RADIUS_LG, 1.f, tk.popover_border, 10.f);
+        float text_x = card.x + 14.f;
+        const std::optional<ThreadState> mark =
+            toast.is_error ? std::optional(ThreadState::Failed) : toast.state;
+        if (mark) {
+            draw_thread_state(r, *mark, {text_x, card.y + 11.f, 14.f, 14.f});
+            text_x += 22.f;
+        }
 
         // L15: optional action button (snooze-toast Undo), rendered as a text
         // pill immediately left of the close button. Toasts without a
@@ -58,18 +60,18 @@ void ShellView::Impl::render_toasts(IRenderer& r) {
             action_rc = {card.right() - 30.f - 6.f - pill_w, card.y + 8.f, pill_w, 20.f};
             action_reserve = pill_w + 6.f;
         }
-        const float title_w = std::max(0.f, card.w - 56.f - action_reserve);
+        const float title_w = std::max(0.f, card.right() - 40.f - action_reserve - text_x);
 
         r.push_clipped_text(
             shell::ellipsize(r, toast.title, title_w, metrics::TEXT_UI,
                              FontStyle::UiMedium),
-            {card.x + 16.f, card.y + 8.f, title_w, 20.f}, metrics::TEXT_UI,
+            {text_x, card.y + 8.f, title_w, 20.f}, metrics::TEXT_UI,
             tk.foreground, FontStyle::UiMedium, true);
         if (!toast.detail.empty()) {
             r.push_clipped_text(
-                shell::ellipsize(r, toast.detail, card.w - 32.f, metrics::TEXT_UI_SM,
+                shell::ellipsize(r, toast.detail, card.right() - 16.f - text_x, metrics::TEXT_UI_SM,
                                  FontStyle::Ui),
-                {card.x + 16.f, card.y + 28.f, card.w - 32.f, card.h - 34.f},
+                {text_x, card.y + 28.f, card.right() - 16.f - text_x, card.h - 34.f},
                 metrics::TEXT_UI_SM, tk.text_secondary, FontStyle::Ui, false);
         }
 
@@ -78,7 +80,7 @@ void ShellView::Impl::render_toasts(IRenderer& r) {
             if (over) r.push_quad(action_rc, tk.list_hover, metrics::RADIUS_SM);
             r.push_clipped_text(action->label,
                                 {action_rc.x + 8.f, action_rc.y, action_rc.w - 16.f, action_rc.h},
-                                metrics::TEXT_UI_SM, over ? tk.foreground : tk.accent,
+                                metrics::TEXT_UI_SM, over ? tk.foreground : tk.text_secondary,
                                 FontStyle::UiMedium, true);
         }
 
@@ -116,6 +118,9 @@ bool ShellView::Impl::event_toasts(const InputEvent& ev) {
                 switch (action->kind) {
                     case ToastActionKind::UnsnoozeThread:
                         (void)unsnooze_thread(state, action->target_id);
+                        break;
+                    case ToastActionKind::OpenThread:
+                        state.open_thread(action->target_id);
                         break;
                 }
             }

@@ -60,6 +60,11 @@ enum class SettingsTab : uint8_t {
     Appearance,
 };
 
+// What a thread asks of the user, in the order the sidebar lists it. Every
+// place that shows a thread (sidebar, tabs, toasts) uses this and
+// draw_thread_state, so a mark always means the same thing.
+enum class ThreadState : uint8_t { NeedsYou, Failed, Running, Review, Done };
+
 struct TabItem {
     std::string session_id;
     std::string title;
@@ -73,6 +78,7 @@ struct ToastItem {
     std::string title;
     std::string detail;
     bool is_error = false;
+    std::optional<ThreadState> state;  // set when the toast is about a thread
     uint64_t expires_at_ms = 0;
 };
 
@@ -171,6 +177,13 @@ struct SideChatComposerRequest {
 };
 
 class AppState;
+ThreadState thread_state(const AppState& st, const SessionMeta& meta);
+ThreadState thread_state(const AppState& st, const std::string& session_id);
+const char* thread_state_label(const AppState& st, ThreadState state);
+// Marks differ by shape, not only by colour; colour is kept for the two states
+// that need the user (NeedsYou, Failed).
+void draw_thread_state(IRenderer& r, ThreadState state, Rect box);
+
 // Developer capture only (scripts/ui_capture.sh); see capture_scene.cpp.
 void load_capture_scene(AppState& st, std::string_view scene);
 
@@ -200,7 +213,8 @@ public:
     float sidebar_width = metrics::SIDEBAR_DEFAULT_WIDTH;
     bool right_dock_open = true;
     float right_dock_width = metrics::INSPECTOR_DEFAULT_WIDTH;
-    RightTab right_tab = RightTab::Explorer;
+    RightTab right_tab = RightTab::Plan;  // the Status pane
+    bool composer_has_text = false;       // then Send is the next action, not Review
 
     // Overlays
     bool command_palette_open = false;
@@ -233,7 +247,7 @@ public:
     uint64_t next_toast_id = 1;
 
     // Right-dock tabs and file tabs (one per opened file); preview_file is the active one.
-    std::vector<RightTab> open_right_tabs = {RightTab::Launcher};
+    std::vector<RightTab> open_right_tabs = {RightTab::Plan};
     std::vector<std::filesystem::path> open_files;
     std::optional<std::filesystem::path> preview_file;
     std::optional<std::string> pending_diff_file;
@@ -323,6 +337,11 @@ public:
     bool poll_agent_events();
     bool any_running() const noexcept;
 };
+
+// The Status pane already lists the plan, so the chat leaves it out.
+inline bool status_pane_open(const AppState& st) {
+    return st.right_dock_open && st.right_tab == RightTab::Plan;
+}
 
 inline bool is_ja(const AppState& st) noexcept { return is_ja(st.cfg); }
 inline const char* tr(const AppState& st, const char* en, const char* ja_s) noexcept {

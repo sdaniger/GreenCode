@@ -26,6 +26,6 @@ JSON
     perl -e 'alarm 20; exec @ARGV' "$bin" --cwd "$work/sample-app"  # macOS has no timeout(1)
 }
 for theme in dark light; do
-  for scene in new working done; do shoot "$scene" "$theme"; done
+  for scene in new working done failed; do shoot "$scene" "$theme"; done
   shoot working "$theme" 760
 done

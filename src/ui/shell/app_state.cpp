@@ -4245,6 +4245,60 @@ void AppState::toggle_theme() {
 // Toast actions (L15) — registry backed, see the ToastBook above.
 // ---------------------------------------------------------------------------
 
+ThreadState thread_state(const AppState& st, const SessionMeta& meta) {
+    const auto it = st.runtimes.find(meta.id);
+    if (it != st.runtimes.end() && it->second) {
+        const ThreadRuntime& rt = *it->second;
+        if (rt.pending_permission || rt.pending_question) return ThreadState::NeedsYou;
+        if (rt.running) return ThreadState::Running;
+    }
+    if (meta.failed) return ThreadState::Failed;
+    return meta.unread ? ThreadState::Review : ThreadState::Done;
+}
+
+ThreadState thread_state(const AppState& st, const std::string& session_id) {
+    if (const SessionMeta* meta = find_session(st, session_id)) return thread_state(st, *meta);
+    return ThreadState::Done;
+}
+
+const char* thread_state_label(const AppState& st, ThreadState state) {
+    switch (state) {
+        case ThreadState::NeedsYou: return tr(st, "Needs you", "要確認");
+        case ThreadState::Failed: return tr(st, "Failed", "失敗");
+        case ThreadState::Running: return tr(st, "Running", "実行中");
+        case ThreadState::Review: return tr(st, "Ready to review", "レビュー待ち");
+        case ThreadState::Done: break;
+    }
+    return tr(st, "Done", "完了");
+}
+
+void draw_thread_state(IRenderer& r, ThreadState state, Rect box) {
+    const Theme& tk = r.theme();
+    switch (state) {
+        case ThreadState::NeedsYou: r.draw_icon(IconId::AlertCircle, box, tk.warning); break;
+        case ThreadState::Failed: r.draw_icon(IconId::Close, box, tk.destructive); break;
+        case ThreadState::Running:
+            r.draw_icon(IconId::Spinner, box, tk.text_secondary, r.animation_time() * 1.6f);
+            break;
+        case ThreadState::Review:
+            r.push_quad(shell::centered_rect(box, 7.f, 7.f), tk.foreground, 3.5f);
+            break;
+        case ThreadState::Done: r.draw_icon(IconId::Check, box, tk.text_secondary); break;
+    }
+}
+
+// Tells the user about a thread that is not on screen, with a way to open it.
+static void push_thread_toast(AppState& st, const std::string& session_id, ThreadState state,
+                              const std::string& detail = {}) {
+    const SessionMeta* meta = find_session(st, session_id);
+    std::string text = meta && !meta->title.empty() ? meta->title : tr(st, "New thread", "新しいスレッド");
+    if (!detail.empty()) text += ": " + detail;
+    st.push_toast(thread_state_label(st, state), std::move(text), state == ThreadState::Failed);
+    st.toasts.back().state = state;
+    toast_set_action(st, st.toasts.back().id,
+                     ToastAction{ToastActionKind::OpenThread, tr(st, "Open", "開く"), session_id});
+}
+
 void toast_set_action(AppState& st, uint64_t toast_id, ToastAction action) {
     std::lock_guard<std::mutex> lk(g_toast_mu);
     g_toast_books[&st].actions[toast_id] = std::move(action);
@@ -4468,6 +4522,9 @@ bool AppState::any_running() const noexcept {
 
 bool AppState::poll_agent_events() {
     bool changed = false;
+    const auto on_screen = [this](const std::string& sid) {
+        return route == RouteKind::Thread && sid == active_session_id;
+    };
     const uint64_t now = unix_time_ms();
 
     // Auto-expire toasts.
@@ -4666,6 +4723,9 @@ bool AppState::poll_agent_events() {
                                                       : ev.text;
                     pending.reply = ev.permission_reply;
                     rt->pending_permission = std::move(pending);
+                    if (!on_screen(sid))
+                        push_thread_toast(*this, sid, ThreadState::NeedsYou,
+                                          rt->pending_permission->summary);
                     break;
                 }
                 case Event::Kind::QuestionRequest: {
@@ -4691,6 +4751,9 @@ bool AppState::poll_agent_events() {
                     }
                     pq.reply = ev.question_reply;
                     rt->pending_question = std::move(pq);
+                    if (!on_screen(sid))
+                        push_thread_toast(*this, sid, ThreadState::NeedsYou,
+                                          rt->pending_question->question);
                     break;
                 }
                 case Event::Kind::UsageUpdate: {
@@ -4744,7 +4807,7 @@ bool AppState::poll_agent_events() {
                     std::string& err = active_assistant_turn(*rt).error;
                     if (!err.empty()) err += "\n";
                     err += ev.text;
-                    if (sid != active_session_id) push_toast("Error", ev.text, true);
+                    if (!on_screen(sid)) push_thread_toast(*this, sid, ThreadState::Failed, ev.text);
                     break;
                 }
                 case Event::Kind::UserMessageCommitted: {
@@ -4856,8 +4919,16 @@ bool AppState::poll_agent_events() {
                         if (loaded) fresh = std::move(loaded).value();
                     }
                     if (fresh) {
+                        const bool cancelled = ev.text == "cancelled";
+                        const bool failed = !cancelled && done_asst && !done_asst->error.empty();
+                        const bool unread = fresh->unread || (!cancelled && !on_screen(sid));
+                        const bool changed = fresh->failed != failed || fresh->unread != unread;
+                        fresh->failed = failed;
+                        fresh->unread = unread;
                         for (auto& m : sessions) {
                             if (m.id != sid) continue;
+                            m.failed = failed;
+                            m.unread = unread;
                             m.title = fresh->title;
                             m.model = fresh->model;
                             m.backend = fresh->backend;
@@ -4871,7 +4942,12 @@ bool AppState::poll_agent_events() {
                         if (is_ephemeral_draft(sid)) {
                             if (const SessionMeta* visible = find_session(*this, sid))
                                 sync_ephemeral_meta(*this, *visible);
+                        } else if (changed) {
+                            (void)save_session_meta(*fresh);
                         }
+                        // A failure was already announced when the error arrived.
+                        if (!cancelled && !failed && !on_screen(sid))
+                            push_thread_toast(*this, sid, ThreadState::Review);
                         for (auto& tab : tabs) {
                             if (tab.session_id != sid) continue;
                             if (!fresh->title.empty()) tab.title = fresh->title;

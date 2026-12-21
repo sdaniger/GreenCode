@@ -129,15 +129,6 @@ inline float nat_line_h(IRenderer& r, float size, FontStyle st = FontStyle::Ui) 
     return r.line_height(size, st);
 }
 
-inline void draw_shimmer_label(IRenderer& r, std::string_view s, float x, float y, float size,
-                               FontStyle st, Color base, Color peak, float anim_t) {
-    if (s.empty()) return;
-    const float w = std::max(40.f, text_width(r, s, size, st));
-    const float phase = std::fmod(std::max(0.f, anim_t) * 0.62f, 1.f);
-    const float sweep_x = x - 36.f + phase * (w + 72.f);
-    r.push_shimmer_text(s, Point{x, y}, size, base, peak, sweep_x, 34.f, st);
-}
-
 // ---------------------------------------------------------------------------
 // Formatting helpers (defined in markdown.cpp)
 // ---------------------------------------------------------------------------

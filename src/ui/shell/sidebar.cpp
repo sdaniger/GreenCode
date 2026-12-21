@@ -181,9 +181,9 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
         const Rect header{x, y, w, shell::kSidebarHeaderHeight};
 
         // Title + chevron on the left.
-        const float title_w = r.measure_text("GreenCode", 16.f, FontStyle::UiBold).w;
-        r.push_clipped_text("GreenCode", {x + 4.f, header.y, title_w + 4.f, header.h}, 16.f,
-                            tk.foreground, FontStyle::UiBold, true);
+        const float title_w = r.measure_text("GreenCode", 15.f, FontStyle::UiSemiBold).w;
+        r.push_clipped_text("GreenCode", {x + 4.f, header.y, title_w + 4.f, header.h}, 15.f,
+                            tk.foreground, FontStyle::UiSemiBold, true);
         const Rect chevron{x + 4.f + title_w + 4.f, header.y + (header.h - 14.f) * 0.5f, 14.f,
                            14.f};
         const bool chevron_hovered =
@@ -279,23 +279,18 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
             r.push_quad(row, tk.list_hover.mul_alpha(rht), metrics::RADIUS_MD);
         }
 
-        // Leading 14x14 provider badge (or animated spinner while running).
+        // Leading 14x14 state mark, or the provider badge when nothing is pending.
         const std::string provider = shell::provider_of_thread(meta);
         const Color accent = shell::provider_accent_color(provider, tk);
         const Rect badge_rc{row.x + 6.f, row.y + (row.h - 14.f) * 0.5f, 14.f, 14.f};
 
-        bool running = false;
-        const auto rit = st.runtimes.find(meta.id);
-        if (rit != st.runtimes.end() && rit->second) running = rit->second->running;
+        const ThreadState state = thread_state(st, meta);
+        const bool running = state == ThreadState::Running || state == ThreadState::NeedsYou;
         const bool snoozed = thread_is_snoozed(meta, now_ms);
-        const bool needs_user = rit != st.runtimes.end() && rit->second &&
-                                (rit->second->pending_permission || rit->second->pending_question);
-        if (needs_user) {
-            r.draw_icon(IconId::AlertCircle, badge_rc, tk.warning);
-        } else if (running) {
-            r.draw_icon(IconId::Spinner, badge_rc, tk.text_secondary, r.animation_time() * 1.6f);
+        if (state == ThreadState::Done) {
+            r.draw_provider_badge(provider, badge_rc, accent);  // at rest: whose thread it is
         } else {
-            r.draw_provider_badge(provider, badge_rc, accent);
+            draw_thread_state(r, state, badge_rc);
         }
 
         const float text_x = badge_rc.right() + 6.f;
@@ -323,7 +318,7 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
             return;
         }
 
-        // Hover actions (Pin / Archive), otherwise pin marker and unread dot.
+        // Hover actions (Pin / Archive), otherwise the pin marker.
         // Snoozed rows swap the hover actions for a one-click wake (Sun).
         float trailing = row.right() - 6.f;
         if (hovered && !running && snoozed) {
@@ -354,7 +349,7 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
             trailing -= 17.f;
         }
         if (snoozed && !hovered) {
-            // Wake-time label ("in 2h"), right-aligned ahead of the unread dot.
+            // Wake-time label ("in 2h"), right-aligned.
             const std::string when = format_snooze_until(meta.snoozed_until, now_ms);
             if (!when.empty()) {
                 const float ww = r.measure_text(when, metrics::TEXT_UI_SM, FontStyle::Ui).w;
@@ -362,10 +357,6 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
                                     metrics::TEXT_UI_SM, tk.text_tertiary, FontStyle::Ui, true);
                 trailing -= ww + 8.f;
             }
-        }
-        if (!running && meta.unread && !hovered) {
-            r.push_quad({trailing - 8.f, row.y + row.h * 0.5f - 3.f, 6.f, 6.f}, tk.accent, 3.f);
-            trailing -= 10.f;
         }
         if (!running && !hovered && !snoozed) {
             const std::string rel = format_relative_time_compact(st, meta.updated, now_ms);
@@ -670,16 +661,13 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
 
     // Threads that want attention are lifted out of their project or Chats and
     // listed first, each once.
-    enum { kNeeds, kRunning, kReview, kStateCount };
-    std::vector<const SessionMeta*> by_state[kStateCount];
+    std::map<ThreadState, std::vector<const SessionMeta*>> by_state;
     auto lift_by_state = [&](std::vector<const SessionMeta*>& threads) {
         std::erase_if(threads, [&](const SessionMeta* m) {
-            const auto it = st.runtimes.find(m->id);
-            const ThreadRuntime* rt = it != st.runtimes.end() ? it->second.get() : nullptr;
-            int state = m->unread ? kReview : kStateCount;
-            if (rt && (rt->pending_permission || rt->pending_question)) state = kNeeds;
-            else if (rt && rt->running) state = kRunning;
-            if (state == kStateCount || !thread_visible(*m)) return false;
+            const ThreadState state = thread_state(st, *m);
+            // A failure the user has already looked at goes back to its project.
+            const bool seen = state == ThreadState::Failed && !m->unread;
+            if (state == ThreadState::Done || seen || !thread_visible(*m)) return false;
             by_state[state].push_back(m);
             return true;
         });
@@ -734,15 +722,58 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
     r.push_clip(body_clip);
     y = scroll_top - sidebar_scroll;
 
-    const char* state_titles[kStateCount] = {tr(st, "Needs you", "要確認"),
-                                             tr(st, "Running", "実行中"),
-                                             tr(st, "Ready to review", "レビュー待ち")};
-    for (int state = 0; state < kStateCount; ++state) {
-        if (by_state[state].empty()) continue;
-        render_section_header(state_titles[state]);
-        for (const SessionMeta* m : by_state[state]) render_thread_row(x, w, *m);
+    auto render_state = [&](ThreadState state) {
+        const auto it = by_state.find(state);
+        if (it == by_state.end()) return;
+        render_section_header(thread_state_label(st, state));
+        for (const SessionMeta* m : it->second) render_thread_row(x, w, *m);
         y += 8.f;
+    };
+    render_state(ThreadState::NeedsYou);
+
+    // Workflow runs waiting on human approval, next to the threads that wait.
+    const std::vector<PendingApprovalRow> approval_rows = pending_approval_rows(st);
+    if (!approval_rows.empty()) {
+        // Default-expanded (unlike Snoozed): the questions show without an
+        // extra click; the header click toggles like every other section.
+        const auto exp_it = st.expanded_projects.find(kNeedsYouKey);
+        const bool expanded = exp_it == st.expanded_projects.end() ? true : exp_it->second;
+        const Rect header{x, y, w, shell::kSidebarRowHeight};
+        const bool hovered = header.contains(mp);
+        if (hovered) r.push_quad(header, tk.list_hover, metrics::RADIUS_SM);
+        r.draw_icon(IconId::Workflows,
+                    {header.x + 4.f, header.y + (header.h - 13.f) * 0.5f, 13.f, 13.f},
+                    hovered ? tk.text_secondary : tk.text_tertiary);
+        r.push_clipped_text(tr(st, "Workflow approvals", "ワークフローの承認"), {header.x + 22.f, header.y, w - 64.f, header.h},
+                            metrics::TEXT_UI_SM, tk.text_tertiary, FontStyle::UiSemiBold, true);
+        const std::string count = std::to_string(approval_rows.size());
+        const float cw = r.measure_text(count, metrics::TEXT_UI_SM, FontStyle::UiSemiBold).w;
+        r.push_clipped_text(count, {header.right() - 36.f - cw, header.y, cw + 2.f, header.h},
+                            metrics::TEXT_UI_SM, tk.warning, FontStyle::UiSemiBold, true);
+        r.draw_icon(expanded ? IconId::ChevronDown : IconId::ChevronRightSm,
+                    {header.right() - 20.f, header.y + (header.h - 12.f) * 0.5f, 12.f, 12.f},
+                    tk.text_tertiary);
+        H.sidebar_needs_you_header = header;
+        y += header.h;
+        // A reason input whose run left the waiting list (answered from
+        // another process, timed out) closes instead of dangling.
+        if (!approval_reason_run_id.empty() &&
+            std::none_of(approval_rows.begin(), approval_rows.end(),
+                         [&](const PendingApprovalRow& r) {
+                             return r.run_id == approval_reason_run_id;
+                         })) {
+            close_approval_reason();
+        }
+        if (expanded) {
+            for (const auto& row : approval_rows) {
+                render_approval_row(x + 4.f, w - 4.f, row, now_ms);
+            }
+        }
+        y += 4.f;
     }
+
+    for (ThreadState state : {ThreadState::Failed, ThreadState::Running, ThreadState::Review})
+        render_state(state);
 
     // Projects section.
     render_section_header(tr(st, "Projects", "プロジェクト"));
@@ -1184,49 +1215,6 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
                 {*bring_back_rect, side_chat->operation_id});
         }
         y += row_rc.h + 4.f;
-    }
-
-    // ── Needs you section: workflow runs waiting on human approval ────────
-    // (t3code "Needs you"; listed above Snoozed because an approval question
-    // is actionable while a snoozed thread is deliberately parked.)
-    const std::vector<PendingApprovalRow> approval_rows = pending_approval_rows(st);
-    if (!approval_rows.empty()) {
-        // Default-expanded (unlike Snoozed): the questions show without an
-        // extra click; the header click toggles like every other section.
-        const auto exp_it = st.expanded_projects.find(kNeedsYouKey);
-        const bool expanded = exp_it == st.expanded_projects.end() ? true : exp_it->second;
-        const Rect header{x, y, w, shell::kSidebarRowHeight};
-        const bool hovered = header.contains(mp);
-        if (hovered) r.push_quad(header, tk.list_hover, metrics::RADIUS_SM);
-        r.draw_icon(IconId::Workflows,
-                    {header.x + 4.f, header.y + (header.h - 13.f) * 0.5f, 13.f, 13.f},
-                    hovered ? tk.text_secondary : tk.text_tertiary);
-        r.push_clipped_text("Needs you", {header.x + 22.f, header.y, w - 64.f, header.h},
-                            metrics::TEXT_UI_SM, tk.text_tertiary, FontStyle::UiSemiBold, true);
-        const std::string count = std::to_string(approval_rows.size());
-        const float cw = r.measure_text(count, metrics::TEXT_UI_SM, FontStyle::UiSemiBold).w;
-        r.push_clipped_text(count, {header.right() - 36.f - cw, header.y, cw + 2.f, header.h},
-                            metrics::TEXT_UI_SM, tk.warning, FontStyle::UiSemiBold, true);
-        r.draw_icon(expanded ? IconId::ChevronDown : IconId::ChevronRightSm,
-                    {header.right() - 20.f, header.y + (header.h - 12.f) * 0.5f, 12.f, 12.f},
-                    tk.text_tertiary);
-        H.sidebar_needs_you_header = header;
-        y += header.h;
-        // A reason input whose run left the waiting list (answered from
-        // another process, timed out) closes instead of dangling.
-        if (!approval_reason_run_id.empty() &&
-            std::none_of(approval_rows.begin(), approval_rows.end(),
-                         [&](const PendingApprovalRow& r) {
-                             return r.run_id == approval_reason_run_id;
-                         })) {
-            close_approval_reason();
-        }
-        if (expanded) {
-            for (const auto& row : approval_rows) {
-                render_approval_row(x + 4.f, w - 4.f, row, now_ms);
-            }
-        }
-        y += 4.f;
     }
 
     // ── Snoozed section: parked threads, collapsed with a count badge ──────

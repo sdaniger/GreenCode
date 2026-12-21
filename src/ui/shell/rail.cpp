@@ -49,14 +49,14 @@ bool route_active(const AppState& st, RouteKind route) {
     return route == RouteKind::Home && st.route == RouteKind::Thread;
 }
 
-bool any_unread(const AppState& st) {
-    for (const auto& t : st.tabs) {
-        if (t.unread) return true;
-    }
+// Most urgent thread that is waiting to be seen; Done when there is none.
+ThreadState most_urgent(const AppState& st) {
+    ThreadState top = ThreadState::Done;
     for (const auto& m : st.sessions) {
-        if (m.unread) return true;
+        const ThreadState state = thread_state(st, m);
+        if (state == ThreadState::NeedsYou || m.unread) top = std::min(top, state);
     }
-    return false;
+    return top;
 }
 
 void draw_rail_button(IRenderer& r, const Theme& tk, const shell::ChromeTokens& chrome, Rect rc,
@@ -1351,8 +1351,13 @@ void ShellView::Impl::render_rail(IRenderer& r) {
         draw_rail_button(r, tk, chrome, rc, def.icon, route_active(st, def.route),
                          rc.contains(mp));
         // Unread badge on the Inbox route.
-        if (def.route == RouteKind::Inbox && any_unread(st)) {
-            r.push_quad({rc.right() - 10.f, rc.y + 4.f, 6.f, 6.f}, tk.accent, 3.f);
+        if (def.route == RouteKind::Inbox) {
+            const ThreadState top = most_urgent(st);
+            const Color dot = top == ThreadState::NeedsYou ? tk.warning
+                              : top == ThreadState::Failed ? tk.destructive
+                                                           : tk.foreground;
+            if (top != ThreadState::Done)
+                r.push_quad({rc.right() - 10.f, rc.y + 4.f, 6.f, 6.f}, dot, 3.f);
         }
         H.rail_routes.push_back({rc, def.route});
         y += shell::kRailButtonSize + shell::kRailStackGap;

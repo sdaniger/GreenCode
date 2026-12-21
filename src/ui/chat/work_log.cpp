@@ -64,9 +64,9 @@ float output_preview_height(IRenderer& r, const std::string& preview) {
 }
 
 constexpr float kWorkLogRowH = 26.f;
-constexpr float kPlanPad = 10.f;
+constexpr float kPlanPad = 4.f;
 constexpr float kPlanHeadH = 22.f;
-constexpr float kPlanStepH = 28.f;
+constexpr float kPlanStepH = 26.f;
 
 struct Row {
     enum class Kind : uint8_t { Note, Plan, Entry, Group };
@@ -108,7 +108,7 @@ std::vector<Row> build_rows(const TranscriptTurn& t, const ChatCtx& ctx) {
             continue;
         }
         if (!plain(i)) {
-            rows.push_back({Row::Kind::Plan, i});
+            if (!status_pane_open(ctx.state)) rows.push_back({Row::Kind::Plan, i});
             ++i;
             continue;
         }
@@ -207,9 +207,9 @@ float measure_work_log(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& t, floa
     L.notes.clear();
     if (t.work_logs.empty()) return 0.f;
     const std::vector<Row> rows = build_rows(t, ctx);
-    if (rows.empty() && !should_show_context_warning(ctx)) return 0.f;
+    if (rows.empty() && !L.worklog_live && !should_show_context_warning(ctx)) return 0.f;
     float h = kStripH;
-    if (!t.work_logs_expanded && !L.worklog_live) return h;
+    if (rows.empty() || (!t.work_logs_expanded && !L.worklog_live)) return h;
     h += kOpenGap;
     for (const Row& row : rows) {
         const WorkLogEntry& e = t.work_logs[row.i];
@@ -247,7 +247,6 @@ float measure_work_log(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& t, floa
 
 static void render_plan_card(IRenderer& r, ChatCtx& ctx, const std::vector<PlanStep>& steps, Rect card) {
     const Theme& tk = r.theme();
-    r.push_quad(card, tk.code_block_bg, metrics::RADIUS_LG, 1.f, tk.border);
     size_t done = 0;
     for (const PlanStep& s : steps) done += s.state == PlanStep::State::Done ? 1 : 0;
     const float sz = metrics::TEXT_CHAT_SM;
@@ -255,39 +254,25 @@ static void render_plan_card(IRenderer& r, ChatCtx& ctx, const std::vector<PlanS
     const std::string head = is_ja(ctx.state)
         ? std::to_string(steps.size()) + " 件中 " + std::to_string(done) + " 件完了"
         : std::to_string(done) + " of " + std::to_string(steps.size()) + " tasks";
-    draw_text(r, head, card.x + 14.f, head_cy - nat_line_h(r, sz, FontStyle::UiMedium) * 0.5f,
+    draw_text(r, head, card.x + 2.f, head_cy - nat_line_h(r, sz, FontStyle::UiMedium) * 0.5f,
               sz, tk.text_tertiary, FontStyle::UiMedium);
-    if (!steps.empty()) {
-        const float bar_w = 64.f;
-        const float bar_h = 3.5f;
-        const Rect track{card.right() - 14.f - bar_w, head_cy - bar_h * 0.5f, bar_w, bar_h};
-        r.push_quad(track, tk.border, bar_h * 0.5f);
-        const float ratio = static_cast<float>(done) / static_cast<float>(steps.size());
-        if (ratio > 0.f) {
-            const Color fill = done == steps.size() ? tk.success : tk.foreground.with_alpha(0.65f);
-            r.push_quad({track.x, track.y, std::max(bar_h, track.w * ratio), bar_h}, fill, bar_h * 0.5f);
-        }
-    }
     float y = card.y + kPlanPad + kPlanHeadH;
     for (size_t i = 0; i < steps.size(); ++i, y += kPlanStepH) {
         const PlanStep& s = steps[i];
         const float isz = 13.f;
-        const Rect icon{card.x + 14.f, y + (kPlanStepH - isz) * 0.5f, isz, isz};
+        const Rect icon{card.x + 2.f, y + (kPlanStepH - isz) * 0.5f, isz, isz};
         if (s.state == PlanStep::State::Active)
             r.draw_icon(IconId::Spinner, icon, tk.text_secondary, ctx.anim_t * 1.15f);
         else if (s.state == PlanStep::State::Done)
-            r.draw_icon(IconId::Check, icon, tk.success.with_alpha(0.85f));
+            r.draw_icon(IconId::Check, icon, tk.text_tertiary);
         else
             r.draw_icon(IconId::CircleDashed, icon, tk.text_tertiary);
-        const std::string num = std::to_string(i + 1) + ".";
-        float tx = icon.right() + 8.f;
+        const float tx = icon.right() + 9.f;
         const FontStyle step_style =
             s.state == PlanStep::State::Active ? FontStyle::UiMedium : FontStyle::Ui;
         const float ty = y + (kPlanStepH - nat_line_h(r, metrics::TEXT_CHAT, step_style)) * 0.5f;
-        draw_text(r, num, tx, ty + 1.f, sz, tk.text_tertiary, FontStyle::Ui);
-        tx += 20.f;
         const std::string text = truncate_to_width(r, s.text, metrics::TEXT_CHAT, step_style,
-                                                   std::max(20.f, card.right() - 14.f - tx));
+                                                   std::max(20.f, card.right() - tx));
         draw_text(r, text, tx, ty, metrics::TEXT_CHAT,
                   s.state == PlanStep::State::Done ? tk.text_tertiary : tk.foreground, step_style);
     }
@@ -301,7 +286,7 @@ void render_work_log(IRenderer& r, ChatCtx& ctx, TranscriptTurn& t, const TurnLa
     const float strip_y = origin.y;
 
     // --- Summary strip: Synara row -----------------------------------------
-    // Shimmering "Working for 6s" with smooth spinner while live; "Worked for
+    // "Working for 6s" with a spinner while live; "Worked for
     // 2m 51s ›" once done, paired with an inline hairline across the column.
     const bool open = t.work_logs_expanded || L.worklog_live;
     const bool strip_visible = !(strip_y + kStripH < view.y || strip_y > view.y + view.h);
@@ -324,8 +309,7 @@ void render_work_log(IRenderer& r, ChatCtx& ctx, TranscriptTurn& t, const TurnLa
             r.draw_icon(IconId::Spinner, Rect{x, cy - sp * 0.5f, sp, sp},
                         tk.text_tertiary, ctx.anim_t * 1.15f);
             x += sp + 6.f;
-            draw_shimmer_label(r, label, x, ty, summary_size, FontStyle::UiMedium,
-                               tk.text_tertiary, tk.foreground.with_alpha(0.92f), ctx.anim_t);
+            draw_text(r, label, x, ty, summary_size, tk.text_secondary, FontStyle::UiMedium);
         } else {
             const Color fg = Color::mix(tk.text_tertiary, tk.foreground, ht * 0.85f);
             draw_text(r, label, x, ty, summary_size, fg, FontStyle::UiMedium);
@@ -344,7 +328,7 @@ void render_work_log(IRenderer& r, ChatCtx& ctx, TranscriptTurn& t, const TurnLa
         const float rule_w = origin.x + col_w - rule_x;
         if (rule_w > 16.f) {
             r.push_quad(Rect{rule_x, cy - 0.5f, rule_w, 1.f},
-                        tk.border.with_alpha(open ? 0.85f : 0.55f));
+                        tk.border);
         }
 
         ctx.add_hit_clipped(strip_hit, view, HitKind::ToggleWorkLog, static_cast<uint32_t>(turn_idx));
@@ -357,11 +341,7 @@ void render_work_log(IRenderer& r, ChatCtx& ctx, TranscriptTurn& t, const TurnLa
     size_t note_i = 0;
     const float sz = metrics::TEXT_CHAT_SM;
     const std::vector<Row> rows = build_rows(t, ctx);
-    auto is_timeline_row = [](Row::Kind k) {
-        return k == Row::Kind::Group || k == Row::Kind::Entry;
-    };
-    for (size_t ri = 0; ri < rows.size(); ++ri) {
-        const Row& row = rows[ri];
+    for (const Row& row : rows) {
         const WorkLogEntry& e = t.work_logs[row.i];
         if (row.kind == Row::Kind::Note) {
             if (note_i >= L.notes.size()) break;  // layout predates this entry
@@ -397,12 +377,6 @@ void render_work_log(IRenderer& r, ChatCtx& ctx, TranscriptTurn& t, const TurnLa
             const float rht = expandable ? r.animate_value(row_key, row_hov ? 1.f : 0.f, 22.f) : 0.f;
             if (rht > 0.01f) {
                 r.push_quad(row_rect, tk.list_hover.mul_alpha(rht), 6.f);
-            }
-
-            const bool next_is_tl = (ri + 1 < rows.size()) && is_timeline_row(rows[ri + 1].kind);
-            if (!row.child && next_is_tl && !(!group && expanded)) {
-                r.push_quad(Rect{origin.x + 8.5f, y + 20.f, 1.f, (kWorkLogRowH + 5.f) - 20.f},
-                            tk.border.with_alpha(0.75f));
             }
 
             float x = origin.x + 2.5f + (row.child ? 22.f : 0.f);

@@ -88,6 +88,7 @@ struct SessionMeta {
     bool pinned = false;
     bool archived = false;
     bool unread = false;
+    bool failed = false;  // the last turn ended in an error
     std::optional<uint32_t> sidebar_color;
     std::optional<std::filesystem::path> sidebar_project;
     PermissionMode mode = PermissionMode::Ask;

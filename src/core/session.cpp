@@ -86,6 +86,7 @@ Json SessionMeta::to_json() const {
     j["pinned"] = pinned;
     j["archived"] = archived;
     j["unread"] = unread;
+    if (failed) j["failed"] = true;
     if (sidebar_color) j["sidebar_color"] = static_cast<int64_t>(*sidebar_color);
     if (sidebar_project) j["sidebar_project"] = sidebar_project->string();
     j["mode"] = permission_mode_to_str(mode);
@@ -171,6 +172,7 @@ SessionMeta SessionMeta::from_json(const Json& j) {
     meta.pinned = j.get_bool("pinned", false);
     meta.archived = j.get_bool("archived", false);
     meta.unread = j.get_bool("unread", false);
+    meta.failed = j.get_bool("failed", false);
     if (j.contains("sidebar_color")) {
         meta.sidebar_color = static_cast<uint32_t>(j.get_int("sidebar_color", 0));
     }

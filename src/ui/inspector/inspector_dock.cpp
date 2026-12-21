@@ -75,7 +75,7 @@ std::vector<std::pair<std::string, bool>> build_breadcrumb(const AppState& state
             segments.emplace_back(repo_name, true);
             break;
         case RightTab::Plan:
-            segments.emplace_back("Plan", true);
+            segments.emplace_back(tr(state, "Status", "作業の状況"), true);
             break;
         case RightTab::SideChat:
             segments.emplace_back(tr(state, "Side chats", "サイドチャット"), true);
@@ -96,47 +96,135 @@ std::vector<std::pair<std::string, bool>> build_breadcrumb(const AppState& state
     return segments;
 }
 
-// Synara Plan panel: a "Steps" heading over the newest plan's numbered steps.
-void render_plan(IRenderer& r, AppState& state, Rect area) {
+struct StatusHit {
+    Rect rect;
+    std::string file;  // "" reviews everything
+};
+
+// Status pane: where the work is, what changed, and the one next step.
+void render_status(IRenderer& r, AppState& state, Rect area, std::vector<StatusHit>& hits, Point mouse) {
     const Theme& th = r.theme();
-    auto rt = state.active_runtime();
-    const WorkLogEntry* plan = rt ? latest_plan_entry(*rt) : nullptr;
-    const float x = area.x + 20.f;
-    float y = area.y + 18.f;
-    if (!plan) {
-        r.push_text("No plan yet", {x, y}, metrics::TEXT_UI, th.text_tertiary, FontStyle::Ui);
+    hits.clear();
+    const float x = area.x + 16.f;
+    const float right = area.right() - 16.f;
+    const float row_h = 28.f;
+    float y = area.y + 14.f;
+    auto line = [&](std::string_view s, float lx, float max_w, float size, Color c, FontStyle st) {
+        const float ty = y + (row_h - r.line_height(size, st)) * 0.5f;
+        r.push_text(shell::ellipsize(r, s, std::max(0.f, max_w), size, st), {lx, ty}, size, c, st);
+    };
+    auto right_text = [&](std::string_view s, float rx, Color c) {
+        const float w = r.measure_text(s, metrics::TEXT_UI_SM, FontStyle::Ui).w;
+        line(s, rx - w, w + 1.f, metrics::TEXT_UI_SM, c, FontStyle::Ui);
+        return rx - w - 8.f;
+    };
+
+    const auto rt = state.active_runtime();
+    if (state.route != RouteKind::Thread || !rt || rt->turns.empty()) {
+        line(tr(state, "Progress and changes appear here", "進み具合と変更がここに出ます"), x, right - x,
+             metrics::TEXT_UI, th.text_tertiary, FontStyle::Ui);
         return;
     }
-    r.push_text("Steps", {x, y}, metrics::TEXT_UI, th.text_secondary, FontStyle::Ui);
-    y += 34.f;
-    const std::vector<PlanStep> steps = plan_steps(*plan);
-    if (plan->finished_ms > 0 || plan->started_ms > 0) {
-        const std::time_t tt = static_cast<std::time_t>((plan->finished_ms ? plan->finished_ms : plan->started_ms) / 1000);
-        std::tm tmv{};
-        localtime_r(&tt, &tmv);
-        char tbuf[32] = {};
-        std::strftime(tbuf, sizeof(tbuf), "%H:%M", &tmv);
-        const float tw = r.measure_text(tbuf, metrics::TEXT_UI_XS, FontStyle::Ui).w;
-        r.push_text(tbuf, {area.right() - 18.f - tw, y + 1.f}, metrics::TEXT_UI_XS, th.text_tertiary, FontStyle::Ui);
+    const ThreadState thread = thread_state(state, state.active_session_id);
+    draw_thread_state(r, thread, {x, y + 7.f, 14.f, 14.f});
+    const float branch_left = right_text(current_branch_chip_text(state), right, th.text_tertiary);
+    line(thread_state_label(state, thread), x + 24.f, branch_left - x - 24.f, metrics::TEXT_UI, th.foreground,
+         FontStyle::UiMedium);
+    y += row_h + 6.f;
+
+    // Steps of the newest plan; without a plan, the agents working in the last turn.
+    if (const WorkLogEntry* plan = latest_plan_entry(*rt)) {
+        for (const PlanStep& s : plan_steps(*plan)) {
+            const Rect icon{x, y + 7.f, 14.f, 14.f};
+            const bool active = s.state == PlanStep::State::Active;
+            if (active && rt->running) draw_thread_state(r, ThreadState::Running, icon);
+            else if (s.state == PlanStep::State::Done) draw_thread_state(r, ThreadState::Done, icon);
+            else r.draw_icon(IconId::CircleDashed, icon, th.text_tertiary);
+            line(s.text, x + 24.f, right - x - 24.f, metrics::TEXT_UI,
+                 active ? th.foreground : th.text_secondary, active ? FontStyle::UiMedium : FontStyle::Ui);
+            y += row_h;
+        }
+    } else {
+        for (const WorkLogEntry& e : rt->turns.back().work_logs) {
+            if (!e.is_subagent) continue;
+            draw_thread_state(r, e.running    ? ThreadState::Running
+                                 : e.is_error ? ThreadState::Failed
+                                              : ThreadState::Done,
+                              {x, y + 7.f, 14.f, 14.f});
+            line(e.subagent_role.empty() ? e.summary : e.subagent_role, x + 24.f, right - x - 24.f,
+                 metrics::TEXT_UI, e.running ? th.foreground : th.text_secondary, FontStyle::Ui);
+            y += row_h;
+        }
     }
-    const float row_h = 32.f;
-    for (size_t i = 0; i < steps.size(); ++i, y += row_h) {
-        const PlanStep& s = steps[i];
-        const Rect icon{x, y + 1.f, 13.f, 13.f};
-        if (s.state == PlanStep::State::Active)
-            r.draw_icon(IconId::Spinner, icon, th.text_secondary, r.animation_time() * 1.6f);
-        else if (s.state == PlanStep::State::Done)
-            r.draw_icon(IconId::Check, icon, th.text_tertiary);
-        else
-            r.draw_icon(IconId::CircleDashed, icon, th.text_tertiary);
-        r.push_text(std::to_string(i + 1) + ".", {x + 21.f, y + 1.f}, metrics::TEXT_UI_SM, th.text_tertiary,
-                    FontStyle::Ui);
-        const float tx = x + 41.f;
-        const std::string text = shell::ellipsize(r, s.text, std::max(20.f, area.right() - 16.f - tx),
-                                                  metrics::TEXT_UI, FontStyle::Ui);
-        r.push_text(text, {tx, y}, metrics::TEXT_UI,
-                    s.state == PlanStep::State::Done ? th.text_tertiary : th.foreground, FontStyle::Ui);
+
+    // Files changed anywhere in the thread, one row per path.
+    std::vector<TurnFileEdit> files;
+    int added = 0, deleted = 0;
+    for (const TranscriptTurn& t : rt->turns) {
+        for (const TurnFileEdit& f : t.edited_files) {
+            added += f.additions;
+            deleted += f.deletions;
+            const auto it = std::find_if(files.begin(), files.end(),
+                                         [&](const TurnFileEdit& o) { return o.path == f.path; });
+            if (it == files.end()) {
+                files.push_back({f.path, f.additions, f.deletions, ""});
+            } else {
+                it->additions += f.additions;
+                it->deletions += f.deletions;
+            }
+        }
     }
+    if (files.empty()) return;
+
+    y += 10.f;
+    r.push_quad({x, y, right - x, 1.f}, th.border);
+    y += 8.f;
+    auto counts = [&](int add, int del) {
+        float rx = right;
+        if (del > 0) rx = right_text("-" + std::to_string(del), rx, th.destructive);
+        if (add > 0) rx = right_text("+" + std::to_string(add), rx, th.success);
+        return rx;
+    };
+    const float total_left = counts(added, deleted);
+    line(tr(state, "Changes", "変更"), x, total_left - x, metrics::TEXT_UI, th.foreground, FontStyle::UiMedium);
+    y += row_h;
+
+    constexpr float kButtonH = 32.f;
+    const float list_bottom = area.bottom() - 16.f - kButtonH - 10.f;
+    for (size_t i = 0; i < files.size(); ++i) {
+        if (y + row_h > list_bottom) break;
+        const Rect row{x - 8.f, y, right - x + 16.f, row_h};
+        const bool hovered = row.contains(mouse);
+        if (hovered) r.push_quad(row, th.list_hover, 6.f);
+        if (y + 2.f * row_h > list_bottom && i + 1 < files.size()) {
+            const std::string more = "+" + std::to_string(files.size() - i);
+            line(is_ja(state) ? "ほか " + std::to_string(files.size() - i) + " 件" : more + " more files", x,
+                 right - x, metrics::TEXT_UI, th.text_secondary, FontStyle::Ui);
+            hits.push_back({row, ""});
+            y += row_h;
+            break;
+        }
+        const float left = counts(files[i].additions, files[i].deletions);
+        line(std::filesystem::path(files[i].path).filename().string(), x, left - x, metrics::TEXT_UI,
+             hovered ? th.foreground : th.text_secondary, FontStyle::Ui);
+        hits.push_back({row, files[i].path});
+        y += row_h;
+    }
+
+    // Filled only when reviewing really is the next thing to do.
+    const bool next = thread != ThreadState::Running && thread != ThreadState::NeedsYou &&
+                      thread != ThreadState::Failed && !state.composer_has_text;
+    const Rect button{x, y + 10.f, right - x, kButtonH};
+    const bool hovered = button.contains(mouse);
+    r.push_quad(button, next ? Color::mix(th.accent, th.on_accent(), hovered ? 0.10f : 0.f)
+                             : (hovered ? th.list_hover : th.btn_secondary_bg),
+                7.f, next ? 0.f : 1.f, th.border);
+    const char* label = tr(state, "Review changes", "変更をレビュー");
+    const Size ls = r.measure_text(label, metrics::TEXT_UI, FontStyle::UiMedium);
+    r.push_text(label, {button.x + (button.w - ls.w) * 0.5f,
+                        button.y + (button.h - r.line_height(metrics::TEXT_UI, FontStyle::UiMedium)) * 0.5f},
+                metrics::TEXT_UI, next ? th.on_accent() : th.foreground, FontStyle::UiMedium);
+    hits.push_back({button, ""});
 }
 
 }  // namespace
@@ -161,6 +249,7 @@ struct InspectorDock::Impl {
     PlatformWindow::ScreenOverlay screen_ov{};
     Point mouse{};
     std::vector<std::pair<Rect, RightTab>> launcher_hits;
+    std::vector<StatusHit> status_hits;
 
     // Computer Screen pane state
     uint32_t screen_selected_display_id = 0;
@@ -391,9 +480,9 @@ void InspectorDock::render(IRenderer& r, Rect bounds) {
 
     r.push_clip(bounds);
 
-    // Launcher and Diff own their full height (no 40px sub-header), matching Synara.
-    const bool has_sub_header =
-        (state.right_tab != RightTab::Launcher && state.right_tab != RightTab::Diff);
+    // Launcher, Diff and Status own their full height (no 40px sub-header), matching Synara.
+    const bool has_sub_header = state.right_tab != RightTab::Launcher &&
+                                state.right_tab != RightTab::Diff && state.right_tab != RightTab::Plan;
     Rect header = has_sub_header ? Rect{bounds.x, bounds.y, bounds.w, kSubHeaderHeight} : Rect{};
     Rect view_area = has_sub_header
                          ? Rect{bounds.x, header.bottom(), bounds.w, bounds.bottom() - header.bottom()}
@@ -403,8 +492,7 @@ void InspectorDock::render(IRenderer& r, Rect bounds) {
         impl.hit_refresh = impl.hit_ellipsis = impl.hit_open_left = impl.hit_open_chevron = Rect{};
     } else {
         // --- 40px Synara breadcrumb & action sub-header ---
-        // Subtle fill matching the card surface, with a crisp bottom hairline.
-        r.push_quad(header, th.chat_surface_bg);
+        // No fill: it would square off the plate's rounded corners.
         Rect hairline = {bounds.x, header.bottom() - 1.f, bounds.w, 1.f};
         r.push_quad(hairline, th.surface_divider);
 
@@ -529,7 +617,7 @@ void InspectorDock::render(IRenderer& r, Rect bounds) {
                 impl.terminal.render(r, view_area);
                 break;
             case RightTab::Plan:
-                render_plan(r, state, view_area);
+                render_status(r, state, view_area, impl.status_hits, impl.mouse);
                 break;
             case RightTab::SideChat: {
                 impl.refresh_side_chats(false);
@@ -1079,8 +1167,8 @@ bool InspectorDock::handle_event(const InputEvent& ev, Rect bounds) {
     auto& impl = *impl_;
     if (ev.type == InputEvent::Type::MouseMove) impl.mouse = ev.pos;
 
-    const bool has_sub_header =
-        (state.right_tab != RightTab::Launcher && state.right_tab != RightTab::Diff);
+    const bool has_sub_header = state.right_tab != RightTab::Launcher &&
+                                state.right_tab != RightTab::Diff && state.right_tab != RightTab::Plan;
     Rect header = has_sub_header ? Rect{bounds.x, bounds.y, bounds.w, kSubHeaderHeight} : Rect{};
     Rect view_area = has_sub_header
                          ? Rect{bounds.x, header.bottom(), bounds.w, bounds.bottom() - header.bottom()}
@@ -1137,6 +1225,14 @@ bool InspectorDock::handle_event(const InputEvent& ev, Rect bounds) {
             case RightTab::Preview:
                 return impl.file_preview.handle_event(ev, view_area);
             case RightTab::Plan:
+                if (ev.type == InputEvent::Type::MouseDown && ev.button == 0) {
+                    for (const StatusHit& hit : impl.status_hits) {
+                        if (!hit.rect.contains(ev.pos)) continue;
+                        if (!hit.file.empty()) state.pending_diff_file = hit.file;
+                        state.open_right_tab(RightTab::Diff);
+                        break;
+                    }
+                }
                 return true;
             case RightTab::SideChat:
                 if (ev.type == InputEvent::Type::Scroll) {

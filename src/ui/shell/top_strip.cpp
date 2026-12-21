@@ -1257,7 +1257,7 @@ void ShellView::Impl::render_dock_switcher(IRenderer& r) {
         {"files", "Files", "ファイル", IconId::Folder, RightTab::Explorer},
         {"side_chat", "Side chats", "サイドチャット", IconId::MessageSquare, RightTab::SideChat},
         {"source_control", "Source control", "ソース管理", IconId::GitBranch, RightTab::SourceControl},
-        {"plan", "Plan", "プラン", IconId::Layout, RightTab::Plan},
+        {"plan", "Status", "作業の状況", IconId::Tasks, RightTab::Plan},
     };
     constexpr size_t kCount = sizeof(kItems) / sizeof(kItems[0]);
     const Theme& tk = r.theme();
@@ -1854,7 +1854,7 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
                 case RightTab::Terminal:
                     icon = IconId::Terminal; lbl = tr(st, "Terminal", "ターミナル"); break;
                 case RightTab::Plan:
-                    icon = IconId::Layout; lbl = tr(st, "Plan", "プラン"); break;
+                    icon = IconId::Tasks; lbl = tr(st, "Status", "作業の状況"); break;
                 case RightTab::SideChat:
                     icon = IconId::MessageSquare; lbl = tr(st, "Side chats", "サイドチャット"); break;
                 case RightTab::Browser:
@@ -1887,7 +1887,9 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
             IconId icon = IconId::Plus;
             const char* lbl = "";
             tab_meta(tab, icon, lbl);
-            const float label_w = r.measure_text(lbl, metrics::TEXT_UI_SM, FontStyle::Ui).w;
+            // Whole pixels plus one: an exact fit rounds down and ellipsizes the label.
+            const float label_w =
+                std::ceil(r.measure_text(lbl, metrics::TEXT_UI_SM, FontStyle::Ui).w) + 1.f;
             const float extra_close = show_close_on_tabs ? 18.f : 0.f;
             const float w = std::min(8.f + 13.f + 5.f + label_w + extra_close + 8.f, 152.f);
             if (tx + w > tabs_max_x) break;
@@ -2127,11 +2129,11 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
         const bool picker_open = project_picker_is_open(st);
         const float cht = r.animate_value(0x9801EC7Cu, hovered ? 1.f : 0.f, 18.f);
         if (picker_open) {
-            r.push_quad(chip, chrome.tab_active_bg, shell::kProjectChipHeight * 0.5f,
+            r.push_quad(chip, chrome.tab_active_bg, shell::kTabRadius,
                         0.5f, tk.rail_inset_border);
         } else {
             const Color base_bg = Color::mix(tk.card_bg, tk.list_hover, cht);
-            r.push_quad(chip, base_bg, shell::kProjectChipHeight * 0.5f,
+            r.push_quad(chip, base_bg, shell::kTabRadius,
                         0.5f, tk.rail_inset_border);
         }
         const Color fg = (hovered || picker_open) ? tk.foreground : tk.text_secondary;
@@ -2195,31 +2197,31 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
             r.push_quad(pill, tk.list_hover.mul_alpha(tht), shell::kTabRadius);
         }
 
-        // Provider badge (14x14) or spinner while running. Compact pills drop
-        // the badge so the title label always has room. An ephemeral tab uses
+        // State mark, or the provider badge (14x14) at rest. Compact pills drop
+        // it so the title always has room, and show the mark in the close slot. An ephemeral tab uses
         // a draft glyph instead: even a running local slash command must not
         // look like a persisted provider turn. Tabs themselves always remain.
+        const ThreadState tab_state = thread_state(st, tab.session_id);
         if (!e.compact) {
             const Rect badge_rc{pill.x + 7.f, pill.y + (pill.h - 14.f) * 0.5f, 14.f, 14.f};
             if (st.is_ephemeral_draft(tab.session_id)) {
                 r.draw_icon(IconId::NewThread, badge_rc, tk.text_tertiary);
-            } else if (tab.running) {
-                r.draw_icon(IconId::Spinner, badge_rc, tk.accent, r.animation_time() * 1.6f);
+            } else if (tab_state != ThreadState::Done) {
+                draw_thread_state(r, tab_state, badge_rc);
             } else {
                 const Color accent = shell::provider_accent_color(tab.provider_hint, tk);
                 r.draw_provider_badge(tab.provider_hint, badge_rc, accent);
             }
         }
 
-        // Trailing affordance: close on hover/active, unread dot otherwise.
+        // Trailing affordance: close on hover/active.
         const Rect& close_rc = e.close;
         if (hovered || e.active) {
             const bool close_hovered = close_rc.contains(m);
             r.draw_icon(IconId::Close, close_rc.inset(2.f),
                         close_hovered ? tk.foreground : tk.text_tertiary);
-        } else if (tab.unread) {
-            r.push_quad({pill.right() - 13.f, pill.y + pill.h * 0.5f - 3.f, 6.f, 6.f}, tk.accent,
-                        3.f);
+        } else if (e.compact && tab_state != ThreadState::Done) {
+            draw_thread_state(r, tab_state, shell::centered_rect(close_rc, 12.f, 12.f));
         }
 
         // Ellipsized title — drawn whenever it fits, so narrow tabs stay

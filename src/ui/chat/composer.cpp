@@ -44,7 +44,7 @@ constexpr float kPlusMenuPad = 6.f;
 constexpr size_t kSlashPopMaxRows = 10;
 constexpr float kTrailW = 2.f * kBottomRowH + 4.f + 6.f;  // mic + send column
 constexpr float kMaxVisualLines = 7.f;
-constexpr float kBannerH = 44.f;
+constexpr float kBannerH = 58.f;
 constexpr float kGap = 8.f;
 constexpr size_t kAtMaxRows = 12;
 constexpr float kImageChipH = 28.f;    // attached-image chip height
@@ -915,8 +915,8 @@ void render_permission_banner(IRenderer& r, ChatCtx& ctx, const PendingPermissio
     const float nat = nat_line_h(r, size, FontStyle::Ui);
 
     // Right-side decision pills.
-    const float pill_h = 24.f;
-    const float pad_x = 10.f;
+    const float pill_h = 26.f;
+    const float pad_x = 12.f;
     auto pill_w = [&](const char* label) {
         return text_width(r, label, size, FontStyle::UiMedium) + 2.f * pad_x;
     };
@@ -931,28 +931,31 @@ void render_permission_banner(IRenderer& r, ChatCtx& ctx, const PendingPermissio
     Rect deny{always.x - 6.f - w_deny, cy - pill_h * 0.5f, w_deny, pill_h};
 
     auto draw_pill = [&](Rect rc, const char* label, Color fill, Color fg, Color border, HitKind kind) {
-        r.push_quad(rc, fill, pill_h * 0.5f, border.a > 0.f ? 1.f : 0.f, border);
+        r.push_quad(rc, fill, 7.f, border.a > 0.f ? 1.f : 0.f, border);
         float tw = text_width(r, label, size, FontStyle::UiMedium);
         draw_text(r, label, rc.x + (rc.w - tw) * 0.5f,
                   rc.y + (rc.h - nat_line_h(r, size, FontStyle::UiMedium)) * 0.5f, size, fg,
                   FontStyle::UiMedium);
         ctx.add_hit(rc, kind);
     };
-    draw_pill(allow, allow_lbl, tk.btn_primary_bg, tk.btn_primary_fg, Color{}, HitKind::PermAllow);
+    draw_pill(allow, allow_lbl, tk.accent, tk.on_accent(), Color{}, HitKind::PermAllow);
     draw_pill(always, always_lbl, tk.btn_secondary_bg, tk.foreground, Color{}, HitKind::PermAlways);
     draw_pill(deny, deny_lbl, tk.btn_secondary_bg, tk.foreground, Color{}, HitKind::PermDeny);
 
-    // Left: shield + tool name + summary.
-    float x = b.x + 12.f;
-    r.draw_icon(IconId::Shield, Rect{x, cy - 7.5f, 15.f, 15.f}, tk.warning);
-    x += 21.f;
-    draw_text(r, pp.tool, x, cy - nat * 0.5f, size, tk.foreground, FontStyle::UiSemiBold);
-    x += text_width(r, pp.tool, size, FontStyle::UiSemiBold) + 8.f;
-    float avail = deny.x - 10.f - x;
-    if (avail > 40.f && !pp.summary.empty()) {
-        std::string summ = truncate_to_width(r, pp.summary, size, FontStyle::Ui, avail);
-        draw_text(r, summ, x, cy - nat * 0.5f, size, tk.text_secondary, FontStyle::Ui);
-    }
+    // Left: the question, with exactly what would run underneath.
+    draw_thread_state(r, ThreadState::NeedsYou, Rect{b.x + 14.f, cy - 8.f, 16.f, 16.f});
+    const float x = b.x + 40.f;
+    const float avail = std::max(20.f, deny.x - 12.f - x);
+    const std::string question =
+        pp.tool == "bash" ? std::string(tr(ctx.state, "Run this command?", "実行してよいですか？"))
+        : is_ja(ctx.state) ? pp.tool + " を使ってよいですか？"
+                           : "Allow " + pp.tool + "?";
+    const bool two_lines = !pp.summary.empty();
+    draw_text(r, truncate_to_width(r, question, size, FontStyle::UiMedium, avail), x,
+              two_lines ? b.y + 11.f : cy - nat * 0.5f, size, tk.foreground, FontStyle::UiMedium);
+    if (two_lines)
+        draw_text(r, truncate_to_width(r, pp.summary, metrics::TEXT_UI_XS, FontStyle::Mono, avail), x,
+                  b.y + 32.f, metrics::TEXT_UI_XS, tk.text_secondary, FontStyle::Mono);
 }
 
 void render_control_strip(IRenderer& r, ChatCtx& ctx) {
@@ -1914,12 +1917,12 @@ void layout_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
 
     // Synara "⟳ 0/3 tasks" chip while the agent works through a plan.
     ctx.tasks_chip_rect = Rect{};
-    if (plan && rt->running) {
+    if (plan && rt->running && !status_pane_open(ctx.state)) {
         const std::vector<PlanStep> steps = plan_steps(*plan);
         size_t done = 0;
         for (const PlanStep& s : steps) done += s.state == PlanStep::State::Done ? 1 : 0;
         if (done < steps.size()) {
-            ctx.tasks_chip_label = std::to_string(done) + "/" + std::to_string(steps.size()) + " tasks";
+            ctx.tasks_chip_label = std::to_string(done) + "/" + std::to_string(steps.size()) + tr(ctx.state, " tasks", " 完了");
             const float w = 10.f + 12.f + 7.f + text_width(r, ctx.tasks_chip_label, metrics::TEXT_UI_SM, FontStyle::Ui) + 12.f;
             ctx.tasks_chip_rect = Rect{tray_x + 2.f, ctx.composer_block_top - kGap - kTasksChipH, w, kTasksChipH};
             ctx.composer_block_top = ctx.tasks_chip_rect.y;
@@ -2415,6 +2418,8 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     Rect mic_btn{send_btn.x - 4.f - kBottomRowH, row_y, kBottomRowH, kBottomRowH};
     const bool has_text = !trim_copy(c.text).empty() || !c.images.empty();
 
+    ctx.state.composer_has_text = has_text;
+
     // Mid-turn submit pill: one click sends the draft the same way Enter
     // would (Steer by default, Queue when that setting is chosen).
     const std::string submit_pill_label =
@@ -2475,10 +2480,9 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
         ctx.add_hit(send_btn, HitKind::ComposerStop);
     } else {
         if (has_text) {
-            // Ready: crisp flat primary circle (Codex / Synara).
-            r.push_quad(send_btn, Color::mix(tk.btn_primary_bg, tk.btn_primary_fg, 0.08f * send_ht),
+            r.push_quad(send_btn, Color::mix(tk.accent, tk.on_accent(), 0.10f * send_ht),
                         kBottomRowH * 0.5f);
-            r.draw_icon(IconId::SendUp, send_btn.inset(8.f), tk.btn_primary_fg);
+            r.draw_icon(IconId::SendUp, send_btn.inset(8.f), tk.on_accent());
         } else {
             // Empty: muted disabled fill matching the active theme.
             const Color empty_bg = tk.foreground.with_alpha(0.09f);

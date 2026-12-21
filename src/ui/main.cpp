@@ -814,16 +814,28 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    bool status_offered = false;
+
     // --- Wire up callbacks ---
 
     window->run(
         // on_render
         [&, layout](IRenderer& r, Size viewport) {
+            // Accent overrides are not offered yet, so a saved one is left unused.
             r.set_theme_resolved(Theme::resolve(
-                state.cfg.color_theme, state.theme_variant,
-                state.cfg.accent_color, parse_glass_style(state.cfg.glass_style)));
+                Theme::offered_preset(state.cfg.color_theme, state.theme_variant),
+                state.theme_variant, "theme", parse_glass_style(state.cfg.glass_style)));
 
             layout->viewport = viewport;
+
+            // Show Status beside the first turn of this launch when both fit;
+            // closing it afterwards sticks.
+            if (!status_offered && viewport.w >= 1240.f && state.route == RouteKind::Thread) {
+                if (const auto rt = state.active_runtime(); rt && rt->running) {
+                    status_offered = true;
+                    if (!state.right_dock_open) state.open_right_tab(RightTab::Plan);
+                }
+            }
 
             shell.render_frame(r, viewport, layout->main_rect,
                                layout->inspector_rect);
