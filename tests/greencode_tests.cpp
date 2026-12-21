@@ -1401,7 +1401,7 @@ static std::vector<Event> run_duplex_agent(const TestHomeGuard& home, const std:
     cfg.backends = {b};
     auto backend = ProviderRegistry::create_external_backend(cfg, name);
     if (!backend) { st = Result<void>::failure(backend.err); return {}; }
-    if (backend.value()->can_steer()) backend.value()->steer(steer);
+    if (backend.value()->can_steer() && !steer.empty()) backend.value()->steer(steer);
     return run_acp_turn(*backend.value(), turn, st, decision);
 }
 
@@ -1445,6 +1445,48 @@ cat > /dev/null
     size_t denied = 0;
     for (size_t at = 0; (at = log.find("\"behavior\":\"deny\"", at)) != std::string::npos; ++at) ++denied;
     ASSERT_EQ(denied, size_t(2));
+}
+
+TEST(claude_background_helpers_keep_the_turn_open) {
+    TestHomeGuard home("gc_claude_helpers");
+    BackendTurn turn;
+    turn.prompt = "hi";
+    turn.cwd = home.dir;
+    // The first result comes while the helper still works and needs an approval.
+    const std::string script = R"(ask
+echo '{"type":"system","subtype":"init"}'
+echo '{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m1","content":[{"type":"tool_use","id":"h","name":"Agent","input":{"description":"Fix it"}}]}}'
+echo '{"type":"system","subtype":"task_started","tool_use_id":"h","task_type":"local_agent","is_backgrounded":true}'
+echo '{"type":"user","parent_tool_use_id":null,"message":{"content":[{"type":"tool_result","tool_use_id":"h","content":"Async agent launched"}]}}'
+echo '{"type":"stream_event","event":{"type":"message_start","message":{"id":"m2"}}}'
+echo '{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"text"}}}'
+echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"text":"wai"}}}'
+echo '{"type":"assistant","parent_tool_use_id":"h","message":{"id":"s1","content":[{"type":"text","text":"INNER"},{"type":"tool_use","id":"e","name":"Edit","input":{"file_path":"a"}}]}}'
+echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"text":"ting"}}}'
+echo '{"type":"stream_event","event":{"type":"content_block_stop"}}'
+echo '{"type":"result","is_error":false}'
+echo '{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Edit","input":{"file_path":"a"},"tool_use_id":"e"}}'
+ask
+echo '{"type":"user","parent_tool_use_id":"h","message":{"content":[{"type":"tool_result","tool_use_id":"e","content":"edited"}]}}'
+echo '{"type":"system","subtype":"task_notification","tool_use_id":"h","status":"completed","summary":"fixed"}'
+echo '{"type":"system","subtype":"init"}'
+echo '{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m3","content":[{"type":"text","text":"All"}]}}'
+echo '{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m4","content":[{"type":"text","text":"done"}]}}'
+echo '{"type":"result","is_error":false}'
+cat > /dev/null
+)";
+    Result<void> st;
+    std::string seen;
+    for (const Event& ev : run_duplex_agent(home, "claude", script, turn, "", Decision::Allow, st)) {
+        if (ev.kind == Event::Kind::TextDelta) seen += ev.text;
+        if (ev.kind == Event::Kind::ToolStart) seen += "<" + ev.id + ">";
+        if (ev.kind == Event::Kind::ToolEnd) seen += "</" + ev.id + ":" + ev.text + ">";
+        if (ev.kind == Event::Kind::SubagentUpdate) seen += "[" + ev.id + ":" + ev.text + "]";
+        if (ev.kind == Event::Kind::Error) seen += "X:" + ev.text;
+    }
+    ASSERT_OK(st);
+    ASSERT_EQ(seen, "<h>wai[h:Edit a]ting<e></e:edited></h:fixed>All\n\ndone");
+    ASSERT_TRUE(read_file(home.dir / "log").find("\"behavior\":\"allow\"") != std::string::npos);
 }
 
 TEST(codex_asks_and_resends_late_steering) {
@@ -4246,7 +4288,13 @@ public:
         return std::nullopt;
     }
 
-    ui::Size measure_text(std::string_view utf8, float size_px, ui::FontStyle) override {
+    float mono_scale = 1.f;  // real code fonts are wider than the body font
+    ui::Size measure_text(std::string_view utf8, float size_px, ui::FontStyle font) override {
+        if (font == ui::FontStyle::Mono && mono_scale != 1.f) {
+            ui::Size s = measure_text(utf8, size_px, ui::FontStyle::Ui);
+            s.w *= mono_scale;
+            return s;
+        }
         return {static_cast<float>(utf8.size()) * size_px * 0.55f, size_px * 1.25f};
     }
     float line_height(float size_px, ui::FontStyle) override { return size_px * 1.25f; }
@@ -4256,9 +4304,21 @@ public:
         if (cw <= 0.f || x <= 0.f) return 0;
         return std::min(utf8.size(), static_cast<size_t>(x / cw));
     }
-    std::vector<ui::ByteSpan> wrap_text(std::string_view utf8, float, float,
-                                        ui::FontStyle) override {
-        return {{0, utf8.size()}};
+    std::vector<ui::ByteSpan> wrap_text(std::string_view utf8, float max_w, float size_px,
+                                        ui::FontStyle font) override {
+        if (mono_scale == 1.f) return {{0, utf8.size()}};
+        std::vector<ui::ByteSpan> out;
+        size_t start = 0, fit = 0;
+        for (size_t at = 0; at <= utf8.size(); ++at) {  // greedy, at spaces
+            if (at < utf8.size() && utf8[at] != ' ') continue;
+            if (fit > start && measure_text(utf8.substr(start, at - start), size_px, font).w > max_w) {
+                out.push_back({start, fit});
+                start = fit + 1;
+            }
+            fit = at;
+        }
+        out.push_back({start, utf8.size()});
+        return out;
     }
 
     void draw_icon(ui::IconId, ui::Rect, ui::Color, float) override {}
@@ -15099,6 +15159,34 @@ TEST(source_control_stages_and_unstages_file_in_temp_git_repo) {
     ASSERT_TRUE(renderer.has_text_containing("Staged Changes"));
     ASSERT_TRUE(renderer.has_text_containing("Changes (1)"));
     ASSERT_TRUE(renderer.has_text_containing("a.txt"));
+}
+
+TEST(mixed_text_wraps_by_its_drawn_width) {
+    MockUiRenderer r;
+    r.mono_scale = 1.6f;
+    const auto blocks = ui::chat::parse_markdown("In `main()` I added `elif argv and argv[0] == done: done(int(argv[1]))` right after the `add` branch.");
+    ASSERT_EQ(blocks.size(), size_t{1});
+    const float width = 320.f;
+    const auto g = ui::chat::layout_block(r, blocks[0], width);
+    ASSERT_TRUE(g.lines.size() > 1);
+    size_t reached = 0;
+    for (const auto& line : g.lines) {
+        float w = 0.f;
+        for (size_t si = 0; si < blocks[0].spans.size(); ++si) {
+            const auto [ss, se] = g.span_ranges[si];
+            const size_t a = std::max(line.start, ss), e = std::min(line.end, se);
+            if (a >= e) continue;
+            const bool code = blocks[0].spans[si].kind == ui::chat::MdSpanKind::InlineCode;
+            w += r.measure_text(std::string_view(g.plain).substr(a, e - a), code ? ui::metrics::TEXT_CHAT_CODE : ui::metrics::TEXT_CHAT,
+                                code ? ui::FontStyle::Mono : ui::FontStyle::Ui).w;
+        }
+        ASSERT_TRUE(w <= width + 0.5f);
+        for (size_t i = reached; i < line.start; ++i) ASSERT_EQ(g.plain[i], ' ');  // nothing dropped but spaces
+        reached = line.end;
+    }
+    ASSERT_EQ(reached, g.plain.size());
+    ASSERT_EQ(ui::shell::relative_to("/private/tmp/app/src/a.py", "/tmp/app"), std::string("src/a.py"));
+    ASSERT_EQ(ui::shell::relative_to("/tmp/apple/a.py", "/tmp/app"), std::string("/tmp/apple/a.py"));
 }
 
 TEST(file_explorer_reports_unreadable_folder_instead_of_empty) {

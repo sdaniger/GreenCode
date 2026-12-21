@@ -151,7 +151,7 @@ struct ThreadRuntime {
     std::vector<TranscriptTurn> turns;
     std::optional<PendingPermission> pending_permission;
     std::optional<PendingQuestion> pending_question;
-    Usage usage;
+    Usage usage;  // latest request: how full the context is, not a total
     bool running = false;
 };
 

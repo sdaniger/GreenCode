@@ -699,6 +699,16 @@ void populate_subagent_from_input(WorkLogEntry& e, const Json& input, const std:
     }
 }
 
+// A helper may end after the user steered, so its card can sit in an earlier turn.
+WorkLogEntry* find_running_log(ThreadRuntime& rt, const std::string& id) {
+    for (auto turn = rt.turns.rbegin(); turn != rt.turns.rend(); ++turn) {
+        for (auto w = turn->work_logs.rbegin(); w != turn->work_logs.rend(); ++w) {
+            if (w->id == id && w->running) return &*w;
+        }
+    }
+    return nullptr;
+}
+
 void parse_subagent_output_header(WorkLogEntry& e) {
     if (!e.is_subagent || e.output.rfind("[subagent ", 0) != 0) return;
     const size_t close_br = e.output.find(']');
@@ -816,7 +826,7 @@ std::vector<TranscriptTurn> turns_from_messages(const std::vector<Message>& mess
                     WorkLogEntry entry;
                     entry.id = b.id;
                     entry.tool_name = b.name;
-                    entry.summary = shell::summarize_tool_input(b.input);
+                    entry.summary = shell::relative_to(shell::summarize_tool_input(b.input), cwd);
                     entry.running = false;
                     entry.started_ms = m.timestamp_ms;
                     entry.finished_ms = m.timestamp_ms;
@@ -3442,7 +3452,6 @@ std::shared_ptr<ThreadRuntime> AppState::ensure_runtime(const std::string& sessi
     auto rt = std::make_shared<ThreadRuntime>();
     rt->session_id = session_id;
     const SessionMeta meta = load_meta(*this, session_id);
-    rt->usage = meta.total_usage;
     const bool ephemeral = is_ephemeral_draft(session_id);
     rt->agent = std::make_shared<AgentSession>(cfg, meta, store, ephemeral);
     rt->agent->set_mode(meta.mode);  // the thread's own mode wins over the global one
@@ -4605,6 +4614,14 @@ bool AppState::poll_agent_events() {
         auto events = rt->agent->events().drain();
         if (events.empty()) continue;
         changed = true;
+        // The worker names a new thread after its first message; show that at once.
+        if (auto m = std::find_if(sessions.begin(), sessions.end(), [&](const SessionMeta& s) { return s.id == sid; });
+            m != sessions.end() && m->title.empty()) {
+            m->title = rt->agent->meta().title;
+            for (auto& tab : tabs) {
+                if (tab.session_id == sid && !m->title.empty()) tab.title = m->title;
+            }
+        }
 
         for (auto& ev : events) {
             switch (ev.kind) {
@@ -4633,10 +4650,9 @@ bool AppState::poll_agent_events() {
                     break;
                 }
                 case Event::Kind::SubagentUpdate: {
-                    auto& turn = active_assistant_turn(*rt);
-                    auto it = std::find_if(turn.work_logs.begin(), turn.work_logs.end(),
-                                           [&](const WorkLogEntry& w) { return w.id == ev.id; });
-                    if (it == turn.work_logs.end()) {
+                    WorkLogEntry* it = find_running_log(*rt, ev.id);
+                    if (!it) {
+                        auto& turn = active_assistant_turn(*rt);
                         fold_narration(turn);
                         WorkLogEntry entry;
                         entry.id = ev.id;
@@ -4645,7 +4661,7 @@ bool AppState::poll_agent_events() {
                         entry.running = true;
                         entry.started_ms = now;
                         turn.work_logs.push_back(std::move(entry));
-                        it = std::prev(turn.work_logs.end());
+                        it = &turn.work_logs.back();
                     }
                     it->is_subagent = true;
                     if (ev.input.is_object()) {
@@ -4682,6 +4698,8 @@ bool AppState::poll_agent_events() {
                     entry.tool_name = ev.name;
                     entry.summary = shell::summarize_tool_input(ev.input);
                     if (entry.summary.empty()) entry.summary = shell::one_line(ev.text);
+                    if (const SessionMeta* m = find_session(*this, sid))
+                        entry.summary = shell::relative_to(std::move(entry.summary), m->cwd);
                     entry.running = true;
                     entry.started_ms = now;
                     populate_subagent_from_input(entry, ev.input, ev.name);
@@ -4702,24 +4720,14 @@ bool AppState::poll_agent_events() {
                     break;
                 }
                 case Event::Kind::ToolEnd: {
-                    bool matched = false;
-                    if (!rt->turns.empty() &&
-                        rt->turns.back().kind == TranscriptTurn::Kind::Assistant) {
-                        auto& logs = rt->turns.back().work_logs;
-                        for (auto w = logs.rbegin(); w != logs.rend(); ++w) {
-                            if (w->id == ev.id && w->running) {
-                                w->running = false;
-                                w->finished_ms = now;
-                                w->output = ev.text;
-                                w->is_error = ev.is_error;
-                                w->subagent_status_line.clear();
-                                parse_subagent_output_header(*w);
-                                matched = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (!matched) {
+                    if (WorkLogEntry* w = find_running_log(*rt, ev.id)) {
+                        w->running = false;
+                        w->finished_ms = now;
+                        w->output = ev.text;
+                        w->is_error = ev.is_error;
+                        w->subagent_status_line.clear();
+                        parse_subagent_output_header(*w);
+                    } else {
                         // Tolerate a missing ToolStart (e.g. hydrated mid-turn).
                         auto& turn = active_assistant_turn(*rt);
                         fold_narration(turn);
@@ -4751,6 +4759,8 @@ bool AppState::poll_agent_events() {
                     pending.tool = ev.name;
                     pending.summary = ev.text.empty() ? shell::summarize_tool_input(ev.input)
                                                       : ev.text;
+                    if (const SessionMeta* m = find_session(*this, sid))
+                        pending.summary = shell::relative_to(std::move(pending.summary), m->cwd);
                     pending.reply = ev.permission_reply;
                     rt->pending_permission = std::move(pending);
                     if (!on_screen(sid))
@@ -4787,7 +4797,13 @@ bool AppState::poll_agent_events() {
                     break;
                 }
                 case Event::Kind::UsageUpdate: {
-                    rt->usage.add(ev.usage);
+                    if (ev.id.empty() || ev.id == sid) {  // a helper has its own context
+                        rt->usage = ev.usage;
+                        if (ev.context_tokens > 0) {
+                            rt->usage = {};
+                            rt->usage.input = ev.context_tokens;
+                        }
+                    }
                     // Native turns already record usage inside the agent loop;
                     // external backends do not, so record those here.
                     const SessionMeta* meta = find_session(*this, sid);

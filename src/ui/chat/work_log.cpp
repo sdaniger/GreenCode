@@ -137,7 +137,8 @@ bool should_show_context_warning(const ChatCtx& ctx) {
     auto rt = ctx.state.active_runtime();
     if (!rt) return false;
     std::string harness = current_backend(ctx);
-    if (harness.empty() || harness == "native") harness = model_provider(current_model_spec(ctx));
+    if (!harness.empty() && harness != "native") return false;  // compacts by itself
+    harness = model_provider(current_model_spec(ctx));
     const uint64_t threshold = ctx.state.cfg.effective_compact_at(harness, current_model_spec(ctx));
     const uint64_t used = rt->usage.context();
     return threshold > 0 && used > static_cast<uint64_t>(threshold * 0.8);
@@ -171,10 +172,16 @@ std::pair<std::string, std::string> split_verb_target(const WorkLogEntry& e, boo
     return {name, e.summary};
 }
 
-std::string group_sentence(const TranscriptTurn& t, const Row& row) {
+std::string group_sentence(const TranscriptTurn& t, const Row& row, bool ja) {
     size_t commands = 0;
     for (size_t k = row.i; k < row.i + row.n; ++k) commands += is_command(t.work_logs[k]) ? 1 : 0;
     const size_t tools = row.n - commands;
+    if (ja) {
+        std::string out;
+        if (commands > 0) out = std::to_string(commands) + " 件のコマンドを実行";
+        if (tools > 0) out += (out.empty() ? "" : "、") + std::to_string(tools) + " 個のツールを使用";
+        return out;
+    }
     auto ran = [&] { return "ran " + std::to_string(commands) + (commands == 1 ? " command" : " commands"); };
     auto used = [&] { return "used " + std::to_string(tools) + (tools == 1 ? " tool" : " tools"); };
     std::string out;
@@ -397,7 +404,7 @@ void render_work_log(IRenderer& r, ChatCtx& ctx, TranscriptTurn& t, const TurnLa
             const float max_x = origin.x + col_w - chev - 10.f;
             const float ty = y + (kWorkLogRowH - nat_line_h(r, sz, FontStyle::Ui)) * 0.5f;
             if (group) {
-                const std::string shown = truncate_to_width(r, group_sentence(t, row), sz, FontStyle::Ui,
+                const std::string shown = truncate_to_width(r, group_sentence(t, row, is_ja(ctx.state)), sz, FontStyle::Ui,
                                                             std::max(30.f, max_x - x));
                 draw_text(r, shown, x, ty, sz,
                           Color::mix(tk.text_tertiary, tk.foreground, rht * 0.65f), FontStyle::Ui);

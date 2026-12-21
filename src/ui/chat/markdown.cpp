@@ -1142,15 +1142,56 @@ BlockGeom layout_block(IRenderer& r, const MdBlock& b, float col_w) {
     g.text_x = indent + gutter;
 
     float text_w = col_w - g.text_x;
-    std::string chip_target;
-    for (const MdSpan& sp : b.spans) {
-        if (is_file_chip_span(sp, chip_target)) {
-            text_w -= kFileChipIconAdvance;
-            break;
+    if (text_w < 40.f) text_w = 40.f;
+    // Code, bold text and file icons are wider than the body font: measure each
+    // line as it will be drawn and wrap again, tighter, where it would overflow.
+    auto drawn_width = [&](size_t from, size_t to) {
+        float w = 0.f;
+        std::string target;
+        for (size_t si = 0; si < b.spans.size(); ++si) {
+            const auto [ss, se] = g.span_ranges[si];
+            const size_t a = std::max(from, ss), e = std::min(to, se);
+            if (a >= e) continue;
+            const MdSpan& sp = b.spans[si];
+            const std::string_view piece = std::string_view(g.plain).substr(a, e - a);
+            if (is_file_chip_span(sp, target)) {
+                w += text_width(r, piece, size, style) + (a == ss ? kFileChipIconAdvance : 0.f);
+            } else if (sp.kind == MdSpanKind::InlineCode) {
+                w += text_width(r, piece, metrics::TEXT_CHAT_CODE, FontStyle::Mono);
+            } else {
+                w += text_width(r, piece, size, sp.kind == MdSpanKind::Bold ? FontStyle::UiBold : style);
+            }
+        }
+        return w;
+    };
+    wrap_text_block(r, g.plain, text_w, size, style, g.line_h, 0.f, g.lines);
+    const bool mixed = std::any_of(b.spans.begin(), b.spans.end(),
+                                   [](const MdSpan& sp) { return sp.kind != MdSpanKind::Plain; });
+    for (size_t li = 0; mixed && li < g.lines.size(); ++li) {
+        for (int tries = 0; tries < 6; ++tries) {
+            const LineGeom line = g.lines[li];
+            const float w = drawn_width(line.start, line.end);
+            if (w <= text_w) break;
+            // Start from the width this line was measured at, so every try drops something.
+            const float measured = text_width(r, std::string_view(g.plain).substr(line.start, line.end - line.start), size, style);
+            const float limit = std::max(40.f, std::min(measured * text_w / w, measured - 1.f));
+            // Only this line gets the tighter limit; the rest of the text wraps normally again.
+            std::vector<LineGeom> again;
+            wrap_text_block(r, std::string_view(g.plain).substr(line.start), limit, size, style, g.line_h, 0.f, again);
+            if (again.size() < 2) break;
+            const size_t next = line.start + again[1].start;
+            g.lines.resize(li);
+            g.lines.push_back(LineGeom{line.y, line.h, line.start, line.start + again[0].end});
+            const float y = line.y + g.line_h;
+            std::vector<LineGeom> rest;
+            wrap_text_block(r, std::string_view(g.plain).substr(next), text_w, size, style, g.line_h, y, rest);
+            for (LineGeom& l : rest) {
+                l.start += next;
+                l.end += next;
+                g.lines.push_back(l);
+            }
         }
     }
-    if (text_w < 40.f) text_w = 40.f;
-    wrap_text_block(r, g.plain, text_w, size, style, g.line_h, 0.f, g.lines);
     g.h = g.lines.empty() ? g.line_h : g.lines.back().y + g.line_h;
     return g;
 }

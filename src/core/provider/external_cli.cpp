@@ -217,6 +217,16 @@ struct CliStreamState {
     std::string turn_id;
     std::map<std::string, std::string> edit_paths;  // codex: files of each edit, for its approval
 
+    // Claude's background helpers outlive a `result`: each one that ends wakes it for another.
+    std::map<std::string, std::string> agent_root;  // helper's tool call -> the top-level one shown
+    std::map<std::string, int> agent_steps;
+    std::set<std::string> background_agents;        // still working
+    bool wake_pending = false;  // a helper ended after the current round began
+    bool may_wake = false;      // the round ended; over unless another one starts soon
+    std::string last_text_id;   // message that wrote the latest text, "" after a tool
+    bool text_open = false;     // the reply is mid-sentence, so helpers' edits wait in `held`
+    std::vector<Event> held;
+
     void send(const Json& message) { outgoing += message.dump() + "\n"; }
 
     // Lets the mode or an earlier "Always" decide; otherwise the user does.
@@ -308,6 +318,7 @@ struct CliStreamState {
     std::string last_error;  // reported only if the run then fails
     std::set<std::string> open_items;
     int tool_seq = 0;
+    uint64_t context_tokens = 0;  // claude: its totals add up every request of the round
 
     void emit_usage(uint64_t input, uint64_t output, uint64_t cache_read, uint64_t cache_write) {
         if (!events) return;
@@ -317,6 +328,7 @@ struct CliStreamState {
         ev.usage.output = output;
         ev.usage.cache_read = cache_read;
         ev.usage.cache_write = cache_write;
+        ev.context_tokens = context_tokens;
         events->push(std::move(ev));
     }
 
@@ -521,8 +533,95 @@ void claude_control_request(CliStreamState& st, const Json& j) {
                       [input, decide](bool allow) { decide(allow, input, "The user denied this"); });
 }
 
+bool is_claude_agent(std::string_view tool) { return tool == "Agent" || tool == "Task"; }
+
+void claude_text(CliStreamState& st, const std::string& message_id, const std::string& text) {
+    if (text.empty()) return;
+    const bool new_message = !st.last_text_id.empty() && st.last_text_id != message_id;
+    st.last_text_id = message_id;
+    st.emit_text(new_message ? "\n\n" + text : text);
+}
+
+void claude_close_text(CliStreamState& st) {
+    st.text_open = false;
+    if (!st.held.empty()) st.last_text_id.clear();
+    for (Event& ev : st.held) st.events->push(std::move(ev));
+    st.held.clear();
+}
+
+// Messages of a helper. Its card shows the latest step; only file edits join the
+// thread itself, because the turn's file list and undo are built from them.
+void claude_helper_message(CliStreamState& st, const Json& j, const std::string& parent) {
+    const auto found = st.agent_root.find(parent);
+    const std::string root = found == st.agent_root.end() ? parent : found->second;
+    const Json& content = j["message"]["content"];
+    if (!st.events || !content.is_array()) return;
+    auto pass = [&st](Event ev) {
+        if (st.text_open) st.held.push_back(std::move(ev));
+        else {
+            st.last_text_id.clear();
+            st.events->push(std::move(ev));
+        }
+    };
+    for (const auto& block : content.as_array()) {
+        const std::string btype = block.get_str("type");
+        const std::string id = btype == "tool_use" ? block.get_str("id") : block.get_str("tool_use_id");
+        if (btype == "tool_use") {
+            const std::string name = block.get_str("name");
+            const Json& input = block["input"];
+            if (is_claude_agent(name)) st.agent_root[id] = root;
+            if (name == "Edit" || name == "Write" || name == "MultiEdit" || name == "NotebookEdit") {
+                Event ev;
+                ev.kind = Event::Kind::ToolStart;
+                ev.id = id;
+                ev.name = name;
+                ev.input = input;
+                pass(std::move(ev));
+                st.open_items.insert(id);
+            }
+            std::string detail;
+            for (const char* key : {"command", "file_path", "pattern", "description"})
+                if (detail.empty() && input.is_object()) detail = input.get_str(key);
+            Event up;
+            up.kind = Event::Kind::SubagentUpdate;
+            up.id = root;
+            up.text = name + (detail.empty() ? "" : " " + detail.substr(0, detail.find('\n')));
+            up.input = Json::object();
+            up.input["steps"] = static_cast<int64_t>(++st.agent_steps[root]);
+            st.events->push(std::move(up));
+        } else if (btype == "tool_result" && st.open_items.erase(id) > 0) {
+            Event ev;
+            ev.kind = Event::Kind::ToolEnd;
+            ev.id = id;
+            ev.text = content_text(block["content"]);
+            ev.is_error = block.get_bool("is_error", false);
+            pass(std::move(ev));
+        }
+    }
+}
+
+void claude_system(CliStreamState& st, const Json& j) {
+    const std::string subtype = j.get_str("subtype");
+    const std::string call = j.get_str("tool_use_id");
+    if (subtype == "init") {  // every round starts with one
+        st.wake_pending = st.may_wake = false;
+    } else if (subtype == "task_started" && j.get_str("task_type") == "local_agent" &&
+               j.get_bool("is_backgrounded", false) && !j.get_bool("owned_by_subagent", false)) {
+        st.background_agents.insert(call);
+    } else if (subtype == "task_notification" && st.background_agents.erase(call) > 0) {
+        const std::string status = j.get_str("status");
+        claude_close_text(st);
+        st.last_text_id.clear();
+        st.emit_tool_end(call, j.get_str("summary"), !status.empty() && status != "completed");
+        st.wake_pending = true;
+    }
+}
+
 void parse_claude_line(CliStreamState& st, const Json& j) {
     const std::string type = j.get_str("type");
+    if (const Json& parent = j["parent_tool_use_id"]; parent.is_string() && (type == "assistant" || type == "user")) {
+        return claude_helper_message(st, j, parent.as_string());
+    }
     if (type == "control_request") {
         claude_control_request(st, j);
     } else if (type == "stream_event") {
@@ -530,10 +629,17 @@ void parse_claude_line(CliStreamState& st, const Json& j) {
         const Json& ev = j["event"];
         if (ev.get_str("type") == "message_start") {
             st.streaming_id = ev["message"].get_str("id");
+            if (const Json& u = ev["message"]["usage"]; u.is_object())
+                st.context_tokens = token_count(u, "input_tokens") + token_count(u, "cache_read_input_tokens") +
+                                    token_count(u, "cache_creation_input_tokens");
+        } else if (ev.get_str("type") == "content_block_start") {
+            st.text_open = ev["content_block"].get_str("type") == "text";
+        } else if (ev.get_str("type") == "content_block_stop" || ev.get_str("type") == "message_stop") {
+            claude_close_text(st);
         } else if (ev.get_str("type") == "content_block_delta") {
             const std::string text = ev["delta"].get_str("text");
             const std::string thinking = ev["delta"].get_str("thinking");
-            if (!text.empty()) st.emit_text(text);
+            claude_text(st, st.streaming_id, text);
             if (!thinking.empty()) st.emit_thinking(thinking);
             if (!text.empty() || !thinking.empty()) st.streamed.insert(st.streaming_id);
         }
@@ -544,23 +650,35 @@ void parse_claude_line(CliStreamState& st, const Json& j) {
             for (const auto& block : msg["content"].as_array()) {
                 const std::string btype = block.get_str("type");
                 if (btype == "text") {
-                    if (!shown) st.emit_text(block.get_str("text"));
+                    if (!shown) claude_text(st, msg.get_str("id"), block.get_str("text"));
                 } else if (btype == "thinking") {
                     if (!shown) st.emit_thinking(block.get_str("thinking"));
                 } else if (btype == "tool_use") {
-                    st.emit_tool_start(block.get_str("id"), block.get_str("name"),
-                                       block["input"]);
+                    Json input = block["input"];
+                    if (is_claude_agent(block.get_str("name")) && input.is_object()) {
+                        st.agent_root[block.get_str("id")] = block.get_str("id");
+                        input["backend"] = "claude";
+                    }
+                    st.last_text_id.clear();
+                    st.emit_tool_start(block.get_str("id"), block.get_str("name"), input);
                 }
             }
         }
+    } else if (type == "system") {
+        claude_system(st, j);
     } else if (type == "user" && j.get_bool("isReplay", false)) {
         // Claude picked up a message we sent; the first is the prompt, the rest steered.
-        if (++st.messages_seen > 1) st.emit_committed(content_text(j["message"]["content"]));
+        if (++st.messages_seen > 1) {
+            st.last_text_id.clear();
+            st.emit_committed(content_text(j["message"]["content"]));
+        }
     } else if (type == "user") {
         const Json& msg = j["message"];
         if (msg.contains("content")) {
             for (const auto& block : msg["content"].as_array()) {
-                if (block.get_str("type") == "tool_result") {
+                // "Launched" is no answer: a background helper ends with its notification.
+                if (block.get_str("type") == "tool_result" &&
+                    st.background_agents.count(block.get_str("tool_use_id")) == 0) {
                     st.emit_tool_end(block.get_str("tool_use_id"),
                                      content_text(block["content"]),
                                      block.get_bool("is_error", false));
@@ -568,13 +686,18 @@ void parse_claude_line(CliStreamState& st, const Json& j) {
             }
         }
     } else if (type == "result") {
+        claude_close_text(st);
         if (const Json& u = j["usage"]; u.is_object())
             st.emit_usage(token_count(u, "input_tokens"), token_count(u, "output_tokens"),
                           token_count(u, "cache_read_input_tokens"), token_count(u, "cache_creation_input_tokens"));
         const bool failed = j.get_bool("is_error", false);
         if (failed) st.emit_error("claude: " + j.get_str("result", j.get_str("subtype")));
         // A message steered in too late for this result starts another one.
-        if (failed || st.messages_seen == 0 || st.messages_seen >= st.messages_sent) st.turn_over = true;
+        if (failed) st.turn_over = true;
+        else if (st.messages_seen != 0 && st.messages_seen < st.messages_sent) return;
+        else if (!st.background_agents.empty()) return;
+        else if (st.wake_pending) st.may_wake = true;
+        else st.turn_over = true;
     } else if (type == "error") {
         st.emit_error(j.get_str("message", "unknown claude error"));
     }
@@ -1197,6 +1320,7 @@ public:
             }
 
             const auto idle = std::chrono::steady_clock::now() - last_activity;
+            if (st.may_wake && idle > std::chrono::seconds(5)) st.turn_over = true;
             // The turn is complete; an agent that lingers after its input closed is just stopped.
             const bool lingering = st.turn_over && stdin_pipe.write_fd < 0 && idle > std::chrono::seconds(10);
             if (lingering || idle > std::chrono::minutes(30)) {

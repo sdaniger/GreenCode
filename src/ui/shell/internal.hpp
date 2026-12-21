@@ -345,6 +345,18 @@ inline bool path_within(const std::filesystem::path& p, const std::filesystem::p
     return ps.size() > bs.size() && ps.compare(0, bs.size(), bs) == 0 && ps[bs.size()] == '/';
 }
 
+// Shortens an absolute path inside the thread's folder. macOS reports /tmp and
+// /var as /private/..., so both spellings count.
+inline std::string relative_to(std::string text, const std::filesystem::path& cwd) {
+    if (cwd.empty() || text.empty() || text.front() != '/') return text;
+    std::string base = path_key(cwd);
+    if (base.back() != '/') base += '/';
+    for (const std::string& prefix : {base, "/private" + base}) {
+        if (text.size() > prefix.size() && text.rfind(prefix, 0) == 0) return text.substr(prefix.size());
+    }
+    return text;
+}
+
 inline std::string path_basename(const std::filesystem::path& p) {
     std::string s = p.filename().string();
     if (s.empty()) s = p.parent_path().filename().string();

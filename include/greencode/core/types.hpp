@@ -290,6 +290,7 @@ struct Event {
     Json input;
     bool is_error = false;
     Usage usage;
+    uint64_t context_tokens = 0;  // UsageUpdate: size of the latest request, when `usage` sums several
     std::shared_ptr<std::promise<Decision>> permission_reply;
     std::shared_ptr<std::promise<std::string>> question_reply;
 };
