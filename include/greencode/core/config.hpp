@@ -67,12 +67,14 @@ struct WorktreeCfg {
 
 struct Config {
     std::string model = "anthropic/claude-sonnet-5-5";
+    // Picked last, when it runs an agent ("codex/gpt-..."); `model` always stays a native one.
+    std::optional<std::string> new_thread_model;
     std::optional<std::string> subagent_model;
     std::map<std::string, std::string> model_roles;
     std::vector<std::string> models;
 
     PermissionMode mode = PermissionMode::Ask;
-    std::optional<std::string> effort;  // low, medium, high, max
+    std::optional<std::string> effort;  // one of kEffortLevels; unset = harness default
     uint32_t max_tokens = 16384;
     uint32_t max_tool_calls = 0;  // 0 = unlimited
     uint64_t compact_at = 250000;
@@ -119,6 +121,8 @@ struct Config {
     // "<backend>" or "<backend>/<model>" naming a configured backend -> {backend, model};
     // nullopt for native "provider/model" specs (a provider of the same name wins).
     std::optional<std::pair<std::string, std::string>> backend_spec(std::string_view spec) const;
+    // What a new thread starts with.
+    const std::string& thread_model() const { return new_thread_model ? *new_thread_model : model; }
     void detect_installed_backends();
     void load_backend_models(const std::filesystem::path& dir);
 
@@ -127,7 +131,6 @@ struct Config {
     static uint64_t default_context_window_for(std::string_view harness_id, std::string_view model_id = {});
     static uint64_t default_compact_at_for(std::string_view harness_id, std::string_view model_id = {});
     static std::string harness_display_name(std::string_view harness_id);
-    static std::vector<std::string> harness_effort_levels(std::string_view harness_id);
     HarnessSettings effective_harness(std::string_view harness_id) const;
     uint64_t effective_context_window(std::string_view harness_id, std::string_view model_id = {}) const;
     uint64_t effective_compact_at(std::string_view harness_id, std::string_view model_id = {}) const;
@@ -160,6 +163,13 @@ struct ApiProviderDef {
     const char* key_url;  // where to create a key
 };
 const std::vector<ApiProviderDef>& api_provider_defs();
+
+// Effort levels every picker offers, weakest first.
+inline constexpr const char* kEffortLevels[] = {"low", "medium", "high", "xhigh", "max"};
+inline constexpr int kEffortLevelCount = 5;
+
+// The offered level matching `wanted`, else the closest one below it, else above; "" when none.
+std::string nearest_effort(const std::vector<std::string>& offered, std::string_view wanted);
 
 // Model ids each external backend advertised, cached in ~/.greencode/backend-models.json.
 std::map<std::string, std::vector<std::string>> load_backend_models();

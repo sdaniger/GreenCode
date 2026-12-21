@@ -70,7 +70,7 @@ std::vector<SlashCommandInfo> AgentSession::slash_commands() {
         {"models", "/models", "list the configured models"},
         {"mode", "/mode [ask|full|plan|readonly]", "show or set the permission mode"},
         {"plan", "/plan", "toggle plan mode (restores the previous mode when toggled off)"},
-        {"thinking", "/thinking [off|minimal|low|medium|high|max|xhigh]", "show or set the reasoning effort"},
+        {"thinking", "/thinking [default|low|medium|high|xhigh|max]", "show or set the reasoning effort"},
         {"goal", "/goal <criteria>|show|pause|resume|clear", "set or control this session's persistent goal"},
         {"usage", "/usage", "show this session's token usage"},
         {"export", "/export [path]", "export the transcript (Markdown, or HTML for .html paths; no overwrite)"},
@@ -427,7 +427,7 @@ bool AgentSession::try_run_slash_command(const std::string& text, SessionMeta& m
                    arg == "max" || arg == "xhigh") {
             next = arg;
         } else {
-            emit_error(events_, "usage: /thinking off|minimal|low|medium|high|max|xhigh");
+            emit_error(events_, "usage: /thinking default|low|medium|high|xhigh|max");
             return true;
         }
         {

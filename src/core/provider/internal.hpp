@@ -29,8 +29,11 @@ std::string effective_base_url(const ProviderCfg& cfg);
 // then api_key_env environment variable, then AuthStore.
 std::string resolve_api_key(const ProviderCfg& cfg);
 
-// Maps an effort string ("low"/"medium"/"high"/"max") to an Anthropic
-// thinking budget in tokens. Returns 0 when effort is empty/unknown.
+// True for Claude models that take adaptive thinking plus output_config.effort (4.6 and later).
+bool anthropic_adaptive_thinking(std::string_view model);
+
+// Maps an effort level to a thinking budget in tokens for models that still take one.
+// Returns 0 when effort is empty/unknown or max_tokens leaves no room.
 uint32_t anthropic_thinking_budget(std::string_view effort, uint32_t max_tokens);
 
 // Anthropic base URL without a trailing "/v1" (configs store it either way).

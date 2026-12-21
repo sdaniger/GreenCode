@@ -358,9 +358,19 @@ struct FontAtlas::Impl {
     CTFontRef create_font(FontStyle style, float device_size) {
         CTFontRef base = nullptr;
         if (style == FontStyle::Mono || style == FontStyle::MonoBold) {
-            base = CTFontCreateWithName(CFSTR("SFMono-Regular"), device_size, nullptr);
-            if (!base) base = CTFontCreateWithName(CFSTR("Menlo"), device_size, nullptr);
-            if (!base) base = CTFontCreateWithName(CFSTR("Courier"), device_size, nullptr);
+            // CoreText answers an unknown name with Helvetica, never null, so
+            // check what came back. SF Mono is only there when installed by hand.
+            const bool bold = style == FontStyle::MonoBold;
+            for (CFStringRef name : {bold ? CFSTR("SFMono-Bold") : CFSTR("SFMono-Regular"),
+                                     bold ? CFSTR("Menlo-Bold") : CFSTR("Menlo-Regular")}) {
+                CTFontRef font = CTFontCreateWithName(name, device_size, nullptr);
+                CFStringRef actual = font ? CTFontCopyPostScriptName(font) : nullptr;
+                const bool found = actual && CFEqual(actual, name);
+                if (actual) CFRelease(actual);
+                if (found) return font;
+                if (font) CFRelease(font);
+            }
+            return CTFontCreateUIFontForLanguage(kCTFontUIFontUserFixedPitch, device_size, nullptr);
         } else {
             base = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, device_size, nullptr);
             if (!base) {
@@ -373,8 +383,7 @@ struct FontAtlas::Impl {
         switch (style) {
             case FontStyle::UiMedium: weight = 0.23f; break;
             case FontStyle::UiSemiBold: weight = 0.40f; break;
-            case FontStyle::UiBold:
-            case FontStyle::MonoBold: weight = 0.62f; break;
+            case FontStyle::UiBold: weight = 0.62f; break;
             default: return base;
         }
 

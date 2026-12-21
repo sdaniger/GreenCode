@@ -2,8 +2,15 @@
 #include <chrono>
 #include <csignal>
 #include <cstring>
+#include <deque>
 #include <filesystem>
+#include <fstream>
+#include <functional>
+#include <future>
 #include <map>
+#include <mutex>
+#include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -14,6 +21,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "greencode/core/crypto.hpp"
 #include "greencode/core/provider.hpp"
 #include "internal.hpp"
 
@@ -42,91 +50,218 @@ bool set_nonblocking(int fd) {
     return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
-std::vector<std::string> build_cli_command(
-    std::string_view backend_name,
-    std::string_view prompt,
-    const std::filesystem::path& cwd,
-    std::string_view model,
-    const BackendCfg& cfg) {
-    std::vector<std::string> cmd;
-
-    if (backend_name == "vibe") {
-        cmd = {"vibe", "-p", std::string(prompt), "--output", "streaming",
-               "--approval-policy", "auto-approve"};
-        if (!cwd.empty()) {
-            cmd.push_back("--workdir");
-            cmd.push_back(cwd.string());
-        }
-        if (!model.empty()) {
-            cmd.push_back("--model");
-            cmd.push_back(std::string(model));
-        }
-    } else if (backend_name == "claude") {
-        cmd = {"claude", "-p", std::string(prompt),
-               "--output-format", "stream-json", "--verbose"};
-        if (!model.empty()) {
-            cmd.push_back("--model");
-            cmd.push_back(std::string(model));
-        }
-        cmd.push_back("--allowedTools");
-        cmd.push_back("*");
-    } else if (backend_name == "codex") {
-        cmd = {"codex", "exec", "--json"};
-        if (!model.empty()) {
-            cmd.push_back("--model");
-            cmd.push_back(std::string(model));
-        }
-        if (!cwd.empty()) {
-            cmd.push_back("--cwd");
-            cmd.push_back(cwd.string());
-        }
-        cmd.push_back("--");
-        cmd.push_back(std::string(prompt));
-    } else if (backend_name == "pi") {
-        cmd = {"pi", "--mode", "json"};
-        if (!model.empty()) {
-            cmd.push_back("--model");
-            cmd.push_back(std::string(model));
-        }
-        if (!cwd.empty()) {
-            cmd.push_back("--cwd");
-            cmd.push_back(cwd.string());
-        }
-        cmd.push_back("-p");
-        cmd.push_back(std::string(prompt));
-    } else if (backend_name == "opencode") {
-        cmd = {"opencode", "run", "--format", "json"};
-        if (!model.empty()) {
-            cmd.push_back("--model");
-            cmd.push_back(std::string(model));
-        }
-        cmd.push_back(std::string(prompt));
-    } else if (backend_name == "hermes") {
-        cmd = {"hermes", "chat", "--json"};
-        if (!model.empty()) {
-            cmd.push_back("--model");
-            cmd.push_back(std::string(model));
-        }
-        cmd.push_back("-p");
-        cmd.push_back(std::string(prompt));
-    } else {
-        cmd = cfg.command;
-        if (cmd.empty()) {
-            cmd = {std::string(backend_name)};
-        }
-        cmd.push_back(std::string(prompt));
-    }
-
-    return cmd;
+bool is_read_only(PermissionMode mode) {
+    return mode == PermissionMode::Plan || mode == PermissionMode::ReadOnly;
 }
+
+// These CLIs keep stdin open for the turn: approvals, questions, images and steering go through it.
+bool is_duplex(std::string_view backend) { return backend == "claude" || backend == "codex"; }
+
+// claude and codex take bare ids; a thread moved here from a native provider may carry its prefix.
+std::string cli_model(std::string_view backend, const BackendTurn& turn) {
+    std::string model(turn.model);
+    if (is_duplex(backend)) {
+        const std::string_view vendor = backend == "claude" ? "anthropic/" : "openai/";
+        if (model.starts_with(vendor)) model.erase(0, vendor.size());
+        else if (model.find('/') != std::string::npos) model.clear();
+    }
+    return model;
+}
+
+std::string cli_effort(const BackendTurn& turn) {
+    static const std::vector<std::string> kLevels(std::begin(kEffortLevels), std::end(kEffortLevels));
+    return nearest_effort(kLevels, turn.effort);
+}
+
+// Command line for one turn; fails when the CLI cannot honor Plan / Read-only.
+Result<std::vector<std::string>> build_cli_command(std::string_view backend, const std::string& prompt,
+                                                   const BackendTurn& turn, const BackendCfg& cfg,
+                                                   const std::vector<std::string>& image_files) {
+    const bool read_only = is_read_only(turn.mode);
+    const bool full = turn.mode == PermissionMode::Full;
+    const std::string model = cli_model(backend, turn);
+
+    std::vector<std::string> cmd;
+    auto add = [&cmd](std::initializer_list<std::string> args) { cmd.insert(cmd.end(), args); };
+    auto add_effort = [&](const char* flag) {
+        if (const std::string level = cli_effort(turn); !level.empty()) add({flag, level});
+    };
+    bool honors_read_only = true;
+
+    if (backend == "vibe") {
+        honors_read_only = false;
+        add({"vibe", "-p", prompt, "--output", "streaming", "--approval-policy", "auto-approve"});
+        if (!turn.cwd.empty()) add({"--workdir", turn.cwd.string()});
+        if (!model.empty()) add({"--model", model});
+    } else if (backend == "claude") {
+        add({"claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+             "--include-partial-messages", "--replay-user-messages"});
+        if (!model.empty()) add({"--model", model});
+        add_effort("--effort");
+        if (read_only) add({"--permission-mode", "plan"});
+        // "stdio" sends permission prompts and questions to us as control requests.
+        else add({"--permission-mode", "default", "--permission-prompt-tool", "stdio"});
+        if (full) add({"--allowedTools", "*"});
+    } else if (backend == "codex") {
+        add({"codex", "app-server"});  // model, effort and sandbox go in the requests
+    } else if (backend == "pi") {
+        add({"pi", "--mode", "json"});
+        if (!model.empty()) add({"--model", model});
+        add_effort("--thinking");
+        if (read_only) add({"--tools", "read,grep,find,ls"});
+        add({"-p"});
+        for (const std::string& file : image_files) add({"@" + file});
+        add({"--", prompt});
+    } else if (backend == "opencode") {
+        honors_read_only = false;
+        add({"opencode", "run", "--format", "json"});
+        if (!model.empty()) add({"--model", model});
+        add({prompt});
+    } else if (backend == "hermes") {
+        honors_read_only = false;
+        add({"hermes", "chat", "--format", "stream-json"});
+        if (!model.empty()) add({"--model", model});
+        add_effort("--reasoning");
+        if (full) add({"--yolo"});
+        add({"--query=" + prompt});
+    } else {
+        honors_read_only = false;
+        cmd = cfg.command;
+        if (cmd.empty()) cmd = {std::string(backend)};
+        add({prompt});
+    }
+    if (read_only && !honors_read_only)
+        return Result<std::vector<std::string>>::failure(
+            std::string(backend) + " has no plan or approval mode, so it cannot run read-only; "
+                                   "switch this thread to Ask or Full access");
+    if (!cfg.command.empty()) cmd[0] = cfg.command[0];  // the configured executable
+    return Result<std::vector<std::string>>::success(std::move(cmd));
+}
+
+// An approval or answer the agent waits for.
+struct PendingAsk {
+    Event event;
+    bool shown = false;
+    std::future<Decision> decision;
+    std::future<std::string> answer;
+    std::function<void(std::optional<Decision>, const std::string&)> done;
+};
 
 struct CliStreamState {
     EventQueue* events = nullptr;
     std::string backend_name;
 
+    // Two-way agents (is_duplex) only.
+    const BackendTurn* turn = nullptr;
+    std::string prompt;
+    std::set<std::string>* always_allowed = nullptr;
+    std::string outgoing;    // waiting to be written to the agent's stdin
+    bool turn_over = false;  // the agent finished everything it was sent
+    std::deque<PendingAsk> asks;
+    std::set<std::string> streamed;  // messages already shown through deltas
+    std::string streaming_id;
+    int messages_sent = 0;
+    int messages_seen = 0;
+    int64_t next_request = 1;
+    std::map<int64_t, std::string> requests;  // codex: open requests (method, or the steered text)
+    std::string thread_id;
+    std::string turn_id;
+    std::map<std::string, std::string> edit_paths;  // codex: files of each edit, for its approval
+
+    void send(const Json& message) { outgoing += message.dump() + "\n"; }
+
+    // Lets the mode or an earlier "Always" decide; otherwise the user does.
+    void ask_permission(const std::string& id, const std::string& name, const Json& input,
+                        std::function<void(bool)> reply) {
+        if (turn->mode == PermissionMode::Full) return reply(true);
+        if (turn->mode != PermissionMode::Ask) return reply(false);
+        PendingAsk ask;
+        ask.event.kind = Event::Kind::PermissionRequest;
+        ask.event.id = id;
+        ask.event.name = name;
+        ask.event.input = input;
+        ask.event.permission_reply = std::make_shared<std::promise<Decision>>();
+        ask.decision = ask.event.permission_reply->get_future();
+        ask.done = [this, name, reply = std::move(reply)](std::optional<Decision> d, const std::string&) {
+            if (d == Decision::Always) always_allowed->insert(name);
+            reply(d && *d != Decision::Deny);
+        };
+        asks.push_back(std::move(ask));
+    }
+
+    // Asks `questions` ({question, options}) in turn; `reply` gets one answer each ("" = dismissed).
+    void ask_questions(const Json& questions, std::function<void(const std::vector<std::string>&)> reply) {
+        const size_t total = questions.as_array().size();
+        if (total == 0) return reply({});
+        auto answers = std::make_shared<std::vector<std::string>>();
+        for (const Json& q : questions.as_array()) {
+            PendingAsk ask;
+            ask.event.kind = Event::Kind::QuestionRequest;
+            ask.event.text = q.get_str("question");
+            ask.event.input = Json::object();
+            ask.event.input["options"] = q["options"].is_array() ? q["options"] : Json::array();
+            ask.event.input["allow_custom"] = true;
+            ask.event.question_reply = std::make_shared<std::promise<std::string>>();
+            ask.answer = ask.event.question_reply->get_future();
+            ask.done = [answers, total, reply](std::optional<Decision>, const std::string& answer) {
+                answers->push_back(answer);
+                if (answers->size() == total) reply(*answers);
+            };
+            asks.push_back(std::move(ask));
+        }
+    }
+
+    // Shows one ask at a time (the UI has a single card) and hands finished ones back.
+    void service_asks() {
+        while (!asks.empty()) {
+            PendingAsk& ask = asks.front();
+            const bool permission = ask.event.kind == Event::Kind::PermissionRequest;
+            std::optional<Decision> decision;
+            std::string answer;
+            if (permission && !ask.shown && always_allowed->count(ask.event.name) > 0) {
+                decision = Decision::Allow;
+            } else {
+                if (!ask.shown) {
+                    ask.shown = true;
+                    Event event = ask.event;  // the ask keeps its kind and name for the checks here
+                    ask.event.permission_reply.reset();
+                    ask.event.question_reply.reset();
+                    events->push(std::move(event));
+                }
+                const auto now = std::chrono::seconds(0);
+                if (permission ? ask.decision.wait_for(now) != std::future_status::ready
+                               : ask.answer.wait_for(now) != std::future_status::ready)
+                    return;
+                try {
+                    if (permission) decision = ask.decision.get();
+                    else answer = ask.answer.get();
+                } catch (const std::future_error&) {  // dropped unanswered: denied / dismissed
+                }
+            }
+            auto done = std::move(ask.done);
+            asks.pop_front();
+            done(decision, answer);
+        }
+    }
+
     bool in_tool_call = false;
     std::string current_tool_id;
     std::string current_tool_name;
+    bool failed = false;     // an error was shown; the exit code adds nothing
+    std::string last_error;  // reported only if the run then fails
+    std::set<std::string> open_items;
+    int tool_seq = 0;
+
+    void emit_usage(uint64_t input, uint64_t output, uint64_t cache_read, uint64_t cache_write) {
+        if (!events) return;
+        Event ev;
+        ev.kind = Event::Kind::UsageUpdate;
+        ev.usage.input = input;
+        ev.usage.output = output;
+        ev.usage.cache_read = cache_read;
+        ev.usage.cache_write = cache_write;
+        events->push(std::move(ev));
+    }
 
     void emit_text(const std::string& text) {
         if (text.empty() || !events) return;
@@ -170,6 +305,14 @@ struct CliStreamState {
         current_tool_name.clear();
     }
 
+    void emit_committed(const std::string& text) {
+        if (!events) return;
+        Event ev;
+        ev.kind = Event::Kind::UserMessageCommitted;
+        ev.text = text;
+        events->push(std::move(ev));
+    }
+
     void emit_done() {
         if (!events) return;
         Event ev;
@@ -178,6 +321,7 @@ struct CliStreamState {
     }
 
     void emit_error(const std::string& msg) {
+        failed = true;
         if (!events) return;
         Event ev;
         ev.kind = Event::Kind::Error;
@@ -234,60 +378,417 @@ void parse_vibe_line(CliStreamState& st, const Json& j) {
     }
 }
 
+// Tool output is a plain string or an array of text blocks.
+std::string content_text(const Json& content) {
+    if (content.is_string()) return content.as_string();
+    std::string out;
+    if (content.is_array())
+        for (const Json& part : content.as_array()) out += part.get_str("text");
+    return out;
+}
+
+uint64_t token_count(const Json& usage, std::string_view key) {
+    return static_cast<uint64_t>(std::max<int64_t>(0, usage.get_int(key)));
+}
+
+void claude_send(CliStreamState& st, const std::string& text, const std::vector<ImageAttachment>& images) {
+    Json content = Json::array();
+    Json block = Json::object();
+    block["type"] = "text";
+    block["text"] = text;
+    content.push_back(std::move(block));
+    for (const ImageAttachment& image : images) {
+        Json source = Json::object();
+        source["type"] = "base64";
+        source["media_type"] = image.mime_type;
+        source["data"] = image.data_base64;
+        Json part = Json::object();
+        part["type"] = "image";
+        part["source"] = std::move(source);
+        content.push_back(std::move(part));
+    }
+    Json message = Json::object();
+    message["role"] = "user";
+    message["content"] = std::move(content);
+    Json line = Json::object();
+    line["type"] = "user";
+    line["message"] = std::move(message);
+    st.send(line);
+    ++st.messages_sent;
+}
+
+void claude_control_request(CliStreamState& st, const Json& j) {
+    const Json& request = j["request"];
+    const std::string request_id = j.get_str("request_id");
+    auto respond = [&st, request_id](Json body) {
+        Json response = Json::object();
+        response["subtype"] = "success";
+        response["request_id"] = request_id;
+        response["response"] = std::move(body);
+        Json line = Json::object();
+        line["type"] = "control_response";
+        line["response"] = std::move(response);
+        st.send(line);
+    };
+    auto decide = [respond](bool allow, const Json& input, const char* why) {
+        Json body = Json::object();
+        body["behavior"] = allow ? "allow" : "deny";
+        if (allow) body["updatedInput"] = input;
+        else body["message"] = why;
+        respond(std::move(body));
+    };
+    if (request.get_str("subtype") != "can_use_tool") {
+        Json response = Json::object();
+        response["subtype"] = "error";
+        response["request_id"] = request_id;
+        response["error"] = "unsupported request";
+        Json line = Json::object();
+        line["type"] = "control_response";
+        line["response"] = std::move(response);
+        return st.send(line);
+    }
+    const std::string tool = request.get_str("tool_name");
+    const Json input = request["input"];
+    if (tool == "AskUserQuestion") {
+        return st.ask_questions(input["questions"], [input, decide](const std::vector<std::string>& given) {
+            Json answers = Json::object();
+            for (size_t i = 0; i < given.size(); ++i)
+                if (!given[i].empty()) answers[input["questions"].as_array()[i].get_str("question")] = given[i];
+            Json updated = input;
+            const bool any = !answers.as_object().empty();
+            updated["answers"] = std::move(answers);
+            decide(any, updated, "The user dismissed the question");
+        });
+    }
+    st.ask_permission(request.get_str("tool_use_id"), tool, input,
+                      [input, decide](bool allow) { decide(allow, input, "The user denied this"); });
+}
+
 void parse_claude_line(CliStreamState& st, const Json& j) {
     const std::string type = j.get_str("type");
-    if (type == "assistant") {
+    if (type == "control_request") {
+        claude_control_request(st, j);
+    } else if (type == "stream_event") {
+        if (j["parent_tool_use_id"].is_string()) return;  // a subagent's text is not the reply
+        const Json& ev = j["event"];
+        if (ev.get_str("type") == "message_start") {
+            st.streaming_id = ev["message"].get_str("id");
+        } else if (ev.get_str("type") == "content_block_delta") {
+            const std::string text = ev["delta"].get_str("text");
+            const std::string thinking = ev["delta"].get_str("thinking");
+            if (!text.empty()) st.emit_text(text);
+            if (!thinking.empty()) st.emit_thinking(thinking);
+            if (!text.empty() || !thinking.empty()) st.streamed.insert(st.streaming_id);
+        }
+    } else if (type == "assistant") {
         const Json& msg = j["message"];
+        const bool shown = st.streamed.count(msg.get_str("id")) > 0;
         if (msg.contains("content")) {
             for (const auto& block : msg["content"].as_array()) {
                 const std::string btype = block.get_str("type");
                 if (btype == "text") {
-                    st.emit_text(block.get_str("text"));
+                    if (!shown) st.emit_text(block.get_str("text"));
                 } else if (btype == "thinking") {
-                    st.emit_thinking(block.get_str("thinking"));
+                    if (!shown) st.emit_thinking(block.get_str("thinking"));
                 } else if (btype == "tool_use") {
                     st.emit_tool_start(block.get_str("id"), block.get_str("name"),
                                        block["input"]);
                 }
             }
         }
+    } else if (type == "user" && j.get_bool("isReplay", false)) {
+        // Claude picked up a message we sent; the first is the prompt, the rest steered.
+        if (++st.messages_seen > 1) st.emit_committed(content_text(j["message"]["content"]));
     } else if (type == "user") {
         const Json& msg = j["message"];
         if (msg.contains("content")) {
             for (const auto& block : msg["content"].as_array()) {
                 if (block.get_str("type") == "tool_result") {
                     st.emit_tool_end(block.get_str("tool_use_id"),
-                                     block.get_str("content"),
+                                     content_text(block["content"]),
                                      block.get_bool("is_error", false));
                 }
             }
         }
     } else if (type == "result") {
-        st.emit_done();
+        if (const Json& u = j["usage"]; u.is_object())
+            st.emit_usage(token_count(u, "input_tokens"), token_count(u, "output_tokens"),
+                          token_count(u, "cache_read_input_tokens"), token_count(u, "cache_creation_input_tokens"));
+        const bool failed = j.get_bool("is_error", false);
+        if (failed) st.emit_error("claude: " + j.get_str("result", j.get_str("subtype")));
+        // A message steered in too late for this result starts another one.
+        if (failed || st.messages_seen == 0 || st.messages_seen >= st.messages_sent) st.turn_over = true;
     } else if (type == "error") {
         st.emit_error(j.get_str("message", "unknown claude error"));
     }
 }
 
-void parse_codex_line(CliStreamState& st, const Json& j) {
-    const std::string type = j.get_str("type");
-    if (type == "message") {
-        const std::string role = j.get_str("role");
-        if (role == "assistant") {
-            st.emit_text(j.get_str("content"));
+void codex_request(CliStreamState& st, const std::string& method, Json params, const std::string& steered = {}) {
+    Json line = Json::object();
+    line["id"] = st.next_request;
+    line["method"] = method;
+    line["params"] = std::move(params);
+    st.requests[st.next_request++] = steered.empty() ? method : "steer:" + steered;
+    st.send(line);
+}
+
+void codex_send(CliStreamState& st, const std::string& text, const std::vector<ImageAttachment>& images) {
+    Json input = Json::array();
+    Json part = Json::object();
+    part["type"] = "text";
+    part["text"] = text;
+    part["text_elements"] = Json::array();
+    input.push_back(std::move(part));
+    for (const ImageAttachment& image : images) {
+        Json picture = Json::object();
+        picture["type"] = "image";
+        picture["url"] = "data:" + image.mime_type + ";base64," + image.data_base64;
+        input.push_back(std::move(picture));
+    }
+    Json params = Json::object();
+    params["threadId"] = st.thread_id;
+    params["input"] = std::move(input);
+    if (!st.turn_id.empty()) {
+        params["expectedTurnId"] = st.turn_id;
+        return codex_request(st, "turn/steer", std::move(params), text);
+    }
+    if (const std::string effort = cli_effort(*st.turn); !effort.empty()) params["effort"] = effort;
+    codex_request(st, "turn/start", std::move(params));
+}
+
+void codex_start(CliStreamState& st) {
+    Json info = Json::object();
+    info["name"] = "greencode";
+    info["title"] = "GreenCode";
+    info["version"] = GREENCODE_VERSION;
+    Json params = Json::object();
+    params["clientInfo"] = std::move(info);
+    codex_request(st, "initialize", std::move(params));
+}
+
+void codex_response(CliStreamState& st, const Json& j) {
+    const auto it = st.requests.find(j.get_int("id"));
+    if (it == st.requests.end()) return;
+    const std::string method = it->second;
+    st.requests.erase(it);
+    if (j.contains("error")) {
+        if (method.starts_with("steer:")) {  // the turn had just ended
+            st.turn_id.clear();
+            return codex_send(st, method.substr(6), {});
         }
-    } else if (type == "function_call") {
-        st.emit_tool_start(j.get_str("call_id"), j.get_str("name"), j["arguments"]);
-    } else if (type == "function_call_output") {
-        st.emit_tool_end(j.get_str("call_id"), j.get_str("output"), false);
-    } else if (type == "turn.completed" || type == "task.complete") {
+        st.emit_error("codex: " + j["error"].get_str("message", method + " failed"));
+        st.turn_over = true;
+        return;
+    }
+    if (method == "initialize") {
+        Json ready = Json::object();
+        ready["method"] = "initialized";
+        st.send(ready);
+        const PermissionMode mode = st.turn->mode;
+        Json params = Json::object();
+        params["cwd"] = st.turn->cwd.string();
+        if (const std::string model = cli_model("codex", *st.turn); !model.empty()) params["model"] = model;
+        params["sandbox"] = is_read_only(mode)              ? "read-only"
+                            : mode == PermissionMode::Full ? "danger-full-access"
+                                                           : "workspace-write";
+        // "untrusted" asks before edits and before commands that are not plain reads.
+        params["approvalPolicy"] = mode == PermissionMode::Ask ? "untrusted" : "never";
+        codex_request(st, "thread/start", std::move(params));
+    } else if (method == "thread/start") {
+        st.thread_id = j["result"]["thread"].get_str("id");
+        codex_send(st, st.prompt, st.turn->images);
+    } else if (method == "turn/start") {
+        st.turn_id = j["result"]["turn"].get_str("id");
+    } else if (method.starts_with("steer:") && st.turn_id.empty() && st.requests.empty()) {
+        st.turn_over = true;  // accepted, but the turn's end was reported first
+    }
+}
+
+void codex_server_request(CliStreamState& st, const Json& j) {
+    const std::string method = j.get_str("method");
+    const Json& params = j["params"];
+    const Json id = j["id"];
+    auto respond = [&st, id](Json result) {
+        Json line = Json::object();
+        line["id"] = id;
+        line["result"] = std::move(result);
+        st.send(line);
+    };
+    if (method == "item/commandExecution/requestApproval" || method == "item/fileChange/requestApproval") {
+        const bool command = method == "item/commandExecution/requestApproval";
+        const std::string item = params.get_str("itemId");
+        Json input = Json::object();
+        if (command) input["command"] = params.get_str("command");
+        else if (const auto edit = st.edit_paths.find(item); edit != st.edit_paths.end()) input["path"] = edit->second;
+        if (const std::string reason = params.get_str("reason"); !reason.empty()) input["reason"] = reason;
+        st.ask_permission(item, command ? "shell" : "edit", input, [respond](bool allow) {
+            Json result = Json::object();
+            result["decision"] = allow ? "accept" : "decline";
+            respond(std::move(result));
+        });
+    } else if (method == "item/permissions/requestApproval") {
+        const Json wanted = params["permissions"];
+        Json input = Json::object();
+        input["reason"] = params.get_str("reason");
+        input["permissions"] = wanted;
+        st.ask_permission(params.get_str("itemId"), "extra permissions", input, [respond, wanted](bool allow) {
+            Json result = Json::object();
+            result["permissions"] = allow ? wanted : Json::object();
+            result["scope"] = "turn";
+            respond(std::move(result));
+        });
+    } else if (method == "item/tool/requestUserInput") {
+        const Json questions = params["questions"];
+        st.ask_questions(questions, [respond, questions](const std::vector<std::string>& given) {
+            Json answers = Json::object();
+            for (size_t i = 0; i < given.size(); ++i) {
+                Json one = Json::object();
+                one["answers"] = Json::array();
+                if (!given[i].empty()) one["answers"].push_back(given[i]);
+                answers[questions.as_array()[i].get_str("id")] = std::move(one);
+            }
+            Json result = Json::object();
+            result["answers"] = std::move(answers);
+            respond(std::move(result));
+        });
+    } else if (method == "mcpServer/elicitation/request") {
+        Json result = Json::object();
+        result["action"] = "decline";
+        respond(std::move(result));
+    } else {
+        Json error = Json::object();
+        error["code"] = -32601;
+        error["message"] = "Method not found: " + method;
+        Json line = Json::object();
+        line["id"] = id;
+        line["error"] = std::move(error);
+        st.send(line);
+    }
+}
+
+void codex_item(CliStreamState& st, const Json& item, bool done) {
+    const std::string id = item.get_str("id");
+    const std::string kind = item.get_str("type");
+    if (kind == "userMessage") {
+        // The first is the prompt, the rest steered.
+        if (done && ++st.messages_seen > 1) st.emit_committed(content_text(item["content"]));
+        return;
+    }
+    if (kind == "agentMessage" || kind == "reasoning") {
+        if (!done || st.streamed.count(id) > 0) return;
+        if (kind == "agentMessage") return st.emit_text(item.get_str("text"));
+        for (const Json& part : item["summary"].as_array()) st.emit_thinking(part.as_string() + "\n");
+        return;
+    }
+    std::string name;
+    Json input = Json::object();
+    std::string output;
+    if (kind == "commandExecution") {
+        name = "shell";
+        input["command"] = item.get_str("command");
+        output = item.get_str("aggregatedOutput");
+    } else if (kind == "fileChange") {
+        name = "edit";
+        std::string paths;
+        for (const Json& change : item["changes"].as_array()) {
+            if (!output.empty()) output += "\n";
+            output += change["kind"].get_str("type") + " " + change.get_str("path");
+            paths += (paths.empty() ? "" : ", ") + change.get_str("path");
+        }
+        st.edit_paths[id] = paths;
+        input["path"] = item["changes"].as_array().empty() ? "" : item["changes"].as_array()[0].get_str("path");
+    } else if (kind == "mcpToolCall") {
+        name = item.get_str("server") + "." + item.get_str("tool");
+        input = item["arguments"];
+        output = item["error"].is_object() ? item["error"].get_str("message") : content_text(item["result"]["content"]);
+    } else if (kind == "webSearch") {
+        name = "web_search";
+        input["query"] = item.get_str("query");
+    } else {
+        return;
+    }
+    // Short items may complete without a start event.
+    if (!done || st.open_items.count(id) == 0) st.emit_tool_start(id, name, input);
+    if (!done) {
+        st.open_items.insert(id);
+        return;
+    }
+    st.open_items.erase(id);
+    const std::string status = item.get_str("status");
+    st.emit_tool_end(id, output, status == "failed" || status == "declined" || item.get_int("exitCode") != 0);
+}
+
+// `codex app-server`: JSON-RPC over stdio, one thread and usually one turn per run.
+void parse_codex_line(CliStreamState& st, const Json& j) {
+    const std::string method = j.get_str("method");
+    if (method.empty()) return codex_response(st, j);
+    if (j.contains("id")) return codex_server_request(st, j);
+    const Json& params = j["params"];
+    if (params.get_str("threadId") != st.thread_id) return;  // a subagent's own thread
+    if (method == "item/started" || method == "item/completed") {
+        codex_item(st, params["item"], method == "item/completed");
+    } else if (method == "item/agentMessage/delta") {
+        st.streamed.insert(params.get_str("itemId"));
+        st.emit_text(params.get_str("delta"));
+    } else if (method == "item/reasoning/summaryTextDelta") {
+        st.streamed.insert(params.get_str("itemId"));
+        st.emit_thinking(params.get_str("delta"));
+    } else if (method == "thread/tokenUsage/updated") {
+        const Json& u = params["tokenUsage"]["last"];
+        const uint64_t cached = token_count(u, "cachedInputTokens");
+        const uint64_t input = token_count(u, "inputTokens");  // includes the cached part
+        st.emit_usage(input > cached ? input - cached : 0, token_count(u, "outputTokens"), cached,
+                      token_count(u, "cacheWriteInputTokens"));
+    } else if (method == "turn/completed") {
+        st.turn_id.clear();
+        if (params["turn"].get_str("status") == "failed")
+            st.emit_error("codex: " + params["turn"]["error"].get_str("message", "the turn failed"));
+        // An unanswered turn/steer may still come back as "too late" and start another turn.
+        st.turn_over = st.failed || st.requests.empty();
+    }
+}
+
+// `pi --mode json`: message_update carries the deltas, message_end the usage and any error.
+void parse_pi_line(CliStreamState& st, const Json& j) {
+    const std::string type = j.get_str("type");
+    if (type == "message_update") {
+        const Json& ev = j["assistantMessageEvent"];
+        const std::string kind = ev.get_str("type");
+        if (kind == "text_delta") st.emit_text(ev.get_str("delta"));
+        else if (kind == "thinking_delta") st.emit_thinking(ev.get_str("delta"));
+    } else if (type == "tool_execution_start") {
+        st.emit_tool_start(j.get_str("toolCallId"), j.get_str("toolName"), j["args"]);
+    } else if (type == "tool_execution_end") {
+        st.emit_tool_end(j.get_str("toolCallId"), content_text(j["result"]["content"]), j.get_bool("isError", false));
+    } else if (type == "message_end" && j["message"].get_str("role") == "assistant") {
+        const Json& message = j["message"];
+        const Json& u = message["usage"];
+        st.emit_usage(token_count(u, "input"), token_count(u, "output"), token_count(u, "cacheRead"),
+                      token_count(u, "cacheWrite"));
+        // pi retries some failures itself, so only the last message decides.
+        st.last_error = message.get_str("stopReason") == "error" ? message.get_str("errorMessage", "request failed") : "";
+    } else if (type == "agent_end" && !st.last_error.empty() && !j.get_bool("willRetry", false)) {
+        st.emit_error("pi: " + st.last_error);
+    }
+}
+
+// `hermes chat --format stream-json`.
+void parse_hermes_line(CliStreamState& st, const Json& j) {
+    const std::string type = j.get_str("type");
+    if (type == "text") {
+        st.emit_text(j.get_str("text"));
+    } else if (type == "tool_use") {
+        // Older versions send no id; a result then belongs to the latest call.
+        st.emit_tool_start(j.get_str("tool_call_id", "hermes-" + std::to_string(++st.tool_seq)), j.get_str("name"), j["input"]);
+    } else if (type == "tool_result") {
+        st.emit_tool_end(j.get_str("tool_call_id", st.current_tool_id), j.get_str("output"),
+                         j.get_bool("is_error", false));
+    } else if (type == "result") {
+        const Json& u = j["tokens"];
+        st.emit_usage(token_count(u, "input"), token_count(u, "output"), token_count(u, "cache_read"),
+                      token_count(u, "cache_write"));
+        if (j.get_int("exit_code") != 0) st.emit_error("hermes: " + j.get_str("error", j.get_str("text")));
         st.emit_done();
-    } else if (type == "error") {
-        st.emit_error(j.get_str("message", "unknown codex error"));
-    } else if (type == "agent_message") {
-        st.emit_text(j.get_str("text", j.get_str("message")));
-    } else if (type == "agent_reasoning") {
-        st.emit_thinking(j.get_str("text", j.get_str("message")));
     }
 }
 
@@ -342,6 +843,10 @@ void parse_stream_line(CliStreamState& st, std::string_view line) {
             parse_claude_line(st, *json);
         } else if (st.backend_name == "codex") {
             parse_codex_line(st, *json);
+        } else if (st.backend_name == "pi") {
+            parse_pi_line(st, *json);
+        } else if (st.backend_name == "hermes") {
+            parse_hermes_line(st, *json);
         } else {
             parse_generic_json_line(st, *json);
         }
@@ -353,9 +858,48 @@ void parse_stream_line(CliStreamState& st, std::string_view line) {
 
 }  // namespace
 
+// Attachments written out for a CLI that takes image paths; removed after the turn.
+class ImageFiles {
+public:
+    explicit ImageFiles(const std::vector<ImageAttachment>& images) {
+        if (images.empty()) return;
+        std::string pattern = (std::filesystem::temp_directory_path() / "greencode-img-XXXXXX").string();
+        if (!mkdtemp(pattern.data())) return;
+        dir_ = pattern;
+        for (const ImageAttachment& image : images) {
+            const auto bytes = crypto::base64_decode(image.data_base64);
+            if (!bytes) continue;
+            const std::string ext = image.mime_type == "image/jpeg" ? "jpg" : image.mime_type.substr(image.mime_type.find('/') + 1);
+            const auto path = dir_ / (std::to_string(paths.size() + 1) + "." + ext);
+            std::ofstream(path, std::ios::binary)
+                .write(reinterpret_cast<const char*>(bytes->data()), static_cast<std::streamsize>(bytes->size()));
+            paths.push_back(path.string());
+        }
+    }
+    ~ImageFiles() {
+        std::error_code ec;
+        if (!dir_.empty()) std::filesystem::remove_all(dir_, ec);
+    }
+    ImageFiles(const ImageFiles&) = delete;
+    ImageFiles& operator=(const ImageFiles&) = delete;
+
+    std::vector<std::string> paths;
+
+private:
+    std::filesystem::path dir_;
+};
+
 class ExternalCliBackend final : public IBackend {
 public:
     explicit ExternalCliBackend(BackendCfg cfg) : cfg_(std::move(cfg)) {}
+
+    bool can_steer() const override { return is_duplex(cfg_.name); }
+
+    // Sent as soon as the agent can take it. Text that arrives as the turn ends opens the next one.
+    void steer(std::string_view text) override {
+        std::lock_guard<std::mutex> lock(steer_mu_);
+        steers_.emplace_back(text);
+    }
     ~ExternalCliBackend() override { shutdown(); }
 
     std::string name() const override { return cfg_.name.empty() ? "cli" : cfg_.name; }
@@ -373,17 +917,36 @@ public:
             prompt = "Earlier conversation in this thread, for context:\n" + std::string(turn.history) +
                      "\n\nCurrent request:\n" + prompt;
         const std::string backend_name = cfg_.name.empty() ? "cli" : cfg_.name;
-        std::vector<std::string> cmd =
-            build_cli_command(backend_name, prompt, cwd, turn.model, cfg_);
-
-        if (cmd.empty()) {
-            return Result<void>::failure("no command configured for backend '" + backend_name + "'");
+        const bool duplex = is_duplex(backend_name);
+        const ImageFiles image_files(backend_name == "pi" ? turn.images : std::vector<ImageAttachment>{});
+        if (!turn.images.empty() && !duplex && image_files.paths.empty()) {
+            Event ev;
+            ev.kind = Event::Kind::Notify;
+            ev.text = backend_name + " takes text only; the image stays in this thread but was not sent to it";
+            events.push(std::move(ev));
         }
+        if (backend_name == "pi" && turn.mode == PermissionMode::Ask && !ask_notice_) {
+            ask_notice_ = true;
+            Event ev;
+            ev.kind = Event::Kind::Notify;
+            ev.text = "Pi has no approval prompts: in Ask it still edits and runs commands. Use Plan or Read-only to prevent that";
+            events.push(std::move(ev));
+        }
+        auto built = build_cli_command(backend_name, prompt, turn, cfg_, image_files.paths);
+        if (!built) return Result<void>::failure(built.err);
+        const std::vector<std::string>& cmd = built.value();
 
         PipePair stdout_pipe;
         PipePair stderr_pipe;
-        if (!stdout_pipe.open() || !stderr_pipe.open()) {
+        PipePair stdin_pipe;
+        if (!stdout_pipe.open() || !stderr_pipe.open() || (duplex && !stdin_pipe.open())) {
             return Result<void>::failure("failed to create pipes");
+        }
+        if (duplex) {
+            // Another child started meanwhile must not hold the agent's stdin open.
+            fcntl(stdin_pipe.write_fd, F_SETFD, FD_CLOEXEC);
+            // Writing to an agent that just died must fail with EPIPE, not kill GreenCode.
+            std::signal(SIGPIPE, SIG_IGN);
         }
 
         const pid_t pid = fork();
@@ -393,6 +956,14 @@ public:
 
         if (pid == 0) {
             setpgid(0, 0);
+            if (duplex) {
+                dup2(stdin_pipe.read_fd, STDIN_FILENO);
+                stdin_pipe.close_read();
+                stdin_pipe.close_write();
+            } else if (const int null_fd = ::open("/dev/null", O_RDONLY); null_fd >= 0) {
+                // The prompt is an argument; CLIs that also read stdin would wait on the terminal.
+                dup2(null_fd, STDIN_FILENO);
+            }
             dup2(stdout_pipe.write_fd, STDOUT_FILENO);
             dup2(stderr_pipe.write_fd, STDERR_FILENO);
 
@@ -430,6 +1001,8 @@ public:
         stderr_fd_ = stderr_pipe.read_fd;
         stdout_pipe.read_fd = -1;
         stderr_pipe.read_fd = -1;
+        stdin_pipe.close_read();
+        if (duplex) set_nonblocking(stdin_pipe.write_fd);
 
         set_nonblocking(stdout_fd_);
         set_nonblocking(stderr_fd_);
@@ -437,13 +1010,18 @@ public:
         CliStreamState st;
         st.events = &events;
         st.backend_name = backend_name;
+        st.turn = &turn;
+        st.prompt = prompt;
+        st.always_allowed = &always_allowed_;
+        if (backend_name == "claude") claude_send(st, prompt, turn.images);
+        if (backend_name == "codex") codex_start(st);
 
         std::string stdout_buf;
         std::string stderr_buf;
         char chunk[8192];
 
         bool done_sent = false;
-        const auto start = std::chrono::steady_clock::now();
+        auto last_activity = std::chrono::steady_clock::now();
 
         while (true) {
             if (cancel_flag.load()) {
@@ -494,6 +1072,8 @@ public:
                 pos = nl + 1;
             }
             if (pos > 0) stdout_buf.erase(0, pos);
+            if (read_any || !st.asks.empty()) last_activity = std::chrono::steady_clock::now();
+            if (stdin_pipe.write_fd >= 0) service_input(st, stdin_pipe);
 
             int status = 0;
             const pid_t result = waitpid(pid_, &status, WNOHANG);
@@ -527,10 +1107,12 @@ public:
                     stdout_buf.clear();
                 }
                 if (!done_sent) {
-                    if (WIFEXITED(status) && WEXITSTATUS(status) != 0) {
+                    if (!st.failed && !st.turn_over && WIFEXITED(status) && WEXITSTATUS(status) != 0) {
                         std::string err_msg = "CLI exited with code " +
                                               std::to_string(WEXITSTATUS(status));
-                        if (!stderr_buf.empty()) {
+                        if (!st.last_error.empty()) {
+                            err_msg += ": " + st.last_error;
+                        } else if (!stderr_buf.empty()) {
                             size_t cap = std::min<size_t>(stderr_buf.size(), 500);
                             while (cap > 0 && (static_cast<unsigned char>(stderr_buf[cap]) & 0xC0) == 0x80) {
                                 --cap;
@@ -554,9 +1136,12 @@ public:
                 break;
             }
 
-            if (std::chrono::steady_clock::now() - start > std::chrono::minutes(30)) {
+            const auto idle = std::chrono::steady_clock::now() - last_activity;
+            // The turn is complete; an agent that lingers after its input closed is just stopped.
+            const bool lingering = st.turn_over && stdin_pipe.write_fd < 0 && idle > std::chrono::seconds(10);
+            if (lingering || idle > std::chrono::minutes(30)) {
                 terminate_process();
-                st.emit_error("CLI timeout after 30 minutes");
+                if (!lingering) st.emit_error("Stopped: no output from the agent for 30 minutes");
                 if (!done_sent) {
                     st.emit_done();
                     done_sent = true;
@@ -582,6 +1167,36 @@ private:
     pid_t pid_ = -1;
     int stdout_fd_ = -1;
     int stderr_fd_ = -1;
+    std::set<std::string> always_allowed_;  // tools the user answered "Always" for in this thread
+    bool ask_notice_ = false;
+    std::mutex steer_mu_;
+    std::vector<std::string> steers_;
+
+    // Two-way agents: answers approvals, passes steering on and closes stdin once the turn is over.
+    void service_input(CliStreamState& st, PipePair& in) {
+        st.service_asks();
+        {
+            std::lock_guard<std::mutex> lock(steer_mu_);
+            const bool codex = st.backend_name == "codex";
+            const bool ready = !codex || !st.turn_id.empty() || (!st.thread_id.empty() && st.requests.empty());
+            if (ready && !st.failed && !steers_.empty()) {
+                std::string text;
+                for (const std::string& steer : steers_) text += (text.empty() ? "" : "\n") + steer;
+                steers_.clear();
+                if (codex) codex_send(st, text, {});
+                else claude_send(st, text, {});
+                st.turn_over = false;
+            }
+        }
+        while (!st.outgoing.empty()) {
+            const ssize_t n = write(in.write_fd, st.outgoing.data(), st.outgoing.size());
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && errno != EAGAIN) return in.close_write();  // it exited; stdout says why
+            if (n <= 0) return;
+            st.outgoing.erase(0, static_cast<size_t>(n));
+        }
+        if (st.turn_over) in.close_write();
+    }
 
     void terminate_process() {
         if (pid_ <= 0) return;

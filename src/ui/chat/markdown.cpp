@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include "../routes/settings_logic.hpp"
 
 #include <cctype>
 #include <cstdio>
@@ -134,8 +135,51 @@ ListMatch match_list_item(std::string_view line) {
 }
 
 // ---------------------------------------------------------------------------
-// Inline span parser: **bold**, *italic*, _italic_, `code`, [label](url)
+// Inline span parser: **bold**, *italic*, _italic_, `code`, [label](url), bare URLs
 // ---------------------------------------------------------------------------
+
+// Length of the http(s) URL starting at s[i], or 0. Stops at non-ASCII so that
+// Japanese text following a URL without a space stays out of it.
+size_t bare_url_len(std::string_view s, size_t i) {
+    const std::string_view rest = s.substr(i);
+    const size_t scheme = rest.rfind("https://", 0) == 0 ? 8 : rest.rfind("http://", 0) == 0 ? 7 : 0;
+    if (scheme == 0 || (i > 0 && std::isalnum(static_cast<unsigned char>(s[i - 1])))) return 0;
+    size_t n = scheme;
+    while (n < rest.size() && static_cast<unsigned char>(rest[n]) > ' ' &&
+           static_cast<unsigned char>(rest[n]) < 0x7F &&
+           std::string_view("<>\"`|").find(rest[n]) == std::string_view::npos) {
+        ++n;
+    }
+    while (n > scheme) {
+        const char last = rest[n - 1];
+        const bool open_paren = rest.substr(0, n).find('(') != std::string_view::npos;
+        if (std::string_view(".,;:!?'*_]").find(last) == std::string_view::npos &&
+            !(last == ')' && !open_paren)) {
+            break;
+        }
+        --n;
+    }
+    return n > scheme ? n : 0;
+}
+
+// Closing `mark` for emphasis opened at s[i], or npos. '_' never opens or
+// closes inside a word, so identifiers like read_file keep their underscores.
+size_t emphasis_close(std::string_view s, size_t i, std::string_view mark) {
+    auto word = [&](size_t k) { return k < s.size() && std::isalnum(static_cast<unsigned char>(s[k])); };
+    auto space = [&](size_t k) { return k >= s.size() || s[k] == ' '; };
+    const size_t start = i + mark.size();
+    const bool under = mark[0] == '_';
+    if (space(start) || (under && i > 0 && word(i - 1))) return std::string_view::npos;
+    for (size_t c = s.find(mark, start + 1); c != std::string_view::npos; c = s.find(mark, c + 1)) {
+        if (space(c - 1) || (under && word(c + mark.size()))) continue;
+        if (mark.size() == 1 && c + 1 < s.size() && s[c + 1] == mark[0]) {
+            ++c;  // a doubled marker belongs to bold text
+            continue;
+        }
+        return c;
+    }
+    return std::string_view::npos;
+}
 
 void parse_inline_into(std::string_view s, std::vector<MdSpan>& out) {
     std::string plain;
@@ -169,8 +213,8 @@ void parse_inline_into(std::string_view s, std::vector<MdSpan>& out) {
         if (c == '*' || c == '_') {
             // Bold: **text** or __text__
             if (i + 1 < n && s[i + 1] == c) {
-                size_t close = s.find(s.substr(i, 2), i + 2);
-                if (close != std::string_view::npos && close > i + 2) {
+                size_t close = emphasis_close(s, i, s.substr(i, 2));
+                if (close != std::string_view::npos) {
                     flush_plain();
                     out.push_back(MdSpan{MdSpanKind::Bold, std::string(s.substr(i + 2, close - i - 2)), {}});
                     i = close + 2;
@@ -178,9 +222,8 @@ void parse_inline_into(std::string_view s, std::vector<MdSpan>& out) {
                 }
             }
             // Italic: *text* or _text_
-            size_t close = s.find(c, i + 1);
-            if (close != std::string_view::npos && close > i + 1 &&
-                !(c == '*' && close + 1 < n && s[close + 1] == '*')) {
+            size_t close = emphasis_close(s, i, s.substr(i, 1));
+            if (close != std::string_view::npos) {
                 flush_plain();
                 out.push_back(MdSpan{MdSpanKind::Italic, std::string(s.substr(i + 1, close - i - 1)), {}});
                 i = close + 1;
@@ -209,10 +252,50 @@ void parse_inline_into(std::string_view s, std::vector<MdSpan>& out) {
             ++i;
             continue;
         }
+        if (c == 'h' || (c == '<' && i + 1 < n)) {
+            const size_t at = c == '<' ? i + 1 : i;
+            const size_t len = bare_url_len(s, at);
+            const bool closed = c != '<' || (at + len < n && s[at + len] == '>');
+            if (len > 0 && closed) {
+                flush_plain();
+                const std::string url(s.substr(at, len));
+                out.push_back(MdSpan{MdSpanKind::Link, url, url});
+                i = at + len + (c == '<' ? 1 : 0);
+                continue;
+            }
+        }
         plain += c;
         ++i;
     }
     flush_plain();
+}
+
+// Cells of a "| a | b |" row; '|' inside `code` or escaped as \| is content.
+std::vector<std::string> split_table_row(std::string_view line) {
+    line = trim_view(line);
+    if (!line.empty() && line.front() == '|') line.remove_prefix(1);
+    std::vector<std::string> cells;
+    std::string cur;
+    bool code = false;
+    for (size_t i = 0; i < line.size(); ++i) {
+        if (line[i] == '\\' && i + 1 < line.size() && line[i + 1] == '|') {
+            cur += line[++i];
+        } else if (line[i] == '|' && !code) {
+            cells.emplace_back(trim_view(cur));
+            cur.clear();
+        } else {
+            if (line[i] == '`') code = !code;
+            cur += line[i];
+        }
+    }
+    if (!trim_view(cur).empty()) cells.emplace_back(trim_view(cur));
+    return cells;
+}
+
+// The "|---|:--:|" line under a table header.
+bool is_table_rule(std::string_view line) {
+    return line.find('|') != std::string_view::npos && line.find("--") != std::string_view::npos &&
+           line.find_first_not_of(" \t|:-") == std::string_view::npos;
 }
 
 // ---------------------------------------------------------------------------
@@ -502,7 +585,8 @@ float block_gap_after(MdBlockKind kind) {
         case MdBlockKind::Heading: return 10.f;
         case MdBlockKind::BulletItem:
         case MdBlockKind::NumberedItem: return 2.5f;
-        case MdBlockKind::CodeBlock: return 12.f;
+        case MdBlockKind::CodeBlock:
+        case MdBlockKind::Table: return 12.f;
         case MdBlockKind::BlockQuote: return 7.f;
         case MdBlockKind::HorizontalRule: return 14.f;
     }
@@ -604,9 +688,7 @@ std::string humanize_model(std::string_view spec) {
 
 std::string effort_label(const std::optional<std::string>& effort) {
     if (!effort || effort->empty()) return {};
-    std::string e = lower_copy(*effort);
-    if (!e.empty()) e[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(e[0])));
-    return e;
+    return settings::effort_display_name(lower_copy(*effort));
 }
 
 std::string trim_copy(std::string_view s) {
@@ -764,10 +846,43 @@ std::vector<MdBlock> parse_markdown(std::string_view text) {
         }
         flush_quote();
 
+        if (line.find('|') != std::string_view::npos && li + 1 < lines.size() &&
+            is_table_rule(strip_cr(lines[li + 1]))) {
+            flush_para();
+            MdBlock b;
+            b.kind = MdBlockKind::Table;
+            size_t cols = 0;
+            for (size_t row = li; row < lines.size(); ++row) {
+                const std::string_view text_row = strip_cr(lines[row]);
+                if (row == li + 1) continue;
+                if (is_blank_line(text_row) || text_row.find('|') == std::string_view::npos) break;
+                auto cells = split_table_row(text_row);
+                if (row == li) cols = cells.size();
+                cells.resize(cols);
+                std::vector<MdBlock> parsed(cols);
+                for (size_t k = 0; k < cols; ++k) {
+                    parse_inline_into(cells[k], parsed[k].spans);
+                    if (row != li) continue;
+                    for (MdSpan& sp : parsed[k].spans)
+                        if (sp.kind == MdSpanKind::Plain) sp.kind = MdSpanKind::Bold;
+                }
+                b.rows.push_back(std::move(parsed));
+            }
+            li += b.rows.size();  // header + rule + body, minus the loop's own ++li
+            if (cols > 0) out.push_back(std::move(b));
+            continue;
+        }
+
         ListMatch lm = match_list_item(line);
         if (lm.ok) {
             flush_para();
             MdBlock b;
+            if (lm.rest.size() >= 3 && lm.rest[0] == '[' && lm.rest[2] == ']' &&
+                (lm.rest.size() == 3 || lm.rest[3] == ' ') &&
+                (lm.rest[1] == ' ' || lm.rest[1] == 'x' || lm.rest[1] == 'X')) {
+                b.task = lm.rest[1] != ' ';
+                lm.rest = trim_view(lm.rest.substr(3));
+            }
             b.kind = lm.numbered ? MdBlockKind::NumberedItem : MdBlockKind::BulletItem;
             b.level = lm.indent;
             b.number = lm.number;
@@ -874,6 +989,50 @@ BlockGeom layout_block(IRenderer& r, const MdBlock& b, float col_w) {
         return g;
     }
 
+    if (b.kind == MdBlockKind::Table) {
+        constexpr float kPad = 9.f;
+        const size_t cols = b.rows.empty() ? 0 : b.rows[0].size();
+        // Natural column widths; when they do not fit, columns narrower than an
+        // equal share keep their width and the wide ones split what is left.
+        std::vector<float> w(cols, 0.f);
+        for (const auto& row : b.rows) {
+            for (size_t c = 0; c < cols; ++c) {
+                float cell_w = 2.f * kPad + 6.f;
+                for (const MdSpan& sp : row[c].spans) {
+                    cell_w += text_width(r, sp.text, metrics::TEXT_CHAT,
+                                         sp.kind == MdSpanKind::Bold ? FontStyle::UiBold : FontStyle::Ui) +
+                              (sp.kind == MdSpanKind::InlineCode ? 8.f : 0.f);
+                }
+                w[c] = std::max(w[c], cell_w);
+            }
+        }
+        std::vector<size_t> order(cols);
+        for (size_t c = 0; c < cols; ++c) order[c] = c;
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t c) { return w[a] < w[c]; });
+        float left = col_w;
+        for (size_t k = 0; k < cols; ++k) {
+            float& cw = w[order[k]];
+            cw = std::min(cw, left / static_cast<float>(cols - k));
+            left -= cw;
+        }
+        g.col_x.push_back(0.f);
+        for (float cw : w) g.col_x.push_back(g.col_x.back() + cw);
+        g.card_w = g.col_x.back();
+        g.row_y.push_back(0.f);
+        for (const auto& row : b.rows) {
+            float h = 0.f;
+            auto& cells = g.cells.emplace_back();
+            for (size_t c = 0; c < cols; ++c) {
+                cells.push_back(layout_block(r, row[c], w[c] - 2.f * kPad));
+                h = std::max(h, cells.back().h);
+            }
+            g.row_y.push_back(g.row_y.back() + h + 10.f);
+        }
+        g.pad = kPad;
+        g.h = g.row_y.back();
+        return g;
+    }
+
     // Text-ish blocks: build the plain string + span ranges.
     for (const MdSpan& sp : b.spans) {
         size_t start = g.plain.size();
@@ -974,7 +1133,13 @@ void render_text_block(IRenderer& r, ChatCtx& ctx, const MdBlock& b, const Block
 
         // Bullet / number gutter only on the first wrapped line (li == 0).
         if (li == 0) {
-            if (b.kind == MdBlockKind::BulletItem) {
+            if (b.task) {
+                const Rect box{origin.x + static_cast<float>(b.level) * 16.f, sy + (ln.h - 12.f) * 0.5f,
+                               12.f, 12.f};
+                r.push_quad(box, *b.task ? tk.accent.with_alpha(0.25f) : Color{}, 3.f, 1.f,
+                            *b.task ? tk.accent : tk.text_tertiary);
+                if (*b.task) r.draw_icon(IconId::Check, box.inset(1.5f), tk.accent);
+            } else if (b.kind == MdBlockKind::BulletItem) {
                 float bx = origin.x + static_cast<float>(b.level) * 16.f;
                 // Level 0: solid dot (• U+2022). Level 1+: hollow circle (◦ U+25E6).
                 const char* bullet = (b.level == 0) ? "\xE2\x80\xA2" : "\xE2\x97\xA6";
@@ -1128,6 +1293,23 @@ void render_block(IRenderer& r, ChatCtx& ctx, const MdBlock& b, const BlockGeom&
     }
     if (b.kind == MdBlockKind::CodeBlock) {
         render_code_block(r, ctx, b, g, origin, view);
+        return;
+    }
+    if (b.kind == MdBlockKind::Table) {
+        const Theme& tk = r.theme();
+        const Rect card{origin.x, origin.y, g.card_w, g.h};
+        r.push_quad(card, Color{}, metrics::RADIUS_SM, 1.f, tk.border);
+        for (size_t row = 0; row < g.cells.size(); ++row) {
+            const float ry = origin.y + g.row_y[row];
+            if (row > 0) r.push_line({card.x, ry}, {card.right(), ry}, 1.f, tk.border);
+            for (size_t c = 0; c < g.cells[row].size(); ++c) {
+                const Rect cell{origin.x + g.col_x[c], ry, g.col_x[c + 1] - g.col_x[c],
+                                g.row_y[row + 1] - g.row_y[row]};
+                r.push_clip(cell);  // a long word must not run into the next column
+                render_text_block(r, ctx, b.rows[row][c], g.cells[row][c], {cell.x + g.pad, ry + 5.f}, view);
+                r.pop_clip();
+            }
+        }
         return;
     }
     render_text_block(r, ctx, b, g, origin, view);

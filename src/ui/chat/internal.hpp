@@ -154,6 +154,7 @@ enum class MdBlockKind : uint8_t {
     CodeBlock,
     BlockQuote,
     HorizontalRule,
+    Table,
 };
 
 enum class MdSpanKind : uint8_t {
@@ -179,6 +180,8 @@ struct MdBlock {
     bool is_diff = false;    // CodeBlock with lang == "diff"
     bool fence_unclosed = false;  // live stream: closing fence has not arrived yet
     std::vector<MdSpan> spans;    // text-ish blocks (Paragraph/Heading/Bullet/Numbered/Quote)
+    std::optional<bool> task;     // Bullet/Numbered "- [ ]" / "- [x]": checked state
+    std::vector<std::vector<MdBlock>> rows;  // Table: header row first, one Paragraph per cell
 };
 
 std::vector<MdBlock> parse_markdown(std::string_view text);
@@ -232,6 +235,10 @@ struct BlockGeom {
     float pad = 0.f;
     std::vector<LineGeom> code_lines;        // ranges into MdBlock::code
     std::vector<std::vector<SynSpan>> code_syn;  // per code line
+    // tables: one geometry per cell, plus column x and row y (last = total)
+    std::vector<std::vector<BlockGeom>> cells;
+    std::vector<float> col_x;
+    std::vector<float> row_y;
 };
 
 // Layouts one block for the given column width. Height/width measurement only;
@@ -272,8 +279,8 @@ enum class HitKind : uint8_t {
     ModelButton,
     ModelSelect,       // a = row index, payload = spec for AppState::set_active_model
     PickerTab,         // payload = model picker tab id (provider or backend name)
-    EffortSelect,      // payload = "low" | "medium" | "high" | "max" (model picker popover)
-    EffortBarClick,    // a = 0..3 bar index (control-bar 4-bar meter, direct set)
+    EffortSelect,      // payload = one of kEffortLevels (model picker popover)
+    EffortBarClick,    // a = kEffortLevels index (control-bar meter, direct set)
     AtSelect,          // payload = relative file path
     SlashSelect,       // payload = command name (no leading '/')
     QueuedSteer,       // a = queue index, payload = queued text (stale-frame guard)
@@ -294,6 +301,8 @@ enum class HitKind : uint8_t {
     PlusMenuFullAccess,
     PlusMenuSideChat,
     PlusMenuWorktree,
+    BranchMenuToggle,
+    BranchSelect,
     GoalPause,
     GoalResume,
     GoalClear,
@@ -386,6 +395,7 @@ struct ComposerState {
     std::vector<size_t> slash_matches;  // indices into slash_items
     size_t slash_index = 0;
     bool pending_goal_mode = false;
+    std::vector<std::string> branch_menu;  // non-empty: the plus popover lists these branches
     bool draft_use_worktree = false;
 
     // Cached visual layout, rebuilt every frame by layout_composer(). Byte
@@ -470,6 +480,7 @@ struct ModelPickerState {
     std::map<std::string, std::vector<std::string>> backend_models;
     std::map<std::string, std::vector<std::string>> api_models;  // native provider -> /models ids
     std::set<std::string> connected;  // native providers with credentials
+    bool claude_cli_only = false;     // Anthropic access comes from the Claude CLI sign-in, not an API key
     std::set<std::string> probed;     // ACP backends already asked for models this run
     bool api_listed = false;          // /models fetch started this run
     std::shared_ptr<BackendModelsSync> sync = std::make_shared<BackendModelsSync>();
@@ -616,6 +627,7 @@ struct ChatCtx {
     std::string tasks_chip_label;
     Rect plus_btn_rect;         // composer '+' trigger rect for anchoring the menu
     Rect plus_menu_rect;        // open '+' menu popover bounds
+    Rect plus_button_rect;      // '+' button that toggles it
     Rect goal_bar_rect;         // persistent goal / pending goal mode strip above tray
     Rect question_rect;         // ask_user interactive question card above tray
 
@@ -640,7 +652,7 @@ struct ChatCtx {
     ComposerState composer;
     ModelPickerState model_picker;
 
-    // Control-bar 4-bar effort meter hover preview (0..3, -1 = none).
+    // Control-bar effort meter hover preview (kEffortLevels index, -1 = none).
     int hovered_effort_bar = -1;
 
     float anim_t = 0.f;  // seconds, from IRenderer::animation_time()

@@ -28,6 +28,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "greencode/core/auth.hpp"
 #include "greencode/core/workflow.hpp"
 #include "greencode/ui/pr_watch_desktop.hpp"
 
@@ -289,6 +290,12 @@ SessionMeta load_meta(AppState& st, const std::string& id) {
     return meta;
 }
 
+SessionMeta new_thread_meta(const AppState& st, const std::filesystem::path& cwd) {
+    SessionMeta meta = SessionMeta::create_new(cwd, st.cfg.thread_model(), "native");
+    AgentSession::route_to_agent(st.cfg, meta);
+    return meta;
+}
+
 void ensure_tab(AppState& st, const std::string& session_id) {
     for (const auto& t : st.tabs) {
         if (t.session_id == session_id) return;
@@ -297,7 +304,7 @@ void ensure_tab(AppState& st, const std::string& session_id) {
     tab.session_id = session_id;
     if (const SessionMeta* m = find_session(st, session_id)) {
         tab.title = m->title.empty() ? "New thread" : m->title;
-        tab.provider_hint = shell::provider_of_model(m->model);
+        tab.provider_hint = shell::provider_of_thread(*m);
         tab.unread = m->unread;
     } else {
         tab.title = "New thread";
@@ -2008,8 +2015,7 @@ std::string AppState::create_new_thread(const std::filesystem::path& cwd) {
         if (ec) dir = home_dir();
     }
 
-    SessionMeta meta = SessionMeta::create_new(dir, cfg.model,
-                                               active_backend.empty() ? "native" : active_backend);
+    SessionMeta meta = new_thread_meta(*this, dir);
     meta.mode = cfg.mode;
     // Creation is memory-only. In particular, do not call save_meta,
     // add_project (which may save cfg), or load_full here. Repeated New thread
@@ -2020,7 +2026,7 @@ std::string AppState::create_new_thread(const std::filesystem::path& cwd) {
     TabItem tab;
     tab.session_id = meta.id;
     tab.title = meta.title.empty() ? "New thread" : meta.title;
-    tab.provider_hint = shell::provider_of_model(meta.model);
+    tab.provider_hint = shell::provider_of_thread(meta);
     tabs.push_back(std::move(tab));
 
     rebuild_projects(*this);  // in-memory project grouping only; no cfg.save
@@ -2047,8 +2053,7 @@ std::string AppState::create_worktree_thread(const std::filesystem::path& repo_c
         return {};
     }
 
-    SessionMeta meta = SessionMeta::create_new(wt.value().path, cfg.model,
-                                               active_backend.empty() ? "native" : active_backend);
+    SessionMeta meta = new_thread_meta(*this, wt.value().path);
     meta.title = "Worktree: " + wt.value().branch;
     meta.mode = cfg.mode;
     meta.repo = *root;
@@ -2066,7 +2071,7 @@ std::string AppState::create_worktree_thread(const std::filesystem::path& repo_c
     TabItem tab;
     tab.session_id = meta.id;
     tab.title = meta.title;
-    tab.provider_hint = shell::provider_of_model(meta.model);
+    tab.provider_hint = shell::provider_of_thread(meta);
     tabs.push_back(std::move(tab));
 
     (void)ensure_runtime(meta.id);
@@ -2119,7 +2124,7 @@ std::shared_ptr<Orchestrator> AppState::ensure_orchestrator() {
 std::string AppState::launch_pipeline_orchestration(const std::string& goal) {
     auto orch = ensure_orchestrator();
     std::string g = goal.empty() ? "Analyze the repository, implement improvements, and review the diff" : goal;
-    auto plan = OrchestrationPlan::make_pipeline(active_cwd, g, cfg.model, cfg.model, cfg.model);
+    auto plan = OrchestrationPlan::make_pipeline(active_cwd, g, cfg.thread_model(), cfg.thread_model(), cfg.thread_model());
     std::string run_id = orch->start_async(plan);
     push_toast("Pipeline launched", "Planner → Worker → Reviewer (" + run_id + ")");
     return run_id;
@@ -2131,13 +2136,13 @@ std::string AppState::launch_fanout_orchestration(const std::string& goal) {
     std::vector<std::pair<std::string, std::string>> pairs;
     for (const auto& b : cfg.backends) {
         if (b.available && b.enabled && pairs.size() < 3) {
-            pairs.push_back({b.name, cfg.model});
+            pairs.push_back({b.name, ""});  // its own default model
         }
     }
     if (pairs.size() < 2) {
         pairs.clear();
-        pairs.push_back({"native", cfg.model});
-        pairs.push_back({"native", cfg.subagent_model.value_or(cfg.model)});
+        pairs.push_back({"native", cfg.thread_model()});
+        pairs.push_back({"native", cfg.subagent_model.value_or(cfg.thread_model())});
     }
     auto plan = OrchestrationPlan::make_fanout(active_cwd, g, pairs);
     std::string run_id = orch->start_async(plan);
@@ -2626,8 +2631,9 @@ std::optional<HubSummary> hub_create_for_project(AppState& st,
                                                  const HubAppearance& appearance) {
     HubCreateOptions options;
     options.appearance = appearance;
-    options.model = st.cfg.model;  // empty falls back to Config::defaults() in the core
-    options.backend = st.active_backend.empty() ? "native" : st.active_backend;
+    const SessionMeta start = new_thread_meta(st, project);
+    options.model = start.model;  // empty falls back to Config::defaults() in the core
+    options.backend = start.backend;
     options.mode = st.cfg.mode;
     auto res = create_hub(project, options);
     if (!res.ok) {
@@ -2910,6 +2916,7 @@ std::shared_ptr<ThreadRuntime> AppState::ensure_runtime(const std::string& sessi
     rt->usage = meta.total_usage;
     const bool ephemeral = is_ephemeral_draft(session_id);
     rt->agent = std::make_shared<AgentSession>(cfg, meta, store, ephemeral);
+    rt->agent->set_mode(meta.mode);  // the thread's own mode wins over the global one
     // MutationGuard creates a .mutation.lock even for a failed load. Known
     // drafts have an empty in-memory transcript and must never touch it.
     if (store && !ephemeral) {
@@ -2993,7 +3000,8 @@ bool AppState::send_user_prompt(const std::string& text, std::vector<ImageAttach
     }
 
     // Explicit choices win; Default follows the `follow_up` config setting.
-    const bool do_steer = steering && (follow_up == FollowUp::Steer ||
+    // An agent that takes no input mid-turn gets the text as the next turn instead.
+    const bool do_steer = steering && rt->agent->can_steer() && (follow_up == FollowUp::Steer ||
                                        (follow_up == FollowUp::Default && cfg.follow_up == "steer"));
     if (steering && !do_steer) {
         // t3code-style follow-up queue: the text runs as the next turn once
@@ -3179,6 +3187,11 @@ bool steer_queued(AppState& st, size_t index) {
     if (AgentSession::is_slash_command(text)) {
         st.push_toast("Command stays queued",
                       "Slash commands run when the current turn finishes", false);
+        return false;
+    }
+    if (!rt->agent->can_steer()) {
+        st.push_toast("Message stays queued",
+                      "This agent takes no input mid-turn; it is sent when the turn ends", false);
         return false;
     }
     if (!rt->agent->remove_queued_turn(index)) {
@@ -3566,22 +3579,36 @@ void AppState::answer_question(std::string answer) {
 // Settings mutators
 // ---------------------------------------------------------------------------
 
+void AppState::set_default_model(const std::string& model_spec) {
+    if (model_spec.empty()) return;
+    if (cfg.backend_spec(model_spec)) {
+        cfg.new_thread_model = model_spec;
+        return;
+    }
+    cfg.new_thread_model.reset();
+    if (model_spec != "native") cfg.model = model_spec;
+}
+
 void AppState::set_active_model(const std::string& model_spec) {
     if (model_spec.empty()) return;
+    set_default_model(model_spec);
     // "native", "<backend>" or "<backend>/<model>" select an agent backend.
     std::string backend, backend_model;
     if (model_spec == "native") backend = model_spec;
     else if (auto bs = cfg.backend_spec(model_spec)) std::tie(backend, backend_model) = *bs;
     auto rt = active_runtime();
     if (!backend.empty()) {
+        // A bare backend runs its own default model, not the native one selected before.
+        const bool keep_model = backend == "native" && rt && rt->agent && !rt->agent->meta().model.empty();
+        if (backend == "native") backend_model = cfg.model;
         if (rt && rt->agent) {
             rt->agent->set_backend(backend);
-            if (!backend_model.empty()) rt->agent->set_model(backend_model);
+            if (!keep_model) rt->agent->set_model(backend_model);
         }
         for (auto& m : sessions) {
             if (m.id != active_session_id) continue;
             m.backend = backend;
-            if (!backend_model.empty()) m.model = backend_model;
+            if (backend != "native" || m.model.empty()) m.model = backend_model;
             (void)save_session_meta(m);
             for (auto& tab : tabs) {
                 if (tab.session_id == m.id) tab.provider_hint = backend;
@@ -3591,7 +3618,6 @@ void AppState::set_active_model(const std::string& model_spec) {
         return;
     }
 
-    cfg.model = model_spec;
     if (rt && rt->agent) {
         rt->agent->set_backend("native");
         rt->agent->set_model(model_spec);
@@ -3621,7 +3647,8 @@ void AppState::set_active_mode(PermissionMode mode) {
 
 void AppState::set_active_effort(const std::optional<std::string>& effort) {
     cfg.effort = effort;
-    if (auto rt = active_runtime(); rt && rt->agent) rt->agent->set_effort(effort);
+    for (auto& [id, rt] : runtimes)
+        if (rt && rt->agent) rt->agent->set_effort(effort);
 }
 
 void AppState::toggle_theme() {
@@ -4128,7 +4155,7 @@ bool AppState::poll_agent_events() {
                         for (auto& tab : tabs) {
                             if (tab.session_id != sid) continue;
                             if (!fresh->title.empty()) tab.title = fresh->title;
-                            tab.provider_hint = shell::provider_of_model(fresh->model);
+                            tab.provider_hint = shell::provider_of_thread(*fresh);
                         }
                     }
                     // A durable PR marker is handled only on its addressed

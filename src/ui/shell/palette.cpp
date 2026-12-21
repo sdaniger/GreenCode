@@ -99,7 +99,7 @@ std::vector<shell::PaletteEntry> ShellView::Impl::build_palette_entries() const 
         e.id = meta.id;
         e.label = title;
         e.section = "Threads";
-        e.provider = shell::provider_of_model(meta.model);
+        e.provider = shell::provider_of_thread(meta);
         std::string hint;
         for (const auto& p : st.projects) {
             if (shell::path_within(meta.cwd, p)) {

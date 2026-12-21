@@ -70,6 +70,12 @@ struct CliOptions {
     std::vector<std::string> sub_args;
 };
 
+// Model for a new session. cfg.model names a native model, so an external backend starts on its own default.
+inline std::string initial_model(const CliOptions& opts, const Config& cfg) {
+    if (opts.model) return *opts.model;
+    return opts.backend.value_or("native") == "native" ? cfg.model : std::string();
+}
+
 // Frontend entry points, one per translation unit.
 int run_headless(const CliOptions& opts, const Config& cfg);
 int run_tui(const CliOptions& opts, const Config& cfg);

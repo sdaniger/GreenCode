@@ -62,10 +62,49 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             st.cancel_active_turn();
             return true;
         case HitKind::ComposerAttach: {
-            st.plus_menu_open = !st.plus_menu_open;
+            st.plus_menu_open = !st.plus_menu_open || !ctx.composer.branch_menu.empty();
+            ctx.composer.branch_menu.clear();
             if (st.plus_menu_open) {
                 st.model_picker_open = false;
                 st.access_picker_open = false;
+            }
+            return true;
+        }
+        case HitKind::BranchMenuToggle: {
+            if (st.plus_menu_open) {
+                st.plus_menu_open = false;
+                return true;
+            }
+            auto list = git::branches(st.active_cwd);
+            if (!list || list.value().empty()) {
+                st.push_toast("No branches to switch to", list ? "Commit something first." : list.err, true);
+                return true;
+            }
+            // Current branch first, GreenCode's own worktree branches last. shortcut: 15 rows, add search when that is not enough.
+            const std::string current = current_branch_chip_text(st);
+            auto& names = ctx.composer.branch_menu;
+            names = std::move(list.value());
+            auto rank = [&](const std::string& n) { return n == current ? 0 : n.rfind("gc/", 0) == 0 ? 2 : 1; };
+            std::stable_sort(names.begin(), names.end(),
+                             [&](const auto& x, const auto& y) { return rank(x) < rank(y); });
+            if (names.size() > 15) names.resize(15);
+            st.plus_menu_open = true;
+            st.model_picker_open = false;
+            st.access_picker_open = false;
+            return true;
+        }
+        case HitKind::BranchSelect: {
+            st.plus_menu_open = false;
+            if (hit.payload == current_branch_chip_text(st)) return true;
+            if (st.any_running()) {
+                st.push_toast("Branch not switched", "Wait for the running thread to finish first.", true);
+                return true;
+            }
+            if (auto res = git::checkout(st.active_cwd, hit.payload); !res) {
+                st.push_toast("Branch not switched", res.err, true);
+            } else {
+                branch_chip_refresh(st);
+                st.push_toast("Switched branch", hit.payload);
             }
             return true;
         }
@@ -196,25 +235,15 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             return true;
         case HitKind::EffortSelect: {
             if (!st.model_picker_open) return false;
-            std::string harness = "native";
-            std::string level = hit.payload;
-            auto colon = hit.payload.find(':');
-            if (colon != std::string::npos) {
-                harness = hit.payload.substr(0, colon);
-                level = hit.payload.substr(colon + 1);
-            }
-            HarnessSettings& hs = st.cfg.harness_settings[harness];
-            if (hs.context_window == 0) hs = Config::default_harness_settings(harness);
-            hs.effort = level;
-            st.set_active_effort(level);
+            st.set_active_effort(hit.payload);
             (void)st.cfg.save();
             return true;
         }
         case HitKind::EffortBarClick: {
-            // Direct click on the 4-bar meter in the control bar.
-            static const char* kEffortValues[] = {"low", "medium", "high", "max"};
-            if (hit.a < 4) {
-                st.set_active_effort(kEffortValues[hit.a]);
+            // Direct click on the effort meter in the control bar.
+            if (hit.a < kEffortLevelCount) {
+                st.set_active_effort(kEffortLevels[hit.a]);
+                (void)st.cfg.save();
             }
             return true;
         }
@@ -538,24 +567,25 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
         }
         case InputEvent::Type::MouseDown: {
             if (ev.button != 0) return false;
+            // A click outside an open popover dismisses it and still reaches what is under it, so
+            // typing never lands in a popover left open. Toggle buttons close their own.
+            bool dismissed = false;
+            auto dismiss = [&](bool& open, const Rect& popover, const Rect& toggle) {
+                if (!open || popover.contains(ev.pos) || toggle.contains(ev.pos)) return false;
+                open = false;
+                dismissed = true;
+                return true;
+            };
+            if (dismiss(ctx.state.model_picker_open, ctx.model_picker_rect, ctx.model_button_rect))
+                ctx.model_picker.handoff_on_select = false;
+            dismiss(ctx.state.access_picker_open, ctx.mode_menu_rect, ctx.mode_button_rect);
+            dismiss(ctx.state.plus_menu_open, ctx.plus_menu_rect,
+                    ctx.composer.branch_menu.empty() ? ctx.plus_button_rect : ctx.project_context_rect);
             for (auto it = ctx.hits.rbegin(); it != ctx.hits.rend(); ++it) {
                 if (!it->rect.contains(ev.pos)) continue;
                 if (dispatch_hit(ctx, *it, ev)) return true;
             }
-            // Clicking outside an open popover dismisses it.
-            if (ctx.state.model_picker_open && !ctx.model_picker_rect.contains(ev.pos)) {
-                ctx.state.model_picker_open = false;
-                ctx.model_picker.handoff_on_select = false;
-                return true;
-            }
-            if (ctx.state.access_picker_open && !ctx.mode_menu_rect.contains(ev.pos)) {
-                ctx.state.access_picker_open = false;
-                return true;
-            }
-            if (ctx.state.plus_menu_open && !ctx.plus_menu_rect.contains(ev.pos)) {
-                ctx.state.plus_menu_open = false;
-                return true;
-            }
+            if (dismissed) return true;
             if (ctx.composer.at_open || ctx.composer.slash_open) {
                 ctx.composer.at_open = false;
                 ctx.composer.slash_open = false;

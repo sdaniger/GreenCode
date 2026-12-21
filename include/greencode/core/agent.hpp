@@ -91,7 +91,12 @@ public:
     void set_backend(std::string backend);
     void set_mode(PermissionMode mode);
     void set_effort(std::optional<std::string> effort);
+    // Effort the next turn runs with, after harness defaults.
+    std::optional<std::string> effective_effort() const;
     void update_config(Config cfg);
+    // Turns a native session whose model really runs through an agent into one for that agent:
+    // an "<agent>/<model>" spec, or a Claude model when the only sign-in is Claude Code's.
+    static void route_to_agent(const Config& cfg, SessionMeta& meta);
 
     // Starts a new explicit-user turn asynchronously; emits Event::Done when
     // finished. This is a fresh cancellation generation: a cancel request that
@@ -157,6 +162,8 @@ public:
     uint32_t goal_continuation_count() const;
     // Queues a steering instruction while a turn is running.
     void steer(std::string text);
+    // False while an external agent that takes no input mid-turn is running; steering then queues.
+    bool can_steer() const;
     // Steering instructions not yet consumed by a running turn (test/inspection hook).
     std::vector<std::string> pending_steers() const;
     // Requests immediate cooperative cancellation of the active turn.

@@ -64,6 +64,7 @@
 // any library. Including the .cpp here compiles it directly into the test
 // binary so Vt100Screen can be exercised.
 #include "../src/ui/inspector/vt100.cpp"
+#include "../src/ui/engine/internal.hpp"
 
 // Shell views are compiled into the `greencode` executable target as well;
 // include them directly so Rail usage aggregation, hit-testing, and popover
@@ -1062,6 +1063,7 @@ static std::vector<Event> run_acp_turn(IBackend& backend, const BackendTurn& tur
         last = done.load();
         for (Event& ev : q.drain()) {
             if (ev.kind == Event::Kind::PermissionRequest) ev.permission_reply->set_value(decision);
+            if (ev.kind == Event::Kind::QuestionRequest) ev.question_reply->set_value("Blue");
             seen.push_back(std::move(ev));
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -1149,6 +1151,327 @@ done
     (void)run_acp_turn(*again.value(), turn, st);
     ASSERT_OK(st);
     ASSERT_EQ(read_file(log), std::string("new\nresume\n"));
+}
+
+TEST(acp_backend_sets_closest_offered_effort) {
+    TestHomeGuard home("gc_acp_effort");
+    const fs::path log = home.dir / "calls.log";
+    const fs::path agent = home.dir / "fake-acp.sh";
+    write_file(agent, R"(#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"session/new"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"s1\",\"configOptions\":[{\"id\":\"effort\",\"category\":\"thought_level\",\"currentValue\":\"low\",\"options\":[{\"value\":\"low\"},{\"value\":\"xhigh\"}]}]}}" ;;
+    *'"session/set_config_option"'*) printf '%s\n' "$line" >> ")" + log.string() + R"("; echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+    *) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}" ;;
+  esac
+done
+)");
+    fs::permissions(agent, fs::perms::owner_all);
+    Config cfg = Config::defaults();
+    BackendCfg b;
+    b.name = "fake";
+    b.protocol = ExternalProtocol::Acp;
+    b.available = b.enabled = true;
+    b.command = {agent.string()};
+    cfg.backends.push_back(b);
+    auto backend = ProviderRegistry::create_external_backend(cfg, "fake");
+    ASSERT_OK(backend);
+    BackendTurn turn;
+    turn.prompt = "hi";
+    turn.cwd = home.dir;
+    turn.effort = "max";
+    Result<void> st;
+    for (int i = 0; i < 2; ++i) {
+        (void)run_acp_turn(*backend.value(), turn, st);
+        ASSERT_OK(st);
+    }
+    const std::string calls = read_file(log);
+    ASSERT_TRUE(calls.find("\"value\":\"xhigh\"") != std::string::npos);
+    ASSERT_EQ(std::count(calls.begin(), calls.end(), '\n'), 1);  // unchanged effort is not sent again
+}
+
+TEST(cli_backends_pass_effort_and_parse_current_formats) {
+    TestHomeGuard home("gc_cli_backends");
+    const fs::path args = home.dir / "args";
+    const fs::path tool = home.dir / "fake-cli.sh";
+    auto run = [&](const std::string& name, const std::string& output, BackendTurn turn, Result<void>& st) {
+        write_file(home.dir / "out", output);
+        write_file(tool, "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + args.string() + "'\ncat '" +
+                             (home.dir / "out").string() + "'\n");
+        fs::permissions(tool, fs::perms::owner_all);
+        Config cfg = Config::defaults();
+        BackendCfg b;
+        b.name = name;
+        b.protocol = ExternalProtocol::CliStream;
+        b.available = b.enabled = true;
+        b.command = {tool.string()};
+        cfg.backends = {b};
+        auto backend = ProviderRegistry::create_external_backend(cfg, name);
+        std::string seen;
+        if (!backend) { st = Result<void>::failure(backend.err); return seen; }
+        for (const Event& ev : run_acp_turn(*backend.value(), turn, st)) {
+            if (ev.kind == Event::Kind::TextDelta) seen += "T:" + ev.text + ";";
+            if (ev.kind == Event::Kind::ToolStart) seen += "S:" + ev.name + ";";
+            if (ev.kind == Event::Kind::ToolEnd) seen += "E:" + ev.text + ";";
+            if (ev.kind == Event::Kind::Error) seen += "X:" + ev.text + ";";
+            if (ev.kind == Event::Kind::UsageUpdate) seen += "U:" + std::to_string(ev.usage.context()) + ";";
+        }
+        return seen;
+    };
+    BackendTurn turn;
+    turn.prompt = "hi";
+    turn.cwd = home.dir;
+    turn.model = "anthropic/claude-opus-5-5";
+    turn.mode = PermissionMode::Full;
+    turn.effort = "xhigh";
+    Result<void> st;
+
+    std::string sent;
+    ASSERT_EQ(run("pi", R"({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"DO"}}
+{"type":"tool_execution_start","toolCallId":"1","toolName":"bash","args":{"command":"ls"}}
+{"type":"tool_execution_end","toolCallId":"1","result":{"content":[{"type":"text","text":"a"}]}}
+{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"bad","usage":{"input":3}}}
+{"type":"agent_end","willRetry":false}
+)", turn, st), "T:DO;S:bash;E:a;U:3;X:pi: bad;");
+    ASSERT_TRUE(read_file(args).find("--thinking\nxhigh\n") != std::string::npos);
+
+    ASSERT_EQ(run("hermes", R"({"type":"tool_use","name":"sh","input":{}}
+{"type":"tool_result","name":"sh","output":"a"}
+{"type":"text","text":"DONE"}
+{"type":"result","exit_code":0,"text":"DONE","tokens":{"input":2}}
+)", turn, st), "S:sh;E:a;T:DONE;U:2;");
+    ASSERT_TRUE(read_file(args).find("--reasoning\nxhigh\n") != std::string::npos);
+
+    ASSERT_EQ(run("claude", R"({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"1","content":[{"type":"text","text":"a"}]}]}}
+{"type":"result","is_error":true,"result":"bad model"}
+)", turn, st), "E:a;X:claude: bad model;");
+    sent = read_file(args);
+    ASSERT_TRUE(sent.find("--model\nclaude-opus-5-5\n") != std::string::npos);
+    ASSERT_TRUE(sent.find("--effort\nxhigh\n") != std::string::npos);
+
+    // Plan never runs with write access.
+    turn.mode = PermissionMode::Plan;
+    (void)run("claude", "", turn, st);
+    sent = read_file(args);
+    ASSERT_TRUE(sent.find("--permission-mode\nplan\n") != std::string::npos);
+    ASSERT_TRUE(sent.find("--allowedTools") == std::string::npos);
+    (void)run("hermes", "", turn, st);
+    ASSERT_FALSE(st.ok);
+}
+
+// Runs `script` as the two-way agent `name`; it appends what it reads to `log`.
+static std::vector<Event> run_duplex_agent(const TestHomeGuard& home, const std::string& name, const std::string& script,
+                                           const BackendTurn& turn, const std::string& steer, Decision decision,
+                                           Result<void>& st) {
+    const fs::path tool = home.dir / "agent.sh";
+    write_file(tool, "#!/bin/sh\nask() { read -r line; printf '%s\\n' \"$line\" >> '" + (home.dir / "log").string() +
+                         "'; }\n" + script);
+    fs::permissions(tool, fs::perms::owner_all);
+    Config cfg = Config::defaults();
+    BackendCfg b;
+    b.name = name;
+    b.protocol = ExternalProtocol::CliStream;
+    b.available = b.enabled = true;
+    b.command = {tool.string()};
+    cfg.backends = {b};
+    auto backend = ProviderRegistry::create_external_backend(cfg, name);
+    if (!backend) { st = Result<void>::failure(backend.err); return {}; }
+    if (backend.value()->can_steer()) backend.value()->steer(steer);
+    return run_acp_turn(*backend.value(), turn, st, decision);
+}
+
+TEST(claude_asks_questions_takes_images_and_steering) {
+    TestHomeGuard home("gc_claude_duplex");
+    BackendTurn turn;
+    turn.prompt = "hi";
+    turn.cwd = home.dir;
+    turn.images = {{"image/png", "QUJD", "a.png"}};
+    // Two tools ask at once, then a question; the steered text is picked up last.
+    const std::string script = R"(ask; ask
+echo '{"type":"user","isReplay":true,"message":{"content":[{"type":"text","text":"hi"}]}}'
+echo '{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"a"},"tool_use_id":"t1"}}'
+echo '{"type":"control_request","request_id":"r2","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"},"tool_use_id":"t2"}}'
+echo '{"type":"control_request","request_id":"r3","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Color?","options":[{"label":"Red"},{"label":"Blue"}]}]},"tool_use_id":"t3"}}'
+ask; ask; ask
+echo '{"type":"stream_event","event":{"type":"message_start","message":{"id":"m1"}}}'
+echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"DO"}}}'
+echo '{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"DO"}]}}'
+echo '{"type":"result","is_error":false}'
+echo '{"type":"user","isReplay":true,"message":{"content":[{"type":"text","text":"more"}]}}'
+echo '{"type":"assistant","message":{"id":"m2","content":[{"type":"text","text":"NE"}]}}'
+echo '{"type":"result","is_error":false}'
+cat > /dev/null
+)";
+    Result<void> st;
+    std::string text, committed;
+    int asked = 0;
+    for (const Event& ev : run_duplex_agent(home, "claude", script, turn, "more", Decision::Deny, st)) {
+        if (ev.kind == Event::Kind::TextDelta) text += ev.text;
+        if (ev.kind == Event::Kind::UserMessageCommitted) committed += ev.text;
+        if (ev.kind == Event::Kind::PermissionRequest) ++asked;
+    }
+    ASSERT_OK(st);
+    ASSERT_EQ(text, "DONE");  // the streamed message is not repeated, and the second result is waited for
+    ASSERT_EQ(committed, "more");
+    ASSERT_EQ(asked, 2);
+    const std::string log = read_file(home.dir / "log");
+    ASSERT_TRUE(log.find("\"data\":\"QUJD\"") != std::string::npos);
+    ASSERT_TRUE(log.find("\"answers\":{\"Color?\":\"Blue\"}") != std::string::npos);
+    size_t denied = 0;
+    for (size_t at = 0; (at = log.find("\"behavior\":\"deny\"", at)) != std::string::npos; ++at) ++denied;
+    ASSERT_EQ(denied, size_t(2));
+}
+
+TEST(codex_asks_and_resends_late_steering) {
+    TestHomeGuard home("gc_codex_duplex");
+    BackendTurn turn;
+    turn.prompt = "hi";
+    turn.cwd = home.dir;
+    turn.model = "openai/gpt-x";
+    turn.effort = "xhigh";
+    turn.images = {{"image/png", "QUJD", "a.png"}};
+    // The steer reaches the first turn just after it ended, so it must open a second one.
+    const std::string script = R"(ask; echo '{"id":1,"result":{}}'
+ask; ask; echo '{"id":2,"result":{"thread":{"id":"T"}}}'
+ask; echo '{"id":3,"result":{"turn":{"id":"A"}}}'
+ask
+echo '{"method":"turn/completed","params":{"threadId":"T","turn":{"id":"A","status":"completed"}}}'
+echo '{"id":4,"error":{"message":"no active turn"}}'
+ask; echo '{"id":5,"result":{"turn":{"id":"B"}}}'
+echo '{"method":"item/started","params":{"threadId":"T","item":{"type":"commandExecution","id":"c","command":"ls"}}}'
+echo '{"method":"item/commandExecution/requestApproval","id":0,"params":{"threadId":"T","itemId":"c","command":"ls"}}'
+ask
+echo '{"method":"item/completed","params":{"threadId":"T","item":{"type":"commandExecution","id":"c","command":"ls","aggregatedOutput":"out","exitCode":0,"status":"completed"}}}'
+echo '{"method":"item/agentMessage/delta","params":{"threadId":"T","itemId":"m","delta":"DONE"}}'
+echo '{"method":"item/agentMessage/delta","params":{"threadId":"SUB","itemId":"n","delta":"other thread"}}'
+echo '{"method":"item/completed","params":{"threadId":"T","item":{"type":"agentMessage","id":"m","text":"DONE"}}}'
+echo '{"method":"turn/completed","params":{"threadId":"T","turn":{"id":"B","status":"completed"}}}'
+cat > /dev/null
+)";
+    Result<void> st;
+    std::string seen;
+    for (const Event& ev : run_duplex_agent(home, "codex", script, turn, "more", Decision::Allow, st)) {
+        if (ev.kind == Event::Kind::TextDelta) seen += "T:" + ev.text + ";";
+        if (ev.kind == Event::Kind::PermissionRequest) seen += "P:" + ev.name + ";";
+        if (ev.kind == Event::Kind::ToolEnd) seen += "E:" + ev.text + ";";
+        if (ev.kind == Event::Kind::Error) seen += "X:" + ev.text + ";";
+    }
+    ASSERT_OK(st);
+    ASSERT_EQ(seen, "P:shell;E:out;T:DONE;");
+    const std::string log = read_file(home.dir / "log");
+    ASSERT_TRUE(log.find("\"approvalPolicy\":\"untrusted\"") != std::string::npos);
+    ASSERT_TRUE(log.find("\"model\":\"gpt-x\"") != std::string::npos);
+    ASSERT_TRUE(log.find("\"effort\":\"xhigh\"") != std::string::npos);
+    ASSERT_TRUE(log.find("data:image/png;base64,QUJD") != std::string::npos);
+    ASSERT_TRUE(log.find("\"decision\":\"accept\"") != std::string::npos);
+
+    // Plan and Read-only never ask and never write.
+    turn.mode = PermissionMode::Plan;
+    fs::remove(home.dir / "log");
+    (void)run_duplex_agent(home, "codex", "ask; echo '{\"id\":1,\"result\":{}}'\nask; ask\n", turn, "", Decision::Allow, st);
+    ASSERT_TRUE(read_file(home.dir / "log").find("\"sandbox\":\"read-only\"") != std::string::npos);
+}
+
+TEST(composer_setting_commands_take_values) {
+    TestHomeGuard home("gc_slash_values");
+    ui::AppState st(Config::defaults(), std::make_shared<SessionStore>(), nullptr);
+    BackendCfg b;
+    b.name = "codex";
+    b.command = {"nonexistent-codex-bin"};
+    b.protocol = ExternalProtocol::CliStream;
+    b.available = b.enabled = true;
+    st.cfg.backends.push_back(b);
+    st.active_cwd = home.dir;
+    st.open_thread(st.create_new_thread(home.dir));
+    ui::chat::ChatCtx ctx(st);
+    auto send = [&](const char* text) {
+        ctx.composer.text = text;
+        ui::chat::composer_send(ctx);
+    };
+    auto meta = [&] { return st.active_runtime()->agent->meta(); };
+    send("/thinking xhigh");
+    ASSERT_EQ(st.cfg.effort.value_or(""), "xhigh");
+    ASSERT_EQ(st.active_runtime()->agent->effective_effort().value_or(""), "xhigh");
+    send("/mode full");
+    ASSERT_TRUE(meta().mode == PermissionMode::Full && st.cfg.mode == PermissionMode::Full);
+    send("/model codex/gpt-x");
+    ASSERT_EQ(meta().backend, "codex");
+    ASSERT_EQ(meta().model, "gpt-x");
+    ASSERT_TRUE(ctx.composer.text.empty());
+
+    // The rest of "/plan ..." is the message.
+    send("/plan look around");
+    st.active_runtime()->agent->wait_idle();
+    ASSERT_TRUE(meta().mode == PermissionMode::Plan);
+    const auto saved = st.store->load_full(st.active_session_id);
+    ASSERT_OK(saved);
+    ASSERT_FALSE(saved.value().messages.empty());
+    ASSERT_EQ(saved.value().messages.front().content.front().text, "look around");
+}
+
+TEST(new_threads_start_with_the_agent_picked_last) {
+    TestHomeGuard home("gc_new_thread_model");
+    ui::AppState st(Config::defaults(), std::make_shared<SessionStore>(), nullptr);
+    BackendCfg b;
+    b.name = "codex";
+    b.available = b.enabled = true;
+    st.cfg.backends = {b};
+    const std::string native = st.cfg.model;
+    st.set_default_model("codex/gpt-x");
+    ASSERT_EQ(st.cfg.model, native);
+    ASSERT_OK(st.cfg.save_to(home.dir / "c.toml"));
+    auto loaded = Config::load_from(home.dir / "c.toml");
+    ASSERT_OK(loaded);
+    ASSERT_EQ(loaded.value().thread_model(), "codex/gpt-x");
+
+    ASSERT_FALSE(st.create_new_thread(home.dir).empty());
+    ASSERT_EQ(st.active_runtime()->agent->meta().backend, "codex");
+    ASSERT_EQ(st.active_runtime()->agent->meta().model, "gpt-x");
+
+    st.set_active_model("openai/gpt-y");
+    ASSERT_EQ(st.cfg.thread_model(), "openai/gpt-y");
+    // A thread's own mode survives reopening under another global mode.
+    SessionMeta asks = SessionMeta::create_new(home.dir, "openai/gpt-y", "native");
+    asks.mode = PermissionMode::Ask;
+    ASSERT_OK(st.store->save_meta(asks));
+    st.cfg.mode = PermissionMode::Full;
+    ASSERT_EQ(static_cast<int>(st.ensure_runtime(asks.id)->agent->meta().mode), static_cast<int>(PermissionMode::Ask));
+}
+
+TEST(picker_routes_claude_cli_signin_through_claude_code) {
+    TestHomeGuard home("gc_picker_claude");
+    ui::AppState st(Config::defaults(), std::make_shared<SessionStore>(), nullptr);
+    BackendCfg b;
+    b.name = "claude";
+    b.available = b.enabled = true;
+    st.cfg.backends = {b};
+    ui::chat::ModelPickerState mp;
+    mp.connected.insert("anthropic");
+    auto ids = [&] {
+        std::set<std::string> out;
+        for (const auto& t : ui::chat::build_tabs(st, mp, "anthropic/claude-opus-5-5")) out.insert(t.id);
+        return out;
+    };
+    ASSERT_TRUE(ids().count("anthropic") && !ids().count("claude"));
+    mp.claude_cli_only = true;
+    ASSERT_TRUE(ids().count("claude") && !ids().count("anthropic"));
+
+    SessionMeta meta = SessionMeta::create_new(home.dir, "", "antigravity");
+    ASSERT_EQ(ui::shell::provider_of_thread(meta), "antigravity");
+}
+
+TEST(effort_reaches_picker_and_live_thread) {
+    ASSERT_EQ(ui::chat::effort_label(std::string("xhigh")), "XHigh");
+    ASSERT_TRUE(std::find(std::begin(kEffortLevels), std::end(kEffortLevels), std::string("xhigh")) !=
+                std::end(kEffortLevels));
+    TestHomeGuard home("gc_live_effort");
+    Config cfg = Config::defaults();
+    SessionMeta meta = SessionMeta::create_new(home.dir, "", "codex");
+    AgentSession agent(cfg, meta, std::make_shared<SessionStore>(), true);
+    ASSERT_TRUE(agent.meta().model.empty());  // the native default model never leaks into an agent backend
+    agent.set_effort("xhigh");
+    ASSERT_EQ(*agent.effective_effort(), "xhigh");
 }
 
 // ===========================================================================
@@ -3095,17 +3418,55 @@ TEST(vt100_printable_ascii) {
 TEST(vt100_utf8_multibyte) {
     Vt100Screen screen(80, 24);
     screen.feed_string("こんにちは");
-    ASSERT_EQ(screen.cursor_x(), 5);
+    ASSERT_EQ(screen.cursor_x(), 10);  // two columns each
     ASSERT_EQ(screen.cell(0, 0).ch, U'こ');
-    ASSERT_EQ(screen.cell(1, 0).ch, U'ん');
-    ASSERT_EQ(screen.cell(2, 0).ch, U'に');
-    ASSERT_EQ(screen.cell(3, 0).ch, U'ち');
-    ASSERT_EQ(screen.cell(4, 0).ch, U'は');
+    ASSERT_EQ(screen.cell(1, 0).ch, U'\0');
+    ASSERT_EQ(screen.cell(2, 0).ch, U'ん');
+    ASSERT_EQ(screen.cell(8, 0).ch, U'は');
+
+    Vt100Screen nfd(80, 24);  // decomposed, as macOS file names are
+    nfd.feed_string("\u304b\u3099\u306f\u309a");
+    ASSERT_EQ(nfd.cell(0, 0).ch, U'が');
+    ASSERT_EQ(nfd.cell(2, 0).ch, U'ぱ');
 
     Vt100Screen screen2(80, 24);
     screen2.feed_string("🚀");
-    ASSERT_EQ(screen2.cursor_x(), 1);
+    ASSERT_EQ(screen2.cursor_x(), 2);
     ASSERT_EQ(screen2.cell(0, 0).ch, U'🚀');
+}
+
+TEST(vt100_shrinking_keeps_the_latest_lines) {
+    Vt100Screen s(10, 4);
+    s.feed_string("1\r\n2\r\n3\r\n4");
+    s.resize(10, 2);
+    ASSERT_EQ(row_text(s, 0), "3");
+    ASSERT_EQ(row_text(s, 1), "4");
+    ASSERT_EQ(s.cursor_y(), 1);
+    ASSERT_EQ(s.scrollback_size(), 2u);
+}
+
+#ifdef __APPLE__
+TEST(mono_font_is_monospaced) {
+    ui::FontAtlas atlas;
+    const auto w = [&](const char* t) { return atlas.measure_text(t, 13.f, ui::FontStyle::Mono).w; };
+    ASSERT_TRUE(std::abs(w("iiii") - w("MMMM")) < 0.01f);
+}
+#endif
+
+TEST(vt100_full_lines_and_scroll_region) {
+    Vt100Screen s(4, 4);
+    s.feed_string("abcd\r\nef");  // a full line does not add a blank one
+    ASSERT_EQ(row_text(s, 0), "abcd");
+    ASSERT_EQ(row_text(s, 1), "ef");
+    s.feed_string("\x1b[2J\x1b[Habcde");
+    ASSERT_EQ(row_text(s, 1), "e");
+
+    s.feed_string("\x1b[2J\x1b[Htop\r\n1\r\n2\r\nbar\x1b[2;3r\x1b[3;1H\n3");
+    ASSERT_EQ(row_text(s, 0), "top");
+    ASSERT_EQ(row_text(s, 1), "2");
+    ASSERT_EQ(row_text(s, 2), "3");
+    ASSERT_EQ(row_text(s, 3), "bar");
+    ASSERT_EQ(s.scrollback_size(), 0u);
 }
 
 TEST(vt100_newline_and_carriage_return) {
@@ -3543,6 +3904,71 @@ public:
 
 }  // namespace
 
+TEST(markdown_tables_tasks_urls_and_identifiers) {
+    using ui::chat::MdBlockKind;
+    using ui::chat::MdSpanKind;
+    auto one = [](const char* text) { return ui::chat::parse_markdown(text).at(0).spans; };
+    ASSERT_EQ(one("call read_file and write_file").size(), 1u);
+    ASSERT_EQ(one("2 * 3 * 4").size(), 1u);
+    ASSERT_TRUE(one("an _emphasised_ word").at(1).kind == MdSpanKind::Italic);
+    ASSERT_TRUE(one("*italic with **bold***").at(0).kind != MdSpanKind::Plain);
+    ASSERT_EQ(one("see https://a.dev/x_y_z.").at(1).url, "https://a.dev/x_y_z");
+    ASSERT_EQ(one("(https://a.dev/b)").at(1).url, "https://a.dev/b");
+    ASSERT_EQ(one("<https://a.dev>").at(0).url, "https://a.dev");
+    ASSERT_EQ(one("詳細はhttps://a.dev/aを見る").at(1).url, "https://a.dev/a");
+    ASSERT_EQ(one("https:// alone").size(), 1u);
+
+    const auto tasks = ui::chat::parse_markdown("- [x] done\n- [ ] open\n- [link](u)");
+    ASSERT_EQ(tasks.size(), 3u);
+    ASSERT_TRUE(tasks[0].task == true && tasks[1].task == false && !tasks[2].task);
+    ASSERT_EQ(tasks[1].spans.at(0).text, "open");
+
+    const auto blocks = ui::chat::parse_markdown(
+        "Intro\n| a | b |\n|---|:-:|\n| `x|y` | 2 |\n| only |\n\nafter | pipe");
+    ASSERT_EQ(blocks.size(), 3u);
+    ASSERT_TRUE(blocks[1].kind == MdBlockKind::Table);
+    ASSERT_EQ(blocks[1].rows.size(), 3u);
+    ASSERT_EQ(blocks[1].rows[1].at(0).spans.at(0).text, "x|y");
+    ASSERT_EQ(blocks[1].rows[2].size(), 2u);  // short rows are padded
+    ASSERT_TRUE(blocks[2].kind == MdBlockKind::Paragraph);
+
+    MockUiRenderer r;
+    const auto g = ui::chat::layout_block(r, blocks[1], 90.f);
+    ASSERT_EQ(g.cells.size(), 3u);
+    ASSERT_TRUE(g.col_x.back() <= 90.5f);
+    ASSERT_TRUE(g.h == g.row_y.back() && g.h > 0.f);
+}
+
+TEST(plugins_route_scrolls_and_opens_skills) {
+    TestHomeGuard home("gc_plugins_route");
+    const fs::path project = home.dir / "project";
+    for (int i = 0; i < 30; ++i) {
+        const fs::path dir = project / ".agents" / "skills" / ("skill" + std::to_string(i));
+        fs::create_directories(dir);
+        std::ofstream(dir / "SKILL.md") << "---\nname: s" << i << "\n---\nbody\n";
+    }
+    ui::AppState state(Config::defaults(), std::make_shared<SessionStore>(2), nullptr);
+    state.active_cwd = project;
+    state.right_dock_open = false;
+    state.navigate(ui::RouteKind::Plugins);
+    ui::RoutesView routes(state);
+    MockUiRenderer r;
+    const ui::Rect bounds{0.f, 0.f, 900.f, 500.f};
+    routes.render(r, bounds);
+    ui::InputEvent ev;
+    ev.pos = {300.f, 300.f};
+    ev.type = ui::InputEvent::Type::Scroll;
+    ev.delta = {0.f, -5000.f};
+    ASSERT_TRUE(routes.handle_event(ev, bounds));
+    r.clear_frame();
+    routes.render(r, bounds);
+    ASSERT_TRUE(r.has_text_containing("No rules yet"));
+    ev.type = ui::InputEvent::Type::MouseDown;
+    ASSERT_TRUE(routes.handle_event(ev, bounds));
+    ASSERT_TRUE(state.right_dock_open && state.preview_file.has_value());
+    ASSERT_EQ(state.preview_file->filename().string(), "SKILL.md");
+}
+
 TEST(shell_sidebar_thread_menu_pin_and_archive) {
     TestHomeGuard home("gc_thread_menu");
     auto store = std::make_shared<SessionStore>(2);
@@ -3957,7 +4383,7 @@ TEST(settings_general_tab_renders_editable_rows) {
     renderer.clear_frame();
     ui::render_settings_page(renderer, {0.f, 0.f, 1100.f, 800.f}, state);
 
-    ASSERT_TRUE(renderer.has_text_containing("Active model"));
+    ASSERT_TRUE(renderer.has_text_containing("Default model"));
     ASSERT_TRUE(renderer.has_text_containing("Subagent model"));
     ASSERT_TRUE(renderer.has_text_containing("Reasoning effort"));
     ASSERT_TRUE(renderer.has_text_containing("Max output tokens"));
@@ -4075,7 +4501,7 @@ TEST(settings_interactions_dropdowns_toggles_fields) {
 
     // --- Active model dropdown: open, pick, applies + saves immediately ---
     render();
-    ASSERT_TRUE(click_text("Active model"));
+    ASSERT_TRUE(click_text("Default model"));
     render();
     ASSERT_TRUE(renderer.has_text_containing("anthropic/claude-opus-5-5"));
     ASSERT_TRUE(click_text("anthropic/claude-opus-5-5"));
@@ -4129,6 +4555,14 @@ TEST(settings_interactions_dropdowns_toggles_fields) {
     ASSERT_TRUE(key(ui::KeyCode::Enter));
     ASSERT_EQ(state.cfg.max_tokens, 1024u);
     ASSERT_TRUE(key(ui::KeyCode::Escape));
+
+    // --- Clicking elsewhere keeps the typed value ---
+    render();
+    ASSERT_TRUE(click_text("1024"));
+    ASSERT_TRUE(type("2048"));
+    render();
+    ASSERT_TRUE(click_text("Max output tokens"));
+    ASSERT_EQ(state.cfg.max_tokens, 2048u);
 
     // --- Update repository: text field, empty = disabled ---
     render();
@@ -4227,11 +4661,18 @@ TEST(config_per_harness_limits_and_roundtrip) {
     ASSERT_EQ(cfg.effective_max_tokens("codex"), 32768u);
     ASSERT_EQ(cfg.effective_max_tokens("gemini"), 65536u);
     ASSERT_EQ(Config::harness_display_name("claude"), "Claude Code");
-    ASSERT_EQ(Config::harness_effort_levels("claude").size(), 6u);
-    ASSERT_EQ(Config::harness_effort_levels("claude").back(), "max");
-    ASSERT_EQ(Config::harness_effort_levels("codex").back(), "max");
-    ASSERT_EQ(Config::harness_effort_levels("google").back(), "max");
-    ASSERT_EQ(Config::harness_effort_levels("antigravity").back(), "max");
+    // A global pick wins over the harness value; closest offered level otherwise.
+    HarnessSettings high = Config::default_harness_settings("claude");
+    high.effort = "high";
+    cfg.harness_settings["claude"] = high;
+    cfg.effort = "xhigh";
+    ASSERT_EQ(*cfg.effective_effort("claude"), "xhigh");
+    cfg.effort.reset();
+    ASSERT_EQ(*cfg.effective_effort("claude"), "high");
+    ASSERT_EQ(nearest_effort({"low", "medium", "high"}, "xhigh"), "high");
+    ASSERT_EQ(nearest_effort({"low", "xhigh"}, "xhigh"), "xhigh");
+    ASSERT_EQ(nearest_effort({"medium"}, "low"), "medium");
+    ASSERT_EQ(nearest_effort({"low"}, "off"), "");
 
     // Antigravity must NOT hijack google/* direct API models, and must expose its own discovered models
     cfg.discovered_backend_models["antigravity"] = {"gemini-4-hydrogen", "claude-opus-5-5"};
@@ -12508,6 +12949,27 @@ TEST(side_chat_desktop_bring_back_location_change_refused) {
     ASSERT_TRUE(side_chat_test_parent_bytes(parent.id) == parent_before);
 }
 
+TEST(composer_click_closes_open_popovers) {
+    TestHomeGuard home("gc_popover_dismiss");
+    ui::AppState state(Config::defaults(), std::make_shared<SessionStore>(2), nullptr);
+    state.active_cwd = home.dir;
+    state.route = ui::RouteKind::Home;
+    MockUiRenderer renderer;
+    const ui::Rect bounds{0.f, 0.f, 1200.f, 800.f};
+    ui::ChatView chat(state);
+    for (bool ui::AppState::*open : {&ui::AppState::model_picker_open, &ui::AppState::access_picker_open,
+                                     &ui::AppState::plus_menu_open}) {
+        state.*open = true;
+        chat.render(renderer, bounds);
+        const ui::Rect text = chat.accessibility_snapshot().composer_text_frame;
+        ui::InputEvent click;
+        click.type = ui::InputEvent::Type::MouseDown;
+        click.pos = {text.x + text.w * 0.4f, text.y + text.h * 0.5f};
+        ASSERT_TRUE(chat.handle_event(click, bounds));
+        ASSERT_FALSE(state.*open);
+    }
+}
+
 TEST(side_chat_desktop_ax_fail_closed) {
     TestHomeGuard home("gc_side_chat_desktop_ax");
     auto store = std::make_shared<SessionStore>(2);
@@ -12739,10 +13201,22 @@ int main(int argc, char** argv) {
     }
     const char* raw_filter = std::getenv("GC_TEST_FILTER");
     const std::string filter = raw_filter ? raw_filter : "";
+    // "i/n" runs every n-th test, so ctest can spread the suite over processes.
+    size_t shard = 0, shards = 1;
+    if (const char* raw = std::getenv("GC_TEST_SHARD"); raw && std::sscanf(raw, "%zu/%zu", &shard, &shards) != 2) shards = 0;
+    if (shards == 0 || shard >= shards) {
+        std::cout << "GC_TEST_SHARD must be i/n with i < n\n";
+        return 2;
+    }
+    size_t index = 0;
+    auto runs = [&](const std::string& name) {
+        return index++ % shards == shard && (filter.empty() || name.find(filter) != std::string::npos);
+    };
     size_t selected = 0;
     for (const auto& tc : registry()) {
-        if (filter.empty() || tc.name.find(filter) != std::string::npos) ++selected;
+        if (runs(tc.name)) ++selected;
     }
+    index = 0;
     std::cout << "GreenCode test suite: " << selected << " tests\n";
     if (!filter.empty()) std::cout << "GC_TEST_FILTER: " << filter << "\n";
     std::cout << "\n";
@@ -12756,7 +13230,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> failure_names;
 
     for (const auto& tc : registry()) {
-        if (!filter.empty() && tc.name.find(filter) == std::string::npos) continue;
+        if (!runs(tc.name)) continue;
         g_current_failed = false;
         const int assertions_before = g_assertions_run;
         tc.func();

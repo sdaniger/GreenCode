@@ -64,7 +64,7 @@ uint32_t Vt100Cell::resolved_bg(uint32_t default_bg) const noexcept {
 }
 
 Vt100Screen::Vt100Screen(int cols, int rows)
-    : cols_(std::max(1, cols)), rows_(std::max(1, rows)) {
+    : cols_(std::max(1, cols)), rows_(std::max(1, rows)), margin_bottom_(rows_ - 1) {
     screen_.resize(static_cast<size_t>(cols_) * rows_);
     alt_screen_buf_.resize(static_cast<size_t>(cols_) * rows_);
     scrollback_.reserve(kMaxScrollback);
@@ -74,6 +74,15 @@ void Vt100Screen::resize(int cols, int rows) {
     cols = std::max(1, cols);
     rows = std::max(1, rows);
     if (cols == cols_ && rows == rows_) return;
+
+    // Shrinking keeps the lines around the cursor: the ones above become history.
+    margin_top_ = 0;
+    margin_bottom_ = rows_ - 1;
+    for (int over = cursor_y_ - (rows - 1); over > 0; --over) {
+        if (!alt_screen_) push_scrollback_line();
+        scroll_region(0, 1);
+        --cursor_y_;
+    }
 
     std::vector<Vt100Cell> new_screen(static_cast<size_t>(cols) * rows);
     int copy_rows = std::min(rows, rows_);
@@ -88,6 +97,8 @@ void Vt100Screen::resize(int cols, int rows) {
     alt_screen_buf_.assign(static_cast<size_t>(cols) * rows, Vt100Cell{});
     cols_ = cols;
     rows_ = rows;
+    margin_bottom_ = rows_ - 1;
+    wrap_pending_ = false;
     cursor_x_ = std::min(cursor_x_, cols_ - 1);
     cursor_y_ = std::min(cursor_y_, rows_ - 1);
     mark_dirty();
@@ -136,6 +147,10 @@ void Vt100Screen::reset() {
     utf8_codepoint_ = 0;
     alt_screen_ = false;
     cursor_visible_ = true;
+    bracketed_paste_ = false;
+    wrap_pending_ = false;
+    margin_top_ = 0;
+    margin_bottom_ = rows_ - 1;
     mark_dirty();
 }
 
@@ -147,51 +162,56 @@ void Vt100Screen::push_scrollback_line() {
     scrollback_.push_back(std::move(line));
 }
 
-void Vt100Screen::linefeed() {
-    if (cursor_y_ == rows_ - 1) {
-        push_scrollback_line();
-        // Scroll up: move all rows up by one.
-        std::move(screen_.begin() + cols_, screen_.end(), screen_.begin());
-        // Blank the last row.
-        for (int x = 0; x < cols_; ++x) {
-            at(x, rows_ - 1) = Vt100Cell{};
-            at(x, rows_ - 1).bg_mode = pen_.bg_mode;
-            at(x, rows_ - 1).bg_idx = pen_.bg_idx;
-            at(x, rows_ - 1).bg_rgb = pen_.bg_rgb;
-        }
+void Vt100Screen::scroll_region(int top, int n) {
+    const int height = margin_bottom_ - top + 1;
+    if (height <= 0 || n == 0) return;
+    const int shift = std::min(std::abs(n), height);
+    const auto first = screen_.begin() + static_cast<std::ptrdiff_t>(top) * cols_;
+    const auto last = screen_.begin() + static_cast<std::ptrdiff_t>(margin_bottom_ + 1) * cols_;
+    const auto step = static_cast<std::ptrdiff_t>(shift) * cols_;
+    if (n > 0) {
+        std::move(first + step, last, first);
     } else {
+        std::move_backward(first, last - step, last);
+    }
+    for (int i = 0; i < shift; ++i) clear_line(n > 0 ? margin_bottom_ - i : top + i, 2);
+    mark_dirty();
+}
+
+void Vt100Screen::linefeed() {
+    if (cursor_y_ == margin_bottom_) {
+        // Only whole-screen output is history; full-screen apps repaint theirs.
+        if (margin_top_ == 0 && !alt_screen_) push_scrollback_line();
+        scroll_region(margin_top_, 1);
+    } else if (cursor_y_ < rows_ - 1) {
         ++cursor_y_;
     }
     mark_dirty();
 }
 
 void Vt100Screen::reverse_linefeed() {
-    if (cursor_y_ == 0) {
-        // Scroll down.
-        std::move_backward(screen_.begin(), screen_.end() - cols_, screen_.end());
-        for (int x = 0; x < cols_; ++x) {
-            at(x, 0) = Vt100Cell{};
-            at(x, 0).bg_mode = pen_.bg_mode;
-            at(x, 0).bg_idx = pen_.bg_idx;
-            at(x, 0).bg_rgb = pen_.bg_rgb;
-        }
-    } else {
+    if (cursor_y_ == margin_top_) {
+        scroll_region(margin_top_, -1);
+    } else if (cursor_y_ > 0) {
         --cursor_y_;
     }
     mark_dirty();
 }
 
 void Vt100Screen::carriage_return() {
+    wrap_pending_ = false;
     cursor_x_ = 0;
     mark_dirty();
 }
 
 void Vt100Screen::backspace() {
+    wrap_pending_ = false;
     if (cursor_x_ > 0) --cursor_x_;
     mark_dirty();
 }
 
 void Vt100Screen::tab() {
+    wrap_pending_ = false;
     cursor_x_ = (cursor_x_ + 8) & ~7;
     if (cursor_x_ >= cols_) cursor_x_ = cols_ - 1;
     mark_dirty();
@@ -204,20 +224,61 @@ void Vt100Screen::ensure_cursor_visible() {
     if (cursor_y_ >= rows_) cursor_y_ = rows_ - 1;
 }
 
+namespace {
+
+// East Asian Wide / emoji code points take two terminal columns.
+bool is_wide(char32_t c) {
+    return (c >= 0x1100 && c <= 0x115F) || (c >= 0x2E80 && c <= 0x303E) || (c >= 0x3041 && c <= 0x33FF) ||
+           (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0xA4CF) || (c >= 0xAC00 && c <= 0xD7A3) ||
+           (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFE30 && c <= 0xFE6F) || (c >= 0xFF00 && c <= 0xFF60) ||
+           (c >= 0xFFE0 && c <= 0xFFE6) || (c >= 0x1F300 && c <= 0x1F64F) || (c >= 0x1F680 && c <= 0x1F6FF) ||
+           (c >= 0x1F900 && c <= 0x1F9FF) || (c >= 0x20000 && c <= 0x3FFFD);
+}
+
+bool is_combining(char32_t c) {
+    return (c >= 0x0300 && c <= 0x036F) || c == 0x200D || (c >= 0xFE00 && c <= 0xFE0F) || c == 0x3099 ||
+           c == 0x309A;
+}
+
+}  // namespace
+
 void Vt100Screen::put_char(char32_t cp) {
     ensure_cursor_visible();
-    Vt100Cell& c = at(cursor_x_, cursor_y_);
-    c = pen_;
-    c.ch = cp;
-    ++cursor_x_;
-    if (cursor_x_ >= cols_) {
+    if (is_combining(cp)) {
+        // macOS file names spell a voiced kana as base + mark; compose it back.
+        // shortcut: other combining marks are dropped, store clusters per cell if they matter.
+        if (cp == 0x3099 || cp == 0x309A) {
+            int x = wrap_pending_ ? cursor_x_ : cursor_x_ - 1;
+            if (x > 0 && at(x, cursor_y_).ch == 0) --x;
+            if (x >= 0) {
+                char32_t& base = at(x, cursor_y_).ch;
+                if (base == U'う' || base == U'ウ') base += 0x4E;
+                else if (base >= 0x3041 && base <= 0x30FE) base += cp == 0x3099 ? 1 : 2;
+            }
+        }
+        mark_dirty();
+        return;
+    }
+    const int width = is_wide(cp) && cols_ > 1 ? 2 : 1;
+    if ((wrap_pending_ && cursor_x_ == cols_ - 1) || cursor_x_ + width > cols_) {
         cursor_x_ = 0;
         linefeed();
     }
+    at(cursor_x_, cursor_y_) = pen_;
+    at(cursor_x_, cursor_y_).ch = cp;
+    if (width == 2) {
+        at(cursor_x_ + 1, cursor_y_) = pen_;
+        at(cursor_x_ + 1, cursor_y_).ch = 0;  // right half
+    }
+    // Wrap only when the next character arrives, so a full line does not
+    // leave a blank one behind (zsh's "%" marker, progress bars, TUIs).
+    wrap_pending_ = cursor_x_ + width >= cols_;
+    cursor_x_ = std::min(cursor_x_ + width, cols_ - 1);
     mark_dirty();
 }
 
 void Vt100Screen::set_cursor(int x, int y) {
+    wrap_pending_ = false;
     cursor_x_ = std::clamp(x, 0, cols_ - 1);
     cursor_y_ = std::clamp(y, 0, rows_ - 1);
     mark_dirty();
@@ -308,36 +369,19 @@ void Vt100Screen::insert_chars(int n) {
 }
 
 void Vt100Screen::insert_lines(int n) {
-    if (n <= 0) n = 1;
-    int y = cursor_y_;
-    for (int row = rows_ - 1; row >= y + n; --row) {
-        for (int x = 0; x < cols_; ++x) {
-            at(x, row) = at(x, row - n);
-        }
-    }
-    for (int row = y; row < std::min(rows_, y + n); ++row) {
-        clear_line(row, 2);
-    }
-    mark_dirty();
+    if (cursor_y_ >= margin_top_ && cursor_y_ <= margin_bottom_) scroll_region(cursor_y_, -n);
 }
 
 void Vt100Screen::delete_lines(int n) {
-    if (n <= 0) n = 1;
-    int y = cursor_y_;
-    for (int row = y; row < rows_ - n; ++row) {
-        for (int x = 0; x < cols_; ++x) {
-            at(x, row) = at(x, row + n);
-        }
-    }
-    for (int row = std::max(y, rows_ - n); row < rows_; ++row) {
-        clear_line(row, 2);
-    }
-    mark_dirty();
+    if (cursor_y_ >= margin_top_ && cursor_y_ <= margin_bottom_) scroll_region(cursor_y_, n);
 }
 
 void Vt100Screen::set_alt_screen(bool enabled) {
     if (enabled == alt_screen_) return;
     alt_screen_ = enabled;
+    wrap_pending_ = false;
+    margin_top_ = 0;
+    margin_bottom_ = rows_ - 1;
     if (enabled) {
         // Save main screen into alt buffer swap.
         alt_screen_buf_ = screen_;
@@ -446,6 +490,7 @@ void Vt100Screen::handle_csi(const std::vector<int>& params, char final,
             for (int p : params) {
                 switch (p) {
                     case 25: cursor_visible_ = set; break;
+                    case 2004: bracketed_paste_ = set; break;
                     case 1049:
                     case 47:
                     case 1047:
@@ -480,11 +525,21 @@ void Vt100Screen::handle_csi(const std::vector<int>& params, char final,
         case 'X': erase_chars(p1 > 0 ? p1 : 1); break;
         case '@': insert_chars(p1 > 0 ? p1 : 1); break;
         case 'S':  // scroll up
-            for (int i = 0; i < (p1 > 0 ? p1 : 1); ++i) linefeed();
+            scroll_region(margin_top_, p1 > 0 ? p1 : 1);
             break;
         case 'T':  // scroll down
-            for (int i = 0; i < (p1 > 0 ? p1 : 1); ++i) reverse_linefeed();
+            scroll_region(margin_top_, -(p1 > 0 ? p1 : 1));
             break;
+        case 'r': {  // scroll region
+            const int top = (p1 > 0 ? p1 : 1) - 1;
+            const int bottom = (p2 > 0 ? std::min(p2, rows_) : rows_) - 1;
+            if (top < bottom) {
+                margin_top_ = top;
+                margin_bottom_ = bottom;
+                set_cursor(0, 0);
+            }
+            break;
+        }
         case 'm': handle_sgr(params); break;
         case 's': saved_x_ = cursor_x_; saved_y_ = cursor_y_; saved_pen_ = pen_; break;
         case 'u': set_cursor(saved_x_, saved_y_); pen_ = saved_pen_; break;

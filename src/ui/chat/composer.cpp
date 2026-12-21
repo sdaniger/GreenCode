@@ -55,12 +55,11 @@ constexpr float kQueuedBtnH = 20.f;      // Steer/Edit/Delete button height
 constexpr float kQueuedMoreH = 16.f;     // "+N more" overflow line height
 constexpr size_t kQueuedMaxRows = 4;     // rows shown before the overflow line
 
-// 4-bar effort meter geometry (Synara clickable signal bars).
+// Effort meter, one bar per kEffortLevels entry, geometry (Synara clickable signal bars).
 constexpr float kEffortBarW = 3.f;
 constexpr float kEffortBarGap = 3.f;
-constexpr float kEffortBarHeights[4] = {4.f, 6.f, 8.f, 10.f};
+constexpr float kEffortBarHeights[kEffortLevelCount] = {4.f, 5.5f, 7.f, 8.5f, 10.f};
 constexpr float kEffortBarBaseline = 10.f;
-constexpr const char* kEffortValues[4] = {"low", "medium", "high", "max"};
 
 struct SlashCmd {
     const char* name;
@@ -1025,20 +1024,20 @@ void render_control_strip(IRenderer& r, ChatCtx& ctx) {
               FontStyle::Ui);
     right_x -= ctx_badge_w + 8.f;
 
-    // 4-bar clickable effort meter (directly left of the context badge).
-    const float bars_w = 4.f * kEffortBarW + 3.f * kEffortBarGap;  // 21px
+    // Clickable effort meter (directly left of the context badge).
+    const float bars_w = kEffortLevelCount * kEffortBarW + (kEffortLevelCount - 1) * kEffortBarGap;
     const float bars_x = right_x - bars_w;
     const float bars_baseline_y = cy + kEffortBarBaseline * 0.5f;
     std::optional<std::string> cur_effort = current_effort(ctx);
     int active_idx = -1;
     if (cur_effort.has_value()) {
         std::string e = lower_copy(*cur_effort);
-        for (int i = 0; i < 4; ++i) {
-            if (e == kEffortValues[i]) { active_idx = i; break; }
+        for (int i = 0; i < kEffortLevelCount; ++i) {
+            if (e == kEffortLevels[i]) { active_idx = i; break; }
         }
     }
     const int filled_through = ctx.hovered_effort_bar >= 0 ? ctx.hovered_effort_bar : active_idx;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < kEffortLevelCount; ++i) {
         const float bh = kEffortBarHeights[i];
         const float bx = bars_x + static_cast<float>(i) * (kEffortBarW + kEffortBarGap);
         const float by = bars_baseline_y - bh;
@@ -1200,6 +1199,29 @@ void render_slash_popup(IRenderer& r, ChatCtx& ctx) {
 
 void render_plus_menu(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     const Theme& tk = r.theme();
+    if (const auto& branches = ctx.composer.branch_menu; !branches.empty()) {
+        const float h = 2.f * kPlusMenuPad + static_cast<float>(branches.size()) * kPlusMenuRowH;
+        const Rect anchor = ctx.project_context_rect;
+        const Rect pop{anchor.x, std::max(bounds.y + 8.f, anchor.y - 8.f - h), kPlusMenuW, h};
+        ctx.plus_menu_rect = pop;
+        r.push_quad(pop, tk.popover_bg, 12.f, 1.f, tk.popover_border, 20.f);
+        const std::string current = current_branch_chip_text(ctx.state);
+        float ry = pop.y + kPlusMenuPad;
+        for (const std::string& name : branches) {
+            const Rect row{pop.x + 5.f, ry, kPlusMenuW - 10.f, kPlusMenuRowH};
+            const bool on = name == current;
+            if (on) r.push_quad(row, tk.list_active, 7.f);
+            r.draw_icon(IconId::GitBranch, {row.x + 8.f, row.y + 8.5f, 13.f, 13.f},
+                        on ? tk.accent : tk.text_secondary);
+            r.push_clipped_text(truncate_to_width(r, name, metrics::TEXT_UI_SM, FontStyle::Ui, row.w - 54.f),
+                                {row.x + 28.f, row.y, row.w - 50.f, row.h}, metrics::TEXT_UI_SM,
+                                on ? tk.foreground : tk.text_secondary, FontStyle::Ui, true);
+            if (on) r.draw_icon(IconId::Check, {row.right() - 20.f, row.y + 9.f, 12.f, 12.f}, tk.accent);
+            ctx.add_hit(row, HitKind::BranchSelect, 0, name);
+            ry += kPlusMenuRowH;
+        }
+        return;
+    }
     struct PlusMenuItem {
         IconId icon;
         const char* label;
@@ -1368,6 +1390,10 @@ void run_compact(ChatCtx& ctx) {
         st.push_toast("Compaction already in progress");
         return;
     }
+    if (const std::string backend = rt->agent->meta().backend; backend != "native") {
+        st.push_toast("Nothing to compact here", Config::harness_display_name(backend) + " manages its own context", false);
+        return;
+    }
     const std::string session_id = rt->session_id;
     const Config cfg_copy = st.cfg;
     auto store = st.store;
@@ -1477,8 +1503,9 @@ PermissionMode current_mode(const ChatCtx& ctx) {
 
 // A backend picked outside a thread waits for the thread the next prompt creates.
 static std::optional<std::pair<std::string, std::string>> pending_backend(const ChatCtx& ctx) {
-    if (ctx.state.route == RouteKind::Thread || ctx.model_picker.pending.empty()) return std::nullopt;
-    return ctx.state.cfg.backend_spec(ctx.model_picker.pending);
+    if (ctx.state.route == RouteKind::Thread) return std::nullopt;
+    const std::string& pending = ctx.model_picker.pending;
+    return ctx.state.cfg.backend_spec(pending.empty() ? ctx.state.cfg.thread_model() : pending);
 }
 
 std::string current_model_spec(const ChatCtx& ctx) {
@@ -1496,6 +1523,10 @@ std::string current_backend(const ChatCtx& ctx) {
 }
 
 std::optional<std::string> current_effort(const ChatCtx& ctx) {
+    if (!pending_backend(ctx)) {
+        // A live thread shows the effort its next turn really uses.
+        if (auto rt = ctx.state.active_runtime(); rt && rt->agent) return rt->agent->effective_effort();
+    }
     std::string active_h = current_backend(ctx);
     if (active_h.empty() || active_h == "native") {
         std::string prov = model_provider(current_model_spec(ctx));
@@ -1869,7 +1900,6 @@ void render_project_context(IRenderer& r, ChatCtx& ctx) {
     const float project_w = std::clamp(natural_proj_w, 40.f, std::max(40.f, project_width()));
 
     const Rect computer{bounds.x, y, computer_w, chip_h};
-    r.push_quad(computer, tk.card_bg, chip_h * 0.5f, 0.5f, tk.border);
     r.draw_icon(IconId::Terminal,
                 {computer.x + 8.f, cy - 6.5f, 13.f, 13.f}, tk.text_secondary);
     if (!narrow && computer_w > 40.f) {
@@ -1915,6 +1945,7 @@ void render_project_context(IRenderer& r, ChatCtx& ctx) {
                               branch_chip.w - 29.f),
             {branch_chip.x + 25.f, branch_chip.y, branch_chip.w - 29.f, branch_chip.h},
             metrics::TEXT_UI_XS, tk.text_secondary, FontStyle::Ui, true);
+        ctx.add_hit(branch_chip, HitKind::BranchMenuToggle);
         if (wt_w > 0.f) {
             const bool wt_on = ctx.composer.draft_use_worktree;
             const Rect wt_chip{branch_chip.right() + gap, y, wt_w, chip_h};
@@ -2087,6 +2118,7 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
                 kBottomRowH * 0.5f);
     r.draw_icon(IconId::Plus, attach_btn.inset(8.5f),
                 ctx.state.plus_menu_open ? tk.foreground : tk.foreground.with_alpha(0.85f));
+    ctx.plus_button_rect = attach_btn;
     ctx.add_hit(attach_btn, HitKind::ComposerAttach);
     if (ctx.has_plan) {
         Rect panels_btn{attach_btn.right() + 2.f, row_y, kBottomRowH, kBottomRowH};
@@ -2559,6 +2591,35 @@ bool composer_handle_key(ChatCtx& ctx, const InputEvent& ev) {
 // Send / slash commands
 // ---------------------------------------------------------------------------
 
+// "/mode full", "/thinking xhigh" and "/model codex/..." typed in full. False = not one of these.
+static bool apply_setting_command(ChatCtx& ctx, const std::string& cmd, const std::string& value) {
+    AppState& st = ctx.state;
+    if (cmd == "mode") {
+        static const std::map<std::string, PermissionMode> kModes = {
+            {"ask", PermissionMode::Ask}, {"full", PermissionMode::Full}, {"plan", PermissionMode::Plan},
+            {"readonly", PermissionMode::ReadOnly}, {"read-only", PermissionMode::ReadOnly}};
+        const auto it = kModes.find(lower_copy(value));
+        if (it == kModes.end()) return false;  // the core command explains the usage
+        st.set_active_mode(it->second);
+        return true;
+    }
+    if (cmd == "thinking") {
+        const std::string level = lower_copy(value);
+        const bool reset = level == "default" || level == "off" || level == "none";
+        if (!reset && std::find(std::begin(kEffortLevels), std::end(kEffortLevels), level) == std::end(kEffortLevels))
+            return false;
+        st.set_active_effort(reset ? std::nullopt : std::optional<std::string>(level));
+        (void)st.cfg.save();
+        return true;
+    }
+    if (cmd == "model" && st.cfg.backend_spec(value)) {
+        st.set_active_model(value);
+        if (st.route != RouteKind::Thread) ctx.model_picker.pending = value;
+        return true;
+    }
+    return false;
+}
+
 void composer_send(ChatCtx& ctx, FollowUp follow_up) {
     ComposerState& c = ctx.composer;
     const RecallDraftSnapshot saved_recall = snapshot_live_draft_recall(c);
@@ -2603,7 +2664,23 @@ void composer_send(ChatCtx& ctx, FollowUp follow_up) {
             lower_copy(text.substr(1, tok_end == std::string::npos ? std::string::npos : tok_end - 1));
         const std::string trailing =
             tok_end == std::string::npos ? std::string() : trim_copy(text.substr(tok_end + 1));
+        auto clear_draft = [&] {
+            c.text.clear();
+            c.cursor = 0;
+            c.clear_selection();
+            c.clear_history_recall();
+            c.at_open = false;
+            c.slash_open = false;
+            c.ime_active = false;
+        };
 
+        // Settings the composer shows too: change them here so both stay in step.
+        if (!trailing.empty() && apply_setting_command(ctx, cmd, trailing)) {
+            clear_draft();
+            update_popups(ctx);
+            restore_live_draft_after_submit(ctx, saved_recall);
+            return;
+        }
         if (cmd == "goal") {
             if (trailing.empty()) {
                 send_text = "/goal show";
@@ -2622,23 +2699,18 @@ void composer_send(ChatCtx& ctx, FollowUp follow_up) {
             if (tok_end == std::string::npos) {
                 // The entire trimmed text is exactly one "/cmd" token: execute
                 // it instead of sending, mirroring accept_slash() (popup pick).
-                // Rule: a recognized command followed by more text (e.g.
-                // "/help me") is NOT treated as a command here — it keeps the
-                // current behavior and is sent as a normal chat message (falls
-                // through below).
-                c.text.clear();
-                c.cursor = 0;
-                c.clear_selection();
-                c.clear_history_recall();
-                c.at_open = false;
-                c.slash_open = false;
-                c.ime_active = false;
+                clear_draft();
                 run_slash_command(ctx, cmd);
                 update_popups(ctx);
                 restore_live_draft_after_submit(ctx, saved_recall);
                 return;
             }
-            // Recognized command + trailing text: fall through, send as a message.
+            // "/plan fix the tests" switches first and then sends the rest.
+            if (cmd == "plan" || cmd == "ask" || cmd == "full" || cmd == "readonly" || cmd == "new" ||
+                cmd == "clear") {
+                run_slash_command(ctx, cmd);
+                send_text = trailing;
+            }
         } else if (!AgentSession::is_slash_command(text)) {
             if (auto skill = find_local_skill(ctx.state.active_cwd, cmd)) {
                 if (is_native_backend) {

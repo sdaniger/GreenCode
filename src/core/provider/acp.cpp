@@ -169,6 +169,25 @@ SessionModes session_modes(const Json& result) {
     return out;
 }
 
+// The "thought_level" config option (reasoning effort). config_id is empty when the agent has none.
+struct SessionEffort {
+    std::vector<std::string> ids;
+    std::string current;
+    std::string config_id;
+};
+
+SessionEffort session_effort(const Json& result) {
+    SessionEffort out;
+    for (const Json& opt : result["configOptions"].as_array()) {
+        if (opt.get_str("category") != "thought_level") continue;
+        out.config_id = opt.get_str("id");
+        out.current = opt.get_str("currentValue");
+        for (const Json& o : opt["options"].as_array()) out.ids.push_back(o.get_str("value"));
+        break;
+    }
+    return out;
+}
+
 bool same_id(std::string_view a, std::string_view b) {
     return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
                return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
@@ -269,6 +288,7 @@ public:
     }
 
     // ACP has no mid-turn input: the text goes out as the next prompt once this one ends.
+    bool can_steer() const override { return true; }
     void steer(std::string_view text) override {
         std::lock_guard<std::mutex> lk(steer_mu_);
         steer_queue_.emplace_back(text);
@@ -299,6 +319,8 @@ private:
         Json id;
         Json options;
         std::future<Decision> decision;
+        Event event;  // until shown
+        bool shown = false;
     };
 
     BackendCfg cfg_;
@@ -312,6 +334,7 @@ private:
     std::string session_id_;
     std::filesystem::path cwd_;
     bool fresh_ = false;  // session started without the thread's earlier turns
+    bool opencode_asks_ = false;  // the running OpenCode was started asking for approval
     std::string model_notice_;
     std::thread reader_thread_;
     std::atomic<bool> reader_stop_{false};
@@ -338,6 +361,7 @@ private:
     std::mutex state_mu_;  // shared by the reader (updates) and the turn thread
     SessionModes modes_;
     SessionModels models_;
+    SessionEffort effort_;
     std::map<std::string, std::string> tool_titles_;  // this turn's tool calls by id
     std::map<std::string, Json> tool_calls_;  // first update of each, for permission prompts that omit fields
     std::set<std::string> open_tools_;
@@ -348,23 +372,32 @@ private:
     std::vector<std::string> steer_queue_;
 
     Result<void> run_turn(const BackendTurn& turn, EventQueue& events, const std::atomic<bool>& cancel_flag) {
+        // OpenCode only asks when its own settings say so, and it reads them at startup.
+        const bool opencode_asks = cfg_.name == "opencode" && turn.mode == PermissionMode::Ask;
+        if (opencode_asks && !opencode_asks_) shutdown();
+        opencode_asks_ = opencode_asks || (opencode_asks_ && pid_ > 0);
         if (auto ready = ensure_session(turn.cwd, turn.resume_id); !ready) return ready;
         if (auto moded = apply_mode(turn.mode); !moded) return moded;
         if (auto modeled = apply_model(turn.model, events); !modeled) return modeled;
+        apply_effort(turn.effort, events);
 
         std::string text(turn.prompt);
-        {
-            // Steering that arrived after the previous turn finished leads this one.
-            std::lock_guard<std::mutex> lk(steer_mu_);
-            if (!steer_queue_.empty()) text = join_lines(steer_queue_) + "\n\n" + text;
-        }
         if (fresh_ && !turn.history.empty())
             text = "Earlier conversation in this thread, for context:\n" + std::string(turn.history) +
                    "\n\nCurrent request:\n" + text;
         fresh_ = false;
+        std::vector<ImageAttachment> images = turn.images;
+        if (!images.empty() && !caps_["promptCapabilities"].get_bool("image", false)) {
+            images.clear();
+            Event ev;
+            ev.kind = Event::Kind::Notify;
+            ev.text = name() + " takes text only; the image stays in this thread but was not sent to it";
+            events.push(std::move(ev));
+        }
 
         while (true) {
-            if (auto r = prompt_once(text, events, cancel_flag); !r || cancel_flag.load()) return r;
+            if (auto r = prompt_once(text, images, events, cancel_flag); !r || cancel_flag.load()) return r;
+            images.clear();
             std::lock_guard<std::mutex> lk(steer_mu_);
             if (steer_queue_.empty()) return Result<void>::success();
             text = join_lines(steer_queue_);
@@ -375,7 +408,8 @@ private:
         }
     }
 
-    Result<void> prompt_once(const std::string& text, EventQueue& events, const std::atomic<bool>& cancel_flag) {
+    Result<void> prompt_once(const std::string& text, const std::vector<ImageAttachment>& images, EventQueue& events,
+                             const std::atomic<bool>& cancel_flag) {
         Json params = Json::object();
         params["sessionId"] = session_id_;
         Json block = Json::object();
@@ -383,6 +417,13 @@ private:
         block["text"] = text;
         Json content = Json::array();
         content.push_back(std::move(block));
+        for (const ImageAttachment& image : images) {
+            Json part = Json::object();
+            part["type"] = "image";
+            part["mimeType"] = image.mime_type;
+            part["data"] = image.data_base64;
+            content.push_back(std::move(part));
+        }
         params["prompt"] = std::move(content);
         const int64_t id = next_id_++;
         if (!send_raw(make_jsonrpc_request(id, "session/prompt", params))) return died();
@@ -485,6 +526,7 @@ private:
             std::lock_guard<std::mutex> lk(state_mu_);
             modes_ = session_modes(result);
             models_ = session_models(result);
+            effort_ = session_effort(result);
         }
         if (!models_.ids.empty()) save_backend_models(name(), models_.ids);
         return Result<void>::success();
@@ -567,7 +609,34 @@ private:
         if (!r) return Result<void>::failure(name() + ": could not select model " + std::string(model) + ": " + r.err);
         std::lock_guard<std::mutex> lk(state_mu_);
         models_.current = std::string(model);
+        // Each model has its own effort levels; the reply lists the new ones.
+        if (r.value()["configOptions"].is_array()) effort_ = session_effort(r.value());
         return Result<void>::success();
+    }
+
+    // Sets the closest effort the agent offers. Effort never blocks a turn: a refusal is only reported.
+    void apply_effort(const std::string& wanted, EventQueue& events) {
+        SessionEffort effort;
+        {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            effort = effort_;
+        }
+        const std::string target = nearest_effort(effort.ids, wanted);
+        if (target.empty() || target == effort.current) return;
+        Json params = Json::object();
+        params["sessionId"] = session_id_;
+        params["configId"] = effort.config_id;
+        params["value"] = target;
+        auto r = request("session/set_config_option", params, 30s);
+        if (!r) {
+            Event ev;
+            ev.kind = Event::Kind::Notify;
+            ev.text = name() + ": could not set effort " + target + ": " + r.err;
+            events.push(std::move(ev));
+            return;
+        }
+        std::lock_guard<std::mutex> lk(state_mu_);
+        effort_.current = target;
     }
 
     // Spawns the agent in its own process group and runs initialize.
@@ -593,6 +662,7 @@ private:
             dup2(out.write_fd, STDOUT_FILENO);
             dup2(err.write_fd, STDERR_FILENO);
             if (!cwd.empty() && chdir(cwd.c_str()) != 0) _exit(127);
+            if (opencode_asks_) setenv("OPENCODE_CONFIG_CONTENT", R"({"permission":{"edit":"ask","bash":"ask"}})", 1);
             for (const auto& [k, v] : cfg_.env) setenv(k.c_str(), v.c_str(), 1);
             execvp(argv[0], argv.data());
             _exit(127);
@@ -608,6 +678,10 @@ private:
         out.read_fd = -1;
         stderr_fd_ = err.read_fd;
         err.read_fd = -1;
+        // Our copies of the agent's ends would hide its exit until this function returns.
+        in.close_read();
+        out.close_write();
+        err.close_write();
         next_id_ = 1;
         {
             std::lock_guard<std::mutex> lk(resp_mu_);
@@ -868,9 +942,11 @@ private:
             wrapped["configOptions"] = update["configOptions"];
             const SessionModes modes = session_modes(wrapped);
             const SessionModels models = session_models(wrapped);
+            const SessionEffort effort = session_effort(wrapped);
             std::lock_guard<std::mutex> lk(state_mu_);
             if (!modes.config_id.empty()) modes_.current = modes.current;
             if (!models.config_id.empty()) models_.current = models.current;
+            if (!effort.config_id.empty()) effort_ = effort;
         }
     }
 
@@ -980,9 +1056,9 @@ private:
         if (!sink_) return reply_permission(msg["id"], params["options"], std::nullopt);  // no turn to ask in
         {
             std::lock_guard<std::mutex> plk(perm_mu_);
-            permissions_.push_back(PendingPermission{msg["id"], params["options"], ev.permission_reply->get_future()});
+            auto decision = ev.permission_reply->get_future();
+            permissions_.push_back(PendingPermission{msg["id"], params["options"], std::move(decision), std::move(ev)});
         }
-        sink_->push(std::move(ev));
     }
 
     // nullopt answers "cancelled".
@@ -1002,17 +1078,23 @@ private:
 
     void service_permissions() {
         std::vector<PendingPermission> ready;
+        std::optional<Event> show;
         {
             std::lock_guard<std::mutex> lk(perm_mu_);
-            for (auto it = permissions_.begin(); it != permissions_.end();) {
-                if (it->decision.wait_for(0s) != std::future_status::ready) {
-                    ++it;
-                    continue;
+            // Frontends have a single card, so parallel requests are shown one after another.
+            while (!permissions_.empty()) {
+                PendingPermission& p = permissions_.front();
+                if (!p.shown) {
+                    p.shown = true;
+                    show = std::exchange(p.event, Event{});
+                    break;
                 }
-                ready.push_back(std::move(*it));
-                it = permissions_.erase(it);
+                if (p.decision.wait_for(0s) != std::future_status::ready) break;
+                ready.push_back(std::move(p));
+                permissions_.erase(permissions_.begin());
             }
         }
+        if (show) emit(std::move(*show));
         for (PendingPermission& p : ready) {
             std::optional<Decision> d;
             try {

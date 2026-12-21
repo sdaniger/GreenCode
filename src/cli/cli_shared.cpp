@@ -79,7 +79,7 @@ Result<SessionMeta> resolve_session_meta(const CliOptions& opts, const Config& c
         }
     }
     SessionMeta meta =
-        SessionMeta::create_new(opts.cwd, opts.model.value_or(cfg.model), opts.backend.value_or("native"));
+        SessionMeta::create_new(opts.cwd, initial_model(opts, cfg), opts.backend.value_or("native"));
     meta.mode = opts.mode.value_or(cfg.mode);
     auto saved = store.save_meta(meta);
     if (!saved.ok) return Result<SessionMeta>::failure("cannot save session: " + saved.err);

@@ -623,7 +623,7 @@ void slash_help(TuiState& st) {
         "/plan - toggle plan mode",
         "/model <spec> [token-budget] - switch provider/model in this session with budgeted context transfer",
         "/models - list available models",
-        "/thinking <low|medium|high|max|off> - set the reasoning effort",
+        "/thinking <low|medium|high|xhigh|max|off> - set the reasoning effort",
         "/goal <criteria> | /goal show|pause|resume|clear - control the persistent goal",
         "/compact - compact the conversation context into a forked session",
         "/clear - start a fresh session (the old one stays resumable)",
@@ -1181,10 +1181,10 @@ void handle_slash(TuiState& st, const std::string& text) {
         }
         if (arg == "off" || arg == "none" || arg == "default") {
             st.effort.reset();
-        } else if (arg == "low" || arg == "medium" || arg == "high" || arg == "max") {
+        } else if (arg == "low" || arg == "medium" || arg == "high" || arg == "xhigh" || arg == "max") {
             st.effort = arg;
         } else {
-            push_line(st, LineKind::Error, "usage: /thinking low|medium|high|max|off");
+            push_line(st, LineKind::Error, "usage: /thinking low|medium|high|xhigh|max|off");
             return;
         }
         st.session->set_effort(st.effort);
@@ -1690,7 +1690,8 @@ int run_tui(const CliOptions& opts, const Config& cfg) {
         std::fprintf(stderr, "greencode-cli: %s\n", meta.err.c_str());
         return 1;
     }
-    st.model = !meta.value().model.empty() ? meta.value().model : cfg.model;
+    st.model = meta.value().model;
+    if (st.model.empty() && meta.value().backend == "native") st.model = cfg.model;
     if (opts.model.has_value()) st.model = *opts.model;
     st.mode = opts.mode.value_or(cfg.mode);
     st.effort = cfg.effort;

@@ -157,8 +157,9 @@ std::vector<PickerTab> build_tabs(const AppState& st, const ModelPickerState& mp
     }
 
     // One tab per vendor, kept separate only while the current thread runs on the folded side.
-    // Claude Code folds into the Anthropic API; the OpenAI API folds into Codex, since a
-    // ChatGPT sign-in only works through Codex.
+    // With an API key Claude Code folds into the Anthropic API. The OpenAI API folds into Codex,
+    // since a ChatGPT sign-in only works through Codex; likewise a Claude sign-in only works
+    // through Claude Code, so then its tab replaces the API rows even for the current model.
     auto fold = [&](std::string_view from, std::string_view into) {
         const bool has_into =
             std::any_of(tabs.begin(), tabs.end(), [&](const PickerTab& t) { return t.id == into; });
@@ -167,7 +168,12 @@ std::vector<PickerTab> build_tabs(const AppState& st, const ModelPickerState& mp
             return;
         std::erase_if(tabs, [&](const PickerTab& t) { return t.id == from; });
     };
-    fold("claude", "anthropic");
+    const bool has_claude =
+        std::any_of(tabs.begin(), tabs.end(), [](const PickerTab& t) { return t.id == "claude"; });
+    if (mp.claude_cli_only && has_claude)
+        std::erase_if(tabs, [](const PickerTab& t) { return t.id == "anthropic"; });
+    else
+        fold("claude", "anthropic");
     fold("openai", "codex");
     return tabs;
 }
@@ -333,8 +339,13 @@ void render_model_picker(IRenderer& r, ChatCtx& ctx, Rect bounds) {
             mp.api_models = mp.sync->api_models;
         }
         mp.connected.clear();
-        for (const auto& [name, p] : st.cfg.providers)
-            if (p.enabled && AuthStore::status(name, st.cfg).signed_in) mp.connected.insert(name);
+        mp.claude_cli_only = false;
+        for (const auto& [name, p] : st.cfg.providers) {
+            if (!p.enabled) continue;
+            const AuthStatus auth = AuthStore::status(name, st.cfg);
+            if (auth.signed_in) mp.connected.insert(name);
+            if (name == "anthropic") mp.claude_cli_only = auth.source == "claude-cli";
+        }
         // Ask each usable provider for its full model list once per run.
         if (!mp.api_listed) {
             mp.api_listed = true;
@@ -390,6 +401,13 @@ void render_model_picker(IRenderer& r, ChatCtx& ctx, Rect bounds) {
         for (const PickerTab& t : tabs)
             for (const PickerItem& it : t.items)
                 if (!tab && is_current(it)) tab = &t;
+        // An agent on its default model, or a native model whose rows were folded away.
+        for (const PickerTab& t : tabs) {
+            const char* vendor = vendor_api(t.id);
+            if (!tab && (t.id == cur_backend ||
+                         (cur_backend == "native" && vendor && model_provider(cur_model) == vendor)))
+                tab = &t;
+        }
         if (!tab && !tabs.empty()) tab = &tabs.front();
         mp.tab = tab ? tab->id : std::string();
     }
@@ -558,30 +576,29 @@ void render_model_picker(IRenderer& r, ChatCtx& ctx, Rect bounds) {
 
     // --- Effort footer -------------------------------------------------------
     {
-        static const char* kEffortLabels[] = {"Low", "Medium", "High", "Max"};
-        static const char* kEffortValues[] = {"low", "medium", "high", "max"};
         const std::string cur = ascii_lower(current_effort(ctx).value_or(""));
         const float cy = y + kFooterH * 0.5f;
         draw_text(r, "Effort", pop.x + 14.f, cy - nat_line_h(r, metrics::TEXT_UI_XS, FontStyle::UiSemiBold) * 0.5f,
                   metrics::TEXT_UI_XS, tk.text_tertiary, FontStyle::UiSemiBold);
         const float gap = 6.f;
         const float left = pop.x + 70.f;
-        const float pw = (pop.right() - kPad - left - 3.f * gap) / 4.f;
+        const float pw = (pop.right() - kPad - left - (kEffortLevelCount - 1) * gap) / kEffortLevelCount;
         const float ph = 26.f;
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < kEffortLevelCount; ++i) {
+            const std::string label = effort_label(kEffortLevels[i]);
             Rect pill{left + static_cast<float>(i) * (pw + gap), cy - ph * 0.5f, pw, ph};
-            const bool sel = (cur == kEffortValues[i]);
+            const bool sel = (cur == kEffortLevels[i]);
             if (sel) {
                 r.push_quad(pill, Color::mix(tk.accent, tk.popover_bg, 0.22f), ph * 0.5f, 1.f,
                             tk.accent.with_alpha(0.7f));
             } else {
                 r.push_quad(pill, Color{}, ph * 0.5f, 1.f, tk.border);
             }
-            const float tw = text_width(r, kEffortLabels[i], metrics::TEXT_UI_XS, FontStyle::UiMedium);
-            draw_text(r, kEffortLabels[i], pill.x + (pw - tw) * 0.5f,
+            const float tw = text_width(r, label, metrics::TEXT_UI_XS, FontStyle::UiMedium);
+            draw_text(r, label, pill.x + (pw - tw) * 0.5f,
                       pill.y + (ph - nat_line_h(r, metrics::TEXT_UI_XS, FontStyle::UiMedium)) * 0.5f,
                       metrics::TEXT_UI_XS, sel ? tk.foreground : tk.text_tertiary, FontStyle::UiMedium);
-            ctx.add_hit(pill, HitKind::EffortSelect, 0, kEffortValues[i]);
+            ctx.add_hit(pill, HitKind::EffortSelect, 0, kEffortLevels[i]);
         }
     }
     y += kFooterH;

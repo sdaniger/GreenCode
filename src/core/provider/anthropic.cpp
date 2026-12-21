@@ -49,11 +49,10 @@ Json build_content_blocks(const Message& msg, bool is_last) {
                 }
                 break;
             }
-            case Block::Kind::Thinking: {
-                j["type"] = "thinking";
-                j["thinking"] = blk.text;
-                break;
-            }
+            case Block::Kind::Thinking:
+                // shortcut: replaying needs the block's signature, which is not stored; store it to keep
+                // reasoning across tool rounds.
+                continue;
             case Block::Kind::ToolUse: {
                 j["type"] = "tool_use";
                 j["id"] = blk.id;
@@ -146,7 +145,19 @@ Json build_request_body(const CompletionRequest& req) {
 
     if (req.effort.has_value() && !req.effort->empty()) {
         const uint32_t budget = anthropic_thinking_budget(*req.effort, req.max_tokens);
-        if (budget > 0) {
+        if (anthropic_adaptive_thinking(req.model)) {
+            // These models reject budget_tokens; effort is the only depth control.
+            std::vector<std::string> levels = {"low", "medium", "high", "xhigh", "max"};
+            if (req.model.find("-4-6") != std::string::npos) std::erase(levels, "xhigh");
+            const std::string effort = nearest_effort(levels, *req.effort);
+            if (!effort.empty()) {
+                body["thinking"] = Json::object();
+                body["thinking"]["type"] = "adaptive";
+                body["thinking"]["display"] = "summarized";
+                body["output_config"] = Json::object();
+                body["output_config"]["effort"] = effort;
+            }
+        } else if (budget > 0) {
             Json thinking = Json::object();
             thinking["type"] = "enabled";
             thinking["budget_tokens"] = static_cast<int64_t>(budget);
@@ -373,14 +384,23 @@ std::unique_ptr<IProvider> make_anthropic_provider(const ProviderCfg& cfg) {
     return std::make_unique<AnthropicProvider>(cfg);
 }
 
+bool anthropic_adaptive_thinking(std::string_view model) {
+    if (model.rfind("claude-", 0) != 0) return false;  // other vendors on this wire take budget_tokens
+    for (std::string_view old : {"claude-3", "claude-2", "-4-5", "-4-1", "-4-0", "-4-2025"})
+        if (model.find(old) != std::string_view::npos) return false;
+    return true;
+}
+
 uint32_t anthropic_thinking_budget(std::string_view effort, uint32_t max_tokens) {
-    if (effort == "off") return 0;
-    if (effort == "low") return 2048;
-    if (effort == "medium") return 8192;
-    if (effort == "high") return 16384;
-    if (effort == "xhigh") return max_tokens > 24576 ? 24576 : max_tokens;
-    if (effort == "max") return max_tokens > 32000 ? 32000 : max_tokens;
-    return 0;
+    uint32_t budget = 0;
+    if (effort == "low") budget = 2048;
+    else if (effort == "medium") budget = 8192;
+    else if (effort == "high") budget = 16384;
+    else if (effort == "xhigh") budget = 24576;
+    else if (effort == "max") budget = 32000;
+    // The API wants 1024 <= budget < max_tokens; keep half of a small limit for the answer.
+    if (budget >= max_tokens) budget = max_tokens / 2;
+    return budget >= 1024 ? budget : 0;
 }
 
 }  // namespace greencode::provider::detail

@@ -95,6 +95,7 @@ inline std::string filter_input(std::string_view editor_key, std::string_view te
 
 // "high" -> "High" (first ASCII letter uppercased); empty stays empty.
 inline std::string effort_display_name(std::string_view effort) {
+    if (effort == "xhigh") return "XHigh";
     std::string out(effort);
     if (!out.empty() && out[0] >= 'a' && out[0] <= 'z') {
         out[0] = static_cast<char>(out[0] - 'a' + 'A');

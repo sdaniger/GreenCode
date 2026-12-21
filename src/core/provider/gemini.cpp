@@ -132,7 +132,7 @@ Json build_gemini_request_body(const CompletionRequest& req) {
             thinking["thinkingBudget"] = 1024;
         } else if (*req.effort == "medium") {
             thinking["thinkingBudget"] = 8192;
-        } else if (*req.effort == "high" || *req.effort == "max") {
+        } else if (*req.effort == "high" || *req.effort == "xhigh" || *req.effort == "max") {
             thinking["thinkingBudget"] = 24576;
         }
         if (thinking.size() > 0) {

@@ -88,6 +88,39 @@ struct TerminalView::Impl {
         }
     }
 
+    // Mouse selection between two cells (absolute line = scrollback + screen row).
+    // shortcut: lines are counted from the oldest kept one, so a selection drifts
+    // once 2000 lines are exceeded while it is held.
+    struct CellPos {
+        int line = 0;
+        int x = 0;
+        auto operator<=>(const CellPos&) const = default;
+    };
+    CellPos sel_from, sel_to;
+    bool selecting = false;
+    bool has_selection = false;
+
+    const Vt100Cell& cell_at(int x, int line) const {
+        static const Vt100Cell blank{};
+        const int history = static_cast<int>(screen->scrollback_size());
+        if (line >= history) return screen->cell(x, line - history);
+        const auto& cells = screen->scrollback_line(static_cast<size_t>(line));
+        return x < static_cast<int>(cells.size()) ? cells[static_cast<size_t>(x)] : blank;
+    }
+
+    bool selected(int x, int line) const {
+        const CellPos p{line, x};
+        return has_selection && p >= std::min(sel_from, sel_to) && p <= std::max(sel_from, sel_to);
+    }
+
+    CellPos cell_under(Point p, Rect inner) const {
+        const int history = static_cast<int>(screen->scrollback_size());
+        const int scroll = std::clamp(static_cast<int>(scroll_offset), 0, history);
+        const int row = static_cast<int>((std::clamp(p.y, inner.y, inner.bottom()) - inner.y) / char_h);
+        const int col = static_cast<int>((std::clamp(p.x, inner.x, inner.right()) - inner.x) / char_w);
+        return {history - scroll + std::clamp(row, 0, screen->rows() - 1), std::clamp(col, 0, screen->cols() - 1)};
+    }
+
     void compute_cell_size(IRenderer& r) {
         Size m = r.measure_text("M", kFontSize, FontStyle::Mono);
         if (m.w > 0.f) char_w = m.w;
@@ -211,7 +244,7 @@ void TerminalView::render(IRenderer& r, Rect bounds) {
                               static_cast<uint32_t>(th.code_block_bg.b * 255.f);
 
     float start_y = term_area.y;
-    int first_visual_line = scroll_lines;  // 0 = top of scrollback
+    const int first_visual_line = max_scroll - scroll_lines;  // scroll_lines 0 = live tail
 
     for (int vis_y = 0; vis_y < rows; ++vis_y) {
         int abs_line = first_visual_line + vis_y;
@@ -219,95 +252,23 @@ void TerminalView::render(IRenderer& r, Rect bounds) {
         if (py + impl_->char_h < term_area.y) continue;
         if (py > term_area.bottom()) break;
 
-        const std::vector<Vt100Cell>* line_cells = nullptr;
-        if (abs_line < static_cast<int>(scrollback)) {
-            line_cells = &impl_->screen->scrollback_line(static_cast<size_t>(abs_line));
-        } else {
-            int screen_y = abs_line - static_cast<int>(scrollback);
-            if (screen_y >= 0 && screen_y < rows) {
-                // Render directly from screen, batching contiguous cells with identical
-                // foreground color & bold style into a single CoreText call per run.
-                std::string run_text;
-                run_text.reserve(static_cast<size_t>(cols));
-                float run_start_x = 0.f;
-                Color run_fg{};
-                bool run_bold = false;
-                auto flush_run = [&]() {
-                    if (!run_text.empty()) {
-                        r.push_text(run_text, {run_start_x + kCellPadX, py}, kFontSize, run_fg,
-                                    run_bold ? FontStyle::MonoBold : FontStyle::Mono);
-                        run_text.clear();
-                    }
-                };
-                for (int x = 0; x < cols; ++x) {
-                    const Vt100Cell& c = impl_->screen->cell(x, screen_y);
-                    float px = term_area.x + x * impl_->char_w;
-
-                    uint32_t fg_rgb = c.resolved_fg(default_fg_rgb);
-                    uint32_t bg_rgb = c.resolved_bg(default_bg_rgb);
-                    if (c.reverse) std::swap(fg_rgb, bg_rgb);
-
-                    Color fg = Color::hex(fg_rgb);
-                    Color bg = Color::hex(bg_rgb);
-                    if (c.dim) {
-                        fg = fg.mul_alpha(0.6f);
-                    }
-                    if (c.bold) {
-                        fg = Color::mix(fg, Color::rgba(1, 1, 1, 1), 0.3f);
-                    }
-
-                    bool is_cursor = impl_->focused && impl_->screen->cursor_visible() &&
-                                     x == impl_->screen->cursor_x() &&
-                                     screen_y == impl_->screen->cursor_y() &&
-                                     scroll_lines == 0;
-
-                    if (is_cursor) {
-                        r.push_quad({px, py, impl_->char_w, impl_->char_h},
-                                    th.foreground, 0.f);
-                        fg = th.code_block_bg;
-                    } else if (c.bg_mode != 0 || c.reverse) {
-                        r.push_quad({px, py, impl_->char_w, impl_->char_h}, bg, 0.f);
-                    }
-
-                    const bool is_space = (c.ch == U' ' || c.ch == 0);
-                    const bool is_ascii_printable = (c.ch >= 0x20 && c.ch < 0x7F);
-                    if (is_space) {
-                        if (!run_text.empty()) run_text.push_back(' ');
-                    } else if (is_ascii_printable) {
-                        const bool same_style = !run_text.empty() &&
-                                                run_bold == c.bold &&
-                                                run_fg.r == fg.r && run_fg.g == fg.g &&
-                                                run_fg.b == fg.b && run_fg.a == fg.a;
-                        if (!same_style) {
-                            flush_run();
-                            run_start_x = px;
-                            run_fg = fg;
-                            run_bold = c.bold;
-                        }
-                        run_text.push_back(static_cast<char>(c.ch));
-                    } else {
-                        // Non-ASCII / wide glyph: flush run and draw at exact cell position
-                        flush_run();
-                        std::string utf8 = cell_to_utf8(c.ch);
-                        r.push_text(utf8, {px + kCellPadX, py}, kFontSize, fg,
-                                    c.bold ? FontStyle::MonoBold : FontStyle::Mono);
-                    }
-                    if (c.underline) {
-                        r.push_line({px, py + impl_->char_h - 1.f},
-                                    {px + impl_->char_w, py + impl_->char_h - 1.f},
-                                    1.f, fg);
-                    }
-                }
-                flush_run();
-                continue;
-            } else {
-                continue;
+        if (abs_line >= total_lines) break;
+        const int screen_y = abs_line - static_cast<int>(scrollback);
+        // Batch contiguous cells with identical color & bold into one CoreText call.
+        std::string run_text;
+        run_text.reserve(static_cast<size_t>(cols));
+        float run_start_x = 0.f;
+        Color run_fg{};
+        bool run_bold = false;
+        auto flush_run = [&]() {
+            if (!run_text.empty()) {
+                r.push_text(run_text, {run_start_x + kCellPadX, py}, kFontSize, run_fg,
+                            run_bold ? FontStyle::MonoBold : FontStyle::Mono);
+                run_text.clear();
             }
-        }
-
-        // Render scrollback line.
-        for (int x = 0; x < cols && x < static_cast<int>(line_cells->size()); ++x) {
-            const Vt100Cell& c = (*line_cells)[static_cast<size_t>(x)];
+        };
+        for (int x = 0; x < cols; ++x) {
+            const Vt100Cell& c = impl_->cell_at(x, abs_line);
             float px = term_area.x + x * impl_->char_w;
 
             uint32_t fg_rgb = c.resolved_fg(default_fg_rgb);
@@ -316,18 +277,58 @@ void TerminalView::render(IRenderer& r, Rect bounds) {
 
             Color fg = Color::hex(fg_rgb);
             Color bg = Color::hex(bg_rgb);
-            if (c.dim) fg = fg.mul_alpha(0.6f);
-            if (c.bold) fg = Color::mix(fg, Color::rgba(1, 1, 1, 1), 0.3f);
+            if (c.dim) {
+                fg = fg.mul_alpha(0.6f);
+            }
+            if (c.bold) {
+                fg = Color::mix(fg, Color::rgba(1, 1, 1, 1), 0.3f);
+            }
 
-            if (c.bg_mode != 0 || c.reverse) {
+            bool is_cursor = impl_->focused && impl_->screen->cursor_visible() &&
+                             x == impl_->screen->cursor_x() &&
+                             screen_y == impl_->screen->cursor_y() &&
+                             scroll_lines == 0;
+
+            if (impl_->selected(x, abs_line)) {
+                r.push_quad({px, py, impl_->char_w, impl_->char_h}, th.accent.with_alpha(0.35f), 0.f);
+            } else if (is_cursor) {
+                r.push_quad({px, py, impl_->char_w, impl_->char_h},
+                            th.foreground, 0.f);
+                fg = th.code_block_bg;
+            } else if (c.bg_mode != 0 || c.reverse) {
                 r.push_quad({px, py, impl_->char_w, impl_->char_h}, bg, 0.f);
             }
-            if (c.ch != U' ' && c.ch != 0) {
+
+            const bool is_space = (c.ch == U' ' || c.ch == 0);
+            const bool is_ascii_printable = (c.ch >= 0x20 && c.ch < 0x7F);
+            if (is_space) {
+                if (!run_text.empty()) run_text.push_back(' ');
+            } else if (is_ascii_printable) {
+                const bool same_style = !run_text.empty() &&
+                                        run_bold == c.bold &&
+                                        run_fg.r == fg.r && run_fg.g == fg.g &&
+                                        run_fg.b == fg.b && run_fg.a == fg.a;
+                if (!same_style) {
+                    flush_run();
+                    run_start_x = px;
+                    run_fg = fg;
+                    run_bold = c.bold;
+                }
+                run_text.push_back(static_cast<char>(c.ch));
+            } else {
+                // Non-ASCII / wide glyph: flush run and draw at exact cell position
+                flush_run();
                 std::string utf8 = cell_to_utf8(c.ch);
                 r.push_text(utf8, {px + kCellPadX, py}, kFontSize, fg,
                             c.bold ? FontStyle::MonoBold : FontStyle::Mono);
             }
+            if (c.underline) {
+                r.push_line({px, py + impl_->char_h - 1.f},
+                            {px + impl_->char_w, py + impl_->char_h - 1.f},
+                            1.f, fg);
+            }
         }
+        flush_run();
     }
 
     // Scrollbar.
@@ -351,7 +352,26 @@ void TerminalView::render(IRenderer& r, Rect bounds) {
     impl_->screen->clear_dirty();
 }
 
-bool TerminalView::handle_event(const InputEvent& ev, Rect bounds) {
+std::string TerminalView::selected_text() const {
+    std::string out;
+    if (!impl_->has_selection) return out;
+    const auto from = std::min(impl_->sel_from, impl_->sel_to);
+    const auto to = std::max(impl_->sel_from, impl_->sel_to);
+    for (int line = from.line; line <= to.line; ++line) {
+        std::string row;
+        const int last = line == to.line ? to.x : impl_->screen->cols() - 1;
+        for (int x = line == from.line ? from.x : 0; x <= last; ++x) {
+            const char32_t ch = impl_->cell_at(x, line).ch;
+            if (ch != 0) row += cell_to_utf8(ch);  // 0 = right half of a wide character
+        }
+        row.erase(row.find_last_not_of(' ') + 1);
+        if (line > from.line) out += '\n';
+        out += row;
+    }
+    return out;
+}
+
+bool TerminalView::handle_event(const InputEvent& ev, Rect bounds, PlatformWindow* window) {
     if (bounds.empty()) return false;
     auto& impl = *impl_;
 
@@ -367,12 +387,29 @@ bool TerminalView::handle_event(const InputEvent& ev, Rect bounds) {
         case InputEvent::Type::MouseDown: {
             if (term_area.contains(ev.pos) || inner_area.contains(ev.pos)) {
                 impl.focused = true;
-                // Click below content snaps to tail.
-                impl.scroll_offset = 0.f;
+                impl.has_selection = false;
+                if (ev.button == 0) {
+                    impl.selecting = true;
+                    impl.sel_from = impl.sel_to = impl.cell_under(ev.pos, inner_area);
+                }
                 return true;
             }
             impl.focused = false;
             return false;
+        }
+
+        case InputEvent::Type::MouseMove: {
+            if (!impl.selecting) return false;
+            const auto at = impl.cell_under(ev.pos, inner_area);
+            if (at != impl.sel_to) impl.has_selection = true;
+            impl.sel_to = at;
+            return true;
+        }
+
+        case InputEvent::Type::MouseUp: {
+            const bool was = impl.selecting;
+            impl.selecting = false;
+            return was;
         }
 
         case InputEvent::Type::Scroll: {
@@ -389,6 +426,22 @@ bool TerminalView::handle_event(const InputEvent& ev, Rect bounds) {
 
         case InputEvent::Type::KeyDown: {
             if (!impl.focused) return false;
+            if (ev.mods.cmd && ev.key == KeyCode::Char && window) {
+                if (ev.codepoint == 'c' && impl.has_selection) {
+                    window->clipboard_set(selected_text());
+                    return true;
+                }
+                if (ev.codepoint == 'v') {
+                    // Pasted escape codes must not reach the shell as key presses.
+                    std::string clip = window->clipboard_get();
+                    std::erase_if(clip, [](char c) { return c == '\x1b'; });
+                    std::replace(clip.begin(), clip.end(), '\n', '\r');
+                    impl.scroll_offset = 0.f;
+                    impl.pty.write_string(impl.screen->bracketed_paste() ? "\x1b[200~" + clip + "\x1b[201~" : clip);
+                    return true;
+                }
+            }
+            if (!ev.mods.cmd) impl.has_selection = false;
             // Snap to tail on any keypress.
             impl.scroll_offset = 0.f;
             std::string seq = key_to_escape(ev.key, ev.mods);

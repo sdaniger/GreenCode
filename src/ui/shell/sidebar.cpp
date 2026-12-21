@@ -166,10 +166,11 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
                             tk.foreground, FontStyle::UiBold, true);
         const Rect chevron{x + 4.f + title_w + 4.f, header.y + (header.h - 14.f) * 0.5f, 14.f,
                            14.f};
-        const bool chevron_hovered = chevron.contains(mp);
+        const bool chevron_hovered =
+            Rect{x, header.y, chevron.right() + 4.f - x, header.h}.contains(mp);
         r.draw_icon(IconId::ChevronDown, chevron,
                     chevron_hovered ? tk.foreground : tk.text_tertiary);
-        H.sidebar_header_chevron = chevron;
+        H.sidebar_header_chevron = {x, header.y, chevron.right() + 4.f - x, header.h};
 
         // Search + Add Folder buttons on the right.
         const Rect add_btn{header.right() - 28.f, header.y + (header.h - 28.f) * 0.5f, 28.f,
@@ -251,7 +252,7 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
         }
 
         // Leading 14x14 provider badge (or animated spinner while running).
-        const std::string provider = shell::provider_of_model(meta.model);
+        const std::string provider = shell::provider_of_thread(meta);
         const Color accent = shell::provider_accent_color(provider, tk);
         const Rect badge_rc{row.x + 6.f, row.y + (row.h - 14.f) * 0.5f, 14.f, 14.f};
 

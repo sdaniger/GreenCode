@@ -338,6 +338,8 @@ std::string current_branch_chip_text(AppState& st) {
     return ps.branch;
 }
 
+void branch_chip_refresh(AppState& st) { project_picker_state(st).branch_fetched_ms = 0; }
+
 void project_picker_forget(AppState& st) {
     g_picker_states.erase(&st);
 }
@@ -1585,7 +1587,8 @@ bool ShellView::handle_event(const InputEvent& ev, Size viewport) {
 
 bool ShellView::Impl::over_shell_button(Point p) const {
     const shell::ShellHits& H = hits;
-    if (H.sidebar_toggle.contains(p) || H.nav_back.contains(p) || H.nav_forward.contains(p) ||
+    if (H.sidebar_toggle.contains(p) || (state.can_go_back() && H.nav_back.contains(p)) ||
+        (state.can_go_forward() && H.nav_forward.contains(p)) ||
         H.project_chip.contains(p) || H.project_picker_open_folder.contains(p) ||
         H.new_tab.contains(p) || H.tab_overflow.contains(p) || H.toolbar_git.contains(p) ||
         H.toolbar_diff.contains(p) || H.toolbar_terminal.contains(p) ||

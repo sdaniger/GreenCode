@@ -66,6 +66,41 @@ constexpr float kHeaderHeight = 52.f;
 constexpr float kCardGap = 12.f;
 constexpr float kCardPadding = 16.f;
 
+struct PrRow {
+    int number = 0;
+    std::string title;
+    std::string detail;
+    std::string url;
+};
+
+// Open pull requests of the repository at `cwd`; `error` says why there are none.
+std::vector<PrRow> fetch_open_prs(const std::filesystem::path& cwd, std::string& error) {
+    std::vector<PrRow> out;
+    auto res = git::run_command(cwd, {"gh", "pr", "list", "--limit", "30", "--json",
+                                      "number,title,headRefName,author,isDraft,url"}, 20);
+    if (res.exit_code != 0) {
+        error = res.stderr_str.substr(0, res.stderr_str.find('\n'));
+        if (error.empty()) error = "Install the GitHub CLI (gh) and run `gh auth login` to list pull requests.";
+        return out;
+    }
+    const auto list = Json::parse(res.stdout_str);
+    if (!list || !list->is_array()) {
+        error = "gh returned an unreadable list";
+        return out;
+    }
+    for (const Json& pr : list->as_array()) {
+        PrRow row;
+        row.number = static_cast<int>(pr.get_int("number"));
+        row.title = pr.get_str("title");
+        row.url = pr.get_str("url");
+        row.detail = pr.get_str("headRefName");
+        if (const std::string who = pr["author"].get_str("login"); !who.empty()) row.detail += "  ·  " + who;
+        if (pr.get_bool("isDraft")) row.detail += "  ·  Draft";
+        out.push_back(std::move(row));
+    }
+    return out;
+}
+
 // Non-blocking async git snapshot cache so render_*() never blocks the UI thread.
 struct AsyncGitCache {
     struct Entry {
@@ -74,6 +109,9 @@ struct AsyncGitCache {
         std::vector<git::GitCommitInfo> log;
         uint64_t fetched_ms = 0;
         bool fetching = false;
+        std::vector<PrRow> prs;  // open pull requests, from `gh`
+        std::string prs_error;
+        uint64_t prs_ms = 0;
     };
     std::mutex mu;
     std::map<std::string, Entry> entries;
@@ -83,17 +121,20 @@ struct AsyncGitCache {
         const uint64_t now = unix_time_ms();
         Entry snap;
         bool launch = false;
+        bool want_prs = false;
         {
             std::lock_guard<std::mutex> lk(mu);
             auto& e = entries[key];
             snap = e;
+            want_prs = want_log && (e.prs_ms == 0 || now - e.prs_ms > 60000);
             if (!e.fetching && (e.fetched_ms == 0 || now - e.fetched_ms > 5000)) {
                 e.fetching = true;
                 launch = true;
             }
         }
         if (launch) {
-            std::thread([this, key, cwd, want_log, win]() {
+            std::thread([this, key, cwd, want_log, want_prs, win]() {
+                bool want_prs_done = false;
                 auto st = git::status(cwd);
                 std::vector<git::GitCommitInfo> lg;
                 if (want_log && st.ok && st.value().is_repo) {
@@ -109,6 +150,19 @@ struct AsyncGitCache {
                     }
                     if (want_log) e.log = std::move(lg);
                     e.fetched_ms = unix_time_ms();
+                    e.fetching = want_prs && e.status.is_repo;  // the network part follows
+                    if (!e.fetching) want_prs_done = true;
+                }
+                if (win) win->request_redraw();
+                if (want_prs_done) return;
+                std::string error;
+                auto prs = fetch_open_prs(cwd, error);
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    auto& e = entries[key];
+                    e.prs = std::move(prs);
+                    e.prs_error = std::move(error);
+                    e.prs_ms = unix_time_ms();
                     e.fetching = false;
                 }
                 if (win) win->request_redraw();
@@ -1043,10 +1097,10 @@ bool dispatch_task_delegation(AppState& state, TasksUiState& ui,
     request.ref = ref;
     request.todo = todo;
     request.cwd = std::move(cwd);
-    request.model = !state.cfg.model.empty()
-        ? state.cfg.model
+    request.model = !state.cfg.thread_model().empty()
+        ? state.cfg.thread_model()
         : (have_source ? source.model : std::string{});
-    request.backend = state.active_backend.empty() ? "native" : state.active_backend;
+    request.backend = "native";  // an agent spec in `model` is routed to its agent
     request.mode = state.cfg.mode;
     request.isolation = IsolationMode::SharedCwd;
 
@@ -1458,7 +1512,8 @@ static Color workflow_run_status_color(WorkflowRunStatus s, const Theme& th) {
     return th.text_secondary;
 }
 
-void render_workflows(IRenderer& r, Rect bounds, AppState& state, std::vector<BoardHit>& hits) {
+void render_workflows(IRenderer& r, Rect bounds, AppState& state, std::vector<BoardHit>& hits,
+                      float scroll, float& content_h) {
     auto& th = r.theme();
     draw_page_header(r, bounds, "Orchestration & Workflows",
                      "Multi-agent DAG pipelines, fan-out & isolated Git worktrees", th);
@@ -1475,7 +1530,7 @@ void render_workflows(IRenderer& r, Rect bounds, AppState& state, std::vector<Bo
     const float btn_h = 32.f;
     const float btn_gap = 8.f;
     float bx = content.x;
-    float by = content.y;
+    float by = content.y - scroll;
     auto place_button = [&](float w) {
         if (bx > content.x && bx + w > content.x + content.w) {
             bx = content.x;  // wrap to a second row
@@ -1539,7 +1594,7 @@ void render_workflows(IRenderer& r, Rect bounds, AppState& state, std::vector<Bo
     } else {
         size_t shown = 0;
         for (const auto& run : runs) {
-            if (shown >= 6 || y > content.y + content.h - 40.f) break;
+            if (shown >= 20) break;
             ++shown;
             const float card_h = 84.f;
             Rect card = {content.x, y, content.w, card_h};
@@ -1574,6 +1629,8 @@ void render_workflows(IRenderer& r, Rect bounds, AppState& state, std::vector<Bo
                 r.push_quad(chip, th.btn_secondary_bg, 6.f, 1.f, tsc.with_alpha(0.55f));
                 r.push_clipped_text(chip_txt, {chip.x + 8.f, chip.y, chip.w - 16.f, chip.h},
                                     metrics::TEXT_UI_2XS, th.foreground, FontStyle::Ui, true);
+                if (!t.session_id.empty())
+                    hits.push_back({BoardHit::Kind::OpenThread, chip, t.session_id});
                 sx += cw + 8.f;
             }
             y += card_h + 10.f;
@@ -1590,7 +1647,6 @@ void render_workflows(IRenderer& r, Rect bounds, AppState& state, std::vector<Bo
         bool any_wf = false;
         for (auto it = std::filesystem::directory_iterator(state.active_cwd, ec);
              !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
-            if (y > content.y + content.h - 48.f) break;
             auto ext = it->path().extension().string();
             if (ext == ".yaml" || ext == ".yml" || ext == ".json" || ext == ".toml") {
                 auto wf = load_workflow_file(it->path());
@@ -1651,7 +1707,7 @@ void render_workflows(IRenderer& r, Rect bounds, AppState& state, std::vector<Bo
         constexpr size_t kMaxRunRows = 8;
         size_t shown = 0;
         for (const auto& rec : wf_runs) {
-            if (shown >= kMaxRunRows || y > content.y + content.h - 30.f) break;
+            if (shown >= kMaxRunRows) break;
             ++shown;
             const bool show_error = !rec.error.empty();
             const float row_h = show_error ? 54.f : 40.f;
@@ -1673,28 +1729,32 @@ void render_workflows(IRenderer& r, Rect bounds, AppState& state, std::vector<Bo
                 r.push_clipped_text(workflow_error_snippet(rec.error),
                                     {row.x + 26.f, row.y + 36.f, row.w - 26.f - 16.f, 14.f},
                                     metrics::TEXT_UI_2XS, th.destructive, FontStyle::Ui, false);
+                hits.push_back({BoardHit::Kind::CopyText, row, rec.error});
             }
             y += row_h + 4.f;
         }
         if (shown < wf_runs.size()) {
             r.push_text("...", {content.x, y}, metrics::TEXT_UI_XS, th.text_tertiary);
+            y += 20.f;
         }
     }
+    content_h = y + scroll - content.y;
 
     r.pop_clip();
 }
 
 // ---- Pull Requests -------------------------------------------------------
 
-void render_pull_requests(IRenderer& r, Rect bounds, AppState& state) {
+void render_pull_requests(IRenderer& r, Rect bounds, AppState& state, std::vector<BoardHit>& hits,
+                          float scroll, float& content_h) {
     auto& th = r.theme();
-    draw_page_header(r, bounds, "Pull Requests", "Branch & diff summary", th);
+    draw_page_header(r, bounds, "Pull Requests", "Open pull requests, branch and recent commits", th);
 
     Rect content = {bounds.x + 24.f, bounds.y + kHeaderHeight,
                     bounds.w - 48.f, bounds.h - kHeaderHeight - 24.f};
     r.push_clip(content);
 
-    float y = content.y;
+    float y = content.y - scroll;
 
     if (state.active_cwd.empty()) {
         r.push_text("No active workspace", {content.x, y},
@@ -1733,11 +1793,42 @@ void render_pull_requests(IRenderer& r, Rect bounds, AppState& state) {
     r.push_text(sync, {branch_card.x + kCardPadding, branch_card.y + 40.f},
                 metrics::TEXT_UI_SM, th.text_secondary);
 
-    std::string changes = std::to_string(entry.status.files.size()) + " files changed";
+    const size_t n_files = entry.status.files.size();
+    std::string changes = std::to_string(n_files) + (n_files == 1 ? " file changed" : " files changed");
+    hits.push_back({BoardHit::Kind::OpenDiff, branch_card, ""});
     r.push_text(changes, {branch_card.x + kCardPadding, branch_card.y + 56.f},
                 metrics::TEXT_UI_XS, entry.status.files.empty() ? th.text_tertiary : th.warning);
 
     y += 72.f + kCardGap;
+
+    r.push_text("Open pull requests", {content.x, y},
+                metrics::TEXT_UI_SM, th.text_tertiary, FontStyle::UiSemiBold);
+    y += 24.f;
+    if (entry.prs.empty()) {
+        const std::string note = entry.prs_ms == 0          ? "Loading pull requests..."
+                                 : entry.prs_error.empty() ? "No open pull requests"
+                                                           : entry.prs_error;
+        r.push_clipped_text(note, {content.x, y, content.w, 18.f}, metrics::TEXT_UI_SM,
+                            th.text_tertiary, FontStyle::Ui, true);
+        y += 24.f;
+    }
+    for (const PrRow& pr : entry.prs) {
+        const Rect row{content.x, y, content.w, 44.f};
+        r.push_quad(row, th.card_bg, metrics::RADIUS_SM, 1.f, th.border);
+        r.push_text("#" + std::to_string(pr.number), {row.x + 10.f, row.y + 7.f},
+                    metrics::TEXT_UI_XS, th.accent, FontStyle::Mono);
+        const float text_w = std::max(40.f, row.w - 110.f);
+        r.push_clipped_text(routes_ellipsize(r, pr.title, text_w, metrics::TEXT_UI_SM, FontStyle::UiMedium),
+                            {row.x + 70.f, row.y + 4.f, text_w, 18.f}, metrics::TEXT_UI_SM,
+                            th.foreground, FontStyle::UiMedium, true);
+        r.push_clipped_text(routes_ellipsize(r, pr.detail, text_w, metrics::TEXT_UI_XS, FontStyle::Ui),
+                            {row.x + 70.f, row.y + 23.f, text_w, 16.f}, metrics::TEXT_UI_XS,
+                            th.text_tertiary, FontStyle::Ui, true);
+        r.draw_icon(IconId::ExternalOpen, {row.right() - 26.f, row.y + 15.f, 14.f, 14.f}, th.text_tertiary);
+        hits.push_back({BoardHit::Kind::OpenUrl, row, pr.url});
+        y += 48.f;
+    }
+    y += kCardGap;
 
     // Recent commits.
     r.push_text("Recent Commits", {content.x, y},
@@ -1760,15 +1851,18 @@ void render_pull_requests(IRenderer& r, Rect bounds, AppState& state) {
         r.push_text(commit.relative_time,
                     {row.right() - 100.f, row.y + (row.h - rel_lh_xs) * 0.5f},
                     metrics::TEXT_UI_XS, th.text_tertiary);
+        hits.push_back({BoardHit::Kind::CopyText, row, commit.hash});
         y += 40.f + 4.f;
     }
+    content_h = y + scroll - content.y;
 
     r.pop_clip();
 }
 
 // ---- Plugins -------------------------------------------------------------
 
-void render_plugins(IRenderer& r, Rect bounds, AppState& state) {
+void render_plugins(IRenderer& r, Rect bounds, AppState& state, std::vector<BoardHit>& hits,
+                    float scroll, float& content_h) {
     auto& th = r.theme();
     draw_page_header(r, bounds, "Plugins", "Discovered skills and rules", th);
 
@@ -1776,19 +1870,29 @@ void render_plugins(IRenderer& r, Rect bounds, AppState& state) {
                     bounds.w - 48.f, bounds.h - kHeaderHeight - 24.f};
     r.push_clip(content);
 
-    float y = content.y;
+    float y = content.y - scroll;
     std::filesystem::path cwd = state.active_cwd.empty()
         ? std::filesystem::current_path()
         : state.active_cwd;
+    // Discovery reads every skill file, so not on every frame.
+    static std::filesystem::path listed_cwd;
+    static uint64_t listed_ms = 0;
+    static std::vector<Skill> skills;
+    static std::vector<Rule> rules;
+    if (const uint64_t now = unix_time_ms(); cwd != listed_cwd || now - listed_ms > 5000) {
+        listed_cwd = cwd;
+        listed_ms = now;
+        skills = discover_skills(cwd);
+        rules = discover_rules(cwd);
+    }
 
     // Skills section.
     r.push_text("Skills", {content.x, y},
                 metrics::TEXT_UI_SM, th.text_tertiary, FontStyle::UiSemiBold);
     y += 24.f;
 
-    auto skills = discover_skills(cwd);
     if (skills.empty()) {
-        r.push_text("No skills discovered", {content.x + 8.f, y},
+        r.push_text("No skills yet. Add .agents/skills/<name>/SKILL.md to this project.", {content.x + 8.f, y},
                     metrics::TEXT_UI_SM, th.text_tertiary);
         y += 24.f;
     } else {
@@ -1806,6 +1910,7 @@ void render_plugins(IRenderer& r, Rect bounds, AppState& state) {
                                 {row.x + 40.f, row.y + 24.f, desc_w, 16.f},
                                 metrics::TEXT_UI_XS, th.text_tertiary,
                                 FontStyle::Ui, true);
+            hits.push_back({BoardHit::Kind::OpenFile, row, skill.path.string()});
             y += 44.f + 6.f;
         }
     }
@@ -1817,9 +1922,8 @@ void render_plugins(IRenderer& r, Rect bounds, AppState& state) {
                 metrics::TEXT_UI_SM, th.text_tertiary, FontStyle::UiSemiBold);
     y += 24.f;
 
-    auto rules = discover_rules(cwd);
     if (rules.empty()) {
-        r.push_text("No rules discovered", {content.x + 8.f, y},
+        r.push_text("No rules yet. Add .greencode/rules/<name>.md to this project.", {content.x + 8.f, y},
                     metrics::TEXT_UI_SM, th.text_tertiary);
         y += 24.f;
     } else {
@@ -1833,9 +1937,11 @@ void render_plugins(IRenderer& r, Rect bounds, AppState& state) {
                                 {row.x + 40.f, row.y, row.w - 50.f, row.h},
                                 metrics::TEXT_UI_SM, th.foreground,
                                 FontStyle::Ui, true);
+            hits.push_back({BoardHit::Kind::OpenFile, row, rule.path.string()});
             y += 36.f + 4.f;
         }
     }
+    content_h = y + scroll - content.y;
 
     r.pop_clip();
 }
@@ -1852,6 +1958,9 @@ struct RoutesView::Impl {
     // Hit regions registered by the most recent render pass (immediate-mode:
     // handle_event hit-tests against these, so layout lives only in render).
     std::vector<BoardHit> board_hits;
+    RouteKind board_route = RouteKind::Workflows;  // route board_scroll belongs to
+    float board_scroll = 0.f;
+    float board_content_h = 0.f;
     std::vector<std::pair<Rect, std::string>> inbox_hits;
     float inbox_scroll = 0.f;
     float inbox_content_h = 0.f;
@@ -1899,6 +2008,14 @@ void RoutesView::render(IRenderer& r, Rect bounds) {
     }
 
     impl_->board_hits.clear();
+    if (impl_->board_route != state.route) {
+        impl_->board_route = state.route;
+        impl_->board_scroll = 0.f;
+        impl_->board_content_h = 0.f;
+    }
+    // The content can shrink (runs cleaned up, another project selected).
+    impl_->board_scroll = std::clamp(impl_->board_scroll, 0.f,
+                                     std::max(0.f, impl_->board_content_h - (bounds.h - kHeaderHeight - 24.f)));
 
     switch (state.route) {
         case RouteKind::Inbox:
@@ -1913,13 +2030,16 @@ void RoutesView::render(IRenderer& r, Rect bounds) {
             render_tasks(r, bounds, state, impl_->tasks);
             break;
         case RouteKind::Workflows:
-            render_workflows(r, bounds, state, impl_->board_hits);
+            render_workflows(r, bounds, state, impl_->board_hits, impl_->board_scroll,
+                             impl_->board_content_h);
             break;
         case RouteKind::PullRequests:
-            render_pull_requests(r, bounds, state);
+            render_pull_requests(r, bounds, state, impl_->board_hits, impl_->board_scroll,
+                                 impl_->board_content_h);
             break;
         case RouteKind::Plugins:
-            render_plugins(r, bounds, state);
+            render_plugins(r, bounds, state, impl_->board_hits, impl_->board_scroll,
+                           impl_->board_content_h);
             break;
         case RouteKind::Settings:
             render_settings_page(r, bounds, state);
@@ -1934,6 +2054,19 @@ void RoutesView::render(IRenderer& r, Rect bounds) {
 bool RoutesView::handle_event(const InputEvent& ev, Rect bounds) {
     if (bounds.empty()) return false;
     auto& state = impl_->state;
+
+    if (ev.type == InputEvent::Type::MouseMove && state.window && bounds.contains(ev.pos) &&
+        state.route != RouteKind::Settings) {
+        auto over = [&](const auto& hits, auto rect_of) {
+            return std::any_of(hits.begin(), hits.end(),
+                               [&](const auto& h) { return rect_of(h).contains(ev.pos); });
+        };
+        const bool hand =
+            state.route == RouteKind::Tasks   ? over(impl_->tasks.hits, [](const auto& h) { return h.rect; })
+            : state.route == RouteKind::Inbox ? over(impl_->inbox_hits, [](const auto& h) { return h.first; })
+                                              : over(impl_->board_hits, [](const auto& h) { return h.rect; });
+        state.window->set_cursor(hand ? CursorStyle::PointingHand : CursorStyle::Arrow);
+    }
 
     switch (state.route) {
         case RouteKind::Settings:
@@ -1981,8 +2114,18 @@ bool RoutesView::handle_event(const InputEvent& ev, Rect bounds) {
             return false;
         }
 
+        case RouteKind::PullRequests:
+        case RouteKind::Plugins:
         case RouteKind::Workflows: {
-            if (ev.type != InputEvent::Type::MouseDown) return false;
+            const Rect content = {bounds.x + 24.f, bounds.y + kHeaderHeight,
+                                  bounds.w - 48.f, bounds.h - kHeaderHeight - 24.f};
+            if (!content.contains(ev.pos)) return false;  // scrolled-out rows are not clickable
+            if (ev.type == InputEvent::Type::Scroll) {
+                impl_->board_scroll = std::clamp(impl_->board_scroll - ev.delta.y, 0.f,
+                                                 std::max(0.f, impl_->board_content_h - content.h));
+                return true;
+            }
+            if (ev.type != InputEvent::Type::MouseDown || ev.button != 0) return false;
             // Hit-test against the regions registered by the most recent
             // render pass (last drawn wins, so overlapping regions resolve
             // to the topmost one).
@@ -2014,6 +2157,23 @@ bool RoutesView::handle_event(const InputEvent& ev, Rect bounds) {
                         // Detached worker thread; the outcome is toasted from
                         // RoutesView::render when the worker lands it.
                         (void)dispatch_workflow_run(state, it->payload);
+                        return true;
+                    case BoardHit::Kind::OpenThread:
+                        state.open_thread(it->payload);
+                        return true;
+                    case BoardHit::Kind::OpenFile:
+                        state.open_preview_file(it->payload);
+                        return true;
+                    case BoardHit::Kind::OpenUrl:
+                        state.open_link(it->payload);
+                        return true;
+                    case BoardHit::Kind::OpenDiff:
+                        state.right_tab = RightTab::Diff;
+                        state.right_dock_open = true;
+                        return true;
+                    case BoardHit::Kind::CopyText:
+                        if (state.window) state.window->clipboard_set(it->payload);
+                        state.push_toast("Copied to clipboard", it->payload.substr(0, 200));
                         return true;
                     case BoardHit::Kind::OrchCancelRun: {
                         auto orch = state.ensure_orchestrator();

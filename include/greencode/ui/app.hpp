@@ -258,6 +258,7 @@ public:
     bool control_active_goal(std::string_view action);
 
     void set_active_model(const std::string& model_spec);
+    void set_default_model(const std::string& model_spec);  // for new threads only
     void set_active_mode(PermissionMode mode);
     void set_active_effort(const std::optional<std::string>& effort);
     void toggle_theme();
@@ -292,6 +293,7 @@ void project_picker_set_open(AppState& st, bool open);
 void open_project_picker(AppState& st);
 void open_project_picker_at(AppState& st, Rect anchor, bool above, bool center);
 std::string current_branch_chip_text(AppState& st);
+void branch_chip_refresh(AppState& st);  // after a checkout: re-read HEAD on the next frame
 std::vector<AccessibilityNode> project_picker_accessibility(AppState& st);
 
 // Component interfaces implemented across shell/, chat/, inspector/, routes/

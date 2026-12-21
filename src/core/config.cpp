@@ -207,6 +207,9 @@ Result<Config> Config::load_from(const std::filesystem::path& path) {
     if (root.contains("effort")) {
         cfg.effort = root.get_str("effort");
     }
+    if (root.contains("new_thread_model")) {
+        cfg.new_thread_model = root.get_str("new_thread_model");
+    }
     if (root.contains("advisor_model")) {
         cfg.advisor_model = root.get_str("advisor_model");
     }
@@ -437,6 +440,7 @@ Result<void> Config::save_to(const std::filesystem::path& path) const {
     };
 
     root["model"] = model;
+    if (new_thread_model) root["new_thread_model"] = *new_thread_model; else erase_key("new_thread_model");
     if (subagent_model) root["subagent_model"] = *subagent_model; else erase_key("subagent_model");
     if (effort) root["effort"] = *effort; else erase_key("effort");
     if (advisor_model) root["advisor_model"] = *advisor_model; else erase_key("advisor_model");
@@ -1160,9 +1164,21 @@ std::string Config::model_display_name(std::string_view backend_id, std::string_
     return {};
 }
 
-std::vector<std::string> Config::harness_effort_levels(std::string_view /*harness_id*/) {
-    // Allow selecting up to Max across all harnesses.
-    return {"off", "low", "medium", "high", "xhigh", "max"};
+std::string nearest_effort(const std::vector<std::string>& offered, std::string_view wanted) {
+    static constexpr std::string_view kOrder[] = {"minimal", "low", "medium", "high", "xhigh", "max", "ultra"};
+    const auto end = std::end(kOrder);
+    const auto at = std::find(std::begin(kOrder), end, wanted);
+    if (at == end) return {};
+    auto offers = [&](std::string_view level) {
+        return std::find(offered.begin(), offered.end(), level) != offered.end();
+    };
+    for (auto it = at;; --it) {
+        if (offers(*it)) return std::string(*it);
+        if (it == std::begin(kOrder)) break;
+    }
+    for (auto it = at; it != end; ++it)
+        if (offers(*it)) return std::string(*it);
+    return {};
 }
 
 HarnessSettings Config::effective_harness(std::string_view harness_id) const {
@@ -1206,11 +1222,12 @@ uint32_t Config::effective_max_tokens(std::string_view harness_id) const {
 }
 
 std::optional<std::string> Config::effective_effort(std::string_view harness_id) const {
+    // What the user picked wins; harness settings only fill in for "Default".
+    if (effort.has_value()) return effort;
     auto it = harness_settings.find(std::string(harness_id));
     if (it != harness_settings.end() && it->second.effort.has_value()) {
         return it->second.effort;
     }
-    if (effort.has_value()) return effort;
     return default_harness_settings(harness_id).effort;
 }
 

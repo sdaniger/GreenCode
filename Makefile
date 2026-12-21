@@ -28,7 +28,7 @@ cli: configure-debug ## build and run the native CLI/TUI
 
 test: configure-debug ## build and run all C++20 tests
 	cmake --build build/debug --target greencode_tests
-	ctest --test-dir build/debug --output-on-failure
+	ctest --test-dir build/debug -j4 --output-on-failure
 
 release: configure-release ## build optimized release binaries (greencode, greencode-cli)
 	cmake --build build/release --target greencode greencode-cli

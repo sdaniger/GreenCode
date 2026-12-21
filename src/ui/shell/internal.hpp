@@ -280,6 +280,12 @@ inline std::string provider_of_model(const std::string& model) {
     return ProviderRegistry::split_model_spec(model).first;
 }
 
+// Badge of a thread: the agent running it, else its native model's provider.
+inline std::string provider_of_thread(const SessionMeta& meta) {
+    if (!meta.backend.empty() && meta.backend != "native") return meta.backend;
+    return provider_of_model(meta.model);
+}
+
 // Synara signature accents: native #00a240, Claude #d97757, Mistral #f2612d.
 inline Color provider_accent_color(std::string_view provider, const Theme& tk) noexcept {
     if (provider == "anthropic" || provider == "claude") return tk.claude_accent;

@@ -109,6 +109,10 @@ int cmd_config(const std::vector<std::string>& args) {
             std::fprintf(stderr, "config set: %s\n", res.err.c_str());
             return 1;
         }
+        static const std::set<std::string> kUnused = {"worktree.on_start", "worktree.on_exit", "old_read_previews",
+                                                      "advisor_model", "favorite_models"};
+        if (kUnused.count(args[1]) > 0 || args[1].starts_with("model_roles"))
+            std::fprintf(stderr, "note: this version saves %s but does not use it\n", args[1].c_str());
         return 0;
     }
     if (action == "reset") {
@@ -217,7 +221,7 @@ int cmd_triage(const std::vector<std::string>& args, CliOptions opts, const Conf
         symptom += args[i];
     }
     SessionStore store;
-    SessionMeta meta = SessionMeta::create_new(opts.cwd, opts.model.value_or(cfg.model),
+    SessionMeta meta = SessionMeta::create_new(opts.cwd, initial_model(opts, cfg),
                                                opts.backend.value_or("native"));
     meta.mode = opts.mode.value_or(cfg.mode);
     meta.title = symptom.empty() ? "Triage" : "Triage: " + symptom.substr(0, 48);
@@ -314,7 +318,7 @@ int cmd_thread(const std::vector<std::string>& args, CliOptions opts, const Conf
     if (args.empty()) return usage_thread();
     SessionStore store;
     const std::string& action = args[0];
-    bool json = false;
+    bool json = opts.json;  // main() already consumed a --json it saw first
     std::vector<std::string> rest;
     for (size_t i = 1; i < args.size(); i++) {
         if (args[i] == "--json") json = true;
@@ -332,7 +336,7 @@ int cmd_thread(const std::vector<std::string>& args, CliOptions opts, const Conf
     };
 
     if (action == "start") {
-        SessionMeta meta = SessionMeta::create_new(opts.cwd, opts.model.value_or(cfg.model),
+        SessionMeta meta = SessionMeta::create_new(opts.cwd, initial_model(opts, cfg),
                                                    opts.backend.value_or("native"));
         meta.mode = opts.mode.value_or(cfg.mode);
         auto saved = store.save_meta(meta);

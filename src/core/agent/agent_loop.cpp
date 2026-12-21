@@ -1,4 +1,5 @@
 #include "greencode/core/agent.hpp"
+#include "greencode/core/auth.hpp"
 
 #include "../tools/internal.hpp"
 
@@ -486,6 +487,29 @@ bool is_retry_anchor_valid(const Message& message) {
     return is_retry_anchor_valid(text);
 }
 
+static std::optional<std::string> turn_effort(const Config& cfg, const SessionMeta& meta) {
+    if (!meta.backend.empty() && meta.backend != "native") return cfg.effective_effort(meta.backend);
+    const std::string& model = meta.model.empty() ? cfg.model : meta.model;
+    return cfg.effective_effort(ProviderRegistry::split_model_spec(model).first);
+}
+
+void AgentSession::route_to_agent(const Config& cfg, SessionMeta& meta) {
+    if (meta.backend != "native") return;
+    if (auto spec = cfg.backend_spec(meta.model)) {
+        std::tie(meta.backend, meta.model) = *spec;
+        return;
+    }
+    // The API answers a Claude Code sign-in with 429.
+    const auto [provider, model] = ProviderRegistry::split_model_spec(meta.model);
+    if (provider == "anthropic" &&
+        std::any_of(cfg.backends.begin(), cfg.backends.end(),
+                    [](const BackendCfg& b) { return b.name == "claude" && b.available && b.enabled; }) &&
+        AuthStore::status("anthropic", cfg).source == "claude-cli") {
+        meta.backend = "claude";
+        meta.model = model;
+    }
+}
+
 AgentSession::AgentSession(Config cfg, SessionMeta meta, std::shared_ptr<SessionStore> store,
                            bool ephemeral)
     : cfg_(std::move(cfg)), meta_(std::move(meta)), store_(std::move(store)) {
@@ -496,8 +520,10 @@ AgentSession::AgentSession(Config cfg, SessionMeta meta, std::shared_ptr<Session
         meta_.cwd = std::filesystem::current_path(ec);
         if (ec) meta_.cwd = ".";
     }
-    if (meta_.model.empty()) meta_.model = cfg_.model;
     if (meta_.backend.empty()) meta_.backend = "native";
+    // An agent backend without a model runs its own default; cfg.model names a native one.
+    if (meta_.model.empty() && meta_.backend == "native") meta_.model = cfg_.model;
+    route_to_agent(cfg_, meta_);
     if (meta_.id.empty()) {
         const SessionMeta generated = SessionMeta::create_new(meta_.cwd, meta_.model, meta_.backend);
         meta_.id = generated.id;
@@ -1189,10 +1215,15 @@ void AgentSession::set_effort(std::optional<std::string> effort) {
     cfg_.effort = std::move(effort);
 }
 
+std::optional<std::string> AgentSession::effective_effort() const {
+    std::lock_guard<std::mutex> lock(state_mu_);
+    return turn_effort(cfg_, meta_);
+}
+
 void AgentSession::update_config(Config cfg) {
     std::lock_guard<std::mutex> lock(state_mu_);
     cfg_ = std::move(cfg);
-    if (meta_.model.empty()) meta_.model = cfg_.model;
+    if (meta_.model.empty() && meta_.backend == "native") meta_.model = cfg_.model;
     cfg_.mode = meta_.mode;
 }
 
@@ -1362,7 +1393,7 @@ void AgentSession::apply_pending_queue_commands() const {
             const auto it = active_backends.find(this);
             if (it != active_backends.end()) backend = it->second;
         }
-        if (backend) {
+        if (backend && backend->can_steer()) {
             for (std::string& text : steers) backend->steer(text);
         } else {
             // Re-check running_ under steer_mu_: the turn may have ended between
@@ -1687,11 +1718,24 @@ void AgentSession::steer(std::string text) {
         if (it != active_backends.end()) backend = it->second;
     }
     if (backend) {
-        backend->steer(text);
-        return;
+        if (backend->can_steer()) return backend->steer(text);
+        // It runs as a follow-up instead: the turn-end sweep moves these to the queue.
+        std::unique_lock<std::mutex> lock(steer_mu_);
+        if (running_.load(std::memory_order_acquire)) {
+            external_steer_queue_.push_back(std::move(text));
+            return;
+        }
+        lock.unlock();
+        return enqueue_turn(std::move(text));
     }
     std::lock_guard<std::mutex> lock(steer_mu_);
     steer_queue_.push_back(std::move(text));
+}
+
+bool AgentSession::can_steer() const {
+    std::lock_guard<std::mutex> lock(active_backends_mutex);
+    const auto it = active_backends.find(this);
+    return it == active_backends.end() || it->second->can_steer();
 }
 
 std::vector<std::string> AgentSession::pending_steers() const {
@@ -2360,11 +2404,6 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
             committed.id = meta.id;
             committed.text = prompt;
             events_.push(std::move(committed));
-            if (!images.empty()) {
-                emit_notify(events_,
-                            "Images are saved to the transcript; external backends receive text only");
-            }
-
             // The backend (and an ACP agent's live session) lives across this thread's turns.
             if (backend_reset_.exchange(false) || (backend_ && backend_->name() != meta.backend)) backend_.reset();
             if (!backend_) {
@@ -2450,8 +2489,10 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
                     turn.cwd = meta.cwd;
                     turn.model = meta.model;
                     turn.mode = permissions->mode();
+                    turn.effort = turn_effort(cfg, meta).value_or("");
                     turn.resume_id = meta.backend_session;
                     turn.history = history;
+                    turn.images = images;
                     backend_status = backend->run_prompt(turn, backend_events, cancel_flag_);
                 } catch (const std::exception& exception) {
                     backend_status = Result<void>::failure(std::string("External backend failed: ") + exception.what());
@@ -2578,8 +2619,6 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
             const HarnessSettings hs = cfg.effective_harness(active_harness);
             const uint64_t effective_compact = cfg.effective_compact_at(active_harness, meta.model);
             const uint32_t effective_max_tokens = cfg.effective_max_tokens(active_harness);
-            const std::optional<std::string> effective_effort =
-                cfg.effort.has_value() ? cfg.effort : hs.effort;
 
             // Guard against compaction retry storms if history stays above threshold
             bool attempted_compaction_this_round = false;
@@ -2606,7 +2645,7 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
             request.messages = history;
             request.tools = tool_definitions;
             request.max_tokens = effective_max_tokens;
-            request.effort = effective_effort;
+            request.effort = turn_effort(cfg, meta);
 
             std::string streamed_text;
             std::string streamed_thinking;

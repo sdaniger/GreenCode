@@ -265,7 +265,10 @@ add_executable(greencode_tests
     src/ui/shell/pr_watch_desktop.cpp
 )
 target_link_libraries(greencode_tests PRIVATE greencode_ui_engine greencode_core)
-add_test(NAME greencode_tests COMMAND greencode_tests)
+foreach(shard RANGE 3)
+    add_test(NAME greencode_tests_${shard} COMMAND greencode_tests)
+    set_tests_properties(greencode_tests_${shard} PROPERTIES ENVIRONMENT "GC_TEST_SHARD=${shard}/4")
+endforeach()
 
 # AppState's real integration references the project picker and shell views.
 # Link the same UI sources as the app (minus main) rather than maintaining a

@@ -379,9 +379,10 @@ Result<std::string> Orchestrator::run_default_task(
         store = store_;
     }
     if (!store) store = std::make_shared<SessionStore>();
-    std::string model = spec.model.empty() ? task_cfg.model : spec.model;
     std::string backend = spec.backend.empty() ? "native" : spec.backend;
-    task_cfg.model = model;
+    // An agent without a model runs its own default; task_cfg.model names a native one.
+    std::string model = spec.model.empty() && backend == "native" ? task_cfg.model : spec.model;
+    if (backend == "native") task_cfg.model = model;
     task_cfg.mode = spec.mode;
 
     SessionMeta meta = SessionMeta::create_new(cwd, model, backend);

@@ -120,6 +120,7 @@ public:
     int cursor_x() const noexcept { return cursor_x_; }
     int cursor_y() const noexcept { return cursor_y_; }
     bool cursor_visible() const noexcept { return cursor_visible_; }
+    bool bracketed_paste() const noexcept { return bracketed_paste_; }
     size_t scrollback_size() const noexcept { return scrollback_.size(); }
     const std::string& title() const noexcept { return title_; }
     bool dirty() const noexcept { return dirty_; }
@@ -146,6 +147,7 @@ private:
     void put_char(char32_t cp);
     void linefeed();
     void reverse_linefeed();
+    void scroll_region(int top, int n);  // shift [top, margin_bottom_] up n (down if n < 0)
     void carriage_return();
     void backspace();
     void tab();
@@ -179,6 +181,10 @@ private:
     bool cursor_visible_ = true;
     bool dirty_ = true;
     bool alt_screen_ = false;
+    bool bracketed_paste_ = false;
+    bool wrap_pending_ = false;  // last column written; the next character wraps
+    int margin_top_ = 0;         // scroll region (DECSTBM), inclusive rows
+    int margin_bottom_ = 23;
 
     Vt100Cell pen_;
     Vt100Cell saved_pen_;
@@ -211,7 +217,10 @@ public:
     void clear_screen();
 
     void render(IRenderer& r, Rect bounds);
-    bool handle_event(const InputEvent& ev, Rect bounds);
+    // `window` supplies the clipboard for Cmd+C / Cmd+V.
+    bool handle_event(const InputEvent& ev, Rect bounds, PlatformWindow* window = nullptr);
+    // Text under the mouse selection ("" when nothing is selected).
+    std::string selected_text() const;
     // Poll PTY for new output; returns true if screen changed.
     bool poll();
 

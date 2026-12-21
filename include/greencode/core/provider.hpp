@@ -78,8 +78,10 @@ struct BackendTurn {
     std::filesystem::path cwd;
     std::string_view model;
     PermissionMode mode = PermissionMode::Ask;
+    std::string effort;  // "" = the agent's own default
     std::string_view resume_id;  // agent session saved by an earlier turn ("" = none)
     std::string_view history;    // earlier transcript, for an agent that starts without it
+    std::vector<ImageAttachment> images;
 };
 
 class IBackend {
@@ -90,7 +92,8 @@ public:
         const BackendTurn& turn,
         EventQueue& events,
         const std::atomic<bool>& cancel_flag) = 0;
-    // Queues text for the agent while a turn runs.
+    // Queues text for the agent while a turn runs; only called when can_steer().
+    virtual bool can_steer() const { return false; }
     virtual void steer(std::string_view text) { (void)text; }
     // Agent-side session to resume in a later process ("" when the agent has none).
     virtual std::string session_id() const { return {}; }

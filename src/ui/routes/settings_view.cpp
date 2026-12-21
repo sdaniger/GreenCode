@@ -60,6 +60,7 @@ Point g_mouse{-1000.f, -1000.f};
 std::string g_edit_key;
 std::string g_edit_buffer;
 bool g_edit_fresh = false;  // select-all-on-focus: first keystroke replaces
+Rect g_edit_rect;  // the field being edited
 
 // Model dropdowns: "model" | "subagent_model".
 std::string g_dropdown;
@@ -91,6 +92,9 @@ void cancel_edit() {
 void save_cfg(AppState& st) {
     auto res = st.cfg.save();
     if (!res.ok) st.push_toast("Save failed", res.err, true);
+    // Open threads use the new settings from their next turn on.
+    for (auto& [id, rt] : st.runtimes)
+        if (rt && rt->agent) rt->agent->update_config(st.cfg);
 }
 
 // ---------------------------------------------------------------------------
@@ -278,6 +282,7 @@ void draw_inline_field(IRenderer& r, Rect row, const std::string& key, const std
     const float h = 28.f;
     Rect field = {right - width, row.y + (row.h - h) * 0.5f, width, h};
     const bool hover = field.contains(g_mouse);
+    if (editing) g_edit_rect = field;
     r.push_quad(field, th.content_bg, metrics::RADIUS_SM, 1.f,
                 editing ? th.border_focus : (hover ? th.border_heavy : th.border));
 
@@ -327,11 +332,7 @@ void choose_model(AppState& st, const std::string& dd, const std::string& spec) 
         if (spec == kSameAsActive) st.cfg.subagent_model.reset();
         else st.cfg.subagent_model = spec;
     } else {
-        if (spec == st.cfg.model) return;
-        // Integration contract: set_active_model routes a spec equal to a
-        // configured backend name to the agent session's backend instead.
-        st.set_active_model(spec);
-        if (spec != "native" && !st.cfg.backend_spec(spec)) st.cfg.model = spec;
+        st.set_default_model(spec);
     }
     save_cfg(st);
 }
@@ -356,7 +357,7 @@ void render_dropdown(IRenderer& r, Rect content, Rect column, AppState& state) {
     for (const auto& m : state.cfg.all_picker_models()) options.push_back(m);
     if (options.empty()) options.push_back(state.cfg.model);
     const std::string current =
-        subagent ? state.cfg.subagent_model.value_or(kSameAsActive) : state.cfg.model;
+        subagent ? state.cfg.subagent_model.value_or(kSameAsActive) : state.cfg.thread_model();
 
     const float row_h = 28.f;
     const float pad = 6.f;
@@ -419,6 +420,8 @@ void draw_dropdown_row(Card& c, IRenderer& r, const std::string& id, std::string
 // Reasoning-effort segmented control
 // ---------------------------------------------------------------------------
 
+constexpr int kEffortSegments = kEffortLevelCount + 1;
+
 // Resolves the harness id whose defaulting rules apply, mirroring the composer
 // footer's current_effort() (chat/composer.cpp): the active thread's
 // backend/model when a runtime exists, else the configured active
@@ -454,22 +457,19 @@ std::optional<std::string> default_inherited_effort(const Config& cfg,
     return Config::default_harness_settings(harness).effort;
 }
 
-// Builds the five segment labels; the "Default" segment shows the effort it
+// Builds the segment labels ("Default" plus every level); the "Default" segment shows the effort it
 // inherits so the control never contradicts the footer's effective value.
-void build_effort_labels(AppState& state, std::string out[5]) {
+void build_effort_labels(AppState& state, std::string out[kEffortSegments]) {
     const std::string harness = active_effort_harness(state);
     out[0] = settings::default_effort_label(default_inherited_effort(state.cfg, harness));
-    out[1] = "Low";
-    out[2] = "Medium";
-    out[3] = "High";
-    out[4] = "Max";
+    for (int i = 0; i < kEffortLevelCount; ++i) out[i + 1] = settings::effort_display_name(kEffortLevels[i]);
 }
 
 // Total pixel width of the segmented control for these labels (segments are
 // label width + 20px padding, plus 4px gaps).
-float effort_segmented_width(IRenderer& r, const std::string labels[5]) {
-    float total = 4.f * 4.f;
-    for (int i = 0; i < 5; ++i) {
+float effort_segmented_width(IRenderer& r, const std::string labels[kEffortSegments]) {
+    float total = 4.f * (kEffortSegments - 1);
+    for (int i = 0; i < kEffortSegments; ++i) {
         total += r.measure_text(labels[i], metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 20.f;
     }
     return total;
@@ -477,26 +477,26 @@ float effort_segmented_width(IRenderer& r, const std::string labels[5]) {
 
 void draw_effort_segmented(IRenderer& r, Rect row, AppState& state, float right) {
     auto& th = r.theme();
-    std::string labels[5];
+    std::string labels[kEffortSegments];
     build_effort_labels(state, labels);
-    static const char* kValues[] = {"", "low", "medium", "high", "max"};
     const std::string current = state.cfg.effort.value_or("");
 
     const float h = 26.f;
     const float gap = 4.f;
-    float widths[5];
+    float widths[kEffortSegments];
     float total = 0.f;
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < kEffortSegments; ++i) {
         widths[i] = r.measure_text(labels[i], metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 20.f;
         total += widths[i];
     }
-    total += gap * 4.f;
+    total += gap * (kEffortSegments - 1);
     float x = right - total;
     const float cy = row.y + row.h * 0.5f;
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < kEffortSegments; ++i) {
+        const std::string value = i == 0 ? "" : kEffortLevels[i - 1];
         Rect seg = {x, cy - h * 0.5f, widths[i], h};
         x += widths[i] + gap;
-        const bool sel = (current == kValues[i]);
+        const bool sel = (current == value);
         const bool hover = seg.contains(g_mouse);
         if (sel) {
             r.push_quad(seg, Color::mix(th.accent, th.card_bg, 0.18f), metrics::RADIUS_SM, 1.f,
@@ -507,7 +507,7 @@ void draw_effort_segmented(IRenderer& r, Rect row, AppState& state, float right)
         text_centered(r, labels[i], seg, metrics::TEXT_UI_XS,
                       sel ? th.foreground : (hover ? th.text_secondary : th.text_tertiary),
                       FontStyle::UiMedium);
-        const std::string val = kValues[i];
+        const std::string val = value;
         add_hit(seg, [val](AppState& st) {
             const std::string cur = st.cfg.effort.value_or("");
             if (cur == val) return;
@@ -524,12 +524,12 @@ void draw_effort_segmented(IRenderer& r, Rect row, AppState& state, float right)
 // "Default (<effort>)" segment never overlaps the title.
 void draw_effort_row(IRenderer& r, Card& c, AppState& state, std::string_view title) {
     Rect row = card_row(c);
-    std::string labels[5];
+    std::string labels[kEffortSegments];
     build_effort_labels(state, labels);
     const float ctrl_w = effort_segmented_width(r, labels);
     const float max_reserve = std::max(0.f, row.w - 2.f * kCardPadX - 120.f);
     const float reserve = std::min(ctrl_w + 20.f, max_reserve);
-    draw_row_text(r, row, title, "API models only", 0.f, reserve);
+    draw_row_text(r, row, title, "For API models and agents", 0.f, reserve);
     draw_effort_segmented(r, row, state, row.right() - kCardPadX);
 }
 
@@ -543,17 +543,17 @@ void render_general(IRenderer& r, Rect column, AppState& state, float& y) {
     draw_section_header(r, y, column, "Model");
     {
         Card c = card_begin(r, column, y, 3);
-        draw_dropdown_row(c, r, "model", "Active model",
-                          "For new threads", cfg.model);
+        draw_dropdown_row(c, r, "model", "Default model",
+                          "For new threads", cfg.thread_model());
         draw_dropdown_row(c, r, "subagent_model", "Subagent model",
-                          "For delegated tasks",
+                          "For tasks an API model delegates",
                           cfg.subagent_model.value_or(kSameAsActive));
         draw_effort_row(r, c, state, "Reasoning effort");
         y = c.bottom();
     }
     y += kSectionGap;
 
-    draw_section_header(r, y, column, "Generation");
+    draw_section_header(r, y, column, "Generation (API models)");
     {
         Card c = card_begin(r, column, y, 2);
         Rect row = card_row(c);
@@ -568,7 +568,7 @@ void render_general(IRenderer& r, Rect column, AppState& state, float& y) {
     }
     y += kSectionGap;
 
-    draw_section_header(r, y, column, "Context");
+    draw_section_header(r, y, column, "Context and tools (API models)");
     {
         Card c = card_begin(r, column, y, 5);
         Rect row = card_row(c, [](AppState& st) {
@@ -822,7 +822,7 @@ void render_models(IRenderer& r, Rect column, AppState& state, float& y) {
     draw_section_header(r, y, column, "Default model");
     {
         Card c = card_begin(r, column, y, 1);
-        draw_dropdown_row(c, r, "model", "Model", "Used for new threads", cfg.model);
+        draw_dropdown_row(c, r, "model", "Model", "Used for new threads", cfg.thread_model());
         y = c.bottom();
     }
     y += kSectionGap;
@@ -846,14 +846,14 @@ void render_models(IRenderer& r, Rect column, AppState& state, float& y) {
         }
         Card c = card_begin(r, column, y, static_cast<int>(models.size()), 36.f);
         for (const std::string& m : models) {
-            Rect row = card_row(c);
-            const bool active = (m == cfg.model);
+            Rect row = card_row(c, [m](AppState& st) { choose_model(st, "model", m); });
+            const bool active = (m == cfg.thread_model());
             r.push_clipped_text(m, {row.x + kCardPadX, row.y, row.w - 2.f * kCardPadX - 90.f,
                                     row.h},
                                 metrics::TEXT_UI_SM,
                                 active ? th.foreground : th.text_secondary,
                                 active ? FontStyle::MonoBold : FontStyle::Mono, true);
-            if (active) draw_badge(r, row.right() - kCardPadX, row.y + row.h * 0.5f, "active",
+            if (active) draw_badge(r, row.right() - kCardPadX, row.y + row.h * 0.5f, "default",
                                    th.accent);
         }
         y = c.bottom();
@@ -876,7 +876,7 @@ void render_permissions(IRenderer& r, Rect column, AppState& state, float& y) {
             const char* detail;
         };
         static const ModeDef kModes[] = {
-            {PermissionMode::Ask, "Ask", "Prompt before each tool execution"},
+            {PermissionMode::Ask, "Ask", "Prompt before edits and commands"},
             {PermissionMode::Full, "Full", "Auto-approve all tool calls"},
             {PermissionMode::Plan, "Plan", "Read-only with plan approval"},
             {PermissionMode::ReadOnly, "Read Only", "Block all write operations"},
@@ -885,7 +885,6 @@ void render_permissions(IRenderer& r, Rect column, AppState& state, float& y) {
         for (const auto& mc : kModes) {
             const PermissionMode mode = mc.mode;
             Rect row = card_row(c, [mode](AppState& st) {
-                if (st.cfg.mode == mode) return;
                 st.set_active_mode(mode);
                 save_cfg(st);
             });
@@ -908,7 +907,7 @@ void render_permissions(IRenderer& r, Rect column, AppState& state, float& y) {
             st.cfg.sandbox = !st.cfg.sandbox;
             save_cfg(st);
         });
-        draw_row_text(r, row, "Shell sandbox", "Restrict bash to the workspace directory", 0.f,
+        draw_row_text(r, row, "Shell sandbox", "API models: restrict bash to the workspace (Codex always sandboxes)", 0.f,
                       80.f);
         draw_toggle(r, row.right() - kCardPadX, row.y + row.h * 0.5f, cfg.sandbox);
         y = c.bottom();
@@ -1183,6 +1182,13 @@ void apply_edit(AppState& st) {
         if (!buf.empty()) save_key(st);
     }
     // Invalid numeric input keeps the editor open so the user can fix it.
+    if (g_edit_key == key) st.push_toast("Enter a number", "Only digits are accepted here", true);
+}
+
+// Clicking elsewhere keeps what was typed, except a half-typed key.
+void leave_edit(AppState& st) {
+    if (!g_edit_key.empty() && !g_edit_fresh && g_edit_key.rfind("key:", 0) != 0) apply_edit(st);
+    cancel_edit();
 }
 
 }  // namespace
@@ -1265,6 +1271,8 @@ bool handle_settings_event(const InputEvent& ev, Rect bounds, AppState& state) {
                 if (!it->rect.contains(ev.pos)) continue;
                 const std::string open_before = g_dropdown;
                 auto action = it->action;  // copied: the action may clear g_hits
+                if (!g_edit_key.empty() && g_edit_key.rfind("key:", 0) != 0 && !g_edit_rect.contains(ev.pos))
+                    leave_edit(state);
                 action(state);
                 // Dismiss a popover that was already open and untouched by the
                 // action when the click landed outside it (clicks that just
@@ -1279,7 +1287,7 @@ bool handle_settings_event(const InputEvent& ev, Rect bounds, AppState& state) {
             // inside an open popover are absorbed instead).
             if (!g_dropdown.empty() && g_pop_rect.contains(ev.pos)) return true;
             g_dropdown.clear();
-            if (!g_edit_key.empty()) cancel_edit();
+            if (!g_edit_key.empty()) leave_edit(state);
             return content.contains(ev.pos) || tab_bar.contains(ev.pos);
         }
 

@@ -601,7 +601,7 @@ bool InspectorDock::handle_event(const InputEvent& ev, Rect bounds) {
             case RightTab::Diff:
                 return impl.diff_viewer.handle_event(ev, view_area);
             case RightTab::Terminal:
-                return impl.terminal.handle_event(ev, view_area);
+                return impl.terminal.handle_event(ev, view_area, state.window);
             case RightTab::Preview:
                 return impl.file_preview.handle_event(ev, view_area);
             case RightTab::Plan:
@@ -629,8 +629,9 @@ bool InspectorDock::handle_event(const InputEvent& ev, Rect bounds) {
     // Terminal needs keyboard events even when mouse is elsewhere (if focused).
     if (state.right_tab == RightTab::Terminal && impl.terminal.focused()) {
         if (ev.type == InputEvent::Type::KeyDown ||
-            ev.type == InputEvent::Type::TextInput) {
-            return impl.terminal.handle_event(ev, view_area);
+            ev.type == InputEvent::Type::TextInput ||
+            ev.type == InputEvent::Type::MouseUp) {
+            return impl.terminal.handle_event(ev, view_area, state.window);
         }
     }
 
