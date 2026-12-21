@@ -54,6 +54,7 @@ const std::map<std::string, std::string>& config_default_literals() {
         {"compaction_mid_turn", "true"},
         {"compaction_method", "summary"},
         {"old_read_previews", "true"},
+        {"follow_up", "steer"},
         {"no_tools", "false"},
         {"context_files", "true"},
         {"skills_enabled", "true"},
@@ -108,6 +109,15 @@ int cmd_config(const std::vector<std::string>& args) {
         if (!res.ok) {
             std::fprintf(stderr, "config set: %s\n", res.err.c_str());
             return 1;
+        }
+        if (args[1] == "follow_up") {
+            // Mark the choice as explicit so the one-time queue->steer
+            // migration never overrides it on the next load.
+            auto marker = toml_document_set(path, "follow_up_version", toml_literal_from_text("1"));
+            if (!marker.ok) {
+                std::fprintf(stderr, "config set: %s\n", marker.err.c_str());
+                return 1;
+            }
         }
         static const std::set<std::string> kUnused = {"worktree.on_start", "worktree.on_exit", "old_read_previews",
                                                       "advisor_model", "favorite_models"};

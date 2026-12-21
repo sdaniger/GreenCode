@@ -820,14 +820,16 @@ void handle_queue_arg(TuiState& st, const std::string& arg, bool running) {
                   " | /queue steer <n> (while running) | /queue <text> (while running)");
     };
     if (arg.empty()) {
-        const auto queued = st.session->queued_turns();
+        const auto queued = st.session->queued_turn_entries();
         if (queued.empty()) {
             push_line(st, LineKind::Info, "queue is empty");
             return;
         }
         for (size_t i = 0; i < queued.size(); ++i) {
+            const std::string images = queued[i].images.empty() ? "" :
+                " [" + std::to_string(queued[i].images.size()) + " image(s)]";
             push_line(st, LineKind::Info,
-                      std::to_string(i + 1) + ". " + truncate_text(queued[i], 80));
+                      std::to_string(i + 1) + ". " + truncate_text(queued[i].text, 80) + images);
         }
         push_line(st, LineKind::Info, "usage: /queue | /queue clear | /queue remove <n> | /queue edit <n> <text>");
         return;
@@ -851,7 +853,7 @@ void handle_queue_arg(TuiState& st, const std::string& arg, bool running) {
         } catch (...) {
             n = 0;
         }
-        const auto queued = st.session->queued_turns();
+        const auto queued = st.session->queued_turn_entries();
         if (n < 1 || static_cast<size_t>(n) > queued.size()) {
             push_line(st, LineKind::Error, "queue item " + num + " out of range (1.." +
                                                std::to_string(queued.size()) + ")");
@@ -880,10 +882,10 @@ void handle_queue_arg(TuiState& st, const std::string& arg, bool running) {
             push_line(st, LineKind::Error, "no running turn to steer into - wait for a turn or use /queue remove");
             return;
         }
-        const std::string steer_text = queued[index];
+        QueuedTurn turn = queued[index];
         st.session->remove_queued_turn(index);
-        st.session->steer(steer_text);
-        push_line(st, LineKind::Info, "steered queue item " + std::to_string(n) + " into the running turn");
+        st.session->steer(std::move(turn.text), std::move(turn.images));
+        push_line(st, LineKind::Info, "submitted queue item " + std::to_string(n));
         return;
     }
     if (running) {
@@ -1409,12 +1411,17 @@ void handle_key(TuiState& st, const KeyEvent& kev) {
         case Key::AltUp: {
             // Recall the last queued follow-up into the draft for editing
             // (t3code's edit-last-queued shortcut).
-            const auto queued = st.session->queued_turns();
+            const auto queued = st.session->queued_turn_entries();
             if (queued.empty()) {
                 push_line(st, LineKind::Info, "queue is empty");
                 break;
             }
-            std::string text = queued.back();
+            if (!queued.back().images.empty()) {
+                push_line(st, LineKind::Error,
+                          "the last queued message has images; recall it in the desktop app to keep them");
+                break;
+            }
+            std::string text = queued.back().text;
             st.session->remove_queued_turn(queued.size() - 1);
             st.draft = text;
             st.cursor = text.size();
@@ -1493,6 +1500,7 @@ void process_events(TuiState& st) {
                 break;
             case Event::Kind::UsageAux:
             case Event::Kind::PlanUpdate:  // desktop-only live plan
+            case Event::Kind::SubagentUpdate:  // desktop-only live subagent card
                 break;
             case Event::Kind::QuestionRequest: {
                 std::string msg = "question: " + ev.text;
@@ -1567,18 +1575,20 @@ void process_events(TuiState& st) {
                 st.branch = git::current_branch(st.cwd);
                 // Real user work always drains first. Only an uncancelled turn
                 // with no queued work may consume an armed goal continuation.
-                std::optional<std::string> next = st.session->pop_next_queued_turn();
+                auto next = st.session->pop_next_queued_turn();
                 bool goal_next = false;
                 if (!next && ev.text != "cancelled") {
-                    next = st.session->pop_next_goal_continuation();
-                    goal_next = next.has_value();
+                    if (auto goal = st.session->pop_next_goal_continuation()) {
+                        next = QueuedTurn{std::move(*goal)};
+                        goal_next = true;
+                    }
                 }
                 if (next) {
                     // Core-local commands (including queued /goal controls) do
                     // not create user transcript messages. Synthetic goal prompts
                     // are real turns, so show their exact text like any prompt.
-                    if (!AgentSession::is_slash_command(*next)) push_line(st, LineKind::User, *next);
-                    auto res = st.session->send_prompt_automatic(*next);
+                    if (!AgentSession::is_slash_command(next->text)) push_line(st, LineKind::User, next->text);
+                    auto res = st.session->send_prompt_automatic(next->text, std::move(next->images));
                     if (res.ok) {
                         st.running = true;
                         push_line(st, LineKind::Info,

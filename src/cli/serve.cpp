@@ -647,11 +647,14 @@ void async_turn_main(Config cfg, SessionMeta meta, std::string thread_id, std::s
 std::vector<std::string> queue_effective_view(SessionStore& store, const std::string& id, bool& running,
                                               size_t& pending_count) {
     auto meta = store.load_meta(id);
-    std::vector<std::string> queue = meta.ok ? meta.value().queue : std::vector<std::string>{};
+    std::vector<QueuedTurn> entries = meta.ok ? meta.value().queue : std::vector<QueuedTurn>{};
     running = session_turn_active(id);
     const std::vector<QueueCommand> pending = peek_queue_commands(id);
     pending_count = pending.size();
-    if (!pending.empty()) (void)apply_queue_commands(queue, pending, running);
+    if (!pending.empty()) (void)apply_queue_commands(entries, pending, running);
+    std::vector<std::string> queue;
+    queue.reserve(entries.size());
+    for (const auto& turn : entries) queue.push_back(turn.text);
     return queue;
 }
 
@@ -672,7 +675,7 @@ std::string queue_post_or_apply(SessionStore& store, const std::string& id, cons
     auto meta = store.load_meta(id);
     if (!meta.ok) return meta.err;
     const std::vector<QueueCommand> commands = consume_queue_commands(id);
-    std::vector<std::string> queue = meta.value().queue;
+    auto queue = meta.value().queue;
     QueueApplyResult applied = apply_queue_commands(queue, commands, /*turn_running=*/false);
     if (applied.changed) {
         meta.value().queue = std::move(queue);

@@ -51,6 +51,7 @@ void emit_json_event(const Event& ev, const std::string& decision) {
             break;
         case Event::Kind::UsageAux:
         case Event::Kind::PlanUpdate:  // desktop-only live plan
+        case Event::Kind::SubagentUpdate:  // desktop-only live subagent card
         case Event::Kind::QuestionRequest:
             return;
         case Event::Kind::Notify:
@@ -179,6 +180,7 @@ void handle_event(const CliOptions& opts, const Config& cfg, const Event& ev, Tu
             if (opts.json) emit_json_event(ev, "");
             break;
         case Event::Kind::PlanUpdate:  // desktop-only live plan
+        case Event::Kind::SubagentUpdate:  // desktop-only live subagent card
             break;
         case Event::Kind::QuestionRequest:
             if (ev.question_reply) {
@@ -228,15 +230,16 @@ void emit_goal_prompt(const std::string& prompt, const CliOptions& opts) {
 
 int run_turn(AgentSession& session, const std::string& prompt, const CliOptions& opts, const Config& cfg,
              TurnStats& st) {
-    std::string current = prompt;
+    QueuedTurn current{prompt};
     bool current_is_goal = false;
     // The initial CLI prompt is an explicit user generation. Only iterations
     // reached through the queue/goal pops below use the preserving automatic
     // path; a new run_turn invocation starts fresh again.
     bool current_is_automatic = false;
     for (;;) {
-        auto res = current_is_automatic ? session.send_prompt_automatic(current)
-                                        : session.send_prompt(current);
+        auto res = current_is_automatic
+            ? session.send_prompt_automatic(current.text, std::move(current.images))
+            : session.send_prompt(current.text, std::move(current.images));
         if (!res.ok) {
             if (current_is_goal) {
                 session.cancel();  // never retry a failed autonomous send
@@ -280,11 +283,13 @@ int run_turn(AgentSession& session, const std::string& prompt, const CliOptions&
         session.wait_idle();
         if (st.had_error || cancelled || st.switch_to.has_value()) return st.had_error ? 1 : 0;
 
-        std::optional<std::string> next = session.pop_next_queued_turn();
+        auto next = session.pop_next_queued_turn();
         bool goal_next = false;
         if (!next) {
-            next = session.pop_next_goal_continuation();
-            goal_next = next.has_value();
+            if (auto goal = session.pop_next_goal_continuation()) {
+                next = QueuedTurn{std::move(*goal)};
+                goal_next = true;
+            }
         }
         // Pop/cap/reload persistence failures are emitted after the worker's
         // Done. Drain them now so a no-next-prompt return cannot hide them.
@@ -295,7 +300,7 @@ int run_turn(AgentSession& session, const std::string& prompt, const CliOptions&
             std::fputc('\n', stdout);
             st.wrote_text = false;
         }
-        if (goal_next) emit_goal_prompt(*next, opts);
+        if (goal_next) emit_goal_prompt(next->text, opts);
         current = std::move(*next);
         current_is_goal = goal_next;
         current_is_automatic = true;

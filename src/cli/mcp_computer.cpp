@@ -57,26 +57,139 @@ void handle_message(ComputerMcpServer& srv, const std::string& line) {
         return;
     }
     if (method == "tools/list") {
+        Json tools = Json::array();
         Json schema = srv.computer_def.schema;
         if (!schema.is_object()) {
             schema = json_obj({{"type", "object"}, {"properties", Json::object()}});
         }
-        Json tools = json_arr({json_obj({
+        tools.push_back(json_obj({
             {"name", srv.computer_def.name},
             {"description", srv.computer_def.description},
             {"inputSchema", schema},
-        })});
-        rpc_send_response(id, json_obj({{"tools", tools}}));
+        }));
+
+        auto obj_schema = [](Json::Object props, std::vector<std::string> req = {}) {
+            Json req_arr = Json::array();
+            for (auto& r : req) req_arr.push_back(r);
+            return json_obj({
+                {"type", "object"},
+                {"properties", Json(std::move(props))},
+                {"required", std::move(req_arr)},
+            });
+        };
+        auto str_p = []() { return json_obj({{"type", "string"}}); };
+        auto int_p = []() { return json_obj({{"type", "integer"}}); };
+        auto bool_p = []() { return json_obj({{"type", "boolean"}}); };
+        auto arr_str_p = []() { return json_obj({{"type", "array"}, {"items", json_obj({{"type", "string"}})}}); };
+        auto arr_num_p = []() { return json_obj({{"type", "array"}, {"items", json_obj({{"type", "number"}})}}); };
+        auto arr_obj_p = []() { return json_obj({{"type", "array"}, {"items", json_obj({{"type", "object"}})}}); };
+
+        auto add_alias = [&](const char* name, const char* desc, Json in_schema) {
+            tools.push_back(json_obj({
+                {"name", name},
+                {"description", desc},
+                {"inputSchema", std::move(in_schema)},
+            }));
+        };
+        add_alias("computer_list_apps", "List running macOS GUI applications (name, bundle_id, pid).", obj_schema({}));
+        add_alias("computer_list_windows", "List windows on a selected display.",
+                  obj_schema({{"display_id", int_p()}}, {"display_id"}));
+        add_alias("computer_get_state", "Read an app's Accessibility tree and return ax-N refs.",
+                  obj_schema({{"app", str_p()}, {"bundle_id", str_p()}, {"pid", int_p()},
+                              {"window_id", int_p()}, {"window_title", str_p()},
+                              {"display_id", int_p()}, {"max_nodes", int_p()}, {"max_depth", int_p()}}));
+        add_alias("computer_screenshot", "Capture a screenshot of an attached/virtual display.",
+                  obj_schema({{"display_id", int_p()}}, {"display_id"}));
+        add_alias("computer_click", "Click a semantic AX ref/label or a screenshot coordinate.",
+                  obj_schema({{"ref", str_p()}, {"label", str_p()}, {"role", str_p()},
+                              {"app", str_p()}, {"bundle_id", str_p()}, {"pid", int_p()},
+                              {"display_id", int_p()}, {"coordinate", arr_num_p()},
+                              {"button", str_p()}, {"count", int_p()}, {"screenshot", bool_p()}}));
+        add_alias("computer_set_value", "Replace the value of an editable AX control by ref or label.",
+                  obj_schema({{"ref", str_p()}, {"label", str_p()}, {"role", str_p()},
+                              {"app", str_p()}, {"bundle_id", str_p()}, {"pid", int_p()},
+                              {"text", str_p()}}, {"text"}));
+        add_alias("computer_type_text", "Type Unicode text into the focused target on a display.",
+                  obj_schema({{"display_id", int_p()}, {"text", str_p()}, {"screenshot", bool_p()}},
+                             {"display_id", "text"}));
+        add_alias("computer_press_key", "Press a key or chord (e.g. \"cmd+s\", \"Return\").",
+                  obj_schema({{"display_id", int_p()}, {"text", str_p()}, {"screenshot", bool_p()}},
+                             {"display_id", "text"}));
+        add_alias("computer_scroll", "Scroll on a display (up/down/left/right).",
+                  obj_schema({{"display_id", int_p()}, {"coordinate", arr_num_p()},
+                              {"scroll_direction", str_p()}, {"scroll_amount", int_p()},
+                              {"screenshot", bool_p()}}, {"display_id"}));
+        add_alias("computer_launch_app", "Launch a macOS app onto an explicitly selected display.",
+                  obj_schema({{"display_id", int_p()}, {"app", str_p()}, {"arguments", str_p()},
+                              {"open", str_p()}, {"hidden", bool_p()}, {"screenshot", bool_p()}},
+                             {"display_id", "app"}));
+        add_alias("computer_invoke_menu", "Invoke a menu bar item path like [\"File\", \"Save\"].",
+                  obj_schema({{"app", str_p()}, {"bundle_id", str_p()}, {"pid", int_p()},
+                              {"display_id", int_p()}, {"menu_path", arr_str_p()}}, {"menu_path"}));
+        add_alias("computer_activate_window", "Raise and focus an application window.",
+                  obj_schema({{"app", str_p()}, {"bundle_id", str_p()}, {"pid", int_p()},
+                              {"window_id", int_p()}, {"window_title", str_p()}, {"display_id", int_p()}}));
+        add_alias("computer_verify_state", "Verify an AX element exists and optionally matches expected_value.",
+                  obj_schema({{"app", str_p()}, {"bundle_id", str_p()}, {"pid", int_p()},
+                              {"ref", str_p()}, {"label", str_p()}, {"role", str_p()},
+                              {"expected_value", str_p()}}));
+        add_alias("computer_run", "Execute 1..20 sequential computer actions with one optional final screenshot.",
+                  obj_schema({{"display_id", int_p()}, {"app", str_p()}, {"bundle_id", str_p()},
+                              {"pid", int_p()}, {"steps", arr_obj_p()}, {"screenshot", bool_p()}},
+                             {"steps"}));
+
+        rpc_send_response(id, json_obj({{"tools", std::move(tools)}}));
         return;
     }
     if (method == "tools/call") {
         const std::string name = params.get_str("name");
-        if (name != "computer") {
-            rpc_send_error(id, -32602, "unknown tool: " + name);
-            return;
-        }
         Json arguments = params["arguments"];
         if (!arguments.is_object()) arguments = Json::object();
+
+        if (name != "computer") {
+            if (name == "computer_list_apps") {
+                arguments["action"] = "list_apps";
+            } else if (name == "computer_list_windows") {
+                arguments["action"] = "list_windows";
+            } else if (name == "computer_get_state") {
+                arguments["action"] = "get_state";
+            } else if (name == "computer_screenshot") {
+                arguments["action"] = "screenshot";
+            } else if (name == "computer_click") {
+                if (!arguments.get_str("ref").empty() || !arguments.get_str("label").empty()) {
+                    arguments["action"] = "click_ref";
+                } else {
+                    const std::string btn = arguments.get_str("button", "left");
+                    const int64_t count = arguments.get_int("count", 1);
+                    if (btn == "right") arguments["action"] = "right_click";
+                    else if (btn == "middle") arguments["action"] = "middle_click";
+                    else if (count == 2) arguments["action"] = "double_click";
+                    else if (count >= 3) arguments["action"] = "triple_click";
+                    else arguments["action"] = "left_click";
+                }
+            } else if (name == "computer_set_value") {
+                arguments["action"] = "set_value";
+            } else if (name == "computer_type_text") {
+                arguments["action"] = "type";
+            } else if (name == "computer_press_key") {
+                arguments["action"] = "key";
+            } else if (name == "computer_scroll") {
+                arguments["action"] = "scroll";
+            } else if (name == "computer_launch_app") {
+                arguments["action"] = "launch_app";
+            } else if (name == "computer_invoke_menu") {
+                arguments["action"] = "invoke_menu";
+            } else if (name == "computer_activate_window") {
+                arguments["action"] = "activate_window";
+            } else if (name == "computer_verify_state") {
+                arguments["action"] = "verify_state";
+            } else if (name == "computer_run") {
+                arguments["action"] = "run";
+            } else {
+                rpc_send_error(id, -32602, "unknown tool: " + name);
+                return;
+            }
+        }
 
         ToolOutput out;
         if (srv.registry && srv.registry->find("computer") != nullptr) {

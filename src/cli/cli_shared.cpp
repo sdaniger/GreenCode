@@ -57,6 +57,7 @@ std::string format_interval_ms(uint64_t ms) {
 
 std::optional<PermissionMode> parse_mode_strict(std::string_view s) {
     if (s == "ask") return PermissionMode::Ask;
+    if (s == "auto" || s == "approve-for-me") return PermissionMode::AutoApprove;
     if (s == "full" || s == "full-access" || s == "auto-approve" || s == "yolo") return PermissionMode::Full;
     if (s == "plan") return PermissionMode::Plan;
     if (s == "readonly" || s == "read-only") return PermissionMode::ReadOnly;
@@ -131,6 +132,7 @@ void log_event_stderr(const Event& ev, bool include_text_deltas) {
         case Event::Kind::UsageUpdate:
         case Event::Kind::UsageAux:
         case Event::Kind::PlanUpdate:  // desktop-only live plan
+        case Event::Kind::SubagentUpdate:  // desktop-only live subagent card
         case Event::Kind::UserMessageCommitted:
         case Event::Kind::Done:
             break;

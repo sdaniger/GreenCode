@@ -20,7 +20,8 @@ namespace fs = std::filesystem;
 const char* kSafeTools[] = {"read", "write", "edit", "glob", "grep", "ls", "git_status", "git_diff",
                             "search_threads", "wait_thread", "stop_thread", "queue_list", "queue_add",
                             "queue_remove", "queue_edit", "queue_clear", "queue_steer", "workflow_runs",
-                            "workflow_questions", "workflow_approve", "workflow_cancel"};
+                            "workflow_questions", "workflow_approve", "workflow_cancel",
+                            "spawn_subagent"};
 
 struct McpToolEntry {
     ToolDef def;
@@ -438,7 +439,7 @@ std::optional<std::string> resolve_queue_thread(const Json& args, const std::str
 
 struct QueueView {
     SessionMeta meta;
-    std::vector<std::string> effective;  // persisted queue + pending commands applied in file order
+    std::vector<QueuedTurn> effective;  // persisted queue + pending commands applied in file order
     std::vector<QueueCommand> pending;
     QueueApplyResult preview;
     bool running = false;
@@ -476,7 +477,7 @@ ToolOutput post_or_apply_queue_command(const std::string& tool, const std::strin
     auto meta = store.load_meta(id);
     if (!meta.ok) return ToolOutput{tool + ": " + meta.err, true};
     const std::vector<QueueCommand> commands = consume_queue_commands(id);
-    std::vector<std::string> queue = meta.value().queue;
+    auto queue = meta.value().queue;
     QueueApplyResult applied = apply_queue_commands(queue, commands, /*turn_running=*/false);
     if (applied.changed) {
         meta.value().queue = std::move(queue);
@@ -504,8 +505,12 @@ ToolOutput native_queue_list(const Json& args) {
     if (view.effective.empty()) {
         out += "(queue is empty)\n";
     } else {
-        for (size_t i = 0; i < view.effective.size(); ++i)
-            out += std::to_string(i + 1) + ". " + view.effective[i] + "\n";
+        for (size_t i = 0; i < view.effective.size(); ++i) {
+            out += std::to_string(i + 1) + ". " + view.effective[i].text;
+            if (!view.effective[i].images.empty())
+                out += " [" + std::to_string(view.effective[i].images.size()) + " image(s)]";
+            out += "\n";
+        }
     }
     if (!view.pending.empty()) {
         out += "pending commands (already reflected in the list above; the owning app applies them in file order):\n";
@@ -681,6 +686,80 @@ ToolOutput native_workflow_cancel(const Json& args) {
                       false};
 }
 
+ToolOutput native_spawn_subagent(const Json& args, const fs::path& cwd, const Config& cfg) {
+    const std::string prompt = args.get_str("prompt", args.get_str("task"));
+    if (prompt.empty()) return ToolOutput{"spawn_subagent: missing 'prompt'", true, {}};
+    Config child_cfg = cfg;
+    const int64_t depth = child_cfg.raw_extra.get_int("_delegate_depth", 0);
+    if (depth > 0) return ToolOutput{"spawn_subagent: nested calls are not allowed", true, {}};
+    child_cfg.raw_extra["_delegate_depth"] = Json(static_cast<int64_t>(depth + 1));
+
+    std::string backend = args.get_str("backend", args.get_str("harness"));
+    std::string model = args.get_str("model");
+    if (backend == "claude-code" || backend == "claude_code") backend = "claude";
+    else if (backend == "mistral" || backend == "mistral-vibe") backend = "vibe";
+    if (backend.empty() && !model.empty()) {
+        if (auto bs = child_cfg.backend_spec(model)) {
+            backend = bs->first;
+            model = bs->second;
+        }
+    }
+    if (backend.empty()) backend = "native";
+    if (backend == "native" && model.empty()) {
+        model = child_cfg.subagent_model.value_or(child_cfg.model);
+    }
+
+    const std::string role = args.get_str("role", args.get_str("description", "Subagent"));
+    SessionMeta child_meta = SessionMeta::create_new(cwd, model, backend);
+    child_meta.title = "Subagent: " + role;
+    child_meta.mode = child_cfg.mode;
+    auto store = std::make_shared<SessionStore>();
+    AgentSession child(child_cfg, child_meta, store);
+    auto started = child.send_prompt(prompt);
+    if (!started) return ToolOutput{"spawn_subagent: " + started.err, true, {}};
+
+    uint32_t steps = 0;
+    bool had_error = false;
+    while (child.is_running()) {
+        for (const auto& ev : child.events().drain()) {
+            if (ev.kind == Event::Kind::ToolStart) ++steps;
+            else if (ev.kind == Event::Kind::Error) had_error = true;
+            else if (ev.kind == Event::Kind::PermissionRequest && ev.permission_reply) {
+                ev.permission_reply->set_value(Decision::Deny);
+            } else if (ev.kind == Event::Kind::QuestionRequest && ev.question_reply) {
+                try { ev.question_reply->set_value(""); } catch (const std::future_error&) {}
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    child.wait_idle();
+    for (const auto& ev : child.events().drain()) {
+        if (ev.kind == Event::Kind::ToolStart) ++steps;
+        else if (ev.kind == Event::Kind::Error) had_error = true;
+    }
+
+    std::string answer;
+    const auto msgs = child.messages();
+    for (auto it = msgs.rbegin(); it != msgs.rend(); ++it) {
+        if (it->role != Role::Assistant) continue;
+        for (const auto& b : it->content) {
+            if (b.kind != Block::Kind::Text || b.text.empty()) continue;
+            if (!answer.empty()) answer += "\n";
+            answer += b.text;
+        }
+        if (!answer.empty()) break;
+    }
+    if (answer.empty()) {
+        answer = had_error ? "Subagent failed without a textual response"
+                           : "Subagent completed without a textual response";
+    }
+    std::string safe_role = role;
+    std::replace(safe_role.begin(), safe_role.end(), ' ', '_');
+    std::string hdr = "[subagent session=" + child_meta.id + " harness=" + backend +
+                      " role=" + safe_role + " steps=" + std::to_string(steps) + " branch=]\n";
+    return ToolOutput{hdr + answer, had_error, {}};
+}
+
 ToolOutput call_native_tool(const std::string& name, const Json& args, const fs::path& cwd,
                             const Config& cfg) {
     if (name == "read") return native_read(args, cwd);
@@ -704,6 +783,7 @@ ToolOutput call_native_tool(const std::string& name, const Json& args, const fs:
     if (name == "workflow_questions") return native_workflow_questions(args);
     if (name == "workflow_approve") return native_workflow_approve(args, cfg);
     if (name == "workflow_cancel") return native_workflow_cancel(args);
+    if (name == "spawn_subagent") return native_spawn_subagent(args, cwd, cfg);
     return ToolOutput{"unknown tool: " + name, true};
 }
 
@@ -913,6 +993,18 @@ ToolDef native_definition(const std::string& name) {
                 {"reason", prop_schema("string", "Optional cancellation reason")}
             })},
             {"required", json_arr({"id"})}
+        });
+    } else if (name == "spawn_subagent") {
+        d.description = "Spawn a GreenCode subagent on another harness (e.g. claude, codex, gemini, vibe, opencode, pi, hermes, native) and return its answer with session link metadata.";
+        d.schema = json_obj({
+            {"type", "object"},
+            {"properties", json_obj({
+                {"prompt", prop_schema("string", "Self-contained prompt for the subagent")},
+                {"role", prop_schema("string", "Short display role/title shown in chat")},
+                {"backend", prop_schema("string", "Target harness name (native, claude, codex, gemini, vibe, opencode, pi, hermes)")},
+                {"model", prop_schema("string", "Optional model override; omit for external harness defaults")}
+            })},
+            {"required", json_arr({"prompt"})}
         });
     } else {
         d.description = "Workspace tool.";
