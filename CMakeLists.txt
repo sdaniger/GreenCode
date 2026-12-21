@@ -236,6 +236,7 @@ set(GREENCODE_UI_SOURCES
     src/ui/shell/rail.cpp
     src/ui/shell/sidebar.cpp
     src/ui/shell/palette.cpp
+    src/ui/shell/capture_scene.cpp
     src/ui/shell/toasts.cpp
     src/ui/shell/shortcuts_modal.cpp
     src/ui/chat/markdown.cpp

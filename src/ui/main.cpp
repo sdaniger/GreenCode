@@ -704,6 +704,10 @@ int main(int argc, char* argv[]) {
     win_cfg.title = "GreenCode";
     win_cfg.width = 1440.f;
     win_cfg.height = 900.f;
+    if (const char* width = std::getenv("GREENCODE_CAPTURE_WIDTH");
+        width && std::getenv("GREENCODE_DUMP_FRAME")) {
+        win_cfg.width = std::max(680.f, std::strtof(width, nullptr));
+    }
     // Narrow windows (~700px) are supported: the shell switches the right
     // dock to an overlay and compacts the top strip instead of clipping.
     win_cfg.min_width = 680.f;
@@ -788,6 +792,10 @@ int main(int argc, char* argv[]) {
         if (arg.rfind("greencode://", 0) == 0) {
             state.open_link(arg);
         }
+    }
+    if (const char* scene = std::getenv("GREENCODE_CAPTURE_SCENE");
+        scene && std::getenv("GREENCODE_DUMP_FRAME")) {
+        load_capture_scene(state, scene);
     }
     std::filesystem::path synced_cwd = state.active_cwd;
     inspector.set_cwd(synced_cwd);

@@ -170,6 +170,10 @@ struct SideChatComposerRequest {
     std::string composer_text;
 };
 
+class AppState;
+// Developer capture only (scripts/ui_capture.sh); see capture_scene.cpp.
+void load_capture_scene(AppState& st, std::string_view scene);
+
 class AppState {
 public:
     AppState(Config cfg, std::shared_ptr<SessionStore> store, PlatformWindow* window);
