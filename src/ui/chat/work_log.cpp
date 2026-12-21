@@ -219,7 +219,7 @@ static void render_plan_card(IRenderer& r, ChatCtx& ctx, const std::vector<PlanS
         const float isz = 13.f;
         const Rect icon{card.x + 14.f, y + (kPlanStepH - isz) * 0.5f, isz, isz};
         if (s.state == PlanStep::State::Active)
-            r.draw_icon(IconId::Spinner, icon, tk.text_secondary, ctx.anim_t * 7.f);
+            r.draw_icon(IconId::Spinner, icon, tk.text_secondary, ctx.anim_t * 1.6f);
         else if (s.state == PlanStep::State::Done)
             r.draw_icon(IconId::Check, icon, tk.text_tertiary);
         else
@@ -316,7 +316,7 @@ void render_work_log(IRenderer& r, ChatCtx& ctx, TranscriptTurn& t, const TurnLa
             bool group_running = false;
             for (size_t k = row.i; k < row.i + row.n; ++k) group_running |= t.work_logs[k].running;
             if (group ? group_running : e.running)
-                r.draw_icon(IconId::Spinner, icon, tk.text_tertiary, ctx.anim_t * 7.f);
+                r.draw_icon(IconId::Spinner, icon, tk.text_tertiary, ctx.anim_t * 1.6f);
             else if (!group && e.is_error)
                 r.draw_icon(IconId::Close, icon, tk.destructive);
             else

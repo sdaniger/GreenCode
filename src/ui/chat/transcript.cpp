@@ -206,7 +206,7 @@ void render_thinking(IRenderer& r, ChatCtx& ctx, TranscriptTurn& t, size_t idx, 
         float x = origin.x + 2.f;
         const float icon = 13.f;
         if (live) {
-            r.draw_icon(IconId::Spinner, Rect{x, cy - icon * 0.5f, icon, icon}, tk.purple, ctx.anim_t * 7.f);
+            r.draw_icon(IconId::Spinner, Rect{x, cy - icon * 0.5f, icon, icon}, tk.purple, ctx.anim_t * 1.6f);
         } else {
             r.draw_icon(IconId::Sparkles, Rect{x, cy - icon * 0.5f, icon, icon}, tk.purple);
         }

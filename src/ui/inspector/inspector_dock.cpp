@@ -96,7 +96,7 @@ void render_plan(IRenderer& r, AppState& state, Rect area) {
         const PlanStep& s = steps[i];
         const Rect icon{x, y + 1.f, 13.f, 13.f};
         if (s.state == PlanStep::State::Active)
-            r.draw_icon(IconId::Spinner, icon, th.text_secondary, r.animation_time() * 7.f);
+            r.draw_icon(IconId::Spinner, icon, th.text_secondary, r.animation_time() * 1.6f);
         else if (s.state == PlanStep::State::Done)
             r.draw_icon(IconId::Check, icon, th.text_tertiary);
         else

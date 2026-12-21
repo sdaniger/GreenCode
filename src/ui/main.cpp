@@ -654,12 +654,13 @@ int main(int argc, char* argv[]) {
     using namespace greencode::ui;
 
     // Finder launches get PATH=/usr/bin:/bin; add the dirs harness CLIs install into
-    // so spawned backends resolve like they do in a shell.
+    // so spawned backends resolve like they do in a shell. ~/.opencode/bin goes first:
+    // OpenCode's own install takes precedence over generic fallbacks like ~/.local/bin.
     if (const char* home = std::getenv("HOME")) {
         const char* old_path = std::getenv("PATH");
         std::string h(home);
-        std::string path = h + "/.local/bin:/opt/homebrew/bin:/usr/local/bin:" + h +
-                           "/.opencode/bin:" + h + "/.bun/bin:" + (old_path ? old_path : "/usr/bin:/bin");
+        std::string path = h + "/.opencode/bin:" + h + "/.local/bin:/opt/homebrew/bin:/usr/local/bin:" + h +
+                           "/.bun/bin:" + (old_path ? old_path : "/usr/bin:/bin");
         setenv("PATH", path.c_str(), 1);
     }
 

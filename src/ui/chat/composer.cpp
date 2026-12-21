@@ -2160,7 +2160,7 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
         const Rect chip = ctx.tasks_chip_rect;
         r.push_quad(chip, tk.foreground.with_alpha(0.05f), chip.h * 0.5f);
         r.draw_icon(IconId::Spinner, Rect{chip.x + 10.f, chip.y + (chip.h - 12.f) * 0.5f, 12.f, 12.f},
-                    tk.text_secondary, ctx.anim_t * 7.f);
+                    tk.text_secondary, ctx.anim_t * 1.6f);
         draw_text(r, ctx.tasks_chip_label, chip.x + 29.f,
                   chip.y + (chip.h - nat_line_h(r, metrics::TEXT_UI_SM, FontStyle::Ui)) * 0.5f,
                   metrics::TEXT_UI_SM, tk.foreground, FontStyle::Ui);
