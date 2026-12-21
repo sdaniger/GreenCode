@@ -70,12 +70,22 @@ struct OrchestrationPlan {
         std::string reviewer_model = {},
         IsolationMode isolation = IsolationMode::PerTaskWorktree);
 
-    // Synara multi-harness / multi-model parallel fan-out + synthesizer
+    static OrchestrationPlan make_pipeline_with_backends(
+        std::filesystem::path repo_cwd,
+        std::string goal,
+        std::pair<std::string, std::string> planner_target,
+        std::pair<std::string, std::string> worker_target,
+        std::pair<std::string, std::string> reviewer_target,
+        IsolationMode isolation = IsolationMode::PerTaskWorktree);
+
+    // Synara multi-harness / multi-model parallel fan-out + optional synthesizer
     static OrchestrationPlan make_fanout(
         std::filesystem::path repo_cwd,
         std::string goal,
         std::vector<std::pair<std::string, std::string>> backend_models,
-        IsolationMode isolation = IsolationMode::PerTaskWorktree);
+        IsolationMode isolation = IsolationMode::PerTaskWorktree,
+        bool include_synthesizer = true,
+        std::pair<std::string, std::string> synth_target = {});
 };
 
 struct TaskRunState {
@@ -149,6 +159,8 @@ public:
     std::optional<OrchestrationRun> get_run(std::string_view run_id) const;
     std::vector<OrchestrationRun> list_runs() const;
     void cancel_run(std::string_view run_id);
+    bool remove_run(std::string_view run_id);
+    size_t clear_finished_runs();
     Result<void> cleanup_run_worktrees(std::string_view run_id, bool force = true);
     void wait_all();
 
@@ -175,7 +187,8 @@ private:
         const std::string& resolved_prompt,
         const std::atomic<bool>& cancel_flag,
         std::string& out_session_id,
-        const std::string& run_id);
+        const std::string& run_id,
+        const std::function<void(const std::string&)>& on_session_created = {});
 
     void save_run_locked(const OrchestrationRun& run);
     void notify_progress(const OrchestrationRun& run);

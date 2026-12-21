@@ -223,6 +223,22 @@ Result<Config> Config::load_from(const std::filesystem::path& path) {
         cfg.update_repo = root.get_str("update_repo");
     }
     cfg.theme = root.get_str("theme", cfg.theme);
+    cfg.color_theme = root.get_str("color_theme", cfg.color_theme);
+    cfg.accent_color = root.get_str("accent_color", cfg.accent_color);
+    if (cfg.accent_color != "theme" && cfg.accent_color != "ember" &&
+        cfg.accent_color != "emerald" && cfg.accent_color != "ocean" &&
+        cfg.accent_color != "violet" && cfg.accent_color != "rose" &&
+        cfg.accent_color != "amber" && cfg.accent_color != "monochrome") {
+        cfg.accent_color = "theme";
+    }
+    cfg.glass_style = root.get_str("glass_style", cfg.glass_style);
+    if (cfg.glass_style != "solid" && cfg.glass_style != "frosted" &&
+        cfg.glass_style != "liquid") {
+        cfg.glass_style = "frosted";
+    }
+    cfg.ambient_glow = root.get_bool("ambient_glow", cfg.ambient_glow);
+    cfg.ui_language = root.get_str("ui_language", cfg.ui_language);
+    if (cfg.ui_language != "en" && cfg.ui_language != "ja") cfg.ui_language = "en";
     cfg.mode = permission_mode_from_str(root.get_str("mode", "ask"));
     cfg.max_tokens = static_cast<uint32_t>(root.get_int("max_tokens", cfg.max_tokens));
     cfg.max_tool_calls = static_cast<uint32_t>(root.get_int("max_tool_calls", cfg.max_tool_calls));
@@ -231,8 +247,14 @@ Result<Config> Config::load_from(const std::filesystem::path& path) {
     cfg.compaction_mid_turn = root.get_bool("compaction_mid_turn", cfg.compaction_mid_turn);
     cfg.compaction_method = root.get_str("compaction_method", cfg.compaction_method);
     cfg.old_read_previews = root.get_bool("old_read_previews", cfg.old_read_previews);
+    // Follow-up defaults changed from queue to steer in schema version 1.
+    // Legacy files (no follow_up_version) get migrated once; an explicit
+    // `greencode config set follow_up ...` or Settings toggle writes the
+    // marker so the user's choice sticks.
+    const int64_t follow_up_version = root.get_int("follow_up_version", 0);
     cfg.follow_up = root.get_str("follow_up", cfg.follow_up);
-    if (cfg.follow_up != "queue" && cfg.follow_up != "steer") cfg.follow_up = "queue";
+    if (cfg.follow_up != "queue" && cfg.follow_up != "steer") cfg.follow_up = "steer";
+    if (follow_up_version < 1 && cfg.follow_up == "queue") cfg.follow_up = "steer";
     cfg.no_tools = root.get_bool("no_tools", cfg.no_tools);
     cfg.context_files = root.get_bool("context_files", cfg.context_files);
     cfg.skills_enabled = root.get_bool("skills_enabled", cfg.skills_enabled);
@@ -449,6 +471,11 @@ Result<void> Config::save_to(const std::filesystem::path& path) const {
     else erase_key("append_system_prompt");
     if (update_repo) root["update_repo"] = *update_repo; else erase_key("update_repo");
     root["theme"] = theme;
+    root["color_theme"] = color_theme;
+    root["accent_color"] = accent_color;
+    root["glass_style"] = glass_style;
+    root["ambient_glow"] = ambient_glow;
+    root["ui_language"] = ui_language;
     root["mode"] = permission_mode_to_str(mode);
     root["max_tokens"] = static_cast<int64_t>(max_tokens);
     root["max_tool_calls"] = static_cast<int64_t>(max_tool_calls);
@@ -458,6 +485,7 @@ Result<void> Config::save_to(const std::filesystem::path& path) const {
     root["compaction_method"] = compaction_method;
     root["old_read_previews"] = old_read_previews;
     root["follow_up"] = follow_up;
+    root["follow_up_version"] = static_cast<int64_t>(1);
     root["no_tools"] = no_tools;
     root["context_files"] = context_files;
     root["skills_enabled"] = skills_enabled;
@@ -740,6 +768,27 @@ const std::vector<HarnessDef>& harness_defs() {
          "https://github.com/mistralai/mistral-vibe"},
         {"hermes", "Hermes", "hermes", P::CliStream, {"hermes"}, "hermes setup",
          "https://github.com/NousResearch/hermes-agent"},
+        {"kiro", "Kiro", "kiro-cli", P::Acp, {"kiro-cli", "acp"}, "kiro-cli login",
+         "https://kiro.dev/docs/cli/"},
+        {"copilot", "GitHub Copilot", "copilot", P::Acp, {"copilot", "--acp"},
+         "copilot auth login",
+         "https://docs.github.com/en/copilot/how-tos/use-copilot-agents/use-copilot-cli"},
+        {"gemini-cli", "Gemini CLI", "gemini", P::Acp, {"gemini", "--experimental-acp"},
+         "gemini", "https://github.com/google-gemini/gemini-cli"},
+        {"fx", "fx", "fx", P::Acp, {"fx", "acp"}, "fx",
+         "https://github.com/pingdotgg/t3code"},
+        {"goose", "Goose", "goose", P::Acp, {"goose", "acp"}, "goose configure",
+         "https://block.github.io/goose/docs/quickstart/"},
+        {"auggie", "Augment (Auggie)", "auggie", P::Acp, {"auggie", "--acp"}, "auggie login",
+         "https://docs.augmentcode.com/cli/overview"},
+        {"cline", "Cline CLI", "cline", P::Acp, {"cline", "--acp"}, "cline auth",
+         "https://docs.cline.bot/cline-cli/overview"},
+        {"qwen-code", "Qwen Code", "qwen", P::Acp, {"qwen", "--experimental-acp"}, "qwen",
+         "https://github.com/QwenLM/qwen-code"},
+        {"amp", "Amp", "amp", P::Acp, {"amp", "acp"}, "amp login",
+         "https://ampcode.com/manual"},
+        {"dsh", "DeepSeek Harness (DSH)", "dsh", P::Acp, {"dsh", "acp"}, "dsh",
+         "https://github.com/deepseek-ai/dsh"},
     };
     return defs;
 }
@@ -752,39 +801,123 @@ const HarnessDef* find_harness(std::string_view name) {
 
 const std::vector<ApiProviderDef>& api_provider_defs() {
     using W = WireKind;
+    using C = ProviderCategory;
     static const std::vector<ApiProviderDef> defs = {
+        // --- Cloud (12) ---
         {"anthropic", "Anthropic", W::Anthropic, "https://api.anthropic.com", "ANTHROPIC_API_KEY",
-         "https://console.anthropic.com/settings/keys"},
+         "https://console.anthropic.com/settings/keys", C::Cloud, "CLAUDE_API_KEY"},
         {"openai", "OpenAI", W::OpenAI, "https://api.openai.com/v1", "OPENAI_API_KEY",
-         "https://platform.openai.com/api-keys"},
+         "https://platform.openai.com/api-keys", C::Cloud, ""},
         {"google", "Google Gemini", W::Gemini, "https://generativelanguage.googleapis.com/v1beta",
-         "GEMINI_API_KEY", "https://aistudio.google.com/apikey"},
+         "GEMINI_API_KEY", "https://aistudio.google.com/apikey", C::Cloud, "GOOGLE_API_KEY"},
         {"mistral", "Mistral", W::Mistral, "https://api.mistral.ai/v1", "MISTRAL_API_KEY",
-         "https://console.mistral.ai/api-keys"},
-        {"xai", "xAI", W::OpenAI, "https://api.x.ai/v1", "XAI_API_KEY", "https://console.x.ai"},
+         "https://console.mistral.ai/api-keys", C::Cloud, ""},
+        {"xai", "xAI", W::OpenAI, "https://api.x.ai/v1", "XAI_API_KEY", "https://console.x.ai",
+         C::Cloud, ""},
         {"deepseek", "DeepSeek", W::OpenAI, "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY",
-         "https://platform.deepseek.com/api_keys"},
-        {"groq", "Groq", W::OpenAI, "https://api.groq.com/openai/v1", "GROQ_API_KEY",
-         "https://console.groq.com/keys"},
-        {"openrouter", "OpenRouter", W::OpenAI, "https://openrouter.ai/api/v1",
-         "OPENROUTER_API_KEY", "https://openrouter.ai/keys"},
-        {"together", "Together AI", W::OpenAI, "https://api.together.xyz/v1", "TOGETHER_API_KEY",
-         "https://api.together.ai/settings/api-keys"},
-        {"fireworks", "Fireworks", W::OpenAI, "https://api.fireworks.ai/inference/v1",
-         "FIREWORKS_API_KEY", "https://fireworks.ai/account/api-keys"},
-        {"cerebras", "Cerebras", W::OpenAI, "https://api.cerebras.ai/v1", "CEREBRAS_API_KEY",
-         "https://cloud.cerebras.ai"},
+         "https://platform.deepseek.com/api_keys", C::Cloud, ""},
+        {"cohere", "Cohere", W::OpenAI, "https://api.cohere.ai/compatibility/v1", "COHERE_API_KEY",
+         "https://dashboard.cohere.com/api-keys", C::Cloud, ""},
+        {"perplexity", "Perplexity", W::OpenAI, "https://api.perplexity.ai", "PERPLEXITY_API_KEY",
+         "https://www.perplexity.ai/settings/api", C::Cloud, ""},
+        {"azure", "Azure OpenAI", W::OpenAI, "https://YOUR-RESOURCE.openai.azure.com/openai/v1",
+         "AZURE_OPENAI_API_KEY", "https://portal.azure.com", C::Cloud, "AZURE_API_KEY"},
+        {"bedrock", "Amazon Bedrock", W::OpenAI,
+         "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1", "AWS_BEARER_TOKEN_BEDROCK",
+         "https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys.html", C::Cloud,
+         "BEDROCK_API_KEY"},
+        {"vertex", "Google Vertex AI", W::OpenAI,
+         "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/PROJECT/locations/us-central1/endpoints/openapi",
+         "VERTEX_API_KEY",
+         "https://cloud.google.com/vertex-ai/generative-ai/docs/multimodal/call-vertex-using-openai-library",
+         C::Cloud, "GOOGLE_CLOUD_API_KEY"},
+        {"github-models", "GitHub Models", W::OpenAI, "https://models.inference.ai.azure.com",
+         "GITHUB_TOKEN", "https://github.com/marketplace/models", C::Cloud, "GITHUB_MODELS_TOKEN"},
+
+        // --- Asia Frontier / DSH pi-ai labs (8) ---
         {"moonshot", "Moonshot (Kimi)", W::OpenAI, "https://api.moonshot.ai/v1", "MOONSHOT_API_KEY",
-         "https://platform.moonshot.ai/console/api-keys"},
+         "https://platform.moonshot.ai/console/api-keys", C::AsiaFrontier, ""},
         {"zai", "Z.ai (GLM)", W::OpenAI, "https://api.z.ai/api/paas/v4", "ZAI_API_KEY",
-         "https://z.ai/manage-apikey/apikey-list"},
-        {"ollama", "Ollama (local)", W::OpenAI, "http://localhost:11434/v1", "", "https://ollama.com/download"},
+         "https://z.ai/manage-apikey/apikey-list", C::AsiaFrontier, "ZHIPU_API_KEY"},
+        {"dashscope", "Alibaba DashScope (Qwen)", W::OpenAI,
+         "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "DASHSCOPE_API_KEY",
+         "https://dashscope.console.aliyun.com/apiKey", C::AsiaFrontier, "QWEN_API_KEY"},
+        {"minimax", "MiniMax", W::OpenAI, "https://api.minimax.io/v1", "MINIMAX_API_KEY",
+         "https://platform.minimax.io/user-center/basic-information/interface-key",
+         C::AsiaFrontier, ""},
+        {"siliconflow", "SiliconFlow", W::OpenAI, "https://api.siliconflow.cn/v1",
+         "SILICONFLOW_API_KEY", "https://cloud.siliconflow.cn/account/ak", C::AsiaFrontier, ""},
+        {"volcengine", "Volcengine Ark (Doubao)", W::OpenAI,
+         "https://ark.cn-beijing.volces.com/api/v3", "ARK_API_KEY",
+         "https://console.volcengine.com/ark", C::AsiaFrontier, "VOLCENGINE_API_KEY"},
+        {"stepfun", "StepFun", W::OpenAI, "https://api.stepfun.com/v1", "STEPFUN_API_KEY",
+         "https://platform.stepfun.com/interface-key", C::AsiaFrontier, ""},
+        {"baichuan", "Baichuan", W::OpenAI, "https://api.baichuan-ai.com/v1", "BAICHUAN_API_KEY",
+         "https://platform.baichuan-ai.com/console/apikey", C::AsiaFrontier, ""},
+
+        // --- Gateways & Fast Inference (17) ---
+        {"openrouter", "OpenRouter", W::OpenAI, "https://openrouter.ai/api/v1",
+         "OPENROUTER_API_KEY", "https://openrouter.ai/keys", C::Gateway, ""},
+        {"groq", "Groq", W::OpenAI, "https://api.groq.com/openai/v1", "GROQ_API_KEY",
+         "https://console.groq.com/keys", C::Gateway, ""},
+        {"together", "Together AI", W::OpenAI, "https://api.together.xyz/v1", "TOGETHER_API_KEY",
+         "https://api.together.ai/settings/api-keys", C::Gateway, ""},
+        {"fireworks", "Fireworks", W::OpenAI, "https://api.fireworks.ai/inference/v1",
+         "FIREWORKS_API_KEY", "https://fireworks.ai/account/api-keys", C::Gateway, ""},
+        {"cerebras", "Cerebras", W::OpenAI, "https://api.cerebras.ai/v1", "CEREBRAS_API_KEY",
+         "https://cloud.cerebras.ai", C::Gateway, ""},
+        {"sambanova", "SambaNova", W::OpenAI, "https://api.sambanova.ai/v1", "SAMBANOVA_API_KEY",
+         "https://cloud.sambanova.ai/apis", C::Gateway, ""},
+        {"nvidia", "NVIDIA NIM", W::OpenAI, "https://integrate.api.nvidia.com/v1", "NVIDIA_API_KEY",
+         "https://build.nvidia.com/explore/discover", C::Gateway, ""},
+        {"huggingface", "Hugging Face", W::OpenAI, "https://router.huggingface.co/v1", "HF_TOKEN",
+         "https://huggingface.co/settings/tokens", C::Gateway, "HUGGINGFACE_API_KEY"},
+        {"vercel", "Vercel AI Gateway", W::OpenAI, "https://ai-gateway.vercel.sh/v1",
+         "AI_GATEWAY_API_KEY", "https://vercel.com/docs/ai-gateway", C::Gateway,
+         "VERCEL_AI_GATEWAY_API_KEY"},
+        {"cloudflare", "Cloudflare AI Gateway", W::OpenAI,
+         "https://gateway.ai.cloudflare.com/v1/ACCOUNT/GATEWAY/compat", "CLOUDFLARE_API_KEY",
+         "https://developers.cloudflare.com/ai-gateway/", C::Gateway, ""},
+        {"nebius", "Nebius AI Studio", W::OpenAI, "https://api.studio.nebius.com/v1",
+         "NEBIUS_API_KEY", "https://studio.nebius.ai/settings/api-keys", C::Gateway, ""},
+        {"novita", "Novita AI", W::OpenAI, "https://api.novita.ai/v3/openai", "NOVITA_API_KEY",
+         "https://novita.ai/settings/key-management", C::Gateway, ""},
+        {"deepinfra", "DeepInfra", W::OpenAI, "https://api.deepinfra.com/v1/openai",
+         "DEEPINFRA_API_KEY", "https://deepinfra.com/dash/api_keys", C::Gateway, ""},
+        {"venice", "Venice AI", W::OpenAI, "https://api.venice.ai/api/v1", "VENICE_API_KEY",
+         "https://venice.ai/settings/api", C::Gateway, ""},
+        {"chutes", "Chutes", W::OpenAI, "https://llm.chutes.ai/v1", "CHUTES_API_KEY",
+         "https://chutes.ai", C::Gateway, ""},
+        {"baseten", "Baseten", W::OpenAI, "https://inference.baseten.co/v1", "BASETEN_API_KEY",
+         "https://app.baseten.co/settings/api_keys", C::Gateway, ""},
+        {"litellm", "LiteLLM Proxy", W::OpenAI, "http://127.0.0.1:4000/v1", "LITELLM_API_KEY",
+         "https://docs.litellm.ai/docs/simple_proxy", C::Gateway, ""},
+
+        // --- Local Runtimes (5, no key required) ---
+        {"ollama", "Ollama (local)", W::OpenAI, "http://localhost:11434/v1", "",
+         "https://ollama.com/download", C::Local, ""},
+        {"lmstudio", "LM Studio (local)", W::OpenAI, "http://127.0.0.1:1234/v1", "",
+         "https://lmstudio.ai/download", C::Local, ""},
+        {"llamacpp", "llama.cpp (local)", W::OpenAI, "http://127.0.0.1:8080/v1", "",
+         "https://github.com/ggml-org/llama.cpp", C::Local, ""},
+        {"vllm", "vLLM (local)", W::OpenAI, "http://127.0.0.1:8000/v1", "",
+         "https://docs.vllm.ai/en/latest/serving/openai_compatible_server.html", C::Local, ""},
+        {"localai", "LocalAI (local)", W::OpenAI, "http://127.0.0.1:8080/v1", "",
+         "https://localai.io/basics/getting_started/", C::Local, ""},
     };
     return defs;
 }
 
 const ApiProviderDef* find_api_provider(std::string_view name) {
     if (name == "gemini") name = "google";
+    else if (name == "qwen") name = "dashscope";
+    else if (name == "zhipu") name = "zai";
+    else if (name == "kimi") name = "moonshot";
+    else if (name == "ark") name = "volcengine";
+    else if (name == "hf") name = "huggingface";
+    else if (name == "github") name = "github-models";
+    else if (name == "lm-studio") name = "lmstudio";
+    else if (name == "llama.cpp") name = "llamacpp";
     for (const auto& d : api_provider_defs())
         if (name == d.name) return &d;
     return nullptr;
@@ -952,10 +1085,11 @@ HarnessSettings Config::default_harness_settings(std::string_view harness_id) {
     if (harness_id == "claude" || harness_id == "anthropic") {
         hs.context_window = 1000000;
         hs.max_tokens = 32768;
-    } else if (harness_id == "codex" || harness_id == "openai") {
+    } else if (harness_id == "codex" || harness_id == "openai" || harness_id == "azure") {
         hs.context_window = 400000;
         hs.max_tokens = 32768;
-    } else if (harness_id == "gemini" || harness_id == "google" || harness_id == "antigravity") {
+    } else if (harness_id == "gemini" || harness_id == "gemini-cli" || harness_id == "google" ||
+               harness_id == "vertex" || harness_id == "antigravity") {
         hs.context_window = 1000000;
         hs.max_tokens = 65536;
     } else if (harness_id == "cursor") {
@@ -965,7 +1099,10 @@ HarnessSettings Config::default_harness_settings(std::string_view harness_id) {
         hs.context_window = 256000;
         hs.max_tokens = 16384;
     } else if (harness_id == "opencode" || harness_id == "pi" || harness_id == "omp" ||
-               harness_id == "droid" || harness_id == "devin") {
+               harness_id == "droid" || harness_id == "devin" || harness_id == "kiro" ||
+               harness_id == "copilot" || harness_id == "fx" || harness_id == "goose" ||
+               harness_id == "auggie" || harness_id == "cline" || harness_id == "qwen-code" ||
+               harness_id == "amp" || harness_id == "dsh") {
         hs.context_window = 256000;
         hs.max_tokens = 16384;
         hs.effort = "medium";
@@ -977,11 +1114,24 @@ HarnessSettings Config::default_harness_settings(std::string_view harness_id) {
         hs.context_window = 256000;
         hs.max_tokens = 16384;
         hs.effort = "medium";
+    } else if (harness_id == "minimax") {
+        hs.context_window = 1000000;
+        hs.max_tokens = 16384;
+        hs.effort = "medium";
+    } else if (harness_id == "dashscope" || harness_id == "moonshot" || harness_id == "zai") {
+        hs.context_window = 262144;
+        hs.max_tokens = 16384;
+        hs.effort = "medium";
+    } else if (harness_id == "cohere" || harness_id == "perplexity" || harness_id == "bedrock") {
+        hs.context_window = 200000;
+        hs.max_tokens = 16384;
+        hs.effort = "medium";
     } else if (harness_id == "deepseek") {
         hs.context_window = 128000;
         hs.max_tokens = 8192;
         hs.effort = "medium";
-    } else if (harness_id == "ollama") {
+    } else if (harness_id == "ollama" || harness_id == "lmstudio" || harness_id == "llamacpp" ||
+               harness_id == "vllm" || harness_id == "localai") {
         hs.context_window = 32768;
         hs.max_tokens = 8192;
         hs.effort = "medium";
@@ -998,10 +1148,26 @@ uint64_t Config::default_context_window_for(std::string_view harness_id, std::st
         std::string lo(model_id);
         for (char& c : lo) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 
+        auto has_token = [&](std::string_view tok) {
+            size_t pos = 0;
+            while ((pos = lo.find(tok, pos)) != std::string::npos) {
+                const bool left_ok = (pos == 0) || !std::isalnum(static_cast<unsigned char>(lo[pos - 1]));
+                const size_t end = pos + tok.size();
+                const bool right_ok = (end == lo.size()) || !std::isalnum(static_cast<unsigned char>(lo[end]));
+                if (left_ok && right_ok) return true;
+                pos += 1;
+            }
+            return false;
+        };
+        if (has_token("1m") || lo.find("1000k") != std::string::npos) return 1000000;
         if (lo.find("900k") != std::string::npos) return 900000;
+        if (lo.find("400k") != std::string::npos) return 400000;
+        if (lo.find("256k") != std::string::npos) return 256000;
+        if (lo.find("200k") != std::string::npos) return 200000;
 
         if (lo.find("ollama") != std::string::npos || lo.find("llamacpp") != std::string::npos ||
-            lo.find("llama.cpp") != std::string::npos || lo.find("q4_k") != std::string::npos) {
+            lo.find("llama.cpp") != std::string::npos || lo.find("lmstudio") != std::string::npos ||
+            lo.find("localai") != std::string::npos || lo.find("q4_k") != std::string::npos) {
             return 32768;
         }
 
@@ -1019,11 +1185,10 @@ uint64_t Config::default_context_window_for(std::string_view harness_id, std::st
             return 1000000;
         }
 
-        if (lo.find("gpt-6") != std::string::npos || lo.find("gpt-5.6") != std::string::npos ||
-            lo.find("gpt-5.5") != std::string::npos) {
+        if (lo.find("gpt-6") != std::string::npos || lo.find("gpt-5") != std::string::npos) {
             return 400000;
         }
-        if (lo.find("gpt-5") != std::string::npos || lo.find("gpt-4") != std::string::npos ||
+        if (lo.find("gpt-4") != std::string::npos ||
             lo.find("o3") != std::string::npos || lo.find("o4") != std::string::npos) {
             return 200000;
         }
@@ -1035,10 +1200,25 @@ uint64_t Config::default_context_window_for(std::string_view harness_id, std::st
             return 256000;
         }
 
-        if (lo.find("deepseek") != std::string::npos || lo.find("qwen") != std::string::npos ||
-            lo.find("kimi") != std::string::npos || lo.find("glm-") != std::string::npos ||
+        if (lo.find("deepseek-v4") != std::string::npos || lo.find("glm-5") != std::string::npos ||
             lo.find("minimax") != std::string::npos) {
+            return 1000000;
+        }
+        if (lo.find("glm-4") != std::string::npos) return 200000;
+        if (lo.find("kimi") != std::string::npos || lo.find("qwen") != std::string::npos) {
+            return 262144;
+        }
+        if (lo.find("deepseek") != std::string::npos) {
             return 128000;
+        }
+        if (lo.find("command-a") != std::string::npos || lo.find("command-r") != std::string::npos) {
+            return 256000;
+        }
+        if (lo.find("sonar") != std::string::npos) {
+            return 128000;
+        }
+        if (lo.find("doubao") != std::string::npos || lo.find("step-") != std::string::npos) {
+            return 256000;
         }
     }
     return default_harness_settings(harness_id).context_window;
@@ -1063,10 +1243,119 @@ std::string Config::harness_display_name(std::string_view harness_id) {
     return out;
 }
 
+void Config::load_model_context_cache(const std::filesystem::path& cache_file) {
+    std::error_code ec;
+    if (cache_file.empty() || !std::filesystem::exists(cache_file, ec) || ec) return;
+    std::ifstream ifs(cache_file, std::ios::binary);
+    if (!ifs.is_open()) return;
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    const std::string data = ss.str();
+    const size_t n = data.size();
+
+    auto skip_ws = [&](size_t& p) {
+        while (p < n && (data[p] == ' ' || data[p] == '\t' || data[p] == '\r' || data[p] == '\n')) ++p;
+    };
+    auto read_str = [&](size_t& p, std::string& out) -> bool {
+        if (p >= n || data[p] != '"') return false;
+        ++p;
+        out.clear();
+        while (p < n) {
+            const char ch = data[p++];
+            if (ch == '"') return true;
+            if (ch == '\\' && p < n) {
+                const char esc = data[p++];
+                out.push_back(esc);
+            } else {
+                out.push_back(ch);
+            }
+        }
+        return false;
+    };
+    auto record_ctx = [&](const std::string& raw_id, uint64_t ctx) {
+        if (raw_id.empty() || ctx < 4096 || ctx > 10000000) return;
+        std::string lo = raw_id;
+        for (char& c : lo) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        auto put = [&](const std::string& key) {
+            auto& slot = discovered_model_context_windows[key];
+            if (ctx > slot) slot = ctx;
+        };
+        put(lo);
+        const size_t slash = lo.rfind('/');
+        if (slash != std::string::npos && slash + 1 < lo.size()) {
+            put(lo.substr(slash + 1));
+        }
+    };
+
+    std::string key;
+    std::string val;
+    std::string last_id;
+    size_t p = 0;
+    while (p < n) {
+        if (data[p] != '"') {
+            ++p;
+            continue;
+        }
+        if (!read_str(p, key)) break;
+        skip_ws(p);
+        if (p >= n || data[p] != ':') continue;
+        ++p;
+        skip_ws(p);
+        if (key == "models") {
+            last_id.clear();
+        } else if (key == "id" && p < n && data[p] == '"') {
+            if (read_str(p, val)) last_id = val;
+        } else if (key == "limit" && p < n && data[p] == '{') {
+            ++p;
+            int depth = 1;
+            std::string lkey;
+            while (p < n && depth > 0) {
+                if (data[p] == '{') {
+                    ++depth;
+                    ++p;
+                } else if (data[p] == '}') {
+                    --depth;
+                    ++p;
+                } else if (data[p] == '"') {
+                    if (!read_str(p, lkey)) break;
+                    skip_ws(p);
+                    if (depth == 1 && lkey == "context" && p < n && data[p] == ':') {
+                        ++p;
+                        skip_ws(p);
+                        uint64_t num = 0;
+                        bool any = false;
+                        while (p < n && std::isdigit(static_cast<unsigned char>(data[p]))) {
+                            num = num * 10 + static_cast<uint64_t>(data[p] - '0');
+                            any = true;
+                            ++p;
+                        }
+                        if (any) record_ctx(last_id, num);
+                    }
+                } else {
+                    ++p;
+                }
+            }
+        }
+    }
+}
+
 void Config::load_backend_models(const std::filesystem::path& dir) {
     discovered_backend_models.clear();
     discovered_model_labels.clear();
+    discovered_model_context_windows.clear();
     if (dir.empty()) return;
+
+    std::error_code home_ec;
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        const std::filesystem::path real_gc = std::filesystem::path(home) / ".greencode";
+        if (dir.lexically_normal() == real_gc.lexically_normal() ||
+            std::filesystem::equivalent(dir, real_gc, home_ec)) {
+            if (!home_ec) {
+                load_model_context_cache(std::filesystem::path(home) / ".cache/opencode/models.json");
+                load_model_context_cache(std::filesystem::path(home) / ".local/share/opencode/models.json");
+            }
+        }
+    }
 
     auto normalize_key = [](std::string_view k) -> std::string {
         if (k == "claude-code" || k == "claude_code") return "claude";
@@ -1203,6 +1492,32 @@ uint64_t Config::effective_context_window(std::string_view harness_id, std::stri
     HarnessSettings hs = effective_harness(harness_id);
     if (hs.compaction_enabled && !hs.auto_compact_mode && hs.compact_at > 0) {
         return hs.compact_at;
+    }
+    if (!model_id.empty() && !discovered_model_context_windows.empty()) {
+        auto to_lo = [](std::string_view s) {
+            std::string out(s);
+            for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            return out;
+        };
+        const std::string mlo = to_lo(model_id);
+        if (auto it = discovered_model_context_windows.find(mlo);
+            it != discovered_model_context_windows.end()) {
+            return it->second;
+        }
+        if (!harness_id.empty()) {
+            const std::string qualified = to_lo(harness_id) + "/" + mlo;
+            if (auto it = discovered_model_context_windows.find(qualified);
+                it != discovered_model_context_windows.end()) {
+                return it->second;
+            }
+        }
+        const size_t slash = mlo.rfind('/');
+        if (slash != std::string::npos && slash + 1 < mlo.size()) {
+            if (auto it = discovered_model_context_windows.find(mlo.substr(slash + 1));
+                it != discovered_model_context_windows.end()) {
+                return it->second;
+            }
+        }
     }
     return default_context_window_for(harness_id, model_id);
 }

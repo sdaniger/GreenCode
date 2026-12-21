@@ -51,6 +51,22 @@ OrchestrationPlan OrchestrationPlan::make_pipeline(
     std::string worker_model,
     std::string reviewer_model,
     IsolationMode isolation) {
+    return make_pipeline_with_backends(
+        std::move(repo_cwd),
+        std::move(goal),
+        {"native", std::move(planner_model)},
+        {"native", std::move(worker_model)},
+        {"native", std::move(reviewer_model)},
+        isolation);
+}
+
+OrchestrationPlan OrchestrationPlan::make_pipeline_with_backends(
+    std::filesystem::path repo_cwd,
+    std::string goal,
+    std::pair<std::string, std::string> planner_target,
+    std::pair<std::string, std::string> worker_target,
+    std::pair<std::string, std::string> reviewer_target,
+    IsolationMode isolation) {
     OrchestrationPlan plan;
     plan.id = make_orch_id("orch");
     plan.name = "Planner → Worker → Reviewer";
@@ -63,7 +79,8 @@ OrchestrationPlan OrchestrationPlan::make_pipeline(
     planner.id = "plan";
     planner.title = "Architecture & Plan";
     planner.role = "planner";
-    planner.model = std::move(planner_model);
+    planner.backend = planner_target.first.empty() ? "native" : std::move(planner_target.first);
+    planner.model = std::move(planner_target.second);
     planner.mode = PermissionMode::Plan;
     planner.prompt =
         "Create a concise, concrete implementation plan for the following goal:\n\n{{goal}}\n\n"
@@ -73,7 +90,8 @@ OrchestrationPlan OrchestrationPlan::make_pipeline(
     worker.id = "implement";
     worker.title = "Implement Changes";
     worker.role = "worker";
-    worker.model = std::move(worker_model);
+    worker.backend = worker_target.first.empty() ? "native" : std::move(worker_target.first);
+    worker.model = std::move(worker_target.second);
     worker.mode = PermissionMode::Full;
     worker.depends_on = {"plan"};
     worker.prompt =
@@ -84,7 +102,8 @@ OrchestrationPlan OrchestrationPlan::make_pipeline(
     reviewer.id = "review";
     reviewer.title = "Code Review & Verification";
     reviewer.role = "reviewer";
-    reviewer.model = std::move(reviewer_model);
+    reviewer.backend = reviewer_target.first.empty() ? "native" : std::move(reviewer_target.first);
+    reviewer.model = std::move(reviewer_target.second);
     reviewer.mode = PermissionMode::ReadOnly;
     reviewer.depends_on = {"implement"};
     reviewer.prompt =
@@ -99,7 +118,9 @@ OrchestrationPlan OrchestrationPlan::make_fanout(
     std::filesystem::path repo_cwd,
     std::string goal,
     std::vector<std::pair<std::string, std::string>> backend_models,
-    IsolationMode isolation) {
+    IsolationMode isolation,
+    bool include_synthesizer,
+    std::pair<std::string, std::string> synth_target) {
     OrchestrationPlan plan;
     plan.id = make_orch_id("fanout");
     plan.name = "Multi-Agent Fan-Out";
@@ -130,11 +151,13 @@ OrchestrationPlan OrchestrationPlan::make_fanout(
         plan.tasks.push_back(std::move(t));
     }
 
-    if (!candidate_ids.empty()) {
+    if (include_synthesizer && !candidate_ids.empty()) {
         OrchestrationTaskSpec synth;
         synth.id = "synthesize";
         synth.title = "Compare & Synthesize";
         synth.role = "synthesizer";
+        synth.backend = synth_target.first;
+        synth.model = synth_target.second;
         synth.mode = PermissionMode::ReadOnly;
         synth.depends_on = candidate_ids;
         synth.prompt = synth_prompt.str();
@@ -370,7 +393,8 @@ Result<std::string> Orchestrator::run_default_task(
     const std::string& resolved_prompt,
     const std::atomic<bool>& cancel_flag,
     std::string& out_session_id,
-    const std::string& run_id) {
+    const std::string& run_id,
+    const std::function<void(const std::string&)>& on_session_created) {
     Config task_cfg;
     std::shared_ptr<SessionStore> store;
     {
@@ -390,6 +414,7 @@ Result<std::string> Orchestrator::run_default_task(
     meta.mode = spec.mode;
     meta.orchestration_run_id = run_id;
     out_session_id = meta.id;
+    if (on_session_created) on_session_created(out_session_id);
 
     AgentSession session(task_cfg, meta, store);
     auto started = session.send_prompt(resolved_prompt);
@@ -600,7 +625,15 @@ Result<OrchestrationRun> Orchestrator::run_sync(
                     if (executor_) {
                         res = executor_(spec, task_cwd, resolved_prompt, cflag);
                     } else {
-                        res = run_default_task(spec, task_cwd, resolved_prompt, cflag, sess_id, run.run_id);
+                        res = run_default_task(
+                            spec, task_cwd, resolved_prompt, cflag, sess_id, run.run_id,
+                            [&](const std::string& sid) {
+                                {
+                                    std::lock_guard<std::mutex> sl(sched_mu);
+                                    run.tasks[idx].session_id = sid;
+                                }
+                                update_shared_run();
+                            });
                     }
                     if (res.ok) break;
                 }
@@ -700,6 +733,33 @@ void Orchestrator::cancel_run(std::string_view run_id) {
     if (it != jobs_.end() && it->second.cancel) {
         it->second.cancel->store(true, std::memory_order_release);
     }
+}
+
+bool Orchestrator::remove_run(std::string_view run_id) {
+    const std::string key(run_id);
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = runs_.find(key);
+    if (it == runs_.end() || it->second.status == TaskStatus::Running) return false;
+    runs_.erase(it);
+    std::error_code ec;
+    std::filesystem::remove(runs_dir() / (key + ".json"), ec);
+    return true;
+}
+
+size_t Orchestrator::clear_finished_runs() {
+    std::lock_guard<std::mutex> lock(mu_);
+    size_t removed = 0;
+    std::error_code ec;
+    for (auto it = runs_.begin(); it != runs_.end();) {
+        if (it->second.status == TaskStatus::Running) {
+            ++it;
+            continue;
+        }
+        std::filesystem::remove(runs_dir() / (it->first + ".json"), ec);
+        it = runs_.erase(it);
+        ++removed;
+    }
+    return removed;
 }
 
 Result<void> Orchestrator::cleanup_run_worktrees(std::string_view run_id, bool force) {

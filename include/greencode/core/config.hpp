@@ -82,7 +82,7 @@ struct Config {
     bool compaction_mid_turn = true;
     std::string compaction_method = "summary";  // summary | snap
     bool old_read_previews = true;
-    std::string follow_up = "queue";  // queue | steer: default action when submitting while a turn runs
+    std::string follow_up = "steer";  // steer | queue: default action when submitting while a turn runs
 
     std::vector<std::string> tools;
     bool no_tools = false;
@@ -97,6 +97,12 @@ struct Config {
     std::optional<std::string> advisor_model;
     std::optional<std::string> update_repo = "sdaniger/GreenCode";
     std::string theme = "dark";  // dark | light | system
+    std::string color_theme = "graphite-ember";  // one of the 10 curated preset IDs
+    std::string accent_color = "theme";  // theme | ember | emerald | ocean | violet | rose | amber | monochrome
+    std::string glass_style = "frosted";  // solid | frosted | liquid
+    bool ambient_glow = false;  // subtle theme-matched top-canvas radial aurora (opt-in)
+    std::string ui_language = "en";  // en | ja (default en)
+    bool empty_canvas_pattern = true;  // Synara-style halftone dot-matrix backdrop on empty canvas
 
     std::map<std::string, ProviderCfg> providers;
     std::vector<BackendCfg> backends;
@@ -105,6 +111,7 @@ struct Config {
     // Runtime-only cache loaded from ~/.greencode/backend-models.json & backend-options.json (not written to config.toml)
     std::map<std::string, std::vector<std::string>> discovered_backend_models;
     std::map<std::string, std::string> discovered_model_labels;
+    std::map<std::string, uint64_t> discovered_model_context_windows;
     WorktreeCfg worktree;
     std::vector<std::filesystem::path> projects;
     Json raw_extra = Json::object();
@@ -125,6 +132,7 @@ struct Config {
     const std::string& thread_model() const { return new_thread_model ? *new_thread_model : model; }
     void detect_installed_backends();
     void load_backend_models(const std::filesystem::path& dir);
+    void load_model_context_cache(const std::filesystem::path& cache_file);
 
     // Per-harness token limits, effort levels, and model filtering
     static HarnessSettings default_harness_settings(std::string_view harness_id);
@@ -154,6 +162,8 @@ const std::vector<HarnessDef>& harness_defs();
 const HarnessDef* find_harness(std::string_view name);
 
 // Direct API-key providers.
+enum class ProviderCategory { Cloud, AsiaFrontier, Gateway, Local };
+
 struct ApiProviderDef {
     const char* name;
     const char* label;
@@ -161,6 +171,8 @@ struct ApiProviderDef {
     const char* base_url;
     const char* env;      // "" when no key is needed (local servers)
     const char* key_url;  // where to create a key
+    ProviderCategory category = ProviderCategory::Cloud;
+    const char* alt_env = "";  // optional secondary env var (e.g. GOOGLE_API_KEY, HF_TOKEN)
 };
 const std::vector<ApiProviderDef>& api_provider_defs();
 

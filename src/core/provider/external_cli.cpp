@@ -20,9 +20,13 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 #include "greencode/core/crypto.hpp"
 #include "greencode/core/provider.hpp"
+#include "greencode/core/tools.hpp"
 #include "internal.hpp"
 
 namespace greencode::provider::detail {
@@ -73,6 +77,40 @@ std::string cli_effort(const BackendTurn& turn) {
     return nearest_effort(kLevels, turn.effort);
 }
 
+std::string resolve_greencode_cli_path() {
+#ifdef __APPLE__
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    if (size > 0) {
+        std::string buf(size, '\0');
+        if (_NSGetExecutablePath(buf.data(), &size) == 0) {
+            std::error_code ec;
+            const auto exe = std::filesystem::weakly_canonical(std::filesystem::path(buf.c_str()), ec);
+            if (!ec) {
+                const auto sibling = exe.parent_path() / "greencode-cli";
+                if (std::filesystem::exists(sibling, ec) && ::access(sibling.c_str(), X_OK) == 0) {
+                    return sibling.string();
+                }
+            }
+        }
+    }
+    if (auto found = Config::find_executable("greencode-cli")) {
+        return found->string();
+    }
+#endif
+    return {};
+}
+
+std::string json_escape_str(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 4);
+    for (char c : s) {
+        if (c == '\\' || c == '"') out.push_back('\\');
+        out.push_back(c);
+    }
+    return out;
+}
+
 // Command line for one turn; fails when the CLI cannot honor Plan / Read-only.
 Result<std::vector<std::string>> build_cli_command(std::string_view backend, const std::string& prompt,
                                                    const BackendTurn& turn, const BackendCfg& cfg,
@@ -80,6 +118,7 @@ Result<std::vector<std::string>> build_cli_command(std::string_view backend, con
     const bool read_only = is_read_only(turn.mode);
     const bool full = turn.mode == PermissionMode::Full;
     const std::string model = cli_model(backend, turn);
+    const std::string cli_path = turn.computer_use ? resolve_greencode_cli_path() : std::string{};
 
     std::vector<std::string> cmd;
     auto add = [&cmd](std::initializer_list<std::string> args) { cmd.insert(cmd.end(), args); };
@@ -102,8 +141,18 @@ Result<std::vector<std::string>> build_cli_command(std::string_view backend, con
         // "stdio" sends permission prompts and questions to us as control requests.
         else add({"--permission-mode", "default", "--permission-prompt-tool", "stdio"});
         if (full) add({"--allowedTools", "*"});
+        if (!cli_path.empty()) {
+            const std::string mcp_json =
+                "{\"mcpServers\":{\"greencode-computer\":{\"command\":\"" +
+                json_escape_str(cli_path) + "\",\"args\":[\"mcp-computer\"]}}}";
+            add({"--mcp-config", mcp_json});
+        }
     } else if (backend == "codex") {
         add({"codex", "app-server"});  // model, effort and sandbox go in the requests
+        if (!cli_path.empty()) {
+            add({"-c", "mcp_servers.greencode_computer.command=\"" + json_escape_str(cli_path) + "\""});
+            add({"-c", "mcp_servers.greencode_computer.args=[\"mcp-computer\"]"});
+        }
     } else if (backend == "pi") {
         add({"pi", "--mode", "json"});
         if (!model.empty()) add({"--model", model});
@@ -174,7 +223,15 @@ struct CliStreamState {
     void ask_permission(const std::string& id, const std::string& name, const Json& input,
                         std::function<void(bool)> reply) {
         if (turn->mode == PermissionMode::Full) return reply(true);
-        if (turn->mode != PermissionMode::Ask) return reply(false);
+        if (turn->mode == PermissionMode::AutoApprove) {
+            const std::string summary = input.is_object()
+                ? (input.contains("command") ? input.get_str("command")
+                                             : input.get_str("file_path", input.get_str("path")))
+                : std::string();
+            if (PermissionEngine::is_safe_auto_approve(name, summary)) return reply(true);
+        } else if (turn->mode != PermissionMode::Ask) {
+            return reply(false);
+        }
         PendingAsk ask;
         ask.event.kind = Event::Kind::PermissionRequest;
         ask.event.id = id;
@@ -592,7 +649,10 @@ void codex_response(CliStreamState& st, const Json& j) {
                             : mode == PermissionMode::Full ? "danger-full-access"
                                                            : "workspace-write";
         // "untrusted" asks before edits and before commands that are not plain reads.
-        params["approvalPolicy"] = mode == PermissionMode::Ask ? "untrusted" : "never";
+        // AutoApprove uses "on-request" so safe workspace writes run while risky commands ask.
+        params["approvalPolicy"] = mode == PermissionMode::Ask           ? "untrusted"
+                                   : mode == PermissionMode::AutoApprove ? "on-request"
+                                                                         : "never";
         codex_request(st, "thread/start", std::move(params));
     } else if (method == "thread/start") {
         st.thread_id = j["result"]["thread"].get_str("id");

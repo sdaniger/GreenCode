@@ -26,6 +26,10 @@ public:
     bool is_always_allowed(std::string_view tool_name) const;
     void allow_always(std::string_view tool_name);
 
+    // Non-blocking predicate used by PermissionMode::AutoApprove to allow
+    // routine edits and non-destructive shell commands without prompting.
+    static bool is_safe_auto_approve(std::string_view tool_name, std::string_view summary);
+
     // Evaluates permission: auto-allows read-only tools in Ask/Plan, checks allowlist,
     // or pushes Event::PermissionRequest onto EventQueue and waits for UI/CLI decision.
     Decision authorize(
@@ -49,6 +53,7 @@ struct ToolContext {
     EventQueue* events = nullptr;
     std::string session_id;
     const std::atomic<bool>* cancel_flag = nullptr;
+    std::string tool_call_id;
 };
 
 // An image produced by a tool call: (mime_type, base64-encoded data).

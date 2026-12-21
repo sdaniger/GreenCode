@@ -3,9 +3,14 @@
 #include "internal.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <map>
+#include <mutex>
+#include <unistd.h>
 
 namespace greencode::computer {
 
@@ -38,6 +43,15 @@ const char* action_to_string(Action a) noexcept {
         case Action::Key:           return "key";
         case Action::HoldKey:       return "hold_key";
         case Action::Wait:          return "wait";
+        case Action::ListApps:      return "list_apps";
+        case Action::GetState:      return "get_state";
+        case Action::VerifyState:   return "verify_state";
+        case Action::ClickRef:      return "click_ref";
+        case Action::SetValue:      return "set_value";
+        case Action::InvokeMenu:    return "invoke_menu";
+        case Action::ActivateWindow: return "activate_window";
+        case Action::MoveWindow:    return "move_window";
+        case Action::Run:           return "run";
         case Action::Unknown:       return "unknown";
     }
     return "unknown";
@@ -70,6 +84,15 @@ Action action_from_string(std::string_view s) noexcept {
         {"key", Action::Key},
         {"hold_key", Action::HoldKey},
         {"wait", Action::Wait},
+        {"list_apps", Action::ListApps},
+        {"get_state", Action::GetState},
+        {"verify_state", Action::VerifyState},
+        {"click_ref", Action::ClickRef},
+        {"set_value", Action::SetValue},
+        {"invoke_menu", Action::InvokeMenu},
+        {"activate_window", Action::ActivateWindow},
+        {"move_window", Action::MoveWindow},
+        {"run", Action::Run},
     };
     const auto it = kMap.find(s);
     return it != kMap.end() ? it->second : Action::Unknown;
@@ -83,6 +106,9 @@ bool action_is_mutating(Action a) noexcept {
         case Action::ListWindows:
         case Action::CursorPosition:
         case Action::Wait:
+        case Action::ListApps:
+        case Action::GetState:
+        case Action::VerifyState:
             return false;
         case Action::Unknown:
             // Fail closed for malformed calls: unknown actions must not bypass
@@ -98,6 +124,15 @@ bool action_requires_display(Action a) noexcept {
         case Action::CreateDisplay:
         case Action::ListDisplays:
         case Action::Wait:
+        case Action::ListApps:
+        case Action::GetState:
+        case Action::VerifyState:
+        case Action::ClickRef:
+        case Action::SetValue:
+        case Action::InvokeMenu:
+        case Action::ActivateWindow:
+        case Action::MoveWindow:
+        case Action::Run:
         case Action::Unknown:
             return false;
         default:
@@ -627,6 +662,86 @@ ParsedArgs parse_args(const Json& input) {
         return result;
     }
     result.new_display = input.get_bool("new", false);
+    result.bundle_id = input.get_str("bundle_id");
+    if (input.contains("pid")) {
+        const Json& pv = input["pid"];
+        const double num = pv.as_double(-1.0);
+        if (!pv.is_number() || num <= 0.0 || std::floor(num) != num) {
+            result.error = "computer: 'pid' must be a positive integer";
+            return result;
+        }
+        result.pid = static_cast<int64_t>(num);
+        result.has_pid = true;
+    }
+    if (input.contains("window_id")) {
+        const Json& wv = input["window_id"];
+        const double num = wv.as_double(-1.0);
+        if (!wv.is_number() || num <= 0.0 || num > 4294967295.0 || std::floor(num) != num) {
+            result.error = "computer: 'window_id' must be a positive integer";
+            return result;
+        }
+        result.window_id = static_cast<uint32_t>(num);
+        result.has_window_id = true;
+    }
+    result.ref = input.get_str("ref");
+    result.label = input.get_str("label");
+    result.role = input.get_str("role");
+    result.window_title = input.get_str("window_title");
+    result.expected_value = input.get_str("expected_value");
+    if (input.contains("max_nodes")) {
+        if (!input["max_nodes"].is_number()) {
+            result.error = "computer: 'max_nodes' must be an integer";
+            return result;
+        }
+        result.max_nodes = std::clamp<int64_t>(input.get_int("max_nodes", 80), 10, 200);
+    }
+    if (input.contains("max_depth")) {
+        if (!input["max_depth"].is_number()) {
+            result.error = "computer: 'max_depth' must be an integer";
+            return result;
+        }
+        result.max_depth = std::clamp<int64_t>(input.get_int("max_depth", 6), 1, 12);
+    }
+    if (input.contains("hidden") && !input["hidden"].is_bool()) {
+        result.error = "computer: 'hidden' must be a boolean";
+        return result;
+    }
+    result.hidden = input.get_bool("hidden", false);
+    if (input.contains("menu_path")) {
+        const Json& mp = input["menu_path"];
+        if (!mp.is_array() || mp.size() == 0 || mp.size() > 8) {
+            result.error = "computer: 'menu_path' must be an array of 1..8 non-empty strings";
+            return result;
+        }
+        for (const Json& item : mp.as_array()) {
+            if (!item.is_string() || item.as_string().empty()) {
+                result.error = "computer: 'menu_path' entries must be non-empty strings";
+                return result;
+            }
+            result.menu_path.push_back(item.as_string());
+        }
+    }
+    if (input.contains("frame")) {
+        const Json& fr = input["frame"];
+        if (!fr.is_array() || fr.size() != 4) {
+            result.error = "computer: 'frame' must be [x, y, width, height]";
+            return result;
+        }
+        for (int i = 0; i < 4; ++i) {
+            const Json& v = fr.at(static_cast<size_t>(i));
+            const double num = v.as_double(0.0);
+            if (!v.is_number() || std::floor(num) != num) {
+                result.error = "computer: 'frame' values must be integers";
+                return result;
+            }
+            result.frame[i] = static_cast<int64_t>(num);
+        }
+        if (result.frame[2] <= 0 || result.frame[3] <= 0) {
+            result.error = "computer: 'frame' width and height must be positive";
+            return result;
+        }
+        result.has_frame = true;
+    }
 
     // launch_app specific
     if (result.action == Action::LaunchApp) {
@@ -777,6 +892,90 @@ ParsedArgs parse_args(const Json& input) {
         }
     }
 
+    if (result.error.empty()) {
+        const bool has_app_target = !input.get_str("app").empty() || !result.bundle_id.empty() ||
+                                    result.has_pid || result.has_window_id || result.has_display_id;
+        const bool has_app_no_win = !input.get_str("app").empty() || !result.bundle_id.empty() ||
+                                    result.has_pid || result.has_display_id;
+        if (result.action == Action::GetState) {
+            result.app = input.get_str("app");
+            if (!has_app_target) {
+                result.error = "computer: get_state requires 'app', 'bundle_id', 'pid', 'window_id', or 'display_id'";
+            }
+        } else if (result.action == Action::ClickRef) {
+            result.app = input.get_str("app");
+            if (result.ref.empty() && result.label.empty()) {
+                result.error = "computer: click_ref requires 'ref' or 'label'";
+            }
+        } else if (result.action == Action::SetValue) {
+            result.app = input.get_str("app");
+            result.text = input.get_str("text");
+            if (result.ref.empty() && result.label.empty()) {
+                result.error = "computer: set_value requires 'ref' or 'label'";
+            } else if (result.text.empty()) {
+                result.error = "computer: set_value requires non-empty 'text'";
+            } else if (tools_internal::binary_bytes(result.text)) {
+                result.error = "computer: set_value 'text' must be valid UTF-8 without control bytes";
+            }
+        } else if (result.action == Action::InvokeMenu) {
+            result.app = input.get_str("app");
+            if (!has_app_no_win) {
+                result.error = "computer: invoke_menu requires 'app', 'bundle_id', 'pid', or 'display_id'";
+            } else if (result.menu_path.empty()) {
+                result.error = "computer: invoke_menu requires 'menu_path' (1..8 menu item names)";
+            }
+        } else if (result.action == Action::ActivateWindow) {
+            result.app = input.get_str("app");
+            if (!has_app_target) {
+                result.error = "computer: activate_window requires 'app', 'bundle_id', 'pid', 'window_id', or 'display_id'";
+            }
+        } else if (result.action == Action::MoveWindow) {
+            result.app = input.get_str("app");
+            const bool has_win_or_app = result.has_window_id || !result.app.empty() ||
+                                        !result.bundle_id.empty() || result.has_pid;
+            if (!has_win_or_app) {
+                result.error = "computer: move_window requires 'window_id', 'app', 'bundle_id', or 'pid'";
+            } else if (!result.has_frame && !result.has_display_id) {
+                result.error = "computer: move_window requires 'frame': [x,y,w,h] or 'display_id'";
+            }
+        } else if (result.action == Action::VerifyState) {
+            result.app = input.get_str("app");
+            if (result.ref.empty() && result.label.empty() && result.role.empty()) {
+                result.error = "computer: verify_state requires 'ref', 'label', or 'role'";
+            }
+        } else if (result.action == Action::Run) {
+            const Json& steps = input["steps"];
+            if (!steps.is_array() || steps.size() == 0 || steps.size() > 20) {
+                result.error = "computer: run requires 'steps' array with 1..20 objects";
+            } else {
+                for (size_t i = 0; i < steps.size(); ++i) {
+                    const Json& raw_step = steps.at(i);
+                    if (!raw_step.is_object()) {
+                        result.error = "computer: run step " + std::to_string(i) + " must be an object";
+                        break;
+                    }
+                    if (raw_step.get_str("action") == "run") {
+                        result.error = "computer: nested 'run' actions are not allowed";
+                        break;
+                    }
+                    Json step = raw_step;
+                    if (!step.contains("display_id") && result.has_display_id) {
+                        step["display_id"] = static_cast<int64_t>(result.display_id);
+                    }
+                    if (!step.contains("app") && input.contains("app")) step["app"] = input["app"];
+                    if (!step.contains("bundle_id") && !result.bundle_id.empty()) step["bundle_id"] = result.bundle_id;
+                    if (!step.contains("pid") && result.has_pid) step["pid"] = result.pid;
+                    const ParsedArgs parsed_step = parse_args(step);
+                    if (!parsed_step.error.empty()) {
+                        result.error = "computer: run step " + std::to_string(i) + ": " + parsed_step.error;
+                        break;
+                    }
+                    result.steps.push_back(std::move(step));
+                }
+            }
+        }
+    }
+
     return result;
 }
 
@@ -806,8 +1005,14 @@ ToolDef make_tool_definition() {
         "keyboard, and launch actions return a fresh screenshot unless screenshot:false; "
         "display selection, wait and cursor_position "
         "return text only. Named keys use real key events and type sends Unicode text. "
+        "Semantic Accessibility actions (no display_id required): list_apps; get_state "
+        "{app?,bundle_id?,pid?,window_id?,window_title?,max_nodes?,max_depth?} returning ax-N refs; "
+        "click_ref {ref?,label?,role?}; set_value {ref?,label?,text}; invoke_menu "
+        "{app?/bundle_id?/pid?,menu_path:[...]}; activate_window; move_window {frame?:[x,y,w,h],display_id?}; "
+        "verify_state {ref?,label?,role?,expected_value?}; run {steps:[...]} to batch steps with a single "
+        "optional final screenshot. Prefer semantic AX actions in the background before coordinate clicks. "
         "Physical displays are used only when explicitly selected; there is no implicit "
-        "main-display or real-HID fallback.";
+        "main-display or real-HID fallback. Stop if computer_input_paused is returned.";
 
     Json coordinate = make_object({
         {"type", Json("array")},
@@ -819,6 +1024,21 @@ ToolDef make_tool_definition() {
         {"items", integer_schema()},
         {"description", Json("[x0, y0, x1, y1] in the latest screenshot image's pixels")},
     });
+    Json menu_path = make_object({
+        {"type", Json("array")},
+        {"items", string_schema()},
+        {"description", Json("Menu path segments such as [\"File\", \"Save\"]")},
+    });
+    Json frame = make_object({
+        {"type", Json("array")},
+        {"items", integer_schema()},
+        {"description", Json("[x, y, width, height] in global logical coordinates")},
+    });
+    Json steps = make_object({
+        {"type", Json("array")},
+        {"items", make_object({{"type", Json("object")}})},
+        {"description", Json("1..20 sequential computer action objects (nested run disallowed)")},
+    });
     Json action = make_object({
         {"type", Json("string")},
         {"enum", string_array({
@@ -826,7 +1046,9 @@ ToolDef make_tool_definition() {
             "list_windows", "screenshot", "zoom", "cursor_position", "left_click",
             "right_click", "double_click", "triple_click", "middle_click", "mouse_move",
             "left_click_drag", "left_mouse_down", "left_mouse_up", "scroll", "type",
-            "key", "hold_key", "wait"})},
+            "key", "hold_key", "wait",
+            "list_apps", "get_state", "verify_state", "click_ref", "set_value",
+            "invoke_menu", "activate_window", "move_window", "run"})},
     });
 
     Json::Object props;
@@ -835,6 +1057,20 @@ ToolDef make_tool_definition() {
     props["width"] = integer_schema();
     props["height"] = integer_schema();
     props["app"] = string_schema();
+    props["bundle_id"] = string_schema();
+    props["pid"] = integer_schema();
+    props["window_id"] = integer_schema();
+    props["ref"] = string_schema();
+    props["label"] = string_schema();
+    props["role"] = string_schema();
+    props["window_title"] = string_schema();
+    props["expected_value"] = string_schema();
+    props["menu_path"] = std::move(menu_path);
+    props["frame"] = std::move(frame);
+    props["max_nodes"] = integer_schema();
+    props["max_depth"] = integer_schema();
+    props["hidden"] = boolean_schema();
+    props["steps"] = std::move(steps);
     props["arguments"] = string_schema();
     props["open"] = string_schema();
     props["coordinate"] = coordinate;
@@ -856,6 +1092,209 @@ ToolDef make_tool_definition() {
         {"required", string_array({"action"})},
     });
     return def;
+}
+
+// ---------------------------------------------------------------------------
+// LiveScreenHub (in-process + atomic cross-process sync via config dir)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr size_t kMaxRecentActions = 24;
+
+struct LiveScreenHubState {
+    std::mutex mu;
+    LiveScreenSnapshot snap;
+    uint64_t last_disk_check_ms = 0;
+    uint64_t disk_updated_ms = 0;
+    std::atomic<bool> paused{false};
+};
+
+LiveScreenHubState& live_hub() {
+    static LiveScreenHubState hub;
+    return hub;
+}
+
+std::filesystem::path hub_dir() {
+    return Config::config_path().parent_path();
+}
+
+std::filesystem::path hub_json_path() { return hub_dir() / "computer_live.json"; }
+std::filesystem::path hub_jpeg_path() { return hub_dir() / "computer_live.jpg"; }
+std::filesystem::path hub_pause_path() { return hub_dir() / "computer_pause"; }
+
+void write_file_atomic(const std::filesystem::path& path, const std::string& bytes) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    const std::filesystem::path tmp =
+        path.parent_path() / (path.filename().string() + "." + std::to_string(getpid()) + ".tmp");
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) return;
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    }
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) std::filesystem::remove(tmp, ec);
+}
+
+void sync_meta_to_disk_locked(const LiveScreenSnapshot& snap) {
+    Json root = Json::object();
+    root["frame_seq"] = static_cast<int64_t>(snap.frame_seq);
+    root["updated_ms"] = static_cast<int64_t>(snap.updated_ms);
+    root["display_id"] = static_cast<int64_t>(snap.display_id);
+    root["is_virtual"] = snap.is_virtual;
+    root["image_width"] = snap.image_width;
+    root["image_height"] = snap.image_height;
+    root["target_app"] = snap.target_app;
+    root["last_action"] = snap.last_action;
+    root["last_verdict"] = snap.last_verdict;
+    root["has_marker"] = snap.has_marker;
+    root["marker_nx"] = static_cast<double>(snap.marker_nx);
+    root["marker_ny"] = static_cast<double>(snap.marker_ny);
+    Json actions = Json::array();
+    for (const auto& rec : snap.recent_actions) {
+        Json a = Json::object();
+        a["timestamp_ms"] = static_cast<int64_t>(rec.timestamp_ms);
+        a["action"] = rec.action;
+        a["summary"] = rec.summary;
+        a["verdict"] = rec.verdict;
+        a["is_error"] = rec.is_error;
+        a["duration_ms"] = static_cast<int64_t>(rec.duration_ms);
+        actions.push_back(std::move(a));
+    }
+    root["recent_actions"] = std::move(actions);
+    write_file_atomic(hub_json_path(), root.dump());
+}
+
+void maybe_reload_from_disk_locked(LiveScreenHubState& hub, uint64_t now_ms) {
+    if (now_ms - hub.last_disk_check_ms < 200) return;
+    hub.last_disk_check_ms = now_ms;
+    const auto jp = hub_json_path();
+    std::error_code ec;
+    if (!std::filesystem::exists(jp, ec)) return;
+    std::ifstream in(jp, std::ios::binary);
+    if (!in) return;
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    auto parsed = Json::parse(text);
+    if (!parsed || !parsed->is_object()) return;
+    const uint64_t disk_ts = static_cast<uint64_t>(std::max<int64_t>(0, parsed->get_int("updated_ms", 0)));
+    if (disk_ts <= hub.snap.updated_ms && disk_ts <= hub.disk_updated_ms) return;
+    hub.disk_updated_ms = disk_ts;
+
+    const uint64_t prev_seq = hub.snap.frame_seq;
+    const uint64_t disk_seq = static_cast<uint64_t>(std::max<int64_t>(0, parsed->get_int("frame_seq", 0)));
+    hub.snap.updated_ms = disk_ts;
+    hub.snap.display_id = static_cast<uint32_t>(std::max<int64_t>(0, parsed->get_int("display_id", 0)));
+    hub.snap.is_virtual = parsed->get_bool("is_virtual", false);
+    hub.snap.image_width = static_cast<int>(parsed->get_int("image_width", 0));
+    hub.snap.image_height = static_cast<int>(parsed->get_int("image_height", 0));
+    hub.snap.target_app = parsed->get_str("target_app");
+    hub.snap.last_action = parsed->get_str("last_action");
+    hub.snap.last_verdict = parsed->get_str("last_verdict");
+    hub.snap.has_marker = parsed->get_bool("has_marker", false);
+    hub.snap.marker_nx = static_cast<float>((*parsed)["marker_nx"].as_double(0.0));
+    hub.snap.marker_ny = static_cast<float>((*parsed)["marker_ny"].as_double(0.0));
+    if (parsed->contains("recent_actions") && (*parsed)["recent_actions"].is_array()) {
+        hub.snap.recent_actions.clear();
+        for (const auto& a : (*parsed)["recent_actions"].as_array()) {
+            LiveActionRecord rec;
+            rec.timestamp_ms = static_cast<uint64_t>(std::max<int64_t>(0, a.get_int("timestamp_ms", 0)));
+            rec.action = a.get_str("action");
+            rec.summary = a.get_str("summary");
+            rec.verdict = a.get_str("verdict");
+            rec.is_error = a.get_bool("is_error", false);
+            rec.duration_ms = static_cast<uint32_t>(std::max<int64_t>(0, a.get_int("duration_ms", 0)));
+            hub.snap.recent_actions.push_back(std::move(rec));
+        }
+    }
+    if (disk_seq > 0 && std::filesystem::exists(hub_jpeg_path(), ec)) {
+        std::ifstream jin(hub_jpeg_path(), std::ios::binary);
+        if (jin) {
+            hub.snap.jpeg_bytes.assign((std::istreambuf_iterator<char>(jin)),
+                                       std::istreambuf_iterator<char>());
+            hub.snap.frame_seq = std::max(prev_seq + 1, disk_seq);
+        }
+    }
+}
+
+}  // namespace
+
+void set_input_paused(bool paused) {
+    auto& hub = live_hub();
+    hub.paused.store(paused, std::memory_order_release);
+    std::error_code ec;
+    const auto p = hub_pause_path();
+    if (paused) {
+        write_file_atomic(p, "paused\n");
+    } else {
+        std::filesystem::remove(p, ec);
+    }
+    std::lock_guard<std::mutex> lk(hub.mu);
+    hub.snap.input_paused = paused;
+}
+
+bool is_input_paused() {
+    auto& hub = live_hub();
+    if (hub.paused.load(std::memory_order_acquire)) return true;
+    std::error_code ec;
+    return std::filesystem::exists(hub_pause_path(), ec);
+}
+
+void publish_live_frame(uint32_t display_id, bool is_virtual, int w, int h,
+                        const std::string& jpeg_bytes, std::string target_app) {
+    if (jpeg_bytes.empty()) return;
+    auto& hub = live_hub();
+    const uint64_t now = unix_time_ms();
+    std::lock_guard<std::mutex> lk(hub.mu);
+    hub.snap.frame_seq += 1;
+    hub.snap.updated_ms = now;
+    hub.snap.display_id = display_id;
+    hub.snap.is_virtual = is_virtual;
+    hub.snap.image_width = w;
+    hub.snap.image_height = h;
+    hub.snap.jpeg_bytes = jpeg_bytes;
+    if (!target_app.empty()) hub.snap.target_app = std::move(target_app);
+    hub.snap.input_paused = hub.paused.load(std::memory_order_acquire);
+    hub.disk_updated_ms = now;
+    write_file_atomic(hub_jpeg_path(), jpeg_bytes);
+    sync_meta_to_disk_locked(hub.snap);
+}
+
+void publish_live_action(const LiveActionRecord& rec,
+                         std::optional<Point> normalized_marker,
+                         std::string target_app) {
+    auto& hub = live_hub();
+    const uint64_t now = rec.timestamp_ms ? rec.timestamp_ms : unix_time_ms();
+    std::lock_guard<std::mutex> lk(hub.mu);
+    hub.snap.updated_ms = now;
+    hub.snap.last_action = rec.summary.empty() ? rec.action : rec.summary;
+    hub.snap.last_verdict = rec.verdict;
+    if (!target_app.empty()) hub.snap.target_app = std::move(target_app);
+    if (normalized_marker.has_value()) {
+        hub.snap.has_marker = true;
+        hub.snap.marker_nx = static_cast<float>(std::clamp(normalized_marker->x, 0.0, 1.0));
+        hub.snap.marker_ny = static_cast<float>(std::clamp(normalized_marker->y, 0.0, 1.0));
+    }
+    LiveActionRecord copy = rec;
+    copy.timestamp_ms = now;
+    hub.snap.recent_actions.push_back(std::move(copy));
+    if (hub.snap.recent_actions.size() > kMaxRecentActions) {
+        hub.snap.recent_actions.erase(hub.snap.recent_actions.begin(),
+                                      hub.snap.recent_actions.begin() +
+                                          static_cast<std::ptrdiff_t>(hub.snap.recent_actions.size() - kMaxRecentActions));
+    }
+    hub.disk_updated_ms = now;
+    sync_meta_to_disk_locked(hub.snap);
+}
+
+LiveScreenSnapshot live_screen_snapshot() {
+    auto& hub = live_hub();
+    const uint64_t now = unix_time_ms();
+    std::lock_guard<std::mutex> lk(hub.mu);
+    maybe_reload_from_disk_locked(hub, now);
+    LiveScreenSnapshot out = hub.snap;
+    out.input_paused = is_input_paused();
+    return out;
 }
 
 }  // namespace greencode::computer

@@ -146,6 +146,20 @@ std::string build_system_prompt(const Config& cfg, const std::filesystem::path& 
     std::error_code cwd_ec;
     const fs::path absolute_cwd = cwd.empty() ? fs::current_path(cwd_ec) : cwd;
     std::string prompt = cfg.system_prompt ? *cfg.system_prompt : base_prompt(absolute_cwd);
+    if (!cfg.system_prompt) {
+        std::string harnesses = "native";
+        for (const auto& b : cfg.backends) {
+            if (b.available && b.enabled && !b.name.empty() && b.name != "native") {
+                harnesses += ", " + b.name;
+            }
+        }
+        prompt += "\nSubagents & Cross-Harness Delegation:\n"
+                  "- Available harnesses: " + harnesses + "\n"
+                  "- Use `spawn_subagent` ({prompt, role?, backend?, model?, mode?, worktree?}) "
+                  "to delegate a focused subtask to another harness or native agent, or "
+                  "`spawn_subagents` ({agents: [...]}) to run multiple subagents in parallel. "
+                  "Omit `model` for external harnesses unless overriding their default.\n";
+    }
     std::string context;
 
     if (cfg.context_files) {
@@ -209,12 +223,16 @@ std::string build_system_prompt(const Config& cfg, const std::filesystem::path& 
     }
     if (cfg.computer_use && operating_system() == "macOS") {
         prompt += "\n\n# Computer use\n"
-                  "The computer tool is available on macOS. Start with create_display for an isolated virtual display; "
+                  "The computer tool is available on macOS. Prefer semantic Accessibility actions in the background first: "
+                  "list_apps, get_state (returns ax-N refs), click_ref, set_value, invoke_menu, activate_window, "
+                  "move_window, verify_state, and run (batch 1..20 steps with a single optional final screenshot). "
+                  "For visual/display workflows, start with create_display for an isolated virtual display; "
                   "use list_displays and use_display only when the user explicitly asks to operate a physical display. "
                   "Pass the returned display_id to every target action. Read the latest screenshot before choosing "
                   "coordinates: coordinates are pixels in that image, including after zoom, not display points. "
                   "Mutating actions return a fresh screenshot by default; use screenshot:false only when the next "
-                  "step does not need visual confirmation. Never claim an action succeeded without checking its result.\n";
+                  "step does not need visual confirmation. Never claim an action succeeded without checking its result. "
+                  "If computer_input_paused is returned, stop immediately and wait for the user to resume control.\n";
     }
     return prompt;
 }

@@ -3,6 +3,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
+#import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/message.h>
 
@@ -286,26 +287,77 @@ std::string base64_encode(const uint8_t* data, size_t len) {
 // Screenshot capture
 // ---------------------------------------------------------------------------
 
-// Captures a CGImage of the given display using /usr/sbin/screencapture.
-// Returns nullptr on failure. The caller owns the returned CGImageRef.
-CGImageRef capture_display_image(CGDirectDisplayID display, std::string* error) {
-    // Find the 1-based index of this display in the active display list.
-    uint32_t count = 0;
-    CGGetActiveDisplayList(0, nullptr, &count);
-    if (count == 0) {
-        if (error) *error = "no active displays";
-        return nullptr;
-    }
-    std::vector<CGDirectDisplayID> displays(count);
-    CGGetActiveDisplayList(count, displays.data(), &count);
+// Captures a CGImage via ScreenCaptureKit on macOS 14+ when available, returning
+// nullptr on failure/timeout so callers fall back to /usr/sbin/screencapture.
+CGImageRef capture_image_sck(CGDirectDisplayID display, uint32_t window_id) {
+    if (@available(macOS 14.0, *)) {
+        __block SCShareableContent* content = nil;
+        dispatch_semaphore_t content_sem = dispatch_semaphore_create(0);
+        [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                                   onScreenWindowsOnly:YES
+                                                     completionHandler:^(SCShareableContent* sc, NSError* err) {
+            if (!err) content = sc;
+            dispatch_semaphore_signal(content_sem);
+        }];
+        if (dispatch_semaphore_wait(content_sem,
+                dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(2.5 * NSEC_PER_SEC))) != 0 ||
+            !content) {
+            return nullptr;
+        }
 
-    uint32_t index = 0;
-    for (uint32_t i = 0; i < count; ++i) {
-        if (displays[i] == display) { index = i + 1; break; }  // 1-based
+        SCContentFilter* filter = nil;
+        size_t target_w = 0;
+        size_t target_h = 0;
+        if (window_id != 0) {
+            for (SCWindow* w in content.windows) {
+                if (w.windowID == window_id) {
+                    filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:w];
+                    target_w = static_cast<size_t>(std::max<CGFloat>(1.0, w.frame.size.width));
+                    target_h = static_cast<size_t>(std::max<CGFloat>(1.0, w.frame.size.height));
+                    break;
+                }
+            }
+        } else {
+            for (SCDisplay* d in content.displays) {
+                if (d.displayID == display) {
+                    filter = [[SCContentFilter alloc] initWithDisplay:d excludingWindows:@[]];
+                    target_w = static_cast<size_t>(std::max<NSInteger>(1, d.width));
+                    target_h = static_cast<size_t>(std::max<NSInteger>(1, d.height));
+                    break;
+                }
+            }
+        }
+        if (!filter) return nullptr;
+
+        SCStreamConfiguration* config = [[SCStreamConfiguration alloc] init];
+        config.width = target_w;
+        config.height = target_h;
+        config.showsCursor = NO;
+        config.scalesToFit = YES;
+
+        __block CGImageRef captured = nullptr;
+        dispatch_semaphore_t shot_sem = dispatch_semaphore_create(0);
+        [SCScreenshotManager captureImageWithFilter:filter
+                                      configuration:config
+                                  completionHandler:^(CGImageRef img, NSError* err) {
+            if (!err && img) captured = (CGImageRef)CFRetain(img);
+            dispatch_semaphore_signal(shot_sem);
+        }];
+        if (dispatch_semaphore_wait(shot_sem,
+                dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(2.5 * NSEC_PER_SEC))) != 0) {
+            return nullptr;
+        }
+        return captured;
     }
-    if (index == 0) {
-        if (error) *error = "display not in active display list";
-        return nullptr;
+    return nullptr;
+}
+
+// Captures a CGImage of the given display (or window_id when non-zero).
+// Prefers ScreenCaptureKit (fast, in-process) and falls back to /usr/sbin/screencapture.
+CGImageRef capture_display_image(CGDirectDisplayID display, std::string* error,
+                                 uint32_t window_id = 0) {
+    if (CGImageRef fast = capture_image_sck(display, window_id)) {
+        return fast;
     }
 
     char tmpl[] = "/tmp/greencode_cu_XXXXXX.png";
@@ -317,10 +369,33 @@ CGImageRef capture_display_image(CGDirectDisplayID display, std::string* error) 
     close(fd);
     const std::string path(tmpl);
 
-    // screencapture -x (no sound) -D <display index> <file>
     char cmd[512];
-    std::snprintf(cmd, sizeof(cmd), "/usr/sbin/screencapture -x -D %u %s",
-                  index, path.c_str());
+    if (window_id != 0) {
+        std::snprintf(cmd, sizeof(cmd), "/usr/sbin/screencapture -x -l %u %s",
+                      window_id, path.c_str());
+    } else {
+        uint32_t count = 0;
+        CGGetActiveDisplayList(0, nullptr, &count);
+        if (count == 0) {
+            std::remove(path.c_str());
+            if (error) *error = "no active displays";
+            return nullptr;
+        }
+        std::vector<CGDirectDisplayID> displays(count);
+        CGGetActiveDisplayList(count, displays.data(), &count);
+
+        uint32_t index = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (displays[i] == display) { index = i + 1; break; }  // 1-based
+        }
+        if (index == 0) {
+            std::remove(path.c_str());
+            if (error) *error = "display not in active display list";
+            return nullptr;
+        }
+        std::snprintf(cmd, sizeof(cmd), "/usr/sbin/screencapture -x -D %u %s",
+                      index, path.c_str());
+    }
     const int rc = std::system(cmd);
     if (rc != 0) {
         std::remove(path.c_str());
@@ -442,8 +517,8 @@ CGImageRef crop_and_upscale(CGImageRef src, int x0, int y0, int x1, int y1,
     return out;
 }
 
-// Encodes a CGImage as JPEG with the given quality; returns base64 payload.
-std::string encode_jpeg_base64(CGImageRef image, double quality) {
+// Encodes a CGImage as raw JPEG bytes with the given quality.
+std::string encode_jpeg_bytes(CGImageRef image, double quality) {
     NSMutableData* data = [NSMutableData data];
     CGImageDestinationRef dest = CGImageDestinationCreateWithData(
         (CFMutableDataRef)data, (__bridge CFStringRef)UTTypeJPEG.identifier, 1, nullptr);
@@ -454,9 +529,8 @@ std::string encode_jpeg_base64(CGImageRef image, double quality) {
     CGImageDestinationAddImage(dest, image, (CFDictionaryRef)props);
     const bool ok = CGImageDestinationFinalize(dest);
     CFRelease(dest);
-    if (!ok) return {};
-    const uint8_t* bytes = static_cast<const uint8_t*>(data.bytes);
-    return base64_encode(bytes, data.length);
+    if (!ok || !data.bytes || data.length == 0) return {};
+    return std::string(reinterpret_cast<const char*>(data.bytes), data.length);
 }
 
 // ---------------------------------------------------------------------------
@@ -718,6 +792,382 @@ pid_t get_keyboard_target(uint32_t display_key) {
 }
 
 // ---------------------------------------------------------------------------
+// Per-session semantic Accessibility ref cache & helpers
+// ---------------------------------------------------------------------------
+
+struct AxRefEntry {
+    AXUIElementRef element = nullptr;  // CFRetained
+    pid_t pid = 0;
+    std::string role;
+    std::string label;
+    CGRect frame = CGRectZero;
+};
+
+struct AxRefCache {
+    pid_t target_pid = 0;
+    std::string app_name;
+    std::map<std::string, AxRefEntry> refs;
+};
+
+std::mutex g_ax_cache_mu;
+std::map<std::string, AxRefCache> g_ax_caches;
+
+void clear_ax_cache_locked(AxRefCache& cache) {
+    for (auto& [k, e] : cache.refs) {
+        if (e.element) CFRelease(e.element);
+    }
+    cache.refs.clear();
+}
+
+std::string cfstring_to_std(CFTypeRef value) {
+    if (!value) return {};
+    if (CFGetTypeID(value) == CFStringGetTypeID()) {
+        NSString* ns = (__bridge NSString*)value;
+        return ns.UTF8String ? std::string(ns.UTF8String) : std::string{};
+    }
+    return {};
+}
+
+std::string ax_copy_string(AXUIElementRef el, CFStringRef attr) {
+    CFTypeRef val = nullptr;
+    if (AXUIElementCopyAttributeValue(el, attr, &val) != kAXErrorSuccess || !val) {
+        if (val) CFRelease(val);
+        return {};
+    }
+    std::string out;
+    if (CFGetTypeID(val) == CFStringGetTypeID()) {
+        out = cfstring_to_std(val);
+    } else if (CFGetTypeID(val) == CFBooleanGetTypeID()) {
+        out = CFBooleanGetValue((CFBooleanRef)val) ? "true" : "false";
+    } else if (CFGetTypeID(val) == CFNumberGetTypeID()) {
+        double d = 0.0;
+        if (CFNumberGetValue((CFNumberRef)val, kCFNumberDoubleType, &d)) {
+            out = std::to_string(d);
+        }
+    }
+    CFRelease(val);
+    return out;
+}
+
+bool ax_copy_bool(AXUIElementRef el, CFStringRef attr, bool fallback = false) {
+    CFTypeRef val = nullptr;
+    if (AXUIElementCopyAttributeValue(el, attr, &val) != kAXErrorSuccess || !val) {
+        if (val) CFRelease(val);
+        return fallback;
+    }
+    bool out = fallback;
+    if (CFGetTypeID(val) == CFBooleanGetTypeID()) {
+        out = CFBooleanGetValue((CFBooleanRef)val);
+    }
+    CFRelease(val);
+    return out;
+}
+
+bool ax_copy_frame(AXUIElementRef el, CGRect* out) {
+    CGPoint pos = CGPointZero;
+    CGSize sz = CGSizeZero;
+    CFTypeRef pv = nullptr;
+    CFTypeRef sv = nullptr;
+    bool ok = false;
+    if (AXUIElementCopyAttributeValue(el, kAXPositionAttribute, &pv) == kAXErrorSuccess && pv &&
+        AXValueGetValue((AXValueRef)pv, kAXValueTypeCGPoint, &pos) &&
+        AXUIElementCopyAttributeValue(el, kAXSizeAttribute, &sv) == kAXErrorSuccess && sv &&
+        AXValueGetValue((AXValueRef)sv, kAXValueTypeCGSize, &sz)) {
+        *out = CGRectMake(pos.x, pos.y, sz.width, sz.height);
+        ok = true;
+    }
+    if (pv) CFRelease(pv);
+    if (sv) CFRelease(sv);
+    return ok;
+}
+
+bool ax_is_secure(AXUIElementRef el, const std::string& role) {
+    if (role == "AXSecureTextField") return true;
+    return ax_copy_string(el, kAXSubroleAttribute) == "AXSecureTextField";
+}
+
+std::string lower_ascii_cu(std::string_view s) {
+    std::string out(s);
+    std::transform(out.begin(), out.end(), out.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return out;
+}
+
+std::string ax_element_label(AXUIElementRef el) {
+    std::string t = ax_copy_string(el, kAXTitleAttribute);
+    if (!t.empty()) return t;
+    t = ax_copy_string(el, kAXDescriptionAttribute);
+    if (!t.empty()) return t;
+    t = ax_copy_string(el, CFSTR("AXPlaceholderValue"));
+    if (!t.empty()) return t;
+    return {};
+}
+
+std::vector<std::string> ax_copy_actions(AXUIElementRef el) {
+    std::vector<std::string> out;
+    CFArrayRef names = nullptr;
+    if (AXUIElementCopyActionNames(el, &names) == kAXErrorSuccess && names) {
+        const CFIndex n = CFArrayGetCount(names);
+        for (CFIndex i = 0; i < n; ++i) {
+            std::string s = cfstring_to_std(CFArrayGetValueAtIndex(names, i));
+            if (!s.empty()) out.push_back(std::move(s));
+        }
+        CFRelease(names);
+    }
+    return out;
+}
+
+bool resolve_target_app_pid(const ParsedArgs& args, pid_t* out_pid, std::string* out_name,
+                            uint32_t* out_win_id, std::string* error) {
+    if (out_win_id) *out_win_id = args.has_window_id ? args.window_id : 0;
+    if (args.has_pid) {
+        NSRunningApplication* ra =
+            [NSRunningApplication runningApplicationWithProcessIdentifier:static_cast<pid_t>(args.pid)];
+        if (ra) {
+            *out_pid = ra.processIdentifier;
+            if (out_name) *out_name = ra.localizedName.UTF8String ?: "";
+            return true;
+        }
+        if (error) *error = "no running application with pid " + std::to_string(args.pid);
+        return false;
+    }
+    if (args.has_window_id) {
+        CFArrayRef wl = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, args.window_id);
+        if (wl && CFArrayGetCount(wl) > 0) {
+            NSDictionary* d = (NSDictionary*)CFArrayGetValueAtIndex(wl, 0);
+            *out_pid = [d[(__bridge id)kCGWindowOwnerPID] intValue];
+            if (out_name) *out_name = [d[(__bridge id)kCGWindowOwnerName] UTF8String] ?: "";
+            CFRelease(wl);
+            return *out_pid > 0;
+        }
+        if (wl) CFRelease(wl);
+    }
+    if (!args.bundle_id.empty()) {
+        NSString* bid = [NSString stringWithUTF8String:args.bundle_id.c_str()];
+        NSArray<NSRunningApplication*>* apps =
+            [NSRunningApplication runningApplicationsWithBundleIdentifier:bid];
+        if (apps.count > 0) {
+            *out_pid = apps.firstObject.processIdentifier;
+            if (out_name) *out_name = apps.firstObject.localizedName.UTF8String ?: args.bundle_id;
+            return true;
+        }
+        if (error) *error = "no running application with bundle_id '" + args.bundle_id + "'";
+        return false;
+    }
+    if (!args.app.empty()) {
+        const std::string want = lower_ascii_cu(args.app);
+        for (NSRunningApplication* ra in NSWorkspace.sharedWorkspace.runningApplications) {
+            const std::string lname = lower_ascii_cu(ra.localizedName.UTF8String ?: "");
+            const std::string bname = lower_ascii_cu(ra.bundleIdentifier.UTF8String ?: "");
+            if (lname == want || bname == want ||
+                (!lname.empty() && lname.find(want) != std::string::npos)) {
+                *out_pid = ra.processIdentifier;
+                if (out_name) *out_name = ra.localizedName.UTF8String ?: args.app;
+                return true;
+            }
+        }
+        if (error) *error = "no running application matching '" + args.app + "'";
+        return false;
+    }
+    if (args.has_display_id) {
+        const pid_t kt = get_keyboard_target(args.display_id);
+        if (kt > 0) {
+            *out_pid = kt;
+            if (out_name) {
+                NSRunningApplication* ra = [NSRunningApplication runningApplicationWithProcessIdentifier:kt];
+                *out_name = (ra && ra.localizedName.UTF8String) ? ra.localizedName.UTF8String : "";
+            }
+            return true;
+        }
+        std::string derr;
+        const CGDirectDisplayID disp = resolve_display(args.display_id, &derr);
+        if (disp != kCGNullDirectDisplay) {
+            const auto wins = list_windows_on_display(disp);
+            if (!wins.empty()) {
+                *out_pid = wins.front().pid;
+                if (out_name) *out_name = wins.front().owner_name;
+                if (out_win_id && *out_win_id == 0) *out_win_id = wins.front().window_id;
+                return true;
+            }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_ax_cache_mu);
+        const auto it = g_ax_caches.find(t_computer_session_id);
+        if (it != g_ax_caches.end() && it->second.target_pid > 0) {
+            *out_pid = it->second.target_pid;
+            if (out_name) *out_name = it->second.app_name;
+            return true;
+        }
+    }
+    if (error) *error = "no target application resolved (pass app, bundle_id, pid, window_id, or display_id)";
+    return false;
+}
+
+AXUIElementRef pick_ax_window_for_args(AXUIElementRef app_el, const ParsedArgs& args) {
+    CFArrayRef windows = nullptr;
+    if (AXUIElementCopyAttributeValue(app_el, kAXWindowsAttribute, (CFTypeRef*)&windows) != kAXErrorSuccess ||
+        !windows || CFArrayGetCount(windows) == 0) {
+        if (windows) CFRelease(windows);
+        return nullptr;
+    }
+    AXUIElementRef chosen = nullptr;
+    const CFIndex count = CFArrayGetCount(windows);
+    if (!args.window_title.empty()) {
+        const std::string want = lower_ascii_cu(args.window_title);
+        for (CFIndex i = 0; i < count; ++i) {
+            AXUIElementRef w = (AXUIElementRef)CFArrayGetValueAtIndex(windows, i);
+            const std::string wt = lower_ascii_cu(ax_copy_string(w, kAXTitleAttribute));
+            if (wt.find(want) != std::string::npos) {
+                chosen = (AXUIElementRef)CFRetain(w);
+                break;
+            }
+        }
+    }
+    if (!chosen) {
+        chosen = (AXUIElementRef)CFRetain((AXUIElementRef)CFArrayGetValueAtIndex(windows, 0));
+    }
+    CFRelease(windows);
+    return chosen;
+}
+
+void walk_ax_tree(AXUIElementRef el, int depth, int max_depth, int max_nodes,
+                  pid_t pid, Json& out_nodes, std::map<std::string, AxRefEntry>& out_refs,
+                  int& seq) {
+    if (!el || depth > max_depth || seq >= max_nodes) return;
+    const std::string role = ax_copy_string(el, kAXRoleAttribute);
+    const std::string label = ax_element_label(el);
+    const bool secure = ax_is_secure(el, role);
+    std::string value = secure ? std::string("[redacted]") : ax_copy_string(el, kAXValueAttribute);
+    if (value.size() > 160) value.resize(160);
+    const auto actions = ax_copy_actions(el);
+    Boolean writable = FALSE;
+    AXUIElementIsAttributeSettable(el, kAXValueAttribute, &writable);
+    const bool interactive = !actions.empty() || writable || role == "AXTextField" ||
+                             role == "AXTextArea" || role == "AXButton" || role == "AXCheckBox" ||
+                             role == "AXRadioButton" || role == "AXPopUpButton" || role == "AXComboBox" ||
+                             role == "AXLink" || role == "AXMenuItem" || role == "AXTab" ||
+                             role == "AXSlider" || !label.empty() || !value.empty();
+    if (depth == 0 || interactive) {
+        const std::string ref = "ax-" + std::to_string(++seq);
+        CGRect frame = CGRectZero;
+        const bool has_frame = ax_copy_frame(el, &frame);
+        Json n = Json::object();
+        n["ref"] = ref;
+        n["role"] = role;
+        if (!label.empty()) n["label"] = label;
+        if (!value.empty()) n["value"] = value;
+        n["enabled"] = ax_copy_bool(el, kAXEnabledAttribute, true);
+        n["focused"] = ax_copy_bool(el, kAXFocusedAttribute, false);
+        n["writable"] = static_cast<bool>(writable);
+        if (has_frame) {
+            Json fr = Json::array();
+            fr.push_back(static_cast<int64_t>(std::llround(frame.origin.x)));
+            fr.push_back(static_cast<int64_t>(std::llround(frame.origin.y)));
+            fr.push_back(static_cast<int64_t>(std::llround(frame.size.width)));
+            fr.push_back(static_cast<int64_t>(std::llround(frame.size.height)));
+            n["frame"] = std::move(fr);
+        }
+        if (!actions.empty()) {
+            Json aa = Json::array();
+            for (const auto& act : actions) aa.push_back(act);
+            n["actions"] = std::move(aa);
+        }
+        out_nodes.push_back(std::move(n));
+        AxRefEntry entry;
+        entry.element = (AXUIElementRef)CFRetain(el);
+        entry.pid = pid;
+        entry.role = role;
+        entry.label = label;
+        entry.frame = has_frame ? frame : CGRectZero;
+        out_refs[ref] = std::move(entry);
+    }
+    if (depth >= max_depth || seq >= max_nodes) return;
+    CFArrayRef children = nullptr;
+    if (AXUIElementCopyAttributeValue(el, kAXChildrenAttribute, (CFTypeRef*)&children) == kAXErrorSuccess &&
+        children) {
+        const CFIndex count = CFArrayGetCount(children);
+        for (CFIndex i = 0; i < count && seq < max_nodes; ++i) {
+            walk_ax_tree((AXUIElementRef)CFArrayGetValueAtIndex(children, i), depth + 1,
+                         max_depth, max_nodes, pid, out_nodes, out_refs, seq);
+        }
+        CFRelease(children);
+    }
+}
+
+AXUIElementRef find_ax_matching_recursive(AXUIElementRef el, int depth,
+                                          std::string_view want_label_lc,
+                                          std::string_view want_role_lc,
+                                          int& visited) {
+    if (!el || depth > 8 || visited > 500) return nullptr;
+    ++visited;
+    const std::string role = ax_copy_string(el, kAXRoleAttribute);
+    const std::string label = ax_element_label(el);
+    const bool role_ok = want_role_lc.empty() || lower_ascii_cu(role) == want_role_lc;
+    const bool label_ok = want_label_lc.empty() ||
+                          lower_ascii_cu(label).find(want_label_lc) != std::string::npos;
+    if (role_ok && label_ok && (!want_label_lc.empty() || !want_role_lc.empty())) {
+        return (AXUIElementRef)CFRetain(el);
+    }
+    CFArrayRef children = nullptr;
+    if (AXUIElementCopyAttributeValue(el, kAXChildrenAttribute, (CFTypeRef*)&children) == kAXErrorSuccess &&
+        children) {
+        const CFIndex count = CFArrayGetCount(children);
+        for (CFIndex i = 0; i < count; ++i) {
+            if (AXUIElementRef hit = find_ax_matching_recursive(
+                    (AXUIElementRef)CFArrayGetValueAtIndex(children, i), depth + 1,
+                    want_label_lc, want_role_lc, visited)) {
+                CFRelease(children);
+                return hit;
+            }
+        }
+        CFRelease(children);
+    }
+    return nullptr;
+}
+
+// Returns a CFRetained AXUIElementRef (caller must CFRelease).
+AXUIElementRef resolve_ax_element(const ParsedArgs& args, pid_t* out_pid,
+                                  CGRect* out_frame, std::string* error) {
+    if (!args.ref.empty()) {
+        std::lock_guard<std::mutex> lk(g_ax_cache_mu);
+        const auto cit = g_ax_caches.find(t_computer_session_id);
+        if (cit != g_ax_caches.end()) {
+            const auto rit = cit->second.refs.find(args.ref);
+            if (rit != cit->second.refs.end() && rit->second.element) {
+                if (out_pid) *out_pid = rit->second.pid;
+                if (out_frame) *out_frame = rit->second.frame;
+                return (AXUIElementRef)CFRetain(rit->second.element);
+            }
+        }
+        if (error) *error = "stale or unknown ref '" + args.ref + "'; call get_state first";
+        return nullptr;
+    }
+    pid_t pid = 0;
+    std::string app_name;
+    if (!resolve_target_app_pid(args, &pid, &app_name, nullptr, error)) return nullptr;
+    AXUIElementRef app_el = AXUIElementCreateApplication(pid);
+    if (!app_el) {
+        if (error) *error = "AXUIElementCreateApplication failed";
+        return nullptr;
+    }
+    AXUIElementRef root = pick_ax_window_for_args(app_el, args);
+    if (!root) root = (AXUIElementRef)CFRetain(app_el);
+    CFRelease(app_el);
+    int visited = 0;
+    AXUIElementRef found = find_ax_matching_recursive(
+        root, 0, lower_ascii_cu(args.label), lower_ascii_cu(args.role), visited);
+    CFRelease(root);
+    if (!found) {
+        if (error) *error = "no accessibility element matched label='" + args.label + "'";
+        return nullptr;
+    }
+    if (out_pid) *out_pid = pid;
+    if (out_frame) ax_copy_frame(found, out_frame);
+    return found;
+}
+
+// ---------------------------------------------------------------------------
 // Tool implementation
 // ---------------------------------------------------------------------------
 
@@ -756,10 +1206,30 @@ public:
             }
         } else if (action == "use_display") {
             summary += " display " + std::to_string(input["display_id"].as_uint());
-        } else if (action == "type" || action == "hold_key") {
+        } else if (action == "type" || action == "hold_key" || action == "set_value") {
             // Typed text can contain passwords or other secrets; do not echo
             // it into permission cards or logs.
             summary += " [text omitted]";
+        } else if (action == "click_ref") {
+            const std::string ref = input.get_str("ref");
+            const std::string lbl = input.get_str("label");
+            if (!ref.empty()) summary += " " + ref;
+            if (!lbl.empty()) summary += " \"" + (lbl.size() > 36 ? lbl.substr(0, 36) + "..." : lbl) + "\"";
+        } else if (action == "invoke_menu") {
+            if (input.contains("menu_path") && input["menu_path"].is_array()) {
+                std::string p;
+                for (const auto& s : input["menu_path"].as_array()) {
+                    if (!p.empty()) p += " > ";
+                    p += s.as_string();
+                }
+                if (!p.empty()) summary += " " + p;
+            }
+        } else if (action == "get_state" || action == "verify_state") {
+            const std::string app = input.get_str("app", input.get_str("bundle_id", input.get_str("label")));
+            if (!app.empty()) summary += " " + app;
+        } else if (action == "run") {
+            const size_t n = input["steps"].is_array() ? input["steps"].size() : 0;
+            summary += " " + std::to_string(n) + (n == 1 ? " step" : " steps");
         } else if (action == "key") {
             const std::string text = input.get_str("text");
             if (!text.empty()) {
@@ -810,7 +1280,29 @@ public:
             }
         }
 
+        if (action_is_mutating(args.action) && is_input_paused()) {
+            LiveActionRecord rec;
+            rec.action = action_to_string(args.action);
+            rec.summary = summarize_call(input);
+            rec.verdict = "paused";
+            rec.is_error = true;
+            publish_live_action(rec);
+            return tools_internal::tool_error(
+                "computer_input_paused: user paused agent computer input to take control; "
+                "stop and wait for the user to resume");
+        }
+
+        const auto started_tp = std::chrono::steady_clock::now();
         ToolOutput output;
+        std::string target_app_hint = args.app.empty() ? args.bundle_id : args.app;
+        std::optional<Point> norm_marker;
+        if (args.has_coordinate && args.has_display_id) {
+            const ScreenshotObservation obs = runtime_state(args.display_id).observation;
+            if (obs.valid && obs.image_width > 0 && obs.image_height > 0) {
+                norm_marker = Point{args.coordinate.x / obs.image_width,
+                                    args.coordinate.y / obs.image_height};
+            }
+        }
         @autoreleasepool {
             switch (args.action) {
                 case Action::CreateDisplay:  output = do_create_display(args); break;
@@ -836,6 +1328,15 @@ public:
                 case Action::Key:            output = do_key(args, ctx); break;
                 case Action::HoldKey:        output = do_hold_key(args, ctx); break;
                 case Action::Wait:           output = do_wait(args, ctx); break;
+                case Action::ListApps:       output = do_list_apps(); break;
+                case Action::GetState:       output = do_get_state(args); break;
+                case Action::VerifyState:    output = do_verify_state(args); break;
+                case Action::ClickRef:       output = do_click_ref(args, norm_marker); break;
+                case Action::SetValue:       output = do_set_value(args); break;
+                case Action::InvokeMenu:     output = do_invoke_menu(args); break;
+                case Action::ActivateWindow: output = do_activate_window(args); break;
+                case Action::MoveWindow:     output = do_move_window(args); break;
+                case Action::Run:            output = do_run(args, ctx); break;
                 default:                     output = tools_internal::tool_error("computer: unhandled action"); break;
             }
 
@@ -851,6 +1352,29 @@ public:
             }
         }
         if (tools_internal::cancelled(ctx) && !output.is_error) return cancelled_output();
+        if (args.action != Action::Screenshot && args.action != Action::ListDisplays &&
+            args.action != Action::ListApps && args.action != Action::ListWindows) {
+            const auto elapsed_ms = static_cast<uint32_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - started_tp).count());
+            LiveActionRecord rec;
+            rec.action = action_to_string(args.action);
+            rec.summary = summarize_call(input);
+            rec.is_error = output.is_error;
+            rec.duration_ms = elapsed_ms;
+            if (output.is_error) {
+                rec.verdict = "error";
+            } else if (output.content.find("\"effect\":\"verified\"") != std::string::npos ||
+                       output.content.find("\"effect\": \"verified\"") != std::string::npos) {
+                rec.verdict = "verified";
+            } else if (output.content.find("\"effect\":\"dispatched\"") != std::string::npos ||
+                       output.content.find("\"effect\": \"dispatched\"") != std::string::npos) {
+                rec.verdict = "dispatched";
+            } else {
+                rec.verdict = action_is_mutating(args.action) ? "ok" : "read";
+            }
+            publish_live_action(rec, norm_marker, target_app_hint);
+        }
         return output;
     }
 
@@ -891,6 +1415,9 @@ private:
             case Action::LeftMouseUp: case Action::Scroll:
             case Action::Type: case Action::Key: case Action::HoldKey:
             case Action::LaunchApp:
+            case Action::ClickRef: case Action::SetValue:
+            case Action::InvokeMenu: case Action::ActivateWindow:
+            case Action::MoveWindow:
                 return true;
             default:
                 return false;
@@ -1239,6 +1766,7 @@ private:
             NSWorkspaceOpenConfiguration* config =
                 [[NSWorkspaceOpenConfiguration alloc] init];
             config.activates = false;
+            config.hides = args.hidden;
             if (!args.argument_list.empty()) {
                 NSMutableArray<NSString*>* arguments = [NSMutableArray array];
                 for (const auto& argument : args.argument_list) {
@@ -1499,15 +2027,20 @@ private:
         next.image_width = static_cast<int>(CGImageGetWidth(processed));
         next.image_height = static_cast<int>(CGImageGetHeight(processed));
         next.valid = true;
-        const std::string b64 = encode_jpeg_base64(processed, 0.7);
+        const std::string jpeg_bytes = encode_jpeg_bytes(processed, 0.7);
         CGImageRelease(processed);
-        if (b64.empty()) {
+        if (jpeg_bytes.empty()) {
             return tools_internal::tool_error("JPEG encoding failed");
         }
+        const std::string b64 = base64_encode(
+            reinterpret_cast<const uint8_t*>(jpeg_bytes.data()), jpeg_bytes.size());
 
         with_runtime_state(args.display_id, [&next](DisplayRuntimeState& state) {
             state.observation = next;
         });
+        publish_live_frame(canonical_display_id(args.display_id),
+                           is_virtual_display(args.display_id),
+                           next.image_width, next.image_height, jpeg_bytes);
         ToolOutput output;
         output.content = observation_json(next, args.display_id, is_zoom).dump();
         output.images.push_back(ToolImage{"image/jpeg", b64});
@@ -1893,6 +2426,343 @@ private:
         return tools_internal::tool_ok(
             "waited " + std::to_string(args.wait_duration) + " s");
     }
+
+    ToolOutput do_list_apps() {
+        Json arr = Json::array();
+        for (NSRunningApplication* ra in NSWorkspace.sharedWorkspace.runningApplications) {
+            if (ra.activationPolicy != NSApplicationActivationPolicyRegular) continue;
+            Json item = Json::object();
+            item["pid"] = static_cast<int64_t>(ra.processIdentifier);
+            item["name"] = ra.localizedName.UTF8String ?: "";
+            item["bundle_id"] = ra.bundleIdentifier.UTF8String ?: "";
+            item["active"] = static_cast<bool>(ra.isActive);
+            item["hidden"] = static_cast<bool>(ra.isHidden);
+            arr.push_back(std::move(item));
+        }
+        return tools_internal::tool_ok(arr.dump());
+    }
+
+    ToolOutput do_get_state(const ParsedArgs& args) {
+        pid_t pid = 0;
+        std::string app_name;
+        uint32_t win_id = 0;
+        std::string err;
+        if (!resolve_target_app_pid(args, &pid, &app_name, &win_id, &err)) {
+            return tools_internal::tool_error(err);
+        }
+        AXUIElementRef app_el = AXUIElementCreateApplication(pid);
+        if (!app_el) return tools_internal::tool_error("AXUIElementCreateApplication failed");
+        AXUIElementRef root = pick_ax_window_for_args(app_el, args);
+        std::string win_title;
+        if (root) {
+            win_title = ax_copy_string(root, kAXTitleAttribute);
+        } else {
+            root = (AXUIElementRef)CFRetain(app_el);
+        }
+        CFRelease(app_el);
+
+        Json nodes = Json::array();
+        std::map<std::string, AxRefEntry> new_refs;
+        int seq = 0;
+        walk_ax_tree(root, 0, static_cast<int>(args.max_depth), static_cast<int>(args.max_nodes),
+                     pid, nodes, new_refs, seq);
+        CFRelease(root);
+
+        {
+            std::lock_guard<std::mutex> lk(g_ax_cache_mu);
+            auto& cache = g_ax_caches[t_computer_session_id];
+            clear_ax_cache_locked(cache);
+            cache.target_pid = pid;
+            cache.app_name = app_name;
+            cache.refs = std::move(new_refs);
+        }
+
+        Json res = Json::object();
+        res["app"] = app_name;
+        res["pid"] = static_cast<int64_t>(pid);
+        if (win_id != 0) res["window_id"] = static_cast<int64_t>(win_id);
+        if (!win_title.empty()) res["window_title"] = win_title;
+        res["nodes"] = std::move(nodes);
+        res["count"] = static_cast<int64_t>(seq);
+        return tools_internal::tool_ok(res.dump());
+    }
+
+    ToolOutput do_click_ref(const ParsedArgs& args, std::optional<Point>& norm_marker) {
+        pid_t pid = 0;
+        CGRect frame = CGRectZero;
+        std::string err;
+        AXUIElementRef el = resolve_ax_element(args, &pid, &frame, &err);
+        if (!el) return tools_internal::tool_error(err);
+
+        const AXError press_err = AXUIElementPerformAction(el, kAXPressAction);
+        CFRelease(el);
+        Json res = Json::object();
+        Json delivery = Json::object();
+        if (press_err == kAXErrorSuccess) {
+            delivery["effect"] = "verified";
+            delivery["route"] = "ax_press";
+            res["ok"] = true;
+            res["delivery"] = std::move(delivery);
+            return tools_internal::tool_ok(res.dump());
+        }
+        if (pid > 0 && frame.size.width > 0 && frame.size.height > 0) {
+            const CGPoint center = CGPointMake(CGRectGetMidX(frame), CGRectGetMidY(frame));
+            post_mouse_event(pid, kCGEventMouseMoved, center, kCGMouseButtonLeft, 1, args.modifiers);
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            post_mouse_event(pid, kCGEventLeftMouseDown, center, kCGMouseButtonLeft, 1, args.modifiers);
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            post_mouse_event(pid, kCGEventLeftMouseUp, center, kCGMouseButtonLeft, 1, args.modifiers);
+            if (args.has_display_id) {
+                const CGDirectDisplayID disp = resolve_display(args.display_id, nullptr, false);
+                if (disp != kCGNullDirectDisplay) {
+                    const CGRect b = CGDisplayBounds(disp);
+                    if (b.size.width > 0 && b.size.height > 0) {
+                        norm_marker = Point{(center.x - b.origin.x) / b.size.width,
+                                            (center.y - b.origin.y) / b.size.height};
+                    }
+                }
+            }
+            delivery["effect"] = "dispatched";
+            delivery["route"] = "cg_event";
+            res["ok"] = true;
+            res["delivery"] = std::move(delivery);
+            return tools_internal::tool_ok(res.dump());
+        }
+        return tools_internal::tool_error("AXPress failed (code=" + std::to_string(press_err) +
+                                          ") and element has no clickable frame");
+    }
+
+    ToolOutput do_set_value(const ParsedArgs& args) {
+        pid_t pid = 0;
+        CGRect frame = CGRectZero;
+        std::string err;
+        AXUIElementRef el = resolve_ax_element(args, &pid, &frame, &err);
+        if (!el) return tools_internal::tool_error(err);
+
+        NSString* ns_val = [NSString stringWithUTF8String:args.text.c_str()];
+        if (!ns_val) {
+            CFRelease(el);
+            return tools_internal::tool_error("invalid UTF-8 text");
+        }
+        const AXError set_err = AXUIElementSetAttributeValue(el, kAXValueAttribute, (__bridge CFStringRef)ns_val);
+        const std::string readback = ax_copy_string(el, kAXValueAttribute);
+        const bool verified = (set_err == kAXErrorSuccess) &&
+                              (readback == args.text || ax_is_secure(el, ax_copy_string(el, kAXRoleAttribute)));
+        CFRelease(el);
+        if (set_err != kAXErrorSuccess) {
+            return tools_internal::tool_error("AXSetAttributeValue failed (code=" + std::to_string(set_err) + ")");
+        }
+        Json res = Json::object();
+        res["ok"] = true;
+        Json delivery = Json::object();
+        delivery["effect"] = verified ? "verified" : "dispatched";
+        delivery["route"] = "ax_set_value";
+        res["delivery"] = std::move(delivery);
+        return tools_internal::tool_ok(res.dump());
+    }
+
+    ToolOutput do_invoke_menu(const ParsedArgs& args) {
+        pid_t pid = 0;
+        std::string app_name;
+        std::string err;
+        if (!resolve_target_app_pid(args, &pid, &app_name, nullptr, &err)) {
+            return tools_internal::tool_error(err);
+        }
+        AXUIElementRef app_el = AXUIElementCreateApplication(pid);
+        if (!app_el) return tools_internal::tool_error("AXUIElementCreateApplication failed");
+        CFTypeRef bar = nullptr;
+        if (AXUIElementCopyAttributeValue(app_el, kAXMenuBarAttribute, &bar) != kAXErrorSuccess || !bar) {
+            if (bar) CFRelease(bar);
+            CFRelease(app_el);
+            return tools_internal::tool_error("application exposes no AXMenuBar");
+        }
+        CFRelease(app_el);
+
+        AXUIElementRef cur = (AXUIElementRef)bar;  // retained by CopyAttributeValue
+        for (size_t i = 0; i < args.menu_path.size(); ++i) {
+            const std::string want = lower_ascii_cu(args.menu_path[i]);
+            CFArrayRef children = nullptr;
+            if (AXUIElementCopyAttributeValue(cur, kAXChildrenAttribute, (CFTypeRef*)&children) != kAXErrorSuccess ||
+                !children) {
+                CFRelease(cur);
+                return tools_internal::tool_error("menu level has no children before '" + args.menu_path[i] + "'");
+            }
+            AXUIElementRef match = nullptr;
+            const CFIndex count = CFArrayGetCount(children);
+            for (CFIndex j = 0; j < count; ++j) {
+                AXUIElementRef item = (AXUIElementRef)CFArrayGetValueAtIndex(children, j);
+                const std::string title = lower_ascii_cu(ax_copy_string(item, kAXTitleAttribute));
+                if (title == want || (!title.empty() && title.find(want) != std::string::npos)) {
+                    match = (AXUIElementRef)CFRetain(item);
+                    break;
+                }
+            }
+            CFRelease(children);
+            if (!match) {
+                CFRelease(cur);
+                return tools_internal::tool_error("menu item not found: '" + args.menu_path[i] + "'");
+            }
+            if (i + 1 < args.menu_path.size()) {
+                CFArrayRef sub = nullptr;
+                AXUIElementRef next_cur = nullptr;
+                if (AXUIElementCopyAttributeValue(match, kAXChildrenAttribute, (CFTypeRef*)&sub) == kAXErrorSuccess &&
+                    sub && CFArrayGetCount(sub) > 0) {
+                    next_cur = (AXUIElementRef)CFRetain(CFArrayGetValueAtIndex(sub, 0));
+                }
+                if (sub) CFRelease(sub);
+                CFRelease(cur);
+                CFRelease(match);
+                if (!next_cur) {
+                    return tools_internal::tool_error("menu item '" + args.menu_path[i] + "' has no submenu");
+                }
+                cur = next_cur;
+            } else {
+                const AXError pe = AXUIElementPerformAction(match, kAXPressAction);
+                CFRelease(cur);
+                CFRelease(match);
+                if (pe != kAXErrorSuccess) {
+                    return tools_internal::tool_error("AXPress on menu item failed (code=" + std::to_string(pe) + ")");
+                }
+                Json res = Json::object();
+                res["ok"] = true;
+                Json delivery = Json::object();
+                delivery["effect"] = "verified";
+                delivery["route"] = "ax_menu";
+                res["delivery"] = std::move(delivery);
+                return tools_internal::tool_ok(res.dump());
+            }
+        }
+        CFRelease(cur);
+        return tools_internal::tool_error("empty menu_path");
+    }
+
+    ToolOutput do_activate_window(const ParsedArgs& args) {
+        pid_t pid = 0;
+        std::string app_name;
+        std::string err;
+        if (!resolve_target_app_pid(args, &pid, &app_name, nullptr, &err)) {
+            return tools_internal::tool_error(err);
+        }
+        AXUIElementRef app_el = AXUIElementCreateApplication(pid);
+        if (app_el) {
+            if (AXUIElementRef win = pick_ax_window_for_args(app_el, args)) {
+                AXUIElementSetAttributeValue(win, kAXMainAttribute, kCFBooleanTrue);
+                AXUIElementPerformAction(win, kAXRaiseAction);
+                CFRelease(win);
+            }
+            CFRelease(app_el);
+        }
+        NSRunningApplication* ra = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        if (ra) {
+            [ra activateWithOptions:0];
+        }
+        Json res = Json::object();
+        res["ok"] = true;
+        res["pid"] = static_cast<int64_t>(pid);
+        res["app"] = app_name;
+        Json delivery = Json::object();
+        delivery["effect"] = "verified";
+        delivery["route"] = "ax_activate";
+        res["delivery"] = std::move(delivery);
+        return tools_internal::tool_ok(res.dump());
+    }
+
+    ToolOutput do_move_window(const ParsedArgs& args) {
+        pid_t pid = 0;
+        std::string app_name;
+        std::string err;
+        if (!resolve_target_app_pid(args, &pid, &app_name, nullptr, &err)) {
+            return tools_internal::tool_error(err);
+        }
+        CGRect target = CGRectZero;
+        if (args.has_frame) {
+            target = CGRectMake(static_cast<CGFloat>(args.frame[0]),
+                                static_cast<CGFloat>(args.frame[1]),
+                                static_cast<CGFloat>(args.frame[2]),
+                                static_cast<CGFloat>(args.frame[3]));
+        } else {
+            const CGDirectDisplayID disp = resolve_display(args.display_id, &err, false);
+            if (disp == kCGNullDirectDisplay) return tools_internal::tool_error(err);
+            const CGRect b = CGDisplayBounds(disp);
+            target = CGRectMake(b.origin.x + 40.0, b.origin.y + 40.0,
+                                std::max(200.0, b.size.width - 80.0),
+                                std::max(160.0, b.size.height - 80.0));
+        }
+        if (!ax_move_window(pid, target, nullptr)) {
+            return tools_internal::tool_error("ax_move_window failed for pid " + std::to_string(pid));
+        }
+        Json res = Json::object();
+        res["ok"] = true;
+        Json delivery = Json::object();
+        delivery["effect"] = "verified";
+        delivery["route"] = "ax_move_window";
+        res["delivery"] = std::move(delivery);
+        return tools_internal::tool_ok(res.dump());
+    }
+
+    ToolOutput do_verify_state(const ParsedArgs& args) {
+        pid_t pid = 0;
+        CGRect frame = CGRectZero;
+        std::string err;
+        AXUIElementRef el = resolve_ax_element(args, &pid, &frame, &err);
+        Json res = Json::object();
+        if (!el) {
+            res["matched"] = false;
+            res["error"] = err;
+            return tools_internal::tool_ok(res.dump());
+        }
+        const std::string role = ax_copy_string(el, kAXRoleAttribute);
+        const bool secure = ax_is_secure(el, role);
+        const std::string val = secure ? std::string("[redacted]") : ax_copy_string(el, kAXValueAttribute);
+        const bool enabled = ax_copy_bool(el, kAXEnabledAttribute, true);
+        const bool focused = ax_copy_bool(el, kAXFocusedAttribute, false);
+        const bool value_ok = args.expected_value.empty() || val == args.expected_value;
+        CFRelease(el);
+        res["matched"] = value_ok;
+        res["role"] = role;
+        res["value"] = val;
+        res["enabled"] = enabled;
+        res["focused"] = focused;
+        return tools_internal::tool_ok(res.dump());
+    }
+
+    ToolOutput do_run(const ParsedArgs& args, ToolContext& ctx) {
+        Json results = Json::array();
+        size_t completed = 0;
+        bool had_error = false;
+        for (size_t i = 0; i < args.steps.size(); ++i) {
+            if (tools_internal::cancelled(ctx)) return cancelled_output();
+            Json step = args.steps[i];
+            step["screenshot"] = false;
+            ToolOutput out = execute(step, ctx);
+            Json entry = Json::object();
+            entry["index"] = static_cast<int64_t>(i);
+            entry["action"] = step.get_str("action");
+            entry["is_error"] = out.is_error;
+            entry["content"] = out.content;
+            results.push_back(std::move(entry));
+            if (out.is_error) {
+                had_error = true;
+                break;
+            }
+            ++completed;
+        }
+        Json summary = Json::object();
+        summary["completed"] = static_cast<int64_t>(completed);
+        summary["total"] = static_cast<int64_t>(args.steps.size());
+        summary["steps"] = std::move(results);
+        ToolOutput out;
+        out.is_error = had_error;
+        out.content = summary.dump();
+        if (!had_error && args.screenshot && args.has_display_id && !tools_internal::cancelled(ctx)) {
+            ToolOutput shot = do_screenshot(args, false);
+            if (!shot.is_error) {
+                out.content += "\n" + shot.content;
+                for (auto& img : shot.images) out.images.push_back(std::move(img));
+            }
+        }
+        return out;
+    }
 };
 
 }  // namespace
@@ -1921,6 +2791,139 @@ void open_privacy_settings(std::string_view kind) {
             [[NSWorkspace sharedWorkspace] openURL:url];
         }
     }
+}
+
+std::vector<LiveDisplayInfo> ui_list_displays() {
+    std::vector<LiveDisplayInfo> out;
+    std::map<uint32_t, std::pair<std::string, std::pair<int, int>>> vmap;
+    {
+        std::lock_guard<std::mutex> lk(g_displays_mu);
+        for (const auto& [id, e] : g_displays) {
+            vmap[id] = {e.name, {e.width, e.height}};
+        }
+    }
+    std::set<uint32_t> seen;
+    uint32_t count = 0;
+    CGGetActiveDisplayList(0, nullptr, &count);
+    std::vector<CGDirectDisplayID> displays(count);
+    if (count > 0) CGGetActiveDisplayList(count, displays.data(), &count);
+    const uint32_t main_id = static_cast<uint32_t>(CGMainDisplayID());
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t id = static_cast<uint32_t>(displays[i]);
+        seen.insert(id);
+        int w = 0, h = 0;
+        display_logical_size(displays[i], &w, &h);
+        auto vit = vmap.find(id);
+        LiveDisplayInfo info;
+        info.display_id = id;
+        info.is_virtual = (vit != vmap.end());
+        info.is_main = (id == main_id);
+        info.width = info.is_virtual ? vit->second.second.first : w;
+        info.height = info.is_virtual ? vit->second.second.second : h;
+        info.name = info.is_virtual ? vit->second.first : (info.is_main ? "Main Display" : "Display " + std::to_string(id));
+        out.push_back(std::move(info));
+    }
+    for (const auto& [id, v] : vmap) {
+        if (seen.count(id)) continue;
+        out.push_back(LiveDisplayInfo{id, v.second.first, v.second.second, true, false, v.first});
+    }
+    return out;
+}
+
+Result<uint32_t> ui_create_virtual_display(int width, int height) {
+    if (!virtual_display_available()) {
+        return Result<uint32_t>::failure("CGVirtualDisplay is not available on this macOS system");
+    }
+    @autoreleasepool {
+        @try {
+            static std::atomic<uint32_t> next_ui_serial{9001};
+            CGVirtualDisplayDescriptor* desc = [[CGVirtualDisplayDescriptor alloc] init];
+            desc.name = [NSString stringWithFormat:@"GreenCode-Screen-%dx%d", width, height];
+            desc.maxPixelsWide = static_cast<size_t>(width);
+            desc.maxPixelsHigh = static_cast<size_t>(height);
+            desc.sizeInMillimeters = CGSizeMake(344, 215);
+            desc.productID = 0x47434f44;
+            desc.vendorID = 0x47434f44;
+            desc.serialNum = next_ui_serial.fetch_add(1, std::memory_order_relaxed);
+            desc.queue = dispatch_get_main_queue();
+
+            CGVirtualDisplay* display = [[CGVirtualDisplay alloc] initWithDescriptor:desc];
+            if (!display) return Result<uint32_t>::failure("Failed to allocate CGVirtualDisplay");
+            CGVirtualDisplayMode* mode = [[CGVirtualDisplayMode alloc]
+                initWithWidth:static_cast<size_t>(width) height:static_cast<size_t>(height) refreshRate:60.0];
+            CGVirtualDisplaySettings* settings = [[CGVirtualDisplaySettings alloc] init];
+            settings.hiDPI = NO;
+            settings.modes = @[mode];
+            NSError* err = nil;
+            BOOL applied = NO;
+            if ([display respondsToSelector:@selector(applySettings:error:)]) {
+                applied = [display applySettings:settings error:&err];
+            } else if ([display respondsToSelector:@selector(applySettings:)]) {
+                applied = ((BOOL (*)(id, SEL, id))objc_msgSend)(
+                    display, @selector(applySettings:), settings);
+            }
+            if (!applied || display.displayID == 0) {
+                return Result<uint32_t>::failure(err ? err.localizedDescription.UTF8String : "applySettings failed");
+            }
+            const uint32_t id = display.displayID;
+            {
+                std::lock_guard<std::mutex> lk(g_displays_mu);
+                VirtualDisplayEntry e;
+                e.display = display;
+                e.display_id = id;
+                e.width = width;
+                e.height = height;
+                e.name = desc.name ? desc.name.UTF8String : "GreenCode-Screen";
+                e.owner_session = "default";
+                static std::atomic<uint64_t> next_order{10000};
+                e.created_order = next_order.fetch_add(1, std::memory_order_relaxed);
+                g_displays[id] = std::move(e);
+            }
+            return Result<uint32_t>::success(id);
+        } @catch (NSException* ex) {
+            return Result<uint32_t>::failure(ex.reason ? ex.reason.UTF8String : "CGVirtualDisplay exception");
+        }
+    }
+}
+
+Result<void> ui_end_virtual_display(uint32_t display_id) {
+    const uint32_t key = canonical_display_id(display_id);
+    std::lock_guard<std::mutex> lk(g_displays_mu);
+    const auto it = g_displays.find(key);
+    if (it == g_displays.end()) return Result<void>::failure("Virtual display not found");
+    it->second.display = nil;
+    g_displays.erase(it);
+    return Result<void>::success();
+}
+
+Result<void> ui_refresh_screen(uint32_t display_id) {
+    if (!computer_permissions().screen_recording) {
+        return Result<void>::failure("Screen Recording permission required");
+    }
+    uint32_t target_id = display_id;
+    bool is_virt = false;
+    {
+        std::lock_guard<std::mutex> lk(g_displays_mu);
+        if (target_id == 0 && !g_displays.empty()) {
+            target_id = g_displays.begin()->first;
+        }
+        is_virt = (g_displays.count(target_id) != 0);
+    }
+    if (target_id == 0) target_id = static_cast<uint32_t>(CGMainDisplayID());
+    std::string cerr;
+    CGImageRef raw = capture_display_image(static_cast<CGDirectDisplayID>(target_id), &cerr);
+    if (!raw) return Result<void>::failure(cerr.empty() ? "Capture failed" : cerr);
+    double scale = 1.0;
+    CGImageRef proc = downscale_image(raw, kMaxScreenshotDimension, &scale);
+    CGImageRelease(raw);
+    if (!proc) return Result<void>::failure("Image downscale failed");
+    const int w = static_cast<int>(CGImageGetWidth(proc));
+    const int h = static_cast<int>(CGImageGetHeight(proc));
+    const std::string jpeg = encode_jpeg_bytes(proc, 0.72);
+    CGImageRelease(proc);
+    if (jpeg.empty()) return Result<void>::failure("JPEG encode failed");
+    publish_live_frame(target_id, is_virt, w, h, jpeg);
+    return Result<void>::success();
 }
 
 std::unique_ptr<ITool> make_computer_tool() {

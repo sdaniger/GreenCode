@@ -545,6 +545,9 @@ private:
             case PermissionMode::Full:
                 target = pick_mode(modes.ids, {"bypassPermissions", "auto-approve", "yolo", "full-access", "full", "auto"});
                 break;
+            case PermissionMode::AutoApprove:
+                target = pick_mode(modes.ids, {"auto", "acceptEdits", "default", "ask"});
+                break;
             case PermissionMode::Ask:
                 target = pick_mode(modes.ids, {"ask", "default"});
                 break;
@@ -1041,6 +1044,11 @@ private:
         }
         const PermissionMode mode = mode_.load();
         if (mode == PermissionMode::Full) return reply_permission(msg["id"], params["options"], Decision::Allow);
+        if (mode == PermissionMode::AutoApprove) {
+            const std::string kind = call.get_str("kind");
+            if (read_only_kind(kind) || kind == "edit" || kind == "write")
+                return reply_permission(msg["id"], params["options"], Decision::Allow);
+        }
         if ((mode == PermissionMode::Plan || mode == PermissionMode::ReadOnly) &&
             !read_only_kind(call.get_str("kind")))
             return reply_permission(msg["id"], params["options"], Decision::Deny);

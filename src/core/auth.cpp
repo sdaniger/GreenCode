@@ -1,9 +1,11 @@
 #include "greencode/core/auth.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
+#include <vector>
 
 #ifdef __APPLE__
 #include <Security/Security.h>
@@ -20,23 +22,59 @@ namespace {
 
 constexpr const char* kKeychainService = "dev.greencode.auth";
 
-// Map provider name to its environment variable
-std::string provider_env_var(std::string_view provider) {
-    if (provider == "anthropic") return "ANTHROPIC_API_KEY";
-    if (provider == "openai") return "OPENAI_API_KEY";
-    if (provider == "mistral") return "MISTRAL_API_KEY";
-    if (provider == "google") return "GEMINI_API_KEY";
-    if (provider == "gemini") return "GEMINI_API_KEY";
-    if (provider == "openrouter") return "OPENROUTER_API_KEY";
-    if (provider == "ollama") return "";  // No key needed
-    if (provider == "bedrock") return "AWS_ACCESS_KEY_ID";
-    // Generic fallback: PROVIDER_API_KEY
-    std::string upper(provider);
-    for (char& c : upper) {
-        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
-        else if (c == '-') c = '_';
+bool is_loopback_url(std::string_view url) {
+    return url.find("://localhost") != std::string_view::npos ||
+           url.find("://127.0.0.1") != std::string_view::npos ||
+           url.find("://[::1]") != std::string_view::npos;
+}
+
+// Resolve ordered environment variable names for a provider.
+std::vector<std::string> provider_env_vars(std::string_view provider, const Config& cfg) {
+    std::vector<std::string> vars;
+    auto push_unique = [&vars](std::string_view v) {
+        if (v.empty()) return;
+        for (const auto& existing : vars)
+            if (existing == v) return;
+        vars.emplace_back(v);
+    };
+
+    const auto it = cfg.providers.find(std::string(provider));
+    if (it != cfg.providers.end() && !it->second.api_key_env.empty()) {
+        push_unique(it->second.api_key_env);
     }
-    return upper + "_API_KEY";
+
+    if (const ApiProviderDef* def = find_api_provider(provider)) {
+        if (def->env && def->env[0] == '\0' && vars.empty()) {
+            // Local runtimes require no API key; never invent a synthetic env var.
+            return vars;
+        }
+        if (def->env) push_unique(def->env);
+        if (def->alt_env) push_unique(def->alt_env);
+        return vars;
+    }
+
+    // Custom provider with explicit empty api_key_env pointing at loopback needs no key.
+    if (it != cfg.providers.end() && it->second.api_key_env.empty() &&
+        is_loopback_url(it->second.base_url)) {
+        return vars;
+    }
+
+    if (provider == "bedrock") {
+        push_unique("AWS_BEARER_TOKEN_BEDROCK");
+        push_unique("AWS_ACCESS_KEY_ID");
+        return vars;
+    }
+
+    if (vars.empty()) {
+        // Generic fallback: PROVIDER_API_KEY
+        std::string upper(provider);
+        for (char& c : upper) {
+            if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+            else if (c == '-' || c == '.') c = '_';
+        }
+        push_unique(upper + "_API_KEY");
+    }
+    return vars;
 }
 
 std::filesystem::path auth_json_path() {
@@ -285,9 +323,8 @@ AuthStatus AuthStore::status(std::string_view provider, const Config& cfg) {
     AuthStatus st;
     st.provider = std::string(provider);
 
-    // 1. Check environment variable
-    std::string env_var = provider_env_var(provider);
-    if (!env_var.empty()) {
+    // 1. Check environment variables (configured + built-in primary/alt)
+    for (const auto& env_var : provider_env_vars(provider, cfg)) {
         const char* env_val = std::getenv(env_var.c_str());
         if (env_val && *env_val) {
             st.signed_in = true;
@@ -370,17 +407,23 @@ AuthStatus AuthStore::status(std::string_view provider, const Config& cfg) {
 
 std::vector<AuthStatus> AuthStore::list_all(const Config& cfg) {
     std::vector<AuthStatus> result;
+    std::vector<std::string> seen;
     for (const auto& [name, p] : cfg.providers) {
         if (!p.enabled) continue;
         result.push_back(status(name, cfg));
+        seen.push_back(name);
+    }
+    for (const ApiProviderDef& def : api_provider_defs()) {
+        if (std::find(seen.begin(), seen.end(), def.name) != seen.end()) continue;
+        AuthStatus st = status(def.name, cfg);
+        if (st.signed_in) result.push_back(std::move(st));
     }
     return result;
 }
 
 std::optional<std::string> AuthStore::resolve_secret(std::string_view provider, const Config& cfg) {
-    // 1. Environment variable
-    std::string env_var = provider_env_var(provider);
-    if (!env_var.empty()) {
+    // 1. Environment variables (configured + built-in primary/alt)
+    for (const auto& env_var : provider_env_vars(provider, cfg)) {
         const char* env_val = std::getenv(env_var.c_str());
         if (env_val && *env_val) return std::string(env_val);
     }

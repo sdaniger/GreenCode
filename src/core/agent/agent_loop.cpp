@@ -1,5 +1,6 @@
 #include "greencode/core/agent.hpp"
 #include "greencode/core/auth.hpp"
+#include "greencode/core/git.hpp"
 
 #include "../tools/internal.hpp"
 
@@ -370,63 +371,239 @@ struct DelegateState {
     const std::atomic<bool>* cancel = nullptr;
 };
 
-void forward_delegate_event(EventQueue* parent, Event event, const std::string& child_id, bool& had_error) {
+static std::string normalize_subagent_backend(std::string_view raw) {
+    std::string b;
+    b.reserve(raw.size());
+    for (char c : raw) b.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    while (!b.empty() && std::isspace(static_cast<unsigned char>(b.front()))) b.erase(b.begin());
+    while (!b.empty() && std::isspace(static_cast<unsigned char>(b.back()))) b.pop_back();
+    if (b == "claude-code" || b == "claude_code") return "claude";
+    if (b == "mistral" || b == "mistral-vibe" || b == "mistral_vibe") return "vibe";
+    return b;
+}
+
+static void resolve_subagent_target(const Config& cfg, const SessionMeta& parent_meta,
+                                    const Json& input, std::string& out_backend,
+                                    std::string& out_model) {
+    std::string model = tools_internal::first_string(input, {"model"});
+    std::string backend = normalize_subagent_backend(
+        tools_internal::first_string(input, {"backend", "harness"}));
+    if (backend.empty() && !model.empty()) {
+        if (auto bs = cfg.backend_spec(model)) {
+            backend = bs->first;
+            model = bs->second;
+        }
+    }
+    if (backend.empty()) backend = "native";
+    if (backend == "native") {
+        if (model.empty()) model = cfg.subagent_model.value_or(cfg.model);
+        if (model.empty()) model = parent_meta.model;
+    }
+    out_backend = std::move(backend);
+    out_model = std::move(model);
+}
+
+static PermissionMode resolve_subagent_mode(PermissionMode parent_mode, std::string_view raw) {
+    PermissionMode mode = parent_mode;
+    std::string m;
+    for (char c : raw) m.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    if (m == "read_only" || m == "readonly" || m == "read-only") mode = PermissionMode::ReadOnly;
+    else if (m == "plan") mode = PermissionMode::Plan;
+    else if (m == "auto" || m == "auto_approve" || m == "auto-approve") mode = PermissionMode::AutoApprove;
+    else if (m == "full") mode = PermissionMode::Full;
+    else if (m == "ask") mode = PermissionMode::Ask;
+    if (parent_mode == PermissionMode::ReadOnly || parent_mode == PermissionMode::Plan) {
+        return PermissionMode::ReadOnly;
+    }
+    return mode;
+}
+
+static std::string sanitize_subagent_tag(std::string_view raw) {
+    std::string out;
+    out.reserve(std::min<size_t>(raw.size(), 48));
+    for (char c : raw) {
+        if (out.size() >= 48) break;
+        if (c == '\r' || c == '\n' || c == ']' || c == '=') out.push_back(' ');
+        else if (c == ' ') out.push_back('_');
+        else out.push_back(c);
+    }
+    return out;
+}
+
+static std::string one_line_snippet(std::string_view s, size_t max_chars = 96) {
+    std::string out;
+    out.reserve(std::min(s.size(), max_chars + 4));
+    bool sp = false;
+    for (char c : s) {
+        if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+            if (!out.empty()) sp = true;
+            continue;
+        }
+        if (sp) {
+            out.push_back(' ');
+            sp = false;
+        }
+        out.push_back(c);
+        if (out.size() >= max_chars) {
+            out += "...";
+            break;
+        }
+    }
+    return out;
+}
+
+void forward_subagent_control_event(EventQueue* parent, Event event, const std::string& child_id,
+                                    uint32_t& step_count, std::string& last_action,
+                                    bool& had_error, bool& status_dirty) {
     if (event.kind == Event::Kind::Done || event.kind == Event::Kind::UserMessageCommitted) return;
-    if (event.kind == Event::Kind::Error) had_error = true;
-    if (event.id.empty()) event.id = child_id;
-    if (parent != nullptr) {
-        parent->push(std::move(event));
-    } else if (event.kind == Event::Kind::PermissionRequest && event.permission_reply) {
-        event.permission_reply->set_value(Decision::Deny);
-    } else if (event.kind == Event::Kind::QuestionRequest && event.question_reply) {
-        try {
-            event.question_reply->set_value("");
-        } catch (const std::future_error&) {}
+    if (event.kind == Event::Kind::Error) {
+        had_error = true;
+        if (!event.text.empty()) {
+            last_action = one_line_snippet("Error: " + event.text);
+            status_dirty = true;
+        }
+        return;
+    }
+    if (event.kind == Event::Kind::ToolStart) {
+        ++step_count;
+        const std::string detail = one_line_snippet(event.name.empty() ? event.text : event.name, 72);
+        if (!detail.empty()) {
+            last_action = detail;
+            status_dirty = true;
+        }
+        return;
+    }
+    if (event.kind == Event::Kind::TextDelta) {
+        if (!event.text.empty()) {
+            const std::string snip = one_line_snippet(event.text, 80);
+            if (!snip.empty()) {
+                last_action = snip;
+                status_dirty = true;
+            }
+        }
+        return;
+    }
+    if (event.kind == Event::Kind::PermissionRequest ||
+        event.kind == Event::Kind::QuestionRequest ||
+        event.kind == Event::Kind::UsageUpdate) {
+        if (event.id.empty()) event.id = child_id;
+        if (parent != nullptr) {
+            parent->push(std::move(event));
+        } else if (event.kind == Event::Kind::PermissionRequest && event.permission_reply) {
+            event.permission_reply->set_value(Decision::Deny);
+        } else if (event.kind == Event::Kind::QuestionRequest && event.question_reply) {
+            try {
+                event.question_reply->set_value("");
+            } catch (const std::future_error&) {}
+        }
     }
 }
 
-ToolOutput run_delegate(const std::shared_ptr<DelegateState>& state, const Json& input) {
+ToolOutput run_subagent_call(const std::shared_ptr<DelegateState>& state, const Json& input,
+                             const std::string& parent_call_id) {
     const std::string prompt = tools_internal::first_string(input, {"prompt", "task", "text"});
-    if (prompt.empty()) return tools_internal::tool_error("delegate_task requires a non-empty prompt");
+    if (prompt.empty()) return tools_internal::tool_error("spawn_subagent requires a non-empty prompt");
     if (state->cancel != nullptr && state->cancel->load(std::memory_order_acquire))
-        return tools_internal::tool_error("Delegated task cancelled");
+        return tools_internal::tool_error("Subagent cancelled");
 
     Config child_cfg = state->cfg;
     const int64_t depth = child_cfg.raw_extra.get_int("_delegate_depth", 0);
-    if (depth > 0) return tools_internal::tool_error("Nested delegate_task calls are not allowed");
+    if (depth > 0) return tools_internal::tool_error("Nested subagent calls are not allowed");
     child_cfg.raw_extra["_delegate_depth"] = Json(static_cast<int64_t>(depth + 1));
 
-    std::string model = tools_internal::first_string(input, {"model"});
-    if (model.empty()) model = child_cfg.subagent_model.value_or(child_cfg.model);
-    if (model.empty()) model = state->parent_meta.model;
-    std::string backend = tools_internal::first_string(input, {"backend"});
-    if (backend.empty()) backend = "native";
+    std::string backend;
+    std::string model;
+    resolve_subagent_target(child_cfg, state->parent_meta, input, backend, model);
+    const PermissionMode child_mode =
+        resolve_subagent_mode(state->parent_meta.mode, tools_internal::first_string(input, {"mode"}));
+    std::string role = tools_internal::first_string(input, {"role", "description", "title"});
+    if (role.empty()) role = make_title(prompt);
 
-    SessionMeta child_meta = SessionMeta::create_new(state->parent_meta.cwd, model, backend);
+    std::filesystem::path child_cwd = state->parent_meta.cwd;
+    std::string branch;
+    const bool want_worktree = input.get_bool("worktree", false);
+    if (want_worktree && child_mode != PermissionMode::ReadOnly && !child_cwd.empty() &&
+        git::is_repo(child_cwd)) {
+        git::WorktreeCreateOptions wopts;
+        const std::string short_id = std::to_string(unix_time_ms() & 0xFFFFFFull);
+        wopts.branch = "gc/sub/" + short_id;
+        wopts.base_ref = "HEAD";
+        auto wt = git::create_worktree_ex(child_cwd, wopts);
+        if (wt) {
+            child_cwd = wt.value().path;
+            branch = wt.value().branch;
+        }
+    }
+
+    SessionMeta child_meta = SessionMeta::create_new(child_cwd, model, backend);
     child_meta.parent = state->parent_meta.id;
-    child_meta.title = "Delegated: " + make_title(prompt);
-    child_meta.mode = state->parent_meta.mode;
-    child_cfg.mode = state->parent_meta.mode;
+    child_meta.title = "Subagent: " + role;
+    child_meta.mode = child_mode;
+    child_cfg.mode = child_mode;
 
     std::shared_ptr<SessionStore> store = state->store;
     if (!store) store = std::make_shared<SessionStore>();
     AgentSession child(child_cfg, child_meta, store);
+
+    auto emit_subagent_update = [&](std::string_view status, std::string_view action, uint32_t steps) {
+        if (state->events == nullptr || parent_call_id.empty()) return;
+        Event up;
+        up.kind = Event::Kind::SubagentUpdate;
+        up.id = parent_call_id;
+        up.name = child_meta.id;
+        up.text = std::string(action);
+        Json meta = Json::object();
+        meta["role"] = role;
+        meta["backend"] = backend;
+        meta["model"] = model;
+        meta["session_id"] = child_meta.id;
+        meta["branch"] = branch;
+        meta["steps"] = static_cast<int64_t>(steps);
+        meta["status"] = std::string(status);
+        up.input = std::move(meta);
+        state->events->push(std::move(up));
+    };
+
+    uint32_t step_count = 0;
+    std::string last_action = "Starting " + Config::harness_display_name(backend) + "...";
+    emit_subagent_update("running", last_action, step_count);
+
     auto started = child.send_prompt(prompt);
-    if (!started) return tools_internal::tool_error("Unable to start delegated task: " + started.err);
+    if (!started) {
+        emit_subagent_update("error", started.err, step_count);
+        return tools_internal::tool_error("Unable to start subagent: " + started.err);
+    }
 
     bool had_error = false;
+    auto last_emit = std::chrono::steady_clock::now();
     while (child.is_running()) {
-        for (Event& event : child.events().drain())
-            forward_delegate_event(state->events, std::move(event), child_meta.id, had_error);
+        bool status_dirty = false;
+        uint32_t steps_before = step_count;
+        for (Event& event : child.events().drain()) {
+            forward_subagent_control_event(state->events, std::move(event), child_meta.id,
+                                           step_count, last_action, had_error, status_dirty);
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (status_dirty &&
+            (step_count != steps_before ||
+             std::chrono::duration_cast<std::chrono::milliseconds>(now - last_emit).count() >= 120)) {
+            emit_subagent_update("running", last_action, step_count);
+            last_emit = now;
+        }
         if (state->cancel != nullptr && state->cancel->load(std::memory_order_acquire)) child.cancel();
-        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     child.wait_idle();
-    for (Event& event : child.events().drain())
-        forward_delegate_event(state->events, std::move(event), child_meta.id, had_error);
+    bool tail_dirty = false;
+    for (Event& event : child.events().drain()) {
+        forward_subagent_control_event(state->events, std::move(event), child_meta.id,
+                                       step_count, last_action, had_error, tail_dirty);
+    }
 
-    if (state->cancel != nullptr && state->cancel->load(std::memory_order_acquire))
-        return tools_internal::tool_error("Delegated task cancelled");
+    if (state->cancel != nullptr && state->cancel->load(std::memory_order_acquire)) {
+        emit_subagent_update("cancelled", "Cancelled", step_count);
+        return tools_internal::tool_error("Subagent cancelled");
+    }
 
     const std::vector<Message> messages = child.messages();
     std::string answer;
@@ -440,24 +617,148 @@ ToolOutput run_delegate(const std::shared_ptr<DelegateState>& state, const Json&
         if (!answer.empty()) break;
     }
     if (answer.empty()) {
-        if (had_error) return tools_internal::tool_error("Delegated task failed without a textual response");
-        answer = "Delegated task completed without a textual response";
+        if (had_error) {
+            emit_subagent_update("error", "Failed without a textual response", step_count);
+            return tools_internal::tool_error("Subagent failed without a textual response");
+        }
+        answer = "Subagent completed without a textual response";
     }
-    return ToolOutput{std::move(answer), had_error, {}};
+    emit_subagent_update(had_error ? "error" : "completed", "", step_count);
+    std::string header = "[subagent session=" + child_meta.id +
+                         " harness=" + sanitize_subagent_tag(backend) +
+                         " role=" + sanitize_subagent_tag(role) +
+                         " steps=" + std::to_string(step_count) +
+                         " branch=" + sanitize_subagent_tag(branch) + "]\n";
+    return ToolOutput{header + answer, had_error, {}};
+}
+
+ToolOutput run_subagents_batch(const std::shared_ptr<DelegateState>& state, const Json& input,
+                               const std::string& parent_call_id) {
+    const Json& arr = input["agents"];
+    if (!arr.is_array() || arr.as_array().empty()) {
+        return tools_internal::tool_error("spawn_subagents requires a non-empty agents array");
+    }
+    const auto& items = arr.as_array();
+    const size_t n = std::min<size_t>(items.size(), 6);
+    const size_t max_conc = std::clamp<size_t>(
+        static_cast<size_t>(std::max<int64_t>(1, input.get_int("max_concurrency", 4))), 1, 6);
+
+    std::vector<ToolOutput> results(n);
+    std::atomic<size_t> next_idx{0};
+    const size_t workers = std::min(n, max_conc);
+    std::vector<std::thread> threads;
+    threads.reserve(workers);
+    for (size_t w = 0; w < workers; ++w) {
+        threads.emplace_back([&]() {
+            for (;;) {
+                const size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
+                if (i >= n) break;
+                const std::string child_call_id =
+                    (parent_call_id.empty() ? "batch" : parent_call_id) + ":sub:" + std::to_string(i);
+                const Json& item = items[i];
+                if (state->events != nullptr) {
+                    Event ts;
+                    ts.kind = Event::Kind::ToolStart;
+                    ts.id = child_call_id;
+                    ts.name = "spawn_subagent";
+                    ts.input = item;
+                    state->events->push(std::move(ts));
+                }
+                results[i] = item.is_object()
+                                 ? run_subagent_call(state, item, child_call_id)
+                                 : tools_internal::tool_error("Each agent entry must be an object");
+                if (state->events != nullptr) {
+                    Event te;
+                    te.kind = Event::Kind::ToolEnd;
+                    te.id = child_call_id;
+                    te.name = "spawn_subagent";
+                    te.input = item;
+                    te.text = results[i].content;
+                    te.is_error = results[i].is_error;
+                    state->events->push(std::move(te));
+                }
+            }
+        });
+    }
+    for (auto& th : threads) {
+        if (th.joinable()) th.join();
+    }
+
+    std::string combined;
+    bool any_error = false;
+    for (size_t i = 0; i < n; ++i) {
+        if (results[i].is_error) any_error = true;
+        const std::string role = items[i].is_object()
+                                     ? tools_internal::first_string(items[i], {"role", "description", "backend", "harness"})
+                                     : ("agent " + std::to_string(i + 1));
+        if (!combined.empty()) combined += "\n\n";
+        combined += "### Subagent " + std::to_string(i + 1) +
+                    (role.empty() ? "" : " (" + role + ")") + "\n" + results[i].content;
+    }
+    return ToolOutput{std::move(combined), any_error && n == 1, {}};
+}
+
+std::unique_ptr<ITool> make_spawn_subagent_tool(const std::shared_ptr<DelegateState>& state,
+                                                const char* tool_name) {
+    ToolDef definition{
+        tool_name,
+        "Run a subagent turn on another harness or native agent (returns its answer and session link). "
+        "Omit model for external harnesses unless overriding their default.",
+        tools_internal::make_schema(
+            {{"prompt", tools_internal::string_schema()},
+             {"role", tools_internal::string_schema()},
+             {"backend", tools_internal::string_schema()},
+             {"harness", tools_internal::string_schema()},
+             {"model", tools_internal::string_schema()},
+             {"mode", tools_internal::string_schema()},
+             {"worktree", tools_internal::boolean_schema()}},
+            {"prompt"})};
+    return std::make_unique<tools_internal::BasicTool>(
+        std::move(definition), false,
+        [state](const Json& input, ToolContext& ctx) {
+            return run_subagent_call(state, input, ctx.tool_call_id);
+        },
+        [tool_name](const Json& input) {
+            const std::string role = tools_internal::first_string(input, {"role", "description"});
+            const std::string prompt = tools_internal::first_string(input, {"prompt", "task", "text"});
+            const std::string label = !role.empty() ? role : (prompt.size() > 80 ? prompt.substr(0, 80) + "..." : prompt);
+            return std::string(tool_name) + " " + label;
+        });
+}
+
+std::unique_ptr<ITool> make_spawn_subagents_tool(const std::shared_ptr<DelegateState>& state) {
+    Json item_schema = tools_internal::make_schema(
+        {{"prompt", tools_internal::string_schema()},
+         {"role", tools_internal::string_schema()},
+         {"backend", tools_internal::string_schema()},
+         {"harness", tools_internal::string_schema()},
+         {"model", tools_internal::string_schema()},
+         {"mode", tools_internal::string_schema()},
+         {"worktree", tools_internal::boolean_schema()}},
+        {"prompt"});
+    Json agents_schema = Json::object();
+    agents_schema["type"] = "array";
+    agents_schema["items"] = std::move(item_schema);
+    ToolDef definition{
+        "spawn_subagents",
+        "Run multiple subagents in parallel across different harnesses or roles, rendering live subagent cards in chat.",
+        tools_internal::make_schema(
+            {{"agents", std::move(agents_schema)},
+             {"max_concurrency", tools_internal::integer_schema()}},
+            {"agents"})};
+    return std::make_unique<tools_internal::BasicTool>(
+        std::move(definition), false,
+        [state](const Json& input, ToolContext& ctx) {
+            return run_subagents_batch(state, input, ctx.tool_call_id);
+        },
+        [](const Json& input) {
+            const size_t n = input["agents"].is_array() ? input["agents"].as_array().size() : 0;
+            return "spawn_subagents (" + std::to_string(n) + " agents)";
+        });
 }
 
 std::unique_ptr<ITool> make_delegate_tool(const std::shared_ptr<DelegateState>& state) {
-    ToolDef definition{
-        "delegate_task",
-        "Run a synchronous child agent turn with a self-contained prompt; optional model and backend overrides.",
-        tools_internal::make_schema({{"prompt", tools_internal::string_schema()},
-            {"model", tools_internal::string_schema()}, {"backend", tools_internal::string_schema()}}, {"prompt"})};
-    return std::make_unique<tools_internal::BasicTool>(std::move(definition), true,
-        [state](const Json& input, ToolContext&) { return run_delegate(state, input); },
-        [](const Json& input) {
-            const std::string prompt = tools_internal::first_string(input, {"prompt", "task", "text"});
-            return "delegate_task " + (prompt.size() > 120 ? prompt.substr(0, 120) + "..." : prompt);
-        });
+    return make_spawn_subagent_tool(state, "delegate_task");
 }
 
 }  // namespace
@@ -514,6 +815,8 @@ AgentSession::AgentSession(Config cfg, SessionMeta meta, std::shared_ptr<Session
                            bool ephemeral)
     : cfg_(std::move(cfg)), meta_(std::move(meta)), store_(std::move(store)) {
     ephemeral_.store(ephemeral, std::memory_order_release);
+    temporary_.store(ephemeral && meta_.temporary, std::memory_order_release);
+    meta_.temporary = ephemeral && meta_.temporary;
     if (!store_) store_ = std::make_shared<SessionStore>();
     if (meta_.cwd.empty()) {
         std::error_code ec;
@@ -667,7 +970,7 @@ Result<SessionMeta> AgentSession::mutate_meta_locked(const MetaUpdate& update,
     return Result<SessionMeta>::success(std::move(latest));
 }
 
-Result<SessionMeta> AgentSession::save_queue_locked(const std::vector<std::string>& queue) const {
+Result<SessionMeta> AgentSession::save_queue_locked(const std::vector<QueuedTurn>& queue) const {
     // Caller holds state_mu_. Draft queues are deliberately memory-only.
     if (is_ephemeral()) {
         meta_.queue = queue;
@@ -700,7 +1003,11 @@ Result<SessionMeta> AgentSession::save_queue_locked(const std::vector<std::strin
 std::vector<Message> AgentSession::messages() const {
     // An untouched desktop draft has no persisted transcript. In particular,
     // do not call load_full here: MutationGuard would create a lock sidecar.
-    if (is_ephemeral()) return {};
+    if (is_ephemeral()) {
+        if (!is_temporary()) return {};
+        std::lock_guard<std::mutex> lock(state_mu_);
+        return temp_messages_;
+    }
     std::shared_ptr<SessionStore> store;
     std::string id;
     {
@@ -721,9 +1028,23 @@ bool AgentSession::is_ephemeral() const noexcept {
     return ephemeral_.load(std::memory_order_acquire);
 }
 
+void AgentSession::set_temporary(bool temporary) {
+    std::lock_guard<std::mutex> lock(state_mu_);
+    if (!ephemeral_.load(std::memory_order_acquire)) return;
+    if (running_.load(std::memory_order_acquire) || !temp_messages_.empty()) return;
+    meta_.temporary = temporary;
+    temporary_.store(temporary, std::memory_order_release);
+}
+
+bool AgentSession::is_temporary() const noexcept {
+    return temporary_.load(std::memory_order_acquire);
+}
+
 Result<void> AgentSession::promote_ephemeral(const SessionMeta& meta) {
     // Autonomy is never draft state. Even a crafted caller cannot persist or
     // arm a goal by promoting an ephemeral session.
+    if (meta.temporary)
+        return Result<void>::failure("temporary chat cannot be persisted");
     if (meta.goal)
         return Result<void>::failure("a goal requires an already persisted thread");
     // send_prompt and public handoff_model take worker_mu_ for their complete
@@ -734,6 +1055,8 @@ Result<void> AgentSession::promote_ephemeral(const SessionMeta& meta) {
         std::lock_guard<std::mutex> lock(state_mu_);
         if (!ephemeral_.load(std::memory_order_acquire))
             return Result<void>::failure("session is not an ephemeral draft");
+        if (meta_.temporary || meta.temporary)
+            return Result<void>::failure("temporary chat cannot be persisted");
         if (meta.id != meta_.id)
             return Result<void>::failure("draft promotion must preserve the same session id");
         if (running_.load(std::memory_order_acquire) ||
@@ -1237,9 +1560,9 @@ Result<void> AgentSession::send_prompt_automatic(std::string text, std::vector<I
 
 Result<void> AgentSession::send_prompt_impl(std::string text, std::vector<ImageAttachment> images,
                                             bool automatic) {
-    // A real prompt must be promoted by AppState first. Fail before creating a
-    // worker, turn marker, lock sidecar, transcript record, or provider request.
-    if (is_ephemeral() && !AgentSession::is_slash_command(text))
+    // A real prompt must be promoted by AppState first, unless this is a
+    // Synara-style temporary chat that intentionally runs strictly in memory.
+    if (is_ephemeral() && !is_temporary() && !AgentSession::is_slash_command(text))
         return Result<void>::failure("the draft has not been persisted");
     // Fail fast before taking the lifecycle lock or joining a worker. In
     // particular, a concurrent submit must not wait for the active turn and
@@ -1375,7 +1698,7 @@ void AgentSession::apply_pending_queue_commands() const {
     const std::vector<QueueCommand> commands = consume_queue_commands(id);
     if (commands.empty()) return;
     const bool turn_running = running_.load(std::memory_order_acquire);
-    std::vector<std::string> steers;
+    std::vector<QueuedTurn> steers;
     bool changed = false;
     {
         std::lock_guard<std::mutex> lock(state_mu_);
@@ -1393,8 +1716,12 @@ void AgentSession::apply_pending_queue_commands() const {
             const auto it = active_backends.find(this);
             if (it != active_backends.end()) backend = it->second;
         }
-        if (backend && backend->can_steer()) {
-            for (std::string& text : steers) backend->steer(text);
+        const bool direct_steer = backend && backend->can_steer() &&
+            std::all_of(steers.begin(), steers.end(), [](const QueuedTurn& turn) {
+                return turn.images.empty();
+            });
+        if (direct_steer) {
+            for (const auto& turn : steers) backend->steer(turn.text);
         } else {
             // Re-check running_ under steer_mu_: the turn may have ended between
             // the apply above and now (e.g. this accessor ran on the UI thread
@@ -1404,18 +1731,19 @@ void AgentSession::apply_pending_queue_commands() const {
             // run_turn_worker pairs with this check (it clears running_ before
             // swapping external_steer_queue_ under the same mutex), so no
             // interleaving can lose an external steer. In-process steers keep
-            // their existing semantics (late ones ride the next turn).
+            // their existing semantics (late ones ride the next turn). Image
+            // steers always take this path because external steer is text-only.
             bool pushed = false;
             {
                 std::lock_guard<std::mutex> lock(steer_mu_);
                 if (running_.load(std::memory_order_acquire)) {
-                    for (std::string& text : steers) external_steer_queue_.push_back(std::move(text));
+                    for (auto& turn : steers) external_steer_queue_.push_back(std::move(turn));
                     pushed = true;
                 }
             }
             if (!pushed) {
                 std::lock_guard<std::mutex> lock(state_mu_);
-                for (std::string& text : steers) meta_.queue.push_back(std::move(text));
+                for (auto& turn : steers) meta_.queue.push_back(std::move(turn));
                 meta_.updated = unix_time_ms();
                 changed = true;
             }
@@ -1443,14 +1771,14 @@ void AgentSession::apply_pending_queue_commands() const {
     }
 }
 
-void AgentSession::enqueue_turn(std::string text) {
-    if (text.empty()) return;
+void AgentSession::enqueue_turn(std::string text, std::vector<ImageAttachment> images) {
+    if (text.empty() && images.empty()) return;
     apply_pending_queue_commands();
     std::string persistence_error;
     {
         std::unique_lock<std::mutex> lock(state_mu_);
-        std::vector<std::string> next = meta_.queue;
-        next.push_back(std::move(text));
+        std::vector<QueuedTurn> next = meta_.queue;
+        next.emplace_back(std::move(text), std::move(images));
         auto result = save_queue_locked(next);
         if (!result) persistence_error = result.err;
     }
@@ -1459,6 +1787,14 @@ void AgentSession::enqueue_turn(std::string text) {
 }
 
 std::vector<std::string> AgentSession::queued_turns() const {
+    const auto entries = queued_turn_entries();
+    std::vector<std::string> texts;
+    texts.reserve(entries.size());
+    for (const auto& turn : entries) texts.push_back(turn.text);
+    return texts;
+}
+
+std::vector<QueuedTurn> AgentSession::queued_turn_entries() const {
     apply_pending_queue_commands();
     std::lock_guard<std::mutex> lock(state_mu_);
     return meta_.queue;
@@ -1470,7 +1806,7 @@ bool AgentSession::remove_queued_turn(size_t index) {
     {
         std::unique_lock<std::mutex> lock(state_mu_);
         if (index >= meta_.queue.size()) return false;
-        std::vector<std::string> next = meta_.queue;
+        std::vector<QueuedTurn> next = meta_.queue;
         next.erase(next.begin() + static_cast<std::ptrdiff_t>(index));
         auto result = save_queue_locked(next);
         if (!result) persistence_error = result.err;
@@ -1489,8 +1825,8 @@ bool AgentSession::set_queued_turn(size_t index, std::string text) {
     {
         std::unique_lock<std::mutex> lock(state_mu_);
         if (index >= meta_.queue.size()) return false;
-        std::vector<std::string> next = meta_.queue;
-        next[index] = std::move(text);
+        std::vector<QueuedTurn> next = meta_.queue;
+        next[index].text = std::move(text);
         auto result = save_queue_locked(next);
         if (!result) persistence_error = result.err;
     }
@@ -1513,15 +1849,15 @@ void AgentSession::clear_queued_turns() {
         emit_error_event(events_, "Unable to clear queued turns: " + persistence_error);
 }
 
-std::optional<std::string> AgentSession::pop_next_queued_turn() {
+std::optional<QueuedTurn> AgentSession::pop_next_queued_turn() {
     return pop_next_queued_turn_impl(true);
 }
 
-std::optional<std::string> AgentSession::pop_next_queued_turn_explicit() {
+std::optional<QueuedTurn> AgentSession::pop_next_queued_turn_explicit() {
     return pop_next_queued_turn_impl(false);
 }
 
-std::optional<std::string> AgentSession::pop_next_queued_turn_impl(bool observe_cancellation) {
+std::optional<QueuedTurn> AgentSession::pop_next_queued_turn_impl(bool observe_cancellation) {
     // Automatic Done drains observe before command I/O and again after it,
     // then close the final observation/pop race with the durable save's guard.
     // The explicit Resume variant deliberately skips only those observations;
@@ -1530,7 +1866,7 @@ std::optional<std::string> AgentSession::pop_next_queued_turn_impl(bool observe_
     apply_pending_queue_commands();
     if (observe_cancellation && cancel_observed()) return std::nullopt;
 
-    std::optional<std::string> next;
+    std::optional<QueuedTurn> next;
     std::string persistence_error;
     std::string observation_error;
     bool cancelled = false;
@@ -1551,7 +1887,7 @@ std::optional<std::string> AgentSession::pop_next_queued_turn_impl(bool observe_
         if (observation_error.empty() && persistence_error.empty() && !cancelled &&
             !meta_.queue.empty()) {
             next = meta_.queue.front();
-            std::vector<std::string> remaining = meta_.queue;
+            std::vector<QueuedTurn> remaining = meta_.queue;
             remaining.erase(remaining.begin());
             auto result = save_queue_locked(remaining);
             if (!result) persistence_error = result.err;
@@ -1708,28 +2044,36 @@ std::optional<std::string> AgentSession::pop_next_goal_continuation() {
     return prompt;
 }
 
-void AgentSession::steer(std::string text) {
-    if (text.empty()) return;
+void AgentSession::steer(std::string text, std::vector<ImageAttachment> images) {
+    if (text.empty() && images.empty()) return;
     apply_pending_queue_commands();
+    bool external_turn = false;
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        external_turn = !meta_.backend.empty() && meta_.backend != "native";
+    }
     std::shared_ptr<IBackend> backend;
     {
         std::lock_guard<std::mutex> lock(active_backends_mutex);
         const auto it = active_backends.find(this);
         if (it != active_backends.end()) backend = it->second;
     }
-    if (backend) {
-        if (backend->can_steer()) return backend->steer(text);
-        // It runs as a follow-up instead: the turn-end sweep moves these to the queue.
+    if (backend || external_turn) {
+        if (backend && images.empty() && backend->can_steer()) return backend->steer(text);
+        // External steer is text-only. Images run as a follow-up instead: the
+        // turn-end sweep moves these to the durable queue without dropping them.
+        // external_turn also covers the small startup window before the worker
+        // publishes its backend, which must never look like a native turn.
         std::unique_lock<std::mutex> lock(steer_mu_);
         if (running_.load(std::memory_order_acquire)) {
-            external_steer_queue_.push_back(std::move(text));
+            external_steer_queue_.emplace_back(std::move(text), std::move(images));
             return;
         }
         lock.unlock();
-        return enqueue_turn(std::move(text));
+        return enqueue_turn(std::move(text), std::move(images));
     }
     std::lock_guard<std::mutex> lock(steer_mu_);
-    steer_queue_.push_back(std::move(text));
+    steer_queue_.emplace_back(std::move(text), std::move(images));
 }
 
 bool AgentSession::can_steer() const {
@@ -1738,7 +2082,24 @@ bool AgentSession::can_steer() const {
     return it == active_backends.end() || it->second->can_steer();
 }
 
+bool AgentSession::can_steer_images() const {
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        if (!meta_.backend.empty() && meta_.backend != "native") return false;
+    }
+    std::lock_guard<std::mutex> lock(active_backends_mutex);
+    return active_backends.find(this) == active_backends.end();
+}
+
 std::vector<std::string> AgentSession::pending_steers() const {
+    const auto entries = pending_steer_entries();
+    std::vector<std::string> texts;
+    texts.reserve(entries.size());
+    for (const auto& turn : entries) texts.push_back(turn.text);
+    return texts;
+}
+
+std::vector<QueuedTurn> AgentSession::pending_steer_entries() const {
     std::lock_guard<std::mutex> lock(steer_mu_);
     return steer_queue_;
 }
@@ -1960,7 +2321,7 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
             // steer_mu_ in apply_pending_queue_commands, so no interleaving can
             // lose an external steer. In-process steers (steer_queue_) are left
             // untouched: late ones keep riding the next turn, as before.
-            std::vector<std::string> orphaned;
+            std::vector<QueuedTurn> orphaned;
             {
                 std::lock_guard<std::mutex> lock(steer_mu_);
                 orphaned.swap(external_steer_queue_);
@@ -1968,7 +2329,7 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
             if (orphaned.empty()) return;
             if (ephemeral) {
                 std::lock_guard<std::mutex> lock(state_mu_);
-                for (const std::string& text : orphaned) meta_.queue.push_back(text);
+                for (const auto& turn : orphaned) meta_.queue.push_back(turn);
                 meta_.updated = unix_time_ms();
                 return;
             }
@@ -1978,7 +2339,7 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
                 const SessionMeta before = meta_;
                 auto result = mutate_meta_locked(
                     [&](SessionMeta& latest) -> Result<void> {
-                        for (const std::string& text : orphaned) latest.queue.push_back(text);
+                        for (const auto& turn : orphaned) latest.queue.push_back(turn);
                         latest.updated = unix_time_ms();
                         return Result<void>::success();
                     },
@@ -2335,66 +2696,89 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
 
         // Cross-process turn marker so other processes (MCP wait_thread) can
         // observe that this session is running a turn. Removed on every exit
-        // path, including errors and cancellation.
-        write_turn_marker(meta.id);
-        ScopeGuard marker_guard([&meta]() { clear_turn_marker(meta.id); });
+        // path, including errors and cancellation. Temporary chats never write files.
+        if (!ephemeral) write_turn_marker(meta.id);
+        ScopeGuard marker_guard([&meta, ephemeral]() {
+            if (!ephemeral) clear_turn_marker(meta.id);
+        });
         // Marker creation never acknowledges cancellation. Re-check after the
         // start save and marker publication, before title/user/provider work.
         if (start_cancelled()) return;
 
         if (meta.title.empty()) {
             meta.title = make_title(prompt.empty() && !images.empty() ? "Image message" : prompt);
-            SessionMeta titled;
-            std::string title_error;
-            {
-                std::unique_lock<std::mutex> lock(state_mu_);
-                const SessionMeta before = meta_;
-                auto result = mutate_meta_locked(
-                    [&](SessionMeta& latest) -> Result<void> {
-                        if (latest.title.empty()) {
-                            latest.title = meta.title;
-                            latest.updated = unix_time_ms();
-                        }
-                        return Result<void>::success();
-                    },
-                    [&](const SessionMeta& latest) {
-                        if (!same_goal_state(before.goal, latest.goal)) {
-                            goal_continuation_pending_ = false;
-                            goal_continuation_count_ = 0;
-                            goal_turn_active_ = false;
-                        }
-                        meta_.title = latest.title;
-                        meta_.goal = latest.goal;
-                        meta_.updated = latest.updated;
-                    },
-                    true);
-                if (result) titled = std::move(result.value());
-                else title_error = result.err;
+            if (ephemeral) {
+                std::lock_guard<std::mutex> lock(state_mu_);
+                meta_.title = meta.title;
+                meta_.updated = unix_time_ms();
+            } else {
+                SessionMeta titled;
+                std::string title_error;
+                {
+                    std::unique_lock<std::mutex> lock(state_mu_);
+                    const SessionMeta before = meta_;
+                    auto result = mutate_meta_locked(
+                        [&](SessionMeta& latest) -> Result<void> {
+                            if (latest.title.empty()) {
+                                latest.title = meta.title;
+                                latest.updated = unix_time_ms();
+                            }
+                            return Result<void>::success();
+                        },
+                        [&](const SessionMeta& latest) {
+                            if (!same_goal_state(before.goal, latest.goal)) {
+                                goal_continuation_pending_ = false;
+                                goal_continuation_count_ = 0;
+                                goal_turn_active_ = false;
+                            }
+                            meta_.title = latest.title;
+                            meta_.goal = latest.goal;
+                            meta_.updated = latest.updated;
+                        },
+                        true);
+                    if (result) titled = std::move(result.value());
+                    else title_error = result.err;
+                }
+                if (!title_error.empty()) {
+                    emit_turn_error("Unable to save session metadata: " + title_error);
+                    return;
+                }
+                meta = std::move(titled);
             }
-            if (!title_error.empty()) {
-                emit_turn_error("Unable to save session metadata: " + title_error);
-                return;
-            }
-            meta = std::move(titled);
         }
 
-        Message user;
-        user.role = Role::User;
+        Message user = make_user_message(prompt, images);
         user.timestamp_ms = unix_time_ms();
-        if (!prompt.empty()) user.content.push_back(Block::make_text(prompt));
-        for (const auto& img : images) {
-            user.content.push_back(Block::make_image(img.mime_type, img.data_base64));
-        }
-        if (user.content.empty()) user.content.push_back(Block::make_text(std::string()));
-        if (meta.backend != "native") {
-            auto earlier = store->load_full(meta.id);
-            if (earlier) {
-                // Error annotations are UI-only; keep them out of the backend's history text.
-                std::erase_if(earlier.value().messages, [](const Message& m) { return !m.error.empty(); });
+        auto save_msg = [&](const Message& msg) -> Result<void> {
+            if (ephemeral) {
+                std::lock_guard<std::mutex> lock(state_mu_);
+                temp_messages_.push_back(msg);
+                return Result<void>::success();
             }
-            const std::string history = earlier ? transcript_text(earlier.value().messages) : std::string();
+            return store->append_message(meta.id, msg);
+        };
+        auto rewrite_msgs = [&](const std::vector<Message>& msgs) -> Result<void> {
+            if (ephemeral) {
+                std::lock_guard<std::mutex> lock(state_mu_);
+                temp_messages_ = msgs;
+                return Result<void>::success();
+            }
+            return store->rewrite_messages(meta.id, msgs);
+        };
+        if (meta.backend != "native") {
+            std::vector<Message> earlier_msgs;
+            if (ephemeral) {
+                std::lock_guard<std::mutex> lock(state_mu_);
+                earlier_msgs = temp_messages_;
+            } else {
+                auto earlier = store->load_full(meta.id);
+                if (earlier) earlier_msgs = std::move(earlier.value().messages);
+            }
+            // Error annotations are UI-only; keep them out of the backend's history text.
+            std::erase_if(earlier_msgs, [](const Message& m) { return !m.error.empty(); });
+            const std::string history = transcript_text(earlier_msgs);
             if (start_cancelled()) return;
-            auto appended = store->append_message(meta.id, user);
+            auto appended = save_msg(user);
             if (!appended) {
                 emit_turn_error("Unable to persist user message: " + appended.err);
                 return;
@@ -2440,7 +2824,7 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
                 for (Message* m : {&assistant, &results}) {
                     if (m->content.empty()) continue;
                     m->timestamp_ms = now;
-                    (void)store->append_message(meta.id, *m);
+                    (void)save_msg(*m);
                     m->content.clear();
                 }
             };
@@ -2457,7 +2841,7 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
                         flush();
                         Message steered = Message::user(event.text);
                         steered.timestamp_ms = unix_time_ms();
-                        (void)store->append_message(meta.id, steered);
+                        (void)save_msg(steered);
                         return;  // the UI already shows it
                     }
                     case Event::Kind::TextDelta:
@@ -2493,6 +2877,7 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
                     turn.resume_id = meta.backend_session;
                     turn.history = history;
                     turn.images = images;
+                    turn.computer_use = cfg.computer_use;
                     backend_status = backend->run_prompt(turn, backend_events, cancel_flag_);
                 } catch (const std::exception& exception) {
                     backend_status = Result<void>::failure(std::string("External backend failed: ") + exception.what());
@@ -2504,7 +2889,7 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
             while (!finished.load(std::memory_order_acquire)) {
                 // MCP/serve stop is file-based. Route it through cancel() so an
                 // active goal is paused as well as asking the backend to stop.
-                if (!cancel_flag_.load(std::memory_order_acquire)) {
+                if (!ephemeral && !cancel_flag_.load(std::memory_order_acquire)) {
                     std::string observation_error;
                     const bool file_cancelled = read_cancel_file_fail_closed(meta.id, observation_error);
                     if (!observation_error.empty())
@@ -2522,15 +2907,21 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
             return;
         }
 
-        auto loaded = store->load_full(meta.id);
-        if (!loaded) {
-            emit_turn_error("Unable to load session history: " + loaded.err);
-            return;
+        std::vector<Message> history;
+        if (ephemeral) {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            history = temp_messages_;
+        } else {
+            auto loaded = store->load_full(meta.id);
+            if (!loaded) {
+                emit_turn_error("Unable to load session history: " + loaded.err);
+                return;
+            }
+            history = std::move(loaded.value().messages);
         }
-        std::vector<Message> history = std::move(loaded.value().messages);
         // Error annotations are UI-only; never send them to the provider.
         std::erase_if(history, [](const Message& m) { return !m.error.empty(); });
-        auto appended = store->append_message(meta.id, user);
+        auto appended = save_msg(user);
         if (!appended) {
             emit_turn_error("Unable to persist user message: " + appended.err);
             return;
@@ -2561,10 +2952,12 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
             delegate_state->store = store;
             delegate_state->events = &events_;
             delegate_state->cancel = &cancel_flag_;
+            registry->register_tool(make_spawn_subagent_tool(delegate_state, "spawn_subagent"));
+            registry->register_tool(make_spawn_subagents_tool(delegate_state));
             registry->register_tool(make_delegate_tool(delegate_state));
         }
         const std::vector<ToolDef> tool_definitions = registry->definitions(cfg);
-        ToolContext tool_context{meta.cwd, &cfg, permissions.get(), &events_, meta.id, &cancel_flag_};
+        ToolContext tool_context{meta.cwd, &cfg, permissions.get(), &events_, meta.id, &cancel_flag_, {}};
 
         uint32_t completed_tool_rounds = 0;
         // Cooperative cancellation: the in-process atomic plus the
@@ -2594,19 +2987,19 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
             // and external adds/edits/removes land before the next round.
             apply_pending_queue_commands();
 
-            std::vector<std::string> steering;
+            std::vector<QueuedTurn> steering;
             {
                 std::lock_guard<std::mutex> lock(steer_mu_);
                 steering.swap(steer_queue_);
                 // External steers (command file) ride the same rounds; drain
                 // them after any in-process steers.
-                for (std::string& text : external_steer_queue_) steering.push_back(std::move(text));
+                for (auto& turn : external_steer_queue_) steering.push_back(std::move(turn));
                 external_steer_queue_.clear();
             }
-            for (const auto& text : steering) {
-                Message steer_message = Message::user(text);
+            for (const auto& turn : steering) {
+                Message steer_message = make_user_message(turn.text, turn.images);
                 steer_message.timestamp_ms = unix_time_ms();
-                auto steer_saved = store->append_message(meta.id, steer_message);
+                auto steer_saved = save_msg(steer_message);
                 if (!steer_saved) {
                     emit_turn_error("Unable to persist steering message: " + steer_saved.err);
                     return;
@@ -2631,7 +3024,7 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
                     auto compacted = ContextCompactor::compact(provider.get(), api_model, history, cfg.compaction_method);
                     if (compacted && compacted.value().size() < history.size()) {
                         history = std::move(compacted.value());
-                        auto rewritten = store->rewrite_messages(meta.id, history);
+                        auto rewritten = rewrite_msgs(history);
                         if (!rewritten) emit_notify(events_, "Context compacted in memory; transcript update failed: " + rewritten.err);
                     } else if (!compacted) {
                         emit_notify(events_, "Context compaction failed: " + compacted.err);
@@ -2677,7 +3070,7 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
                     partial.timestamp_ms = unix_time_ms();
                     if (!streamed_thinking.empty()) partial.content.push_back(Block::make_thinking(std::move(streamed_thinking)));
                     if (!streamed_text.empty()) partial.content.push_back(Block::make_text(std::move(streamed_text)));
-                    (void)store->append_message(meta.id, partial);
+                    (void)save_msg(partial);
                 }
                 emit_turn_error(completion.err);
                 return;
@@ -2718,17 +3111,19 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
             usage_event.usage = reply.usage;
             events_.push(usage_event);
             meta.total_usage.add(reply.usage);
-            try {
-                WorkspaceDb db;
-                (void)db.record_usage(meta.id, model, reply.usage);
-            } catch (const std::exception&) {
+            if (!ephemeral) {
+                try {
+                    WorkspaceDb db;
+                    (void)db.record_usage(meta.id, model, reply.usage);
+                } catch (const std::exception&) {
+                }
             }
 
             Message assistant;
             assistant.role = Role::Assistant;
             assistant.timestamp_ms = unix_time_ms();
             assistant.content = reply.blocks;
-            auto assistant_saved = store->append_message(meta.id, assistant);
+            auto assistant_saved = save_msg(assistant);
             if (!assistant_saved) {
                 emit_turn_error("Unable to persist assistant message: " + assistant_saved.err);
                 return;
@@ -2756,33 +3151,93 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
             Message tool_results;
             tool_results.role = Role::User;
             tool_results.timestamp_ms = unix_time_ms();
-            for (const auto& call : tool_calls) {
+            auto is_parallel_subagent = [](const Block& c) {
+                return c.name == "spawn_subagent" || c.name == "delegate_task";
+            };
+            for (size_t ci = 0; ci < tool_calls.size();) {
                 if (cancel_requested()) break;
-                Event started;
-                started.kind = Event::Kind::ToolStart;
-                started.id = call.id;
-                started.name = call.name;
-                started.input = call.input;
-                events_.push(started);
-
-                ToolOutput output = registry->invoke(call.name, call.input, tool_context);
-                Event finished;
-                finished.kind = Event::Kind::ToolEnd;
-                finished.id = call.id;
-                finished.name = call.name;
-                finished.input = call.input;
-                // Tool cards show a short human line, never base64 image data.
-                finished.text = output.content;
-                finished.is_error = output.is_error;
-                events_.push(finished);
-                Block result_block = Block::make_tool_result(call.id, std::move(output.content), output.is_error);
-                for (auto& img : output.images) {
-                    result_block.images.emplace_back(std::move(img.mime_type), std::move(img.data_base64));
+                size_t batch_end = ci + 1;
+                if (is_parallel_subagent(tool_calls[ci])) {
+                    while (batch_end < tool_calls.size() &&
+                           is_parallel_subagent(tool_calls[batch_end]) &&
+                           (batch_end - ci) < 6) {
+                        ++batch_end;
+                    }
                 }
-                tool_results.content.push_back(std::move(result_block));
+                const size_t batch_len = batch_end - ci;
+                if (batch_len >= 2) {
+                    std::vector<ToolOutput> outputs(batch_len);
+                    for (size_t bi = 0; bi < batch_len; ++bi) {
+                        const auto& call = tool_calls[ci + bi];
+                        Event started;
+                        started.kind = Event::Kind::ToolStart;
+                        started.id = call.id;
+                        started.name = call.name;
+                        started.input = call.input;
+                        events_.push(started);
+                    }
+                    std::vector<std::thread> workers;
+                    workers.reserve(batch_len);
+                    for (size_t bi = 0; bi < batch_len; ++bi) {
+                        workers.emplace_back([&, ci, bi]() {
+                            const auto& call = tool_calls[ci + bi];
+                            ToolContext call_ctx = tool_context;
+                            call_ctx.tool_call_id = call.id;
+                            outputs[bi] = registry->invoke(call.name, call.input, call_ctx);
+                            Event finished;
+                            finished.kind = Event::Kind::ToolEnd;
+                            finished.id = call.id;
+                            finished.name = call.name;
+                            finished.input = call.input;
+                            finished.text = outputs[bi].content;
+                            finished.is_error = outputs[bi].is_error;
+                            events_.push(finished);
+                        });
+                    }
+                    for (auto& w : workers) {
+                        if (w.joinable()) w.join();
+                    }
+                    for (size_t bi = 0; bi < batch_len; ++bi) {
+                        const auto& call = tool_calls[ci + bi];
+                        Block result_block = Block::make_tool_result(
+                            call.id, std::move(outputs[bi].content), outputs[bi].is_error);
+                        for (auto& img : outputs[bi].images) {
+                            result_block.images.emplace_back(std::move(img.mime_type),
+                                                             std::move(img.data_base64));
+                        }
+                        tool_results.content.push_back(std::move(result_block));
+                    }
+                } else {
+                    const auto& call = tool_calls[ci];
+                    Event started;
+                    started.kind = Event::Kind::ToolStart;
+                    started.id = call.id;
+                    started.name = call.name;
+                    started.input = call.input;
+                    events_.push(started);
+
+                    ToolContext call_ctx = tool_context;
+                    call_ctx.tool_call_id = call.id;
+                    ToolOutput output = registry->invoke(call.name, call.input, call_ctx);
+                    Event finished;
+                    finished.kind = Event::Kind::ToolEnd;
+                    finished.id = call.id;
+                    finished.name = call.name;
+                    finished.input = call.input;
+                    // Tool cards show a short human line, never base64 image data.
+                    finished.text = output.content;
+                    finished.is_error = output.is_error;
+                    events_.push(finished);
+                    Block result_block = Block::make_tool_result(call.id, std::move(output.content), output.is_error);
+                    for (auto& img : output.images) {
+                        result_block.images.emplace_back(std::move(img.mime_type), std::move(img.data_base64));
+                    }
+                    tool_results.content.push_back(std::move(result_block));
+                }
+                ci = batch_end;
             }
             if (!tool_results.content.empty()) {
-                auto results_saved = store->append_message(meta.id, tool_results);
+                auto results_saved = save_msg(tool_results);
                 if (!results_saved) {
                     emit_turn_error("Unable to persist tool results: " + results_saved.err);
                     return;

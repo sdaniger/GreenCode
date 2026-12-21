@@ -11,14 +11,6 @@
 namespace greencode::provider::detail {
 namespace {
 
-constexpr const char* kDefaultBaseUrl = "https://api.openai.com/v1";
-
-std::string openai_base(const std::string& base) {
-    std::string b = base.empty() ? kDefaultBaseUrl : base;
-    while (!b.empty() && b.back() == '/') b.pop_back();
-    return b;
-}
-
 Json build_chat_message(const Message& msg) {
     Json j = Json::object();
     const bool is_assistant = (msg.role == Role::Assistant);
@@ -538,9 +530,7 @@ public:
         const std::string api_key = resolve_api_key(cfg_);
 
         const bool use_responses = (cfg_.wire == WireKind::Responses);
-        const std::string base = openai_base(cfg_.base_url);
-        const std::string url =
-            use_responses ? (base + "/responses") : (base + "/chat/completions");
+        const std::string endpoint = use_responses ? "/responses" : "/chat/completions";
 
         const Json body = use_responses ? build_responses_request_body(req)
                                         : build_chat_request_body(req);
@@ -548,9 +538,8 @@ public:
 
         std::map<std::string, std::string> headers = base_headers(cfg_);
         headers["content-type"] = "application/json";
-        if (!api_key.empty()) {
-            headers["Authorization"] = "Bearer " + api_key;
-        }
+        const std::string url =
+            apply_openai_compat_request(cfg_, endpoint, api_key, headers);
 
         OpenAIStreamState st;
         st.on_text = &on_text;

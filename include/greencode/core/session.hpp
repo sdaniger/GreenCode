@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "greencode/core/types.hpp"
@@ -39,6 +40,33 @@ struct GoalState {
     uint64_t updated = 0;
 };
 
+// One user follow-up waiting for a turn boundary. Text-only entries keep the
+// legacy JSON representation; entries with images are persisted as objects so
+// queue/edit/steer/recall never separates a prompt from its attachments.
+struct QueuedTurn {
+    std::string text;
+    std::vector<ImageAttachment> images;
+
+    QueuedTurn() = default;
+    QueuedTurn(const char* value) : text(value) {}
+    QueuedTurn(std::string value, std::vector<ImageAttachment> attachments = {})
+        : text(std::move(value)), images(std::move(attachments)) {}
+
+    bool operator==(const QueuedTurn&) const = default;
+    friend bool operator==(const QueuedTurn& turn, const char* value) { return value && turn.text == value; }
+    friend bool operator==(const char* value, const QueuedTurn& turn) { return value && turn.text == value; }
+    friend bool operator!=(const QueuedTurn& turn, const char* value) { return !value || turn.text != value; }
+    friend bool operator!=(const char* value, const QueuedTurn& turn) { return !value || turn.text != value; }
+    friend bool operator==(const QueuedTurn& turn, const std::string& value) { return turn.text == value; }
+    friend bool operator==(const std::string& value, const QueuedTurn& turn) { return turn.text == value; }
+    friend bool operator!=(const QueuedTurn& turn, const std::string& value) { return turn.text != value; }
+    friend bool operator!=(const std::string& value, const QueuedTurn& turn) { return turn.text != value; }
+    friend bool operator==(const QueuedTurn& turn, std::string_view value) { return turn.text == value; }
+    friend bool operator==(std::string_view value, const QueuedTurn& turn) { return turn.text == value; }
+    friend bool operator!=(const QueuedTurn& turn, std::string_view value) { return turn.text != value; }
+    friend bool operator!=(std::string_view value, const QueuedTurn& turn) { return turn.text != value; }
+};
+
 struct SessionMeta {
     std::string id;
     std::filesystem::path cwd;
@@ -56,7 +84,7 @@ struct SessionMeta {
 
     // UI metadata
     std::string draft;
-    std::vector<std::string> queue;
+    std::vector<QueuedTurn> queue;
     bool pinned = false;
     bool archived = false;
     bool unread = false;
@@ -67,6 +95,7 @@ struct SessionMeta {
     Usage total_usage;
     std::optional<LinkedPr> linked_pr;
     std::optional<GoalState> goal;
+    bool temporary = false;  // runtime-only temporary chat; never persisted to disk
 
     static SessionMeta create_new(std::filesystem::path cwd, std::string model, std::string backend = "native");
     Json to_json() const;
@@ -234,7 +263,7 @@ struct QueueCommandOutcome {
 
 struct QueueApplyResult {
     bool changed = false;                      // the queue vector was modified
-    std::vector<std::string> steers;           // texts to inject into the running turn
+    std::vector<QueuedTurn> steers;            // prompts to inject into the running turn
     std::vector<QueueCommandOutcome> outcomes; // one per command, in file order
 };
 
@@ -260,7 +289,7 @@ std::vector<QueueCommand> consume_queue_commands(const std::string& session_id);
 // in /queue, unlike the memory-only steer queue) and steer_at leaves the item
 // queued in place. No command is ever dropped silently: every outcome is
 // reported in result.outcomes.
-QueueApplyResult apply_queue_commands(std::vector<std::string>& queue,
+QueueApplyResult apply_queue_commands(std::vector<QueuedTurn>& queue,
                                       const std::vector<QueueCommand>& commands,
                                       bool turn_running);
 

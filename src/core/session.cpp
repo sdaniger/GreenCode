@@ -63,7 +63,24 @@ Json SessionMeta::to_json() const {
     j["draft"] = draft;
     if (!queue.empty()) {
         Json arr = Json::array();
-        for (const auto& q : queue) arr.push_back(q);
+        for (const auto& q : queue) {
+            if (q.images.empty()) {
+                arr.push_back(q.text);
+                continue;
+            }
+            Json item = Json::object();
+            item["text"] = q.text;
+            Json images = Json::array();
+            for (const ImageAttachment& image : q.images) {
+                Json saved = Json::object();
+                saved["mime_type"] = image.mime_type;
+                saved["data_base64"] = image.data_base64;
+                saved["name"] = image.name;
+                images.push_back(std::move(saved));
+            }
+            item["images"] = std::move(images);
+            arr.push_back(std::move(item));
+        }
         j["queue"] = std::move(arr);
     }
     j["pinned"] = pinned;
@@ -132,7 +149,22 @@ SessionMeta SessionMeta::from_json(const Json& j) {
         const Json& q = j["queue"];
         if (q.is_array()) {
             for (const auto& item : q.as_array()) {
-                if (item.is_string()) meta.queue.push_back(item.as_string());
+                if (item.is_string()) {
+                    meta.queue.emplace_back(item.as_string());
+                    continue;
+                }
+                if (!item.is_object()) continue;
+                QueuedTurn turn;
+                turn.text = item.get_str("text");
+                for (const Json& image_json : item["images"].as_array()) {
+                    if (!image_json.is_object()) continue;
+                    ImageAttachment image;
+                    image.mime_type = image_json.get_str("mime_type");
+                    image.data_base64 = image_json.get_str("data_base64");
+                    image.name = image_json.get_str("name");
+                    turn.images.push_back(std::move(image));
+                }
+                meta.queue.push_back(std::move(turn));
             }
         }
     }
@@ -1510,7 +1542,7 @@ std::vector<QueueCommand> consume_queue_commands(const std::string& session_id) 
     return parse_queue_command_lines(content);
 }
 
-QueueApplyResult apply_queue_commands(std::vector<std::string>& queue,
+QueueApplyResult apply_queue_commands(std::vector<QueuedTurn>& queue,
                                       const std::vector<QueueCommand>& commands,
                                       bool turn_running) {
     QueueApplyResult result;
@@ -1521,7 +1553,7 @@ QueueApplyResult apply_queue_commands(std::vector<std::string>& queue,
             if (cmd.text.empty()) {
                 outcome.detail = "empty text, skipped";
             } else {
-                queue.push_back(cmd.text);
+                queue.emplace_back(cmd.text);
                 result.changed = true;
                 outcome.ok = true;
                 outcome.detail = "queued as item " + std::to_string(queue.size());
@@ -1541,7 +1573,7 @@ QueueApplyResult apply_queue_commands(std::vector<std::string>& queue,
             } else if (cmd.index >= queue.size()) {
                 outcome.detail = queue_index_range_error(cmd.index, queue.size());
             } else {
-                queue[cmd.index] = cmd.text;
+                queue[cmd.index].text = cmd.text;  // editing text preserves attachments
                 result.changed = true;
                 outcome.ok = true;
                 outcome.detail = "updated item " + std::to_string(cmd.index + 1);
@@ -1556,24 +1588,24 @@ QueueApplyResult apply_queue_commands(std::vector<std::string>& queue,
                 result.changed = true;
             }
         } else if (cmd.op == "steer" || cmd.op == "steer_at") {
-            std::string text = cmd.text;
+            QueuedTurn turn{cmd.text};
             if (cmd.op == "steer_at" && cmd.index >= queue.size()) {
                 outcome.detail = queue_index_range_error(cmd.index, queue.size());
                 result.outcomes.push_back(std::move(outcome));
                 continue;
             }
             if (cmd.op == "steer_at") {
-                text = queue[cmd.index];
+                turn = queue[cmd.index];
                 if (turn_running) {
                     // Promote: the item leaves the queue and steers now.
                     queue.erase(queue.begin() + static_cast<std::ptrdiff_t>(cmd.index));
                     result.changed = true;
                 }
             }
-            if (text.empty()) {
+            if (turn.text.empty() && turn.images.empty()) {
                 outcome.detail = "empty text, skipped";
             } else if (turn_running) {
-                result.steers.push_back(std::move(text));
+                result.steers.push_back(std::move(turn));
                 outcome.ok = true;
                 outcome.detail = cmd.op == "steer_at"
                     ? "promoted item " + std::to_string(cmd.index + 1) + " into the running turn"
@@ -1588,7 +1620,7 @@ QueueApplyResult apply_queue_commands(std::vector<std::string>& queue,
                 // instead of the memory-only steer queue, so the text is
                 // persisted, visible in /queue and queue_list, and survives
                 // restarts rather than being lost silently.
-                queue.push_back(std::move(text));
+                queue.push_back(std::move(turn));
                 result.changed = true;
                 outcome.ok = true;
                 outcome.detail = "no turn running; converted to queued follow-up item " +

@@ -20,7 +20,8 @@ bool enabled_by_config(std::string_view name, const Config* cfg) {
             ((name == "grep" || name == "glob") && allowed == "search") ||
             (name == "multi_edit" && allowed == "edit") ||
             (name == "todo_write" && allowed == "todo") ||
-            (name == "delegate_task" && allowed == "task")) return true;
+            ((name == "delegate_task" || name == "spawn_subagent" || name == "spawn_subagents") &&
+             (allowed == "task" || allowed == "subagent"))) return true;
     }
     return false;
 }

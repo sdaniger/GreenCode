@@ -47,4 +47,20 @@ void add_anthropic_auth(std::map<std::string, std::string>& headers, const std::
 // auth headers are added by each provider).
 std::map<std::string, std::string> base_headers(const ProviderCfg& cfg);
 
+// True when `base_url` points at a loopback host (localhost, 127.0.0.1, [::1]).
+bool is_local_base_url(std::string_view base_url);
+
+// True when `base_url` still contains unconfigured template placeholders
+// (e.g. Azure YOUR-RESOURCE, Vertex PROJECT, Cloudflare ACCOUNT/GATEWAY).
+bool has_placeholder_base_url(std::string_view base_url);
+
+// Builds the final URL for an OpenAI-compatible endpoint (preserving any `?query`
+// suffix on `cfg.base_url`, e.g. Azure `?api-version=...`) and sets auth / gateway
+// headers (suppresses empty Bearer on local servers, sets `api-key` for Azure, and
+// adds default OpenRouter attribution headers when absent).
+std::string apply_openai_compat_request(const ProviderCfg& cfg,
+                                        std::string_view endpoint_path,
+                                        const std::string& key,
+                                        std::map<std::string, std::string>& headers);
+
 }  // namespace greencode::provider::detail

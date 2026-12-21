@@ -80,6 +80,8 @@ public:
     // flag. The default is false for CLI/serve/orchestration/worktrees/forks.
     Result<void> promote_ephemeral(const SessionMeta& meta);
     bool is_ephemeral() const noexcept;
+    void set_temporary(bool temporary);
+    bool is_temporary() const noexcept;
 
     void set_model(std::string model);
     // Synchronously switches native provider/model in the same session, first
@@ -116,23 +118,27 @@ public:
     // must opt in explicitly; send_prompt remains the explicit-user API.
     Result<void> send_prompt_automatic(std::string text, std::vector<ImageAttachment> images = {});
     // Turn queue (t3code / Synara style): enqueue follow-up turns while running.
-    void enqueue_turn(std::string text);
+    // Images stay attached to the entry through persistence, editing and pop.
+    void enqueue_turn(std::string text, std::vector<ImageAttachment> images = {});
+    // Text-only preview for CLI/PR-marker callers. Use queued_turn_entries()
+    // before sending, editing or recalling so attachments are not dropped.
     std::vector<std::string> queued_turns() const;
+    std::vector<QueuedTurn> queued_turn_entries() const;
     bool remove_queued_turn(size_t index);
     // Replaces the text of the queued turn at `index` in place (t3code's
-    // queue edit); returns false when the index is out of range or the text
-    // is empty.
+    // queue edit), preserving its images; returns false when the index is out
+    // of range or the text is empty.
     bool set_queued_turn(size_t index, std::string text);
     void clear_queued_turns();
     // Automatic Done-drain pop: observes cancellation and leaves the queue
     // untouched when a cancel is latched or a cancel file is present.
-    std::optional<std::string> pop_next_queued_turn();
+    std::optional<QueuedTurn> pop_next_queued_turn();
     // Explicit Send-oldest-queued NOW/Resume pop only. This deliberately does
     // not observe or acknowledge cancellation and does not gate on cancel_flag;
     // the caller must immediately use fresh-generation send_prompt, which
     // acknowledges a stale file under the mutation guard. Never use this for
     // an automatic Done drain: that path must preserve queued work on cancel.
-    std::optional<std::string> pop_next_queued_turn_explicit();
+    std::optional<QueuedTurn> pop_next_queued_turn_explicit();
 
     // Atomically reload and modify the durable queue of an already-persisted
     // thread. The callback runs with state_mu_ and the cross-process mutation
@@ -143,7 +149,7 @@ public:
     // updated timestamp are written; unrelated latest metadata is preserved.
     // Memory is changed only after a required save succeeds. Ephemeral drafts
     // fail before command-file, lock, metadata, or transcript side effects.
-    using QueueUpdate = std::function<Result<void>(std::vector<std::string>& queue,
+    using QueueUpdate = std::function<Result<void>(std::vector<QueuedTurn>& queue,
                                                    const SessionMeta& latest)>;
     Result<SessionMeta> mutate_queue(const QueueUpdate& update);
 
@@ -160,12 +166,18 @@ public:
     bool goal_armed() const;
     // Number of automatic goal turns dispatched in the current activation.
     uint32_t goal_continuation_count() const;
-    // Queues a steering instruction while a turn is running.
-    void steer(std::string text);
+    // Queues a steering instruction while a turn is running. External backends
+    // take images as a follow-up turn instead of dropping them at a text-only
+    // mid-turn API.
+    void steer(std::string text, std::vector<ImageAttachment> images = {});
     // False while an external agent that takes no input mid-turn is running; steering then queues.
     bool can_steer() const;
+    // Native turns accept image messages between provider rounds. External
+    // backends currently expose text-only steer, so images use the durable queue.
+    bool can_steer_images() const;
     // Steering instructions not yet consumed by a running turn (test/inspection hook).
     std::vector<std::string> pending_steers() const;
+    std::vector<QueuedTurn> pending_steer_entries() const;
     // Requests immediate cooperative cancellation of the active turn.
     void cancel();
     // Returns the latched cancellation state for the current turn boundary and
@@ -201,18 +213,20 @@ private:
 
     std::atomic<bool> running_{false};
     std::atomic<bool> ephemeral_{false};
+    std::atomic<bool> temporary_{false};
+    std::vector<Message> temp_messages_;  // in-memory transcript for temporary chats (guarded by state_mu_)
     std::atomic<bool> handoff_active_{false};
     std::atomic<bool> cancel_flag_{false};
     // Set at the normal turn's persistence commit so a later Esc cannot
     // relabel its already-committed Done as cancelled.
     std::atomic<bool> turn_committed_{false};
     mutable std::mutex steer_mu_;
-    std::vector<std::string> steer_queue_;
+    std::vector<QueuedTurn> steer_queue_;
     // Steers that arrived via the cross-process command file (<id>.queue).
     // Kept separate from steer_queue_ so in-process steer semantics (late
     // steers ride the next turn) are untouched; the turn-end sweep converts
     // only these orphans into durable queued follow-ups. Guarded by steer_mu_.
-    mutable std::vector<std::string> external_steer_queue_;
+    mutable std::vector<QueuedTurn> external_steer_queue_;
     // Meta-file mtime as of the last queue re-sync; gates the cross-process
     // re-sync in apply_pending_queue_commands so render-driven queued_turns()
     // calls only stat the file instead of re-reading it. Guarded by state_mu_.
@@ -248,7 +262,7 @@ private:
     void join_worker();
     Result<void> send_prompt_impl(std::string text, std::vector<ImageAttachment> images,
                                   bool automatic);
-    std::optional<std::string> pop_next_queued_turn_impl(bool observe_cancellation);
+    std::optional<QueuedTurn> pop_next_queued_turn_impl(bool observe_cancellation);
     // Requires state_mu_ and the mutation guard for meta_.id to be held.
     // Returns true for a latched/file cancellation or an observation error;
     // errors are returned through `error`. Never calls cancel() or emits events.
@@ -261,7 +275,7 @@ private:
     using MetaCommit = std::function<void(const SessionMeta&)>;
     Result<SessionMeta> mutate_meta_locked(const MetaUpdate& update, const MetaCommit& commit,
                                            bool allow_create = false) const;
-    Result<SessionMeta> save_queue_locked(const std::vector<std::string>& queue) const;
+    Result<SessionMeta> save_queue_locked(const std::vector<QueuedTurn>& queue) const;
     // Re-adopts the persisted queue into meta_.queue when another process
     // rewrote the meta file since queue_sync_stamp_ (the MCP queue tools apply
     // directly to the saved meta while no turn is running). Mtime-gated so

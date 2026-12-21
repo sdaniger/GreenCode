@@ -45,6 +45,7 @@ std::string trim_copy(std::string_view text) {
 
 std::optional<PermissionMode> parse_mode_strict(std::string_view s) {
     if (s == "ask") return PermissionMode::Ask;
+    if (s == "auto" || s == "approve-for-me") return PermissionMode::AutoApprove;
     if (s == "full" || s == "full-access" || s == "auto-approve" || s == "yolo") return PermissionMode::Full;
     if (s == "plan") return PermissionMode::Plan;
     if (s == "readonly" || s == "read-only") return PermissionMode::ReadOnly;

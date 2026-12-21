@@ -75,9 +75,12 @@ Result<std::vector<std::string>> branches(const std::filesystem::path& dir);
 
 Result<void> stage_all(const std::filesystem::path& dir);
 Result<void> stage_file(const std::filesystem::path& dir, std::string_view file_path);
+Result<void> unstage_file(const std::filesystem::path& dir, std::string_view file_path);
 Result<std::string> commit(const std::filesystem::path& dir, std::string_view message);
 Result<std::string> push(const std::filesystem::path& dir);
+Result<std::string> pull(const std::filesystem::path& dir);
 Result<void> checkout(const std::filesystem::path& dir, std::string_view branch, bool create = false);
+Result<int> restore_files(const std::filesystem::path& dir, const std::vector<std::string>& paths);
 
 struct WorktreeCreateOptions {
     std::string branch;

@@ -145,6 +145,8 @@ struct ImageAttachment {
     std::string mime_type;   // "image/png", "image/jpeg", ...
     std::string data_base64;  // base64-encoded image bytes
     std::string name;        // display name (optional)
+
+    bool operator==(const ImageAttachment&) const = default;
 };
 
 struct Message {
@@ -174,6 +176,18 @@ struct Message {
     Json to_json() const;
     static Message from_json(const Json& j);
 };
+
+inline Message make_user_message(const std::string& text,
+                                 const std::vector<ImageAttachment>& images) {
+    Message message;
+    message.role = Role::User;
+    if (!text.empty()) message.content.push_back(Block::make_text(text));
+    for (const auto& image : images) {
+        message.content.push_back(Block::make_image(image.mime_type, image.data_base64));
+    }
+    if (message.content.empty()) message.content.push_back(Block::make_text(std::string()));
+    return message;
+}
 
 struct ToolDef {
     std::string name;
@@ -210,6 +224,7 @@ enum class PermissionMode : uint8_t {
     Ask,
     Plan,
     ReadOnly,
+    AutoApprove,
 };
 
 inline const char* permission_mode_to_str(PermissionMode m) noexcept {
@@ -218,12 +233,14 @@ inline const char* permission_mode_to_str(PermissionMode m) noexcept {
         case PermissionMode::Ask: return "ask";
         case PermissionMode::Plan: return "plan";
         case PermissionMode::ReadOnly: return "readonly";
+        case PermissionMode::AutoApprove: return "auto";
     }
     return "ask";
 }
 
 inline PermissionMode permission_mode_from_str(std::string_view s) noexcept {
     if (s == "full" || s == "full-access" || s == "auto-approve" || s == "yolo") return PermissionMode::Full;
+    if (s == "auto" || s == "approve-for-me") return PermissionMode::AutoApprove;
     if (s == "plan") return PermissionMode::Plan;
     if (s == "readonly" || s == "read-only") return PermissionMode::ReadOnly;
     return PermissionMode::Ask;
@@ -259,6 +276,11 @@ struct Event {
         // question, `input` is {"options": [...], "allow_custom": bool}, and
         // `question_reply` receives the user's answer ("" when dismissed).
         QuestionRequest,
+        // Live subagent progress telemetry (desktop card & CLI ignore):
+        // `id` is the parent tool call id, `name` is the child session id,
+        // `text` is the latest action line, and `input` carries metadata
+        // ({role, backend, model, session_id, branch, steps, status}).
+        SubagentUpdate,
     };
 
     Kind kind = Kind::Notify;

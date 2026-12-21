@@ -417,6 +417,18 @@ Result<void> stage_file(const std::filesystem::path& dir, std::string_view file_
     return Result<void>::success();
 }
 
+Result<void> unstage_file(const std::filesystem::path& dir, std::string_view file_path) {
+    auto result = run_command(dir, {"git", "reset", "HEAD", "--", std::string(file_path)});
+    if (result.exit_code != 0) {
+        // Fallback for unborn HEAD (no commits yet).
+        auto fb = run_command(dir, {"git", "rm", "--cached", "--", std::string(file_path)});
+        if (fb.exit_code != 0) {
+            return Result<void>::failure("git unstage failed: " + result.stderr_str);
+        }
+    }
+    return Result<void>::success();
+}
+
 Result<std::string> commit(const std::filesystem::path& dir, std::string_view message) {
     auto result = run_command(dir, {"git", "commit", "-m", std::string(message)});
     if (result.exit_code != 0) {
@@ -438,6 +450,14 @@ Result<std::string> push(const std::filesystem::path& dir) {
     return Result<std::string>::success(std::move(result.stdout_str));
 }
 
+Result<std::string> pull(const std::filesystem::path& dir) {
+    auto result = run_command(dir, {"git", "pull", "--ff-only"});
+    if (result.exit_code != 0) {
+        return Result<std::string>::failure("git pull failed: " + result.stderr_str);
+    }
+    return Result<std::string>::success(std::move(result.stdout_str));
+}
+
 Result<void> checkout(const std::filesystem::path& dir, std::string_view branch, bool create) {
     std::vector<std::string> args = {"git", "checkout"};
     if (create) args.push_back("-b");
@@ -447,6 +467,31 @@ Result<void> checkout(const std::filesystem::path& dir, std::string_view branch,
         return Result<void>::failure("git checkout failed: " + result.stderr_str);
     }
     return Result<void>::success();
+}
+
+Result<int> restore_files(const std::filesystem::path& dir, const std::vector<std::string>& paths) {
+    if (!is_repo(dir)) {
+        return Result<int>::failure("Not a git repository");
+    }
+    std::vector<std::string> tracked;
+    tracked.reserve(paths.size());
+    for (const auto& p : paths) {
+        if (p.empty()) continue;
+        auto check = run_command(dir, {"git", "ls-files", "--error-unmatch", "--", p});
+        if (check.exit_code == 0) {
+            tracked.push_back(p);
+        }
+    }
+    if (tracked.empty()) {
+        return Result<int>::success(0);
+    }
+    std::vector<std::string> args = {"git", "checkout", "--"};
+    for (const auto& p : tracked) args.push_back(p);
+    auto result = run_command(dir, args);
+    if (result.exit_code != 0) {
+        return Result<int>::failure("git checkout failed: " + result.stderr_str);
+    }
+    return Result<int>::success(static_cast<int>(tracked.size()));
 }
 
 Result<std::vector<WorktreeInfo>> list_worktrees(const std::filesystem::path& repo) {

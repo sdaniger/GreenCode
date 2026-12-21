@@ -82,6 +82,7 @@ struct BackendTurn {
     std::string_view resume_id;  // agent session saved by an earlier turn ("" = none)
     std::string_view history;    // earlier transcript, for an agent that starts without it
     std::vector<ImageAttachment> images;
+    bool computer_use = false;   // inject greencode-cli mcp-computer when supported on macOS
 };
 
 class IBackend {

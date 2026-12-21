@@ -45,6 +45,15 @@ enum class Action : uint8_t {
     Key,
     HoldKey,
     Wait,
+    ListApps,
+    GetState,
+    VerifyState,
+    ClickRef,
+    SetValue,
+    InvokeMenu,
+    ActivateWindow,
+    MoveWindow,
+    Run,
     Unknown,
 };
 
@@ -152,6 +161,25 @@ struct ParsedArgs {
     uint64_t modifiers = 0;           // Held modifiers for pointer actions
     int64_t width = 1280;             // For create_display
     int64_t height = 800;
+
+    // Semantic AX / window / batch fields (Synara / Codex parity)
+    std::string bundle_id;
+    int64_t pid = 0;
+    bool has_pid = false;
+    uint32_t window_id = 0;
+    bool has_window_id = false;
+    std::string ref;
+    std::string label;
+    std::string role;
+    std::string window_title;
+    std::string expected_value;
+    std::vector<std::string> menu_path;
+    int64_t frame[4] = {0, 0, 0, 0};  // [x, y, w, h] for move_window
+    bool has_frame = false;
+    int64_t max_nodes = 80;
+    int64_t max_depth = 6;
+    bool hidden = false;              // launch_app: hide after launch
+    std::vector<Json> steps;          // run: sequential batch steps
 };
 
 // Validates and parses the JSON input for a computer tool call.
@@ -173,6 +201,60 @@ Permissions computer_permissions();
 // Opens System Settings at the relevant Privacy & Security pane.
 // kind: "accessibility" or "screen_recording".
 void open_privacy_settings(std::string_view kind);
+
+// ---------------------------------------------------------------------------
+// Live Screen Hub & Pause / Takeover Guard (shared between tool and UI)
+// ---------------------------------------------------------------------------
+
+struct LiveActionRecord {
+    uint64_t timestamp_ms = 0;
+    std::string action;
+    std::string summary;
+    std::string verdict;
+    bool is_error = false;
+    uint32_t duration_ms = 0;
+};
+
+struct LiveDisplayInfo {
+    uint32_t display_id = 0;
+    int width = 0;
+    int height = 0;
+    bool is_virtual = false;
+    bool is_main = false;
+    std::string name;
+};
+
+struct LiveScreenSnapshot {
+    uint64_t frame_seq = 0;
+    uint64_t updated_ms = 0;
+    uint32_t display_id = 0;
+    bool is_virtual = false;
+    int image_width = 0;
+    int image_height = 0;
+    std::string target_app;
+    std::string last_action;
+    std::string last_verdict;
+    bool has_marker = false;
+    float marker_nx = 0.f;
+    float marker_ny = 0.f;
+    bool input_paused = false;
+    std::string jpeg_bytes;
+    std::vector<LiveActionRecord> recent_actions;
+};
+
+LiveScreenSnapshot live_screen_snapshot();
+void publish_live_frame(uint32_t display_id, bool is_virtual, int w, int h,
+                        const std::string& jpeg_bytes, std::string target_app = "");
+void publish_live_action(const LiveActionRecord& rec,
+                         std::optional<Point> normalized_marker = std::nullopt,
+                         std::string target_app = "");
+void set_input_paused(bool paused);
+bool is_input_paused();
+
+std::vector<LiveDisplayInfo> ui_list_displays();
+Result<uint32_t> ui_create_virtual_display(int width = 1280, int height = 800);
+Result<void> ui_end_virtual_display(uint32_t display_id);
+Result<void> ui_refresh_screen(uint32_t display_id);
 
 // ---------------------------------------------------------------------------
 // Tool factory

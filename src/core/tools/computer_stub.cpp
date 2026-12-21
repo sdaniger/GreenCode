@@ -12,6 +12,17 @@ void open_privacy_settings(std::string_view kind) {
     (void)kind;
 }
 
+std::vector<LiveDisplayInfo> ui_list_displays() { return {}; }
+Result<uint32_t> ui_create_virtual_display(int, int) {
+    return Result<uint32_t>::failure("computer use is only supported on macOS");
+}
+Result<void> ui_end_virtual_display(uint32_t) {
+    return Result<void>::failure("computer use is only supported on macOS");
+}
+Result<void> ui_refresh_screen(uint32_t) {
+    return Result<void>::failure("computer use is only supported on macOS");
+}
+
 namespace {
 
 class StubComputerTool final : public ITool {
