@@ -97,12 +97,12 @@ struct Config {
     std::optional<std::string> advisor_model;
     std::optional<std::string> update_repo = "sdaniger/GreenCode";
     std::string theme = "dark";  // dark | light | system
-    std::string color_theme = "graphite-ember";  // one of the 10 curated preset IDs
+    std::string color_theme = "greencode-dark";  // one of the curated preset IDs
     std::string accent_color = "theme";  // theme | ember | emerald | ocean | violet | rose | amber | monochrome
     std::string glass_style = "frosted";  // solid | frosted | liquid
     bool ambient_glow = false;  // subtle theme-matched top-canvas radial aurora (opt-in)
     std::string ui_language = "en";  // en | ja (default en)
-    bool empty_canvas_pattern = true;  // Synara-style halftone dot-matrix backdrop on empty canvas
+    bool empty_canvas_pattern = false;  // Synara-style halftone dot-matrix backdrop on empty canvas
 
     std::map<std::string, ProviderCfg> providers;
     std::vector<BackendCfg> backends;

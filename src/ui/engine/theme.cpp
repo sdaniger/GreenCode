@@ -156,6 +156,10 @@ const char* glass_style_id(GlassStyle s) noexcept {
 
 const std::vector<ThemePresetInfo>& Theme::presets() {
     static const std::vector<ThemePresetInfo> kPresets = {
+        {"greencode-dark", "GreenCode Dark", "GreenCode ダーク", ThemeVariant::Dark,
+         0x151516, 0x1c1c1d, 0x4c9a70, 0x4c9a70},
+        {"greencode-light", "GreenCode Light", "GreenCode ライト", ThemeVariant::Light,
+         0xf2f2f3, 0xe8e8ea, 0x2b7350, 0x2b7350},
         // Dark palettes (6)
         {"graphite-ember", "Graphite Ember", "グラファイト", ThemeVariant::Dark,
          0x121215, 0x18181c, 0xf2612d, 0x8b5cf6},
@@ -206,6 +210,9 @@ const ThemePresetInfo* Theme::find_preset(std::string_view id) {
 std::string_view Theme::counterpart_preset(std::string_view id, ThemeVariant target_variant) noexcept {
     if (const ThemePresetInfo* p = find_preset(id)) {
         if (p->variant == target_variant) return p->id;
+    }
+    if (id == "greencode-dark" || id == "greencode-light") {
+        return target_variant == ThemeVariant::Light ? "greencode-light" : "greencode-dark";
     }
     if (target_variant == ThemeVariant::Light) {
         if (id == "emerald-glass") return "sage-dew";
@@ -420,15 +427,29 @@ Theme Theme::resolve(
     const ThemePresetInfo* info = find_preset(preset_id);
     std::string_view effective_id = info ? info->id
                                          : (fallback_variant == ThemeVariant::Light
-                                                ? "porcelain-glass"
-                                                : "graphite-ember");
+                                                ? "greencode-light"
+                                                : "greencode-dark");
     if (info && info->variant != fallback_variant) {
         effective_id = counterpart_preset(effective_id, fallback_variant);
     }
 
     Theme t = fallback_variant == ThemeVariant::Light ? Theme::light() : Theme::dark();
 
-    if (effective_id == "emerald-glass") {
+    if (effective_id == "greencode-dark" || effective_id == "greencode-light") {
+        // Neutral greys. Colour is kept for things that need
+        // the user: access level, approvals, failures and diff counts.
+        if (t.variant == ThemeVariant::Dark) {
+            apply_dark_surface_palette(
+                t, 0x151516, 0x19191a, 0x1c1c1d, 0x272728, 0xececed,
+                0x4c9a70, 0x6fae8b, 0x4c9a70, 0x4c9a70);
+            t.full_access = Color::hex(0xfe8549);
+        } else {
+            apply_light_surface_palette(
+                t, 0xf2f2f3, 0xe8e8ea, 0xfdfdfd, 0x1c1c1e,
+                0x2b7350, 0x2b7350, 0x2b7350, 0x2b7350);
+            t.full_access = Color::hex(0xc2500f);
+        }
+    } else if (effective_id == "emerald-glass") {
         t = Theme::dark();
         apply_dark_surface_palette(
             t, 0x0b1110, 0x0d1513, 0x111c19, 0x172924, 0xf2fbf7,

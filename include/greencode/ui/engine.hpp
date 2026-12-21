@@ -523,6 +523,12 @@ public:
         (void)glow_color;
         push_quad_radii(bounds, fill_top, radii, border_width, border, shadow_blur);
     }
+    // A pane that blurs whatever was already drawn beneath it. `tint` alpha sets
+    // how much of the blurred content shows. Renderers without a backdrop pass
+    // fall back to an opaque surface so text on top stays readable.
+    virtual void push_glass(Rect bounds, Color tint, float radius, Color border, float shadow_blur = 0.f) {
+        push_quad(bounds, tint.with_alpha(1.f), radius, 1.f, border, shadow_blur);
+    }
     virtual void push_radial_glow(Rect bounds, Color center_color) {
         (void)bounds;
         (void)center_color;

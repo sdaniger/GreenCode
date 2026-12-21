@@ -78,6 +78,7 @@ struct DrawBatch {
     bool is_glyph = false;
     uint32_t start = 0;
     uint32_t count = 0;
+    bool is_glass = false;  // one quad; samples a blur of everything drawn before it
 };
 
 class MetalRenderer {
@@ -159,6 +160,7 @@ public:
         float top_highlight_alpha = 0.f,
         float shadow_blur = 0.f,
         Color glow_color = {}) override;
+    void push_glass(Rect bounds, Color tint, float radius, Color border, float shadow_blur = 0.f) override;
     void push_radial_glow(Rect bounds, Color center_color) override;
     void push_dot_grid(
         Rect bounds,

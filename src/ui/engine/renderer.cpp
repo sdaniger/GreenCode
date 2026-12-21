@@ -149,7 +149,7 @@ void ArenaRenderer::record_batch(bool is_glyph, uint32_t start, uint32_t count) 
     if (count == 0) return;
     if (!batches_.empty()) {
         DrawBatch& last = batches_.back();
-        if (last.is_glyph == is_glyph && last.start + last.count == start) {
+        if (!last.is_glass && last.is_glyph == is_glyph && last.start + last.count == start) {
             last.count += count;
             return;
         }
@@ -408,6 +408,36 @@ void ArenaRenderer::push_surface(
     record_batch(false, start, 1);
 }
 
+void ArenaRenderer::push_glass(
+    Rect bounds, Color tint, float radius, Color border, float shadow_blur) {
+    if (bounds.empty()) return;
+    if (theme_.glass_style == GlassStyle::Solid) {
+        push_quad(bounds, tint.with_alpha(1.f), radius, 1.f, border, shadow_blur);
+        return;
+    }
+    bounds = layer_rect(bounds);
+    QuadCmd command{};
+    command.x = bounds.x;
+    command.y = bounds.y;
+    command.w = bounds.w;
+    command.h = bounds.h;
+    const Rect clip = current_clip();
+    command.clip_x = clip.x;
+    command.clip_y = clip.y;
+    command.clip_w = clip.w;
+    command.clip_h = clip.h;
+    command.fill = tint;
+    command.border = border;
+    command.radii = Radii::all(std::max(0.f, radius));
+    command.border_width = 1.f;
+    command.shadow_blur = std::max(0.f, shadow_blur);
+    command.ring_progress = layer_alpha();  // whole-pane opacity for entrance fades
+    command.kind = QUAD_KIND_SURFACE;
+    const uint32_t start = static_cast<uint32_t>(arena_.quads.size());
+    arena_.quads.push_back(command);
+    batches_.push_back({false, start, 1, true});
+}
+
 void ArenaRenderer::push_radial_glow(Rect bounds, Color center_color) {
     if (bounds.empty() || center_color.a <= 0.f) return;
     bounds = layer_rect(bounds);
@@ -583,7 +613,99 @@ std::vector<ByteSpan> ArenaRenderer::wrap_text(
     return atlas_.wrap_text(utf8, max_width, size_px, style);
 }
 
+namespace {
+
+// System symbols for general UI icons; the "sf:" prefix tells the rasterizer
+// not to look for a bundled SVG. Icons that animate or have no good match stay
+// hand-drawn, which is also the fallback where a symbol is unavailable.
+const char* sf_symbol_name(IconId id) noexcept {
+    switch (id) {
+        case IconId::Home: return "sf:house";
+        case IconId::Inbox: return "sf:tray";
+        case IconId::Palette: return "sf:paintpalette";
+        case IconId::Projects:
+        case IconId::Folder:
+        case IconId::FolderOpen: return "sf:folder";
+        case IconId::Tasks: return "sf:checklist";
+        case IconId::Workflows: return "sf:point.3.connected.trianglepath.dotted";
+        case IconId::Clock: return "sf:clock";
+        case IconId::Grid: return "sf:square.grid.2x2";
+        case IconId::MoreDots:
+        case IconId::Ellipsis: return "sf:ellipsis";
+        case IconId::GitBranch: return "sf:arrow.triangle.branch";
+        case IconId::Plugins: return "sf:puzzlepiece.extension";
+        case IconId::Settings: return "sf:gearshape";
+        case IconId::Search: return "sf:magnifyingglass";
+        case IconId::NewThread: return "sf:square.and.pencil";
+        case IconId::SidebarToggle: return "sf:sidebar.left";
+        case IconId::SplitPane: return "sf:sidebar.right";
+        case IconId::ChevronLeft: return "sf:chevron.left";
+        case IconId::ChevronRight:
+        case IconId::ChevronRightSm: return "sf:chevron.right";
+        case IconId::ChevronDown: return "sf:chevron.down";
+        case IconId::ChevronUp: return "sf:chevron.up";
+        case IconId::Close: return "sf:xmark";
+        case IconId::Plus: return "sf:plus";
+        case IconId::SendUp: return "sf:arrow.up";
+        case IconId::Mic: return "sf:mic";
+        case IconId::Attach: return "sf:paperclip";
+        case IconId::Image: return "sf:photo";
+        case IconId::File: return "sf:doc";
+        case IconId::Terminal: return "sf:terminal";
+        case IconId::Diff:
+        case IconId::DiffBadge: return "sf:plus.forwardslash.minus";
+        case IconId::Eye: return "sf:eye";
+        case IconId::Check: return "sf:checkmark";
+        case IconId::Sun: return "sf:sun.max";
+        case IconId::Moon: return "sf:moon";
+        case IconId::Help:
+        case IconId::HelpCircle: return "sf:questionmark.circle";
+        case IconId::Account:
+        case IconId::UserCircle: return "sf:person.crop.circle";
+        case IconId::Shield: return "sf:checkmark.shield";
+        case IconId::Copy: return "sf:doc.on.doc";
+        case IconId::ArrowDown: return "sf:arrow.down";
+        case IconId::ArrowLeft: return "sf:arrow.left";
+        case IconId::ArrowRight: return "sf:arrow.right";
+        case IconId::Commit: return "sf:smallcircle.filled.circle";
+        case IconId::Refresh: return "sf:arrow.clockwise";
+        case IconId::RotateCcw: return "sf:arrow.counterclockwise";
+        case IconId::Undo: return "sf:arrow.uturn.backward";
+        case IconId::ExternalOpen: return "sf:arrow.up.forward.square";
+        case IconId::Command: return "sf:command";
+        case IconId::Layout:
+        case IconId::Columns: return "sf:rectangle.split.2x1";
+        case IconId::CircleDashed: return "sf:circle.dashed";
+        case IconId::Stack: return "sf:square.stack";
+        case IconId::Globe: return "sf:globe";
+        case IconId::CodeReview: return "sf:text.magnifyingglass";
+        case IconId::Pin: return "sf:pin";
+        case IconId::Archive: return "sf:archivebox";
+        case IconId::Star: return "sf:star";
+        case IconId::StarFilled: return "sf:star.fill";
+        case IconId::Bug: return "sf:ladybug";
+        case IconId::Zap: return "sf:bolt";
+        case IconId::Fork: return "sf:arrow.branch";
+        case IconId::AlertCircle: return "sf:exclamationmark.circle";
+        case IconId::Window: return "sf:macwindow";
+        case IconId::Sliders: return "sf:slider.horizontal.3";
+        case IconId::MessageSquare: return "sf:bubble.left";
+        case IconId::Code: return "sf:chevron.left.forwardslash.chevron.right";
+        default: return nullptr;
+    }
+}
+
+}  // namespace
+
 void ArenaRenderer::draw_icon(IconId id, Rect bounds, Color color, float phase) {
+    if (const char* symbol = sf_symbol_name(id)) {
+        const uint32_t start = static_cast<uint32_t>(arena_.glyphs.size());
+        if (atlas_.emit_icon(symbol, layer_rect(bounds), layer_color(color), current_clip(),
+                             arena_.glyphs)) {
+            record_batch(true, start, 1);
+            return;
+        }
+    }
     detail::draw_icon(*this, id, bounds, color, phase);
 }
 

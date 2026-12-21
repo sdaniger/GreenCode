@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <malloc/malloc.h>
@@ -308,6 +309,59 @@ fragment float4 glyph_fragment(
     const float alpha = coverage * in.color.a;
     return float4(in.color.rgb * alpha, alpha);
 }
+
+vertex float4 blur_vertex(uint vertex_id [[vertex_id]]) {
+    return float4(unit_corner(vertex_id) * 2.0 - 1.0, 0.0, 1.0);
+}
+
+// step.xy: texel offset, step.zw: 1 / target size. A zero offset is a plain
+// bilinear downsample; otherwise one axis of a sigma-5 gaussian.
+fragment float4 blur_fragment(
+    float4 position [[position]],
+    constant float4& step [[buffer(0)]],
+    texture2d<float> source [[texture(0)]],
+    sampler linear_sampler [[sampler(0)]]) {
+    const float2 uv = position.xy * step.zw;
+    if (all(step.xy == float2(0.0))) {
+        const float2 o = step.zw * 0.25;
+        return 0.25 * (source.sample(linear_sampler, uv + float2(-o.x, -o.y)) +
+                       source.sample(linear_sampler, uv + float2(o.x, -o.y)) +
+                       source.sample(linear_sampler, uv + float2(-o.x, o.y)) +
+                       source.sample(linear_sampler, uv + o));
+    }
+    float4 sum = float4(0.0);
+    float weight = 0.0;
+    for (int i = -12; i <= 12; ++i) {
+        const float w = exp(-float(i * i) / 50.0);
+        sum += source.sample(linear_sampler, uv + step.xy * float(i)) * w;
+        weight += w;
+    }
+    return sum / weight;
+}
+
+fragment float4 glass_fragment(
+    QuadOut in [[stage_in]],
+    constant Uniforms& uniforms [[buffer(1)]],
+    texture2d<float> backdrop [[texture(0)]],
+    sampler linear_sampler [[sampler(0)]]) {
+    if (outside_clip(in.point, in.clip)) discard_fragment();
+    const float aa = max(0.0001, max(fwidth(in.point.x), fwidth(in.point.y)));
+    const float2 p = in.point - in.center;
+    const float distance = rounded_box_distance(p, in.half_size, in.radii);
+    const float mask = 1.0 - smoothstep(-aa, aa, distance);
+    float4 base = backdrop.sample(linear_sampler, in.position.xy / uniforms.viewport_scale.xy);
+    float4 result = over(premultiplied(in.fill, 1.0), base) * mask;
+    const float inner = 1.0 - smoothstep(-aa, aa, distance + in.border_width);
+    const float v = clamp((in.point.y - in.rect_bounds.y) / in.rect_bounds.w, 0.0, 1.0);
+    result = over(premultiplied(in.border, mask * (1.0 - inner) * mix(1.7, 0.9, v)), result);
+    if (in.shadow_blur > 0.0) {
+        const float d = max(rounded_box_distance(
+            p - float2(0.0, in.shadow_blur * 0.3), in.half_size, in.radii), 0.0);
+        const float shade = exp(-pow(d / max(in.shadow_blur * 0.6, 1.0), 1.5)) * 0.13;
+        result += float4(0.0, 0.0, 0.0, shade) * (1.0 - mask);
+    }
+    return result * in.ring_progress;
+}
 )MSL";
 
 struct alignas(16) MetalUniforms {
@@ -321,7 +375,8 @@ id<MTLRenderPipelineState> make_pipeline(
     id<MTLDevice> device,
     id<MTLLibrary> library,
     NSString* vertex_name,
-    NSString* fragment_name) {
+    NSString* fragment_name,
+    bool blend = true) {
     id<MTLFunction> vertex = [library newFunctionWithName:vertex_name];
     id<MTLFunction> fragment = [library newFunctionWithName:fragment_name];
     if (!vertex || !fragment) return nil;
@@ -330,7 +385,7 @@ id<MTLRenderPipelineState> make_pipeline(
     descriptor.vertexFunction = vertex;
     descriptor.fragmentFunction = fragment;
     descriptor.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-    descriptor.colorAttachments[0].blendingEnabled = YES;
+    descriptor.colorAttachments[0].blendingEnabled = blend ? YES : NO;
     descriptor.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
     descriptor.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
     descriptor.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
@@ -360,6 +415,8 @@ public:
         }
         quad_pipeline_ = make_pipeline(device_, library, @"quad_vertex", @"quad_fragment");
         glyph_pipeline_ = make_pipeline(device_, library, @"glyph_vertex", @"glyph_fragment");
+        glass_pipeline_ = make_pipeline(device_, library, @"quad_vertex", @"glass_fragment");
+        blur_pipeline_ = make_pipeline(device_, library, @"blur_vertex", @"blur_fragment", false);
 
         MTLSamplerDescriptor* sampler_descriptor = [MTLSamplerDescriptor new];
         sampler_descriptor.minFilter = MTLSamplerMinMagFilterLinear;
@@ -385,6 +442,9 @@ public:
     ~MacMetalRenderer() override {
         quad_pipeline_ = nil;
         glyph_pipeline_ = nil;
+        glass_pipeline_ = nil;
+        blur_pipeline_ = nil;
+        for (auto& texture : blur_textures_) texture = nil;
         sampler_ = nil;
         atlas_texture_ = nil;
         for (int i = 0; i < 2; ++i) {
@@ -398,7 +458,8 @@ public:
     }
 
     bool valid() const noexcept override {
-        return quad_pipeline_ != nil && glyph_pipeline_ != nil && command_queue_ != nil;
+        return quad_pipeline_ != nil && glyph_pipeline_ != nil && glass_pipeline_ != nil &&
+               blur_pipeline_ != nil && command_queue_ != nil;
     }
 
     bool render(
@@ -424,8 +485,21 @@ public:
             if (dispatch_semaphore_wait(frame_sem_, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC)) != 0) {
                 return false;
             }
-            id<CAMetalDrawable> drawable = [layer_ nextDrawable];
-            if (!drawable) {
+            // Capture mode draws into its own texture, so it needs no visible window.
+            id<CAMetalDrawable> drawable = capture_ ? nil : [layer_ nextDrawable];
+            id<MTLTexture> target = drawable ? drawable.texture : nil;
+            if (capture_) {
+                MTLTextureDescriptor* desc = [MTLTextureDescriptor
+                    texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                 width:static_cast<NSUInteger>(viewport.w * scale_factor)
+                                                height:static_cast<NSUInteger>(viewport.h * scale_factor)
+                                             mipmapped:NO];
+                desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+                desc.storageMode = MTLStorageModeShared;
+                if (!capture_texture_) capture_texture_ = [device_ newTextureWithDescriptor:desc];
+                target = capture_texture_;
+            }
+            if (!target) {
                 dispatch_semaphore_signal(frame_sem_);
                 return false;
             }
@@ -464,147 +538,21 @@ public:
             std::memcpy(uniform_buffers_[index].contents, &uniforms, sizeof(uniforms));
             update_atlas(atlas);
 
-            MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
-            pass.colorAttachments[0].texture = drawable.texture;
-            pass.colorAttachments[0].loadAction = MTLLoadActionClear;
-            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-            pass.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
             id<MTLCommandBuffer> command_buffer = [command_queue_ commandBuffer];
-            id<MTLRenderCommandEncoder> encoder =
-                [command_buffer renderCommandEncoderWithDescriptor:pass];
-
-            bool bound_quads = false;
-            bool bound_glyphs = false;
-            for (const DrawBatch& batch : batches) {
-                if (batch.count == 0) continue;
-                if (!batch.is_glyph) {
-                    if (!bound_quads) {
-                        [encoder setRenderPipelineState:quad_pipeline_];
-                        [encoder setVertexBuffer:quad_buffers_[index] offset:0 atIndex:0];
-                        [encoder setVertexBuffer:uniform_buffers_[index] offset:0 atIndex:1];
-                        bound_quads = true;
-                        bound_glyphs = false;
-                    }
-                    [encoder drawPrimitives:MTLPrimitiveTypeTriangle
-                                vertexStart:0
-                                vertexCount:6
-                              instanceCount:batch.count
-                               baseInstance:batch.start];
-                } else if (atlas_texture_) {
-                    if (!bound_glyphs) {
-                        [encoder setRenderPipelineState:glyph_pipeline_];
-                        [encoder setVertexBuffer:glyph_buffers_[index] offset:0 atIndex:0];
-                        [encoder setVertexBuffer:uniform_buffers_[index] offset:0 atIndex:1];
-                        [encoder setFragmentTexture:atlas_texture_ atIndex:0];
-                        [encoder setFragmentSamplerState:sampler_ atIndex:0];
-                        bound_glyphs = true;
-                        bound_quads = false;
-                    }
-                    [encoder drawPrimitives:MTLPrimitiveTypeTriangle
-                                vertexStart:0
-                                vertexCount:6
-                              instanceCount:batch.count
-                               baseInstance:batch.start];
-                }
-            }
-            [encoder endEncoding];
-            const char* dump_path = std::getenv("GREENCODE_DUMP_FRAME");
-            id<MTLTexture> readback_texture = nil;
-            const NSUInteger pixel_w = drawable.texture.width;
-            const NSUInteger pixel_h = drawable.texture.height;
-            if (dump_path && *dump_path && !dumped_frame_ && pixel_w > 0 && pixel_h > 0) {
-                MTLTextureDescriptor* desc = [MTLTextureDescriptor
-                    texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                               width:pixel_w
-                                              height:pixel_h
-                                           mipmapped:NO];
-                desc.usage = MTLTextureUsageRenderTarget;
-                desc.storageMode = MTLStorageModeShared;
-                readback_texture = [device_ newTextureWithDescriptor:desc];
-                if (readback_texture) {
-                    MTLRenderPassDescriptor* off_pass = [MTLRenderPassDescriptor renderPassDescriptor];
-                    off_pass.colorAttachments[0].texture = readback_texture;
-                    off_pass.colorAttachments[0].loadAction = MTLLoadActionClear;
-                    off_pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-                    off_pass.colorAttachments[0].clearColor = is_dark
-                        ? MTLClearColorMake(0.125, 0.125, 0.133, 1.0)
-                        : MTLClearColorMake(0.95, 0.95, 0.96, 1.0);
-                    id<MTLRenderCommandEncoder> off_enc =
-                        [command_buffer renderCommandEncoderWithDescriptor:off_pass];
-                    bool obq = false;
-                    bool obg = false;
-                    for (const DrawBatch& batch : batches) {
-                        if (batch.count == 0) continue;
-                        if (!batch.is_glyph) {
-                            if (!obq) {
-                                [off_enc setRenderPipelineState:quad_pipeline_];
-                                [off_enc setVertexBuffer:quad_buffers_[index] offset:0 atIndex:0];
-                                [off_enc setVertexBuffer:uniform_buffers_[index] offset:0 atIndex:1];
-                                obq = true;
-                                obg = false;
-                            }
-                            [off_enc drawPrimitives:MTLPrimitiveTypeTriangle
-                                        vertexStart:0
-                                        vertexCount:6
-                                      instanceCount:batch.count
-                                       baseInstance:batch.start];
-                        } else if (atlas_texture_) {
-                            if (!obg) {
-                                [off_enc setRenderPipelineState:glyph_pipeline_];
-                                [off_enc setVertexBuffer:glyph_buffers_[index] offset:0 atIndex:0];
-                                [off_enc setVertexBuffer:uniform_buffers_[index] offset:0 atIndex:1];
-                                [off_enc setFragmentTexture:atlas_texture_ atIndex:0];
-                                [off_enc setFragmentSamplerState:sampler_ atIndex:0];
-                                obg = true;
-                                obq = false;
-                            }
-                            [off_enc drawPrimitives:MTLPrimitiveTypeTriangle
-                                        vertexStart:0
-                                        vertexCount:6
-                                      instanceCount:batch.count
-                                       baseInstance:batch.start];
-                        }
-                    }
-                    [off_enc endEncoding];
-                }
-            }
+            // Captures have no desktop behind them; a fixed tone stands in for it.
+            const MTLClearColor clear = !capture_ ? MTLClearColorMake(0.0, 0.0, 0.0, 0.0)
+                                        : is_dark ? MTLClearColorMake(0.20, 0.23, 0.28, 1.0)
+                                                  : MTLClearColorMake(0.80, 0.85, 0.91, 1.0);
+            encode_scene(command_buffer, target, clear, batches, index);
             dispatch_semaphore_t sem = frame_sem_;
             [command_buffer addCompletedHandler:^(id<MTLCommandBuffer>) {
                 dispatch_semaphore_signal(sem);
             }];
-            [command_buffer presentDrawable:drawable];
+            if (drawable) [command_buffer presentDrawable:drawable];
             [command_buffer commit];
-            if (readback_texture) {
+            if (capture_) {
                 [command_buffer waitUntilCompleted];
-                std::vector<uint8_t> pixels(pixel_w * pixel_h * 4);
-                [readback_texture getBytes:pixels.data()
-                               bytesPerRow:pixel_w * 4
-                                fromRegion:MTLRegionMake2D(0, 0, pixel_w, pixel_h)
-                               mipmapLevel:0];
-                // Convert BGRA8 -> RGBA8
-                for (size_t i = 0; i < pixels.size(); i += 4) {
-                    std::swap(pixels[i], pixels[i + 2]);
-                    pixels[i + 3] = 255;
-                }
-                CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-                CGContextRef cg = CGBitmapContextCreate(
-                    pixels.data(), pixel_w, pixel_h, 8, pixel_w * 4, cs,
-                    static_cast<uint32_t>(kCGImageAlphaPremultipliedLast) |
-                        static_cast<uint32_t>(kCGBitmapByteOrder32Big));
-                if (cg) {
-                    CGImageRef img = CGBitmapContextCreateImage(cg);
-                    if (img) {
-                        NSBitmapImageRep* rep = [[NSBitmapImageRep alloc] initWithCGImage:img];
-                        NSData* png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-                        if (png) {
-                            [png writeToFile:[NSString stringWithUTF8String:dump_path] atomically:YES];
-                        }
-                        CGImageRelease(img);
-                    }
-                    CGContextRelease(cg);
-                }
-                CGColorSpaceRelease(cs);
-                dumped_frame_ = true;
+                last_gpu_seconds_ = command_buffer.GPUEndTime - command_buffer.GPUStartTime;
             }
             return true;
         }
@@ -612,7 +560,139 @@ public:
 
     void release_unused_memory() override {}
 
+    void set_capture(bool on) noexcept { capture_ = on; }
+    double last_gpu_seconds() const noexcept { return last_gpu_seconds_; }
+
+    bool write_capture(const char* path) {
+        if (!capture_texture_) return false;
+        const NSUInteger w = capture_texture_.width;
+        const NSUInteger h = capture_texture_.height;
+        NSBitmapImageRep* rep = [[NSBitmapImageRep alloc]
+            initWithBitmapDataPlanes:nullptr
+                          pixelsWide:static_cast<NSInteger>(w)
+                          pixelsHigh:static_cast<NSInteger>(h)
+                       bitsPerSample:8
+                     samplesPerPixel:4
+                            hasAlpha:YES
+                            isPlanar:NO
+                      colorSpaceName:NSDeviceRGBColorSpace
+                         bytesPerRow:static_cast<NSInteger>(w * 4)
+                        bitsPerPixel:32];
+        if (!rep) return false;
+        uint8_t* pixels = rep.bitmapData;
+        [capture_texture_ getBytes:pixels
+                       bytesPerRow:w * 4
+                        fromRegion:MTLRegionMake2D(0, 0, w, h)
+                       mipmapLevel:0];
+        for (size_t i = 0; i < w * h * 4; i += 4) {  // BGRA -> opaque RGBA
+            std::swap(pixels[i], pixels[i + 2]);
+            pixels[i + 3] = 255;
+        }
+        NSData* png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        return png && [png writeToFile:[NSString stringWithUTF8String:path] atomically:YES];
+    }
+
 private:
+    void encode_scene(id<MTLCommandBuffer> command_buffer,
+                      id<MTLTexture> target,
+                      MTLClearColor clear,
+                      const std::vector<DrawBatch>& batches,
+                      uint32_t index) {
+        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = target;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        pass.colorAttachments[0].clearColor = clear;
+        id<MTLRenderCommandEncoder> encoder =
+            [command_buffer renderCommandEncoderWithDescriptor:pass];
+        pass.colorAttachments[0].loadAction = MTLLoadActionLoad;  // resumes after a blur
+
+        enum class Bound { None, Quads, Glyphs };
+        Bound bound = Bound::None;
+        for (const DrawBatch& batch : batches) {
+            if (batch.count == 0) continue;
+            if (batch.is_glass) {
+                [encoder endEncoding];
+                encode_blur(command_buffer, target);
+                encoder = [command_buffer renderCommandEncoderWithDescriptor:pass];
+                [encoder setRenderPipelineState:glass_pipeline_];
+                [encoder setVertexBuffer:quad_buffers_[index] offset:0 atIndex:0];
+                [encoder setVertexBuffer:uniform_buffers_[index] offset:0 atIndex:1];
+                [encoder setFragmentBuffer:uniform_buffers_[index] offset:0 atIndex:1];
+                [encoder setFragmentTexture:blur_textures_[1] atIndex:0];
+                [encoder setFragmentSamplerState:sampler_ atIndex:0];
+                bound = Bound::None;
+            } else if (!batch.is_glyph) {
+                if (bound != Bound::Quads) {
+                    [encoder setRenderPipelineState:quad_pipeline_];
+                    [encoder setVertexBuffer:quad_buffers_[index] offset:0 atIndex:0];
+                    [encoder setVertexBuffer:uniform_buffers_[index] offset:0 atIndex:1];
+                    bound = Bound::Quads;
+                }
+            } else {
+                if (!atlas_texture_) continue;
+                if (bound != Bound::Glyphs) {
+                    [encoder setRenderPipelineState:glyph_pipeline_];
+                    [encoder setVertexBuffer:glyph_buffers_[index] offset:0 atIndex:0];
+                    [encoder setVertexBuffer:uniform_buffers_[index] offset:0 atIndex:1];
+                    [encoder setFragmentTexture:atlas_texture_ atIndex:0];
+                    [encoder setFragmentSamplerState:sampler_ atIndex:0];
+                    bound = Bound::Glyphs;
+                }
+            }
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangle
+                        vertexStart:0
+                        vertexCount:6
+                      instanceCount:batch.count
+                       baseInstance:batch.start];
+        }
+        [encoder endEncoding];
+    }
+
+    // Leaves a wide blur of `source` in blur_textures_[1]. Working at 1/8 size
+    // keeps the cost flat however large the blur radius looks on screen.
+    void encode_blur(id<MTLCommandBuffer> command_buffer, id<MTLTexture> source) {
+        const NSUInteger w = std::max<NSUInteger>(1, source.width / 8);
+        const NSUInteger h = std::max<NSUInteger>(1, source.height / 8);
+        if (!blur_textures_[1] || blur_textures_[1].width != w || blur_textures_[1].height != h) {
+            for (int i = 0; i < 3; ++i) {
+                const NSUInteger grow = i == 0 ? 2 : 1;  // [0] is the 1/4-size step
+                MTLTextureDescriptor* desc = [MTLTextureDescriptor
+                    texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                 width:w * grow
+                                                height:h * grow
+                                             mipmapped:NO];
+                desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+                desc.storageMode = MTLStorageModePrivate;
+                blur_textures_[i] = [device_ newTextureWithDescriptor:desc];
+            }
+        }
+        const float tx = 1.f / static_cast<float>(w);
+        const float ty = 1.f / static_cast<float>(h);
+        blur_pass(command_buffer, source, blur_textures_[0], 0.f, 0.f);
+        blur_pass(command_buffer, blur_textures_[0], blur_textures_[1], 0.f, 0.f);
+        blur_pass(command_buffer, blur_textures_[1], blur_textures_[2], tx, 0.f);
+        blur_pass(command_buffer, blur_textures_[2], blur_textures_[1], 0.f, ty);
+    }
+
+    void blur_pass(id<MTLCommandBuffer> command_buffer, id<MTLTexture> from, id<MTLTexture> to,
+                   float dx, float dy) {
+        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = to;
+        pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> encoder =
+            [command_buffer renderCommandEncoderWithDescriptor:pass];
+        const float step[4] = {dx, dy, 1.f / static_cast<float>(to.width),
+                               1.f / static_cast<float>(to.height)};
+        [encoder setRenderPipelineState:blur_pipeline_];
+        [encoder setFragmentBytes:step length:sizeof(step) atIndex:0];
+        [encoder setFragmentTexture:from atIndex:0];
+        [encoder setFragmentSamplerState:sampler_ atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        [encoder endEncoding];
+    }
+
     void update_atlas(const FontAtlas& atlas) {
         const bool dimensions_changed = atlas_texture_ == nil ||
                                         atlas_width_ != atlas.width() ||
@@ -656,7 +736,12 @@ private:
     uint64_t uploaded_version_ = 0;
     uint32_t atlas_width_ = 0;
     uint32_t atlas_height_ = 0;
-    bool dumped_frame_ = false;
+    id<MTLRenderPipelineState> glass_pipeline_ = nil;
+    id<MTLRenderPipelineState> blur_pipeline_ = nil;
+    id<MTLTexture> blur_textures_[3] = {nil, nil, nil};
+    id<MTLTexture> capture_texture_ = nil;
+    bool capture_ = false;
+    double last_gpu_seconds_ = 0.0;
     bool is_dark_ = true;
 };
 
@@ -711,6 +796,7 @@ public:
     bool handle_event(const InputEvent& event);
     void update_appearance(bool dark, GlassStyle glass = GlassStyle::Frosted);
     void render_frame();
+    void run_capture(const char* path);
     void handle_resize(Size size);
     void layout_traffic_lights();
     void wake_event_loop();
@@ -2244,7 +2330,7 @@ MacPlatformWindow::MacPlatformWindow(const WindowConfig& cfg) {
     layer.device = device_;
     layer.opaque = NO;
     layer.maximumDrawableCount = 2;
-    layer.framebufferOnly = YES;
+    layer.framebufferOnly = NO;  // glass panes sample the frame drawn so far
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
     layer.presentsWithTransaction = NO;
     layer.contentsScale = window_.backingScaleFactor;
@@ -2310,6 +2396,10 @@ MacPlatformWindow::~MacPlatformWindow() {
 void MacPlatformWindow::on_app_launched() {
     if (launched_) return;
     launched_ = true;
+    if (const char* capture_path = std::getenv("GREENCODE_DUMP_FRAME"); capture_path && *capture_path) {
+        run_capture(capture_path);
+        return;
+    }
     if (@available(macOS 14.0, *)) {
         [NSApp activate];
     } else {
@@ -2469,6 +2559,40 @@ void MacPlatformWindow::update_appearance(bool dark, GlassStyle glass) {
     }
 }
 
+// Developer capture: draws off screen without showing or activating the window,
+// writes a PNG, then times scrolling frames. Used by scripts/ui_capture.sh.
+void MacPlatformWindow::run_capture(const char* path) {
+    metal_renderer_->set_capture(true);
+    for (int i = 0; i < 30; ++i) {  // let polling and entrance fades settle
+        if (on_tick_) on_tick_();
+        render_frame();
+        [NSThread sleepForTimeInterval:0.02];
+    }
+    const bool wrote = metal_renderer_->write_capture(path);
+
+    std::vector<double> cpu;
+    std::vector<double> gpu;
+    const NSSize size = view_.bounds.size;
+    for (int i = 0; i < 120; ++i) {
+        InputEvent scroll{};
+        scroll.type = InputEvent::Type::Scroll;
+        scroll.pos = {static_cast<float>(size.width * 0.5), static_cast<float>(size.height * 0.4)};
+        scroll.delta = {0.f, i < 60 ? 24.f : -24.f};
+        const double start = CACurrentMediaTime();
+        if (on_event_) on_event_(scroll);
+        render_frame();
+        const double gpu_seconds = metal_renderer_->last_gpu_seconds();
+        gpu.push_back(gpu_seconds * 1000.0);
+        cpu.push_back(std::max(0.0, (CACurrentMediaTime() - start - gpu_seconds) * 1000.0));
+    }
+    std::sort(cpu.begin(), cpu.end());
+    std::sort(gpu.begin(), gpu.end());
+    std::printf("%s cpu_ms p50=%.2f p95=%.2f gpu_ms p50=%.2f p95=%.2f\n",
+                wrote ? "captured" : "FAILED", cpu[60], cpu[114], gpu[60], gpu[114]);
+    std::fflush(stdout);
+    std::_Exit(wrote ? 0 : 1);  // skip teardown: nothing in a capture run may be saved
+}
+
 void MacPlatformWindow::handle_resize(Size size) {
     InputEvent event{};
     event.type = InputEvent::Type::Resize;
@@ -2482,7 +2606,9 @@ void MacPlatformWindow::render_frame() {
     const Size viewport = {static_cast<float>(size.width), static_cast<float>(size.height)};
     if (viewport.w <= 0.f || viewport.h <= 0.f) return;
     CAMetalLayer* layer = (CAMetalLayer*)view_.layer;
-    const float scale = static_cast<float>(window_.backingScaleFactor);
+    const float scale = std::getenv("GREENCODE_DUMP_FRAME")
+                            ? 2.f
+                            : static_cast<float>(window_.backingScaleFactor);
     layer.contentsScale = scale;
     const CGSize drawable_size = CGSizeMake(viewport.w * scale, viewport.h * scale);
     if (!CGSizeEqualToSize(layer.drawableSize, drawable_size)) {
@@ -3075,10 +3201,20 @@ bool rasterize_harness_icon(std::string_view name, uint32_t w, uint32_t h, std::
         NSString* file = [[NSString alloc] initWithBytes:name.data()
                                                   length:name.size()
                                                 encoding:NSUTF8StringEncoding];
-        // The .app ships assets/harness in Resources; dev builds read the source tree.
-        NSString* path = [[NSBundle mainBundle] pathForResource:file ofType:@"svg" inDirectory:@"harness"];
-        if (!path) path = [NSString stringWithFormat:@"%s/assets/harness/%@.svg", GREENCODE_SOURCE_DIR, file];
-        NSImage* image = [[NSImage alloc] initWithContentsOfFile:path];
+        const bool symbol = [file hasPrefix:@"sf:"];
+        NSImage* image = nil;
+        if (symbol) {
+            NSImageSymbolConfiguration* config = [NSImageSymbolConfiguration
+                configurationWithPointSize:std::min(w, h) * 0.80
+                                    weight:NSFontWeightRegular];
+            image = [[NSImage imageWithSystemSymbolName:[file substringFromIndex:3]
+                               accessibilityDescription:nil] imageWithSymbolConfiguration:config];
+        } else {
+            // The .app ships assets/harness in Resources; dev builds read the source tree.
+            NSString* path = [[NSBundle mainBundle] pathForResource:file ofType:@"svg" inDirectory:@"harness"];
+            if (!path) path = [NSString stringWithFormat:@"%s/assets/harness/%@.svg", GREENCODE_SOURCE_DIR, file];
+            image = [[NSImage alloc] initWithContentsOfFile:path];
+        }
         const NSSize size = image ? image.size : NSZeroSize;
         if (size.width <= 0 || size.height <= 0) return false;
 
@@ -3089,7 +3225,9 @@ bool rasterize_harness_icon(std::string_view name, uint32_t w, uint32_t h, std::
                                                  static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedLast));
         CGColorSpaceRelease(space);
         if (!ctx) return false;
-        const CGFloat fit = std::min(w / size.width, h / size.height);
+        // Symbols keep their designed size so strokes match across icons.
+        const CGFloat room = std::min(w / size.width, h / size.height);
+        const CGFloat fit = symbol ? std::min<CGFloat>(1.0, room) : room;
         const NSRect dst = NSMakeRect((w - size.width * fit) * 0.5, (h - size.height * fit) * 0.5,
                                       size.width * fit, size.height * fit);
         [NSGraphicsContext saveGraphicsState];
