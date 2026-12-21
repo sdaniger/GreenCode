@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "greencode/ui/app.hpp"
+#include "../engine/motion.hpp"
 
 namespace greencode::ui {
 
@@ -28,7 +29,7 @@ namespace greencode::ui {
 // shell/app_state.cpp; canonical declarations live in shell/internal.hpp).
 // Each removes the queue item and drops its optimistic transcript bubble.
 bool steer_queued(AppState& st, size_t index);
-std::optional<std::string> edit_queued(AppState& st, size_t index);
+std::optional<QueuedTurn> edit_queued(AppState& st, size_t index);
 bool delete_queued(AppState& st, size_t index);
 // "Send oldest queued message now" (t3code's thread.steerQueuedMessage):
 // steers item 0 into a running turn, or starts it as the next turn when the
@@ -126,6 +127,15 @@ inline float text_width(IRenderer& r, std::string_view s, float size, FontStyle 
 
 inline float nat_line_h(IRenderer& r, float size, FontStyle st = FontStyle::Ui) {
     return r.line_height(size, st);
+}
+
+inline void draw_shimmer_label(IRenderer& r, std::string_view s, float x, float y, float size,
+                               FontStyle st, Color base, Color peak, float anim_t) {
+    if (s.empty()) return;
+    const float w = std::max(40.f, text_width(r, s, size, st));
+    const float phase = std::fmod(std::max(0.f, anim_t) * 0.62f, 1.f);
+    const float sweep_x = x - 36.f + phase * (w + 72.f);
+    r.push_shimmer_text(s, Point{x, y}, size, base, peak, sweep_x, 34.f, st);
 }
 
 // ---------------------------------------------------------------------------
@@ -279,6 +289,7 @@ enum class HitKind : uint8_t {
     ModelButton,
     ModelSelect,       // a = row index, payload = spec for AppState::set_active_model
     PickerTab,         // payload = model picker tab id (provider or backend name)
+    PickerTabScroll,   // a = 0 left, 1 right (scrollable tab bar arrows)
     EffortSelect,      // payload = one of kEffortLevels (model picker popover)
     EffortBarClick,    // a = kEffortLevels index (control-bar meter, direct set)
     AtSelect,          // payload = relative file path
@@ -296,8 +307,12 @@ enum class HitKind : uint8_t {
     ComposerPanels,    // open/close the Plan side panel (Synara)
     ComposerTasks,     // "0/3 tasks" chip above the composer: opens the Plan panel
     PlusMenuFiles,
+    PlusMenuAttachWindow,
+    PlusMenuWindowSelect,
     PlusMenuGoal,
     PlusMenuPlan,
+    PlusMenuDebug,
+    PlusMenuFast,
     PlusMenuFullAccess,
     PlusMenuSideChat,
     PlusMenuWorktree,
@@ -307,10 +322,31 @@ enum class HitKind : uint8_t {
     GoalResume,
     GoalClear,
     DraftWorktreeToggle,
+    DraftTemporaryToggle,
+    PickerAddProvider,
+    ModelFavoriteToggle,
+    EffortSliderTrack,
+    AutoCompactToggle,
+    ContextCompact,
     ErrorContinue,
     ErrorChangeModel,
+    ErrorToggleDetails,
+    TurnFork,
+    TurnPin,
+    MissingImageRetry,
+    MissingImageDownload,
     QuestionOption,
     QuestionDismiss,
+    SelMenuCopy,      // floating selection menu: copy the selected text
+    SelMenuQuote,     // floating selection menu: quote it into the composer
+    EditedFilesToggle,     // a = turn index
+    EditedFilesUndo,       // a = turn index
+    EditedFilesReview,     // a = turn index
+    EditedFileOpen,        // a = turn index, payload = relative path
+    EditedFileReveal,      // a = turn index, payload = relative path
+    EditedFileToggleDiff,  // a = turn index, payload = relative path
+    OpenSubagentThread,    // payload = subagent session_id
+    OpenComputerScreen,    // open RightTab::Screen live viewer
 };
 
 struct HitRegion {
@@ -330,6 +366,7 @@ struct ComposerState {
     size_t sel_anchor = 0;    // selection anchor byte offset
     bool has_selection = false;
     bool focused = false;
+    bool drag_selecting = false;  // left button held after a caret-positioning click
 
     // Images attached to the outgoing prompt (clipboard paste / attach
     // button). Rendered as removable chips above the bottom button row.
@@ -395,6 +432,10 @@ struct ComposerState {
     std::vector<size_t> slash_matches;  // indices into slash_items
     size_t slash_index = 0;
     bool pending_goal_mode = false;
+    bool pending_debug_mode = false;
+    bool pending_fast_mode = false;
+    bool window_submenu_open = false;
+    std::vector<PlatformWindow::CapturableWindow> window_menu_items;
     std::vector<std::string> branch_menu;  // non-empty: the plus popover lists these branches
     bool draft_use_worktree = false;
 
@@ -466,6 +507,7 @@ struct ModelPickerState {
     float scroll = 0.f;  // model list scroll
     std::string tab;     // provider/backend id; empty = the active model's tab
     std::string query;
+    std::string marked;
     size_t active = 0;   // keyboard-highlighted row
     std::string pending;  // choice made outside a thread; composer_send applies it to the new one
     bool reveal_active = false;
@@ -483,6 +525,10 @@ struct ModelPickerState {
     bool claude_cli_only = false;     // Anthropic access comes from the Claude CLI sign-in, not an API key
     std::set<std::string> probed;     // ACP backends already asked for models this run
     bool api_listed = false;          // /models fetch started this run
+    uint64_t last_providers_revision = 0;
+    float tab_scroll = 0.f;
+    float tab_max_scroll = 0.f;
+    Rect tab_bar_rect{};
     std::shared_ptr<BackendModelsSync> sync = std::make_shared<BackendModelsSync>();
     ~ModelPickerState() { sync->destroyed = true; }
 };
@@ -514,18 +560,62 @@ struct TurnLayout {
     float thinking_line_h = 0.f;
     float worklog_y = 0.f;
     float worklog_h = 0.f;
+    float subagents_y = -1.f;   // Codex-style subagent cards; < 0 when absent
+    float subagents_h = 0.f;
     bool worklog_live = false;  // turn still running: log shown open, strip says "Working..."
+    bool live_waiting = false;  // running with empty thinking/work_logs/text: show immediate status row
+    Point streaming_tip{-1.f, -1.f};  // relative end-of-last-line position for live streaming orb
     struct Note {
         MdParseCache cache;
         std::vector<BlockGeom> geoms;
         float h = 0.f;
     };
     std::vector<Note> notes;  // laid-out narration entries of an open work log, in order
+    float edited_files_y = -1.f;  // Synara "Edited N files" card; < 0 when absent
+    float edited_files_h = 0.f;
     float actions_y = -1.f;   // message action row (copy); < 0 when absent
     float error_y = -1.f;     // inline error callout; < 0 when absent
     float error_h = 0.f;
     std::vector<LineGeom> error_lines;  // over the turn's `error`
 };
+
+// ---------------------------------------------------------------------------
+// Transcript text selection (content space)
+// ---------------------------------------------------------------------------
+
+// Geometry shared by render_transcript (transcript.cpp) and hit-testing
+// (selection.cpp); kept here so the two never drift apart.
+constexpr float kColumnMax = 760.f;
+constexpr float kTurnGap = 26.f;
+constexpr float kContentPadTop = 20.f;
+constexpr float kUserPadX = 14.f;
+constexpr float kUserPadY = 10.f;
+constexpr float kThinkingStripH = 24.f;
+constexpr float kErrorPad = 10.f;
+
+// Sections of a turn that can hold selected text, in visual order.
+enum class SelSection : uint8_t { User = 0, Thinking = 1, Block = 2, Error = 3 };
+
+// A caret position in transcript content space. Lexicographic order matches
+// visual order, so a selection is a range intersection over these points.
+// Offsets are byte offsets into the section's plain text (BlockGeom::plain,
+// MdBlock::code, TurnLayout::user_plain / thinking_plain, or the turn error).
+struct SelPoint {
+    size_t turn = 0;
+    SelSection section = SelSection::User;
+    size_t block = 0;  // block index within the turn (SelSection::Block only)
+    size_t off = 0;
+};
+
+inline bool operator<(const SelPoint& a, const SelPoint& b) {
+    if (a.turn != b.turn) return a.turn < b.turn;
+    if (a.section != b.section) return a.section < b.section;
+    if (a.block != b.block) return a.block < b.block;
+    return a.off < b.off;
+}
+inline bool operator==(const SelPoint& a, const SelPoint& b) {
+    return a.turn == b.turn && a.section == b.section && a.block == b.block && a.off == b.off;
+}
 
 // ---------------------------------------------------------------------------
 // Shared layout helpers (need the types above)
@@ -580,8 +670,17 @@ inline bool turn_any_running(const TranscriptTurn& t) {
 // "Resume" button (paused queue only); -1 stays "nothing hovered".
 constexpr int kQueueHoverResume = -2;
 
+struct VoiceTranscribeSync {
+    std::mutex mu;
+    std::atomic<bool> ready{false};
+    std::atomic<bool> destroyed{false};
+    std::string text;
+    std::string error;
+};
+
 struct ChatCtx {
     explicit ChatCtx(AppState& s) : state(s) {}
+    ~ChatCtx() { voice_sync->destroyed.store(true, std::memory_order_release); }
 
     AppState& state;
 
@@ -605,6 +704,22 @@ struct ChatCtx {
     float scroll_y = 0.f;      // pixels from content top
     bool stick_bottom = true;  // auto-scroll while streaming
     float content_h = 0.f;
+
+    // Transcript text selection (content space; stable across scroll and
+    // append-only streaming). Cleared on click, session switch, or Escape.
+    bool transcript_selecting = false;
+    bool transcript_has_selection = false;
+    SelPoint transcript_sel_anchor{};
+    SelPoint transcript_sel_focus{};
+    std::string transcript_sel_session;
+    Rect transcript_sel_focus_rect;  // screen rect of the focus line (menu anchor)
+    Rect sel_menu_rect;              // floating menu bounds (click-through guard)
+    // Set by render_turn while drawing markdown blocks so markdown.cpp can
+    // attribute highlight quads to the right (turn, block); npos elsewhere.
+    size_t sel_render_turn = std::string::npos;
+    size_t sel_render_block = std::string::npos;
+    // Set by ChatView::render; event handlers hit-test text through it.
+    IRenderer* renderer = nullptr;
 
     // Frame geometry (filled by layout_composer / render_transcript)
     Rect transcript_rect;
@@ -648,12 +763,40 @@ struct ChatCtx {
     // Expansion state (stable keys)
     std::set<std::string> expanded_outputs;  // WorkLogEntry.id
     std::set<size_t> expanded_thinking;      // turn index
+    std::set<size_t> expanded_error_details; // turn index whose raw error is expanded
+    std::set<std::string> expanded_file_diffs;           // "<turn_idx>:<path>"
+    std::map<std::string, std::string> file_diff_cache;  // "<turn_idx>:<path>" -> unified diff text
+    uint64_t copied_hash = 0;
+    float copied_until_t = -1.f;
+    AppearTransition scroll_pill_appear;
+    std::shared_ptr<VoiceTranscribeSync> voice_sync = std::make_shared<VoiceTranscribeSync>();
+    bool voice_transcribing = false;
 
     ComposerState composer;
     ModelPickerState model_picker;
 
     // Control-bar effort meter hover preview (kEffortLevels index, -1 = none).
     int hovered_effort_bar = -1;
+    Point mouse{};
+    int hovered_hit_index = -1;
+    // Per-session composer drafts (synced with SessionMeta::draft on switch).
+    std::map<std::string, std::string> drafts_by_session;
+    // Model-picker stepped effort slider drag state + control-bar context ring rect.
+    bool dragging_effort_slider = false;
+    Rect effort_slider_rect;
+    Rect effort_bars_rect;
+    Rect context_label_rect;
+    Rect context_ring_rect;
+
+    // Entrance transitions for transient overlays/cards (epoch bumps per open).
+    AppearTransition plus_appear;
+    AppearTransition at_appear;
+    AppearTransition slash_appear;
+    AppearTransition model_picker_appear;
+    AppearTransition mode_menu_appear;
+    AppearTransition selection_appear;
+    AppearTransition question_appear;
+    AppearTransition permission_appear;
 
     float anim_t = 0.f;  // seconds, from IRenderer::animation_time()
 };
@@ -667,8 +810,30 @@ float measure_work_log(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& t, floa
 void render_work_log(IRenderer& r, ChatCtx& ctx, TranscriptTurn& t, const TurnLayout& L, size_t turn_idx, Point origin,
                      float col_w, Rect view);
 
+// selection.cpp
+void transcript_clear_selection(ChatCtx& ctx);
+// False (and clears the selection) when it references a stale session or turn.
+bool transcript_selection_valid(ChatCtx& ctx);
+// When focus_line_rect is non-null, receives the screen rect of the hit line.
+std::optional<SelPoint> transcript_hit_test(ChatCtx& ctx, Point pos,
+                                            Rect* focus_line_rect = nullptr);
+// Selected sub-range [s,e) of the piece [ps,pe) within the given container.
+bool sel_subrange(const ChatCtx& ctx, size_t turn, SelSection section, size_t block,
+                  size_t ps, size_t pe, size_t& s, size_t& e);
+std::string transcript_selected_text(ChatCtx& ctx);
+// Inserts the selected text into the composer as a "> " blockquote block,
+// focuses the composer, and leaves the cursor on a fresh line for a comment.
+bool quote_selection_into_composer(ChatCtx& ctx);
+// Floating Copy/Quote menu anchored to the selection's focus line.
+void render_selection_menu(IRenderer& r, ChatCtx& ctx, Rect area);
+
 // transcript.cpp
 void render_transcript(IRenderer& r, ChatCtx& ctx, Rect area);
+
+// markdown.cpp: byte offset within g.plain closest to x_rel (relative to the
+// line's text origin), mirroring render_text_block's per-span font choices.
+size_t text_block_hit_offset(IRenderer& r, const MdBlock& b, const BlockGeom& g,
+                             const LineGeom& ln, float x_rel);
 
 // Recovery target for failed-turn error annotations (defined in
 // transcript.cpp): the LAST turn of the active thread with a non-empty error
@@ -704,10 +869,17 @@ void composer_remove_image(ChatCtx& ctx, size_t index);
 void composer_attach_file(ChatCtx& ctx, const std::string& path);
 // Click inside the composer: focuses and positions the caret from `pos`.
 void composer_focus_click(ChatCtx& ctx, Point pos);
+// Extends the selection while the left button is held (mouse drag).
+void composer_drag_to(ChatCtx& ctx, Point pos);
+// Ends a drag selection (mouse up).
+void composer_drag_end(ChatCtx& ctx);
+// Double-click word selection; whole_line selects the visual line (triple-click).
+void composer_select_word(ChatCtx& ctx, Point pos, bool whole_line);
 // Moves a recalled/edited queued message into the draft: replaces an empty
 // draft, appends on a new line otherwise (synara's edit_queued_turn), and
 // focuses the composer.
 void composer_apply_queued_edit(ChatCtx& ctx, const std::string& text);
+void composer_apply_queued_edit(ChatCtx& ctx, const QueuedTurn& turn);
 // Popup acceptance (dispatched from hit regions).
 void composer_accept_at(ChatCtx& ctx, const std::string& path);
 void composer_accept_slash(ChatCtx& ctx, size_t match_pos);

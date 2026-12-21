@@ -233,6 +233,23 @@ void parse_inline_into(std::string_view s, std::vector<MdSpan>& out) {
             ++i;
             continue;
         }
+        if (c == '!' && i + 1 < n && s[i + 1] == '[') {
+            size_t mid = s.find("](", i + 2);
+            if (mid != std::string_view::npos) {
+                size_t close = s.find(')', mid + 2);
+                if (close != std::string_view::npos) {
+                    flush_plain();
+                    MdSpan sp;
+                    sp.kind = MdSpanKind::Link;
+                    sp.text = std::string(s.substr(i + 2, mid - i - 2));
+                    if (sp.text.empty()) sp.text = "image";
+                    sp.url = "gc-missing-img://" + std::string(s.substr(mid + 2, close - mid - 2));
+                    out.push_back(std::move(sp));
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
         if (c == '[') {
             size_t mid = s.find("](", i + 1);
             if (mid != std::string_view::npos) {
@@ -553,13 +570,72 @@ FontStyle heading_font(int level) {
 
 float block_extra_leading(MdBlockKind kind) {
     switch (kind) {
-        case MdBlockKind::Paragraph: return 5.f;
+        case MdBlockKind::Paragraph: return 7.f;
         case MdBlockKind::BulletItem:
-        case MdBlockKind::NumberedItem: return 5.f;
-        case MdBlockKind::BlockQuote: return 3.f;
-        case MdBlockKind::Heading: return 2.5f;
+        case MdBlockKind::NumberedItem: return 7.f;
+        case MdBlockKind::BlockQuote: return 3.5f;
+        case MdBlockKind::Heading: return 3.f;
         default: return 0.f;
     }
+}
+
+constexpr float kFileChipIconSize = 11.5f;
+constexpr float kFileChipIconAdvance = 15.f;
+
+bool looks_like_file_path(std::string_view s) {
+    if (s.size() < 3) return false;
+    if (s.front() == '-') return false;
+    if (s.find("://") != std::string_view::npos) return false;
+    if (s.find('/') == std::string_view::npos) return false;
+    for (char c : s) {
+        if (std::isspace(static_cast<unsigned char>(c)) || c == '"' || c == '\'' ||
+            c == '<' || c == '>') {
+            return false;
+        }
+    }
+    if (s.front() == '/' || s.rfind("./", 0) == 0 || s.rfind("../", 0) == 0 ||
+        s.rfind("~/", 0) == 0) {
+        return true;
+    }
+    // Strip optional trailing :line[:col] before checking file extension.
+    std::string_view core = s;
+    for (int pass = 0; pass < 2; ++pass) {
+        const size_t colon = core.rfind(':');
+        if (colon == std::string_view::npos || colon == 0) break;
+        bool all_digits = colon + 1 < core.size();
+        for (size_t i = colon + 1; i < core.size() && all_digits; ++i) {
+            all_digits = std::isdigit(static_cast<unsigned char>(core[i])) != 0;
+        }
+        if (!all_digits) break;
+        core = core.substr(0, colon);
+    }
+    const size_t slash = core.rfind('/');
+    const std::string_view tail = (slash == std::string_view::npos) ? core : core.substr(slash + 1);
+    const size_t dot = tail.rfind('.');
+    if (dot == std::string_view::npos || dot + 1 >= tail.size()) return false;
+    const std::string_view ext = tail.substr(dot + 1);
+    if (ext.empty() || ext.size() > 8) return false;
+    for (char c : ext) {
+        if (!std::isalnum(static_cast<unsigned char>(c))) return false;
+    }
+    return true;
+}
+
+bool is_file_chip_span(const MdSpan& sp, std::string& out_target) {
+    if (sp.kind == MdSpanKind::Link) {
+        if (sp.url.rfind("gc-missing-img://", 0) == 0) return false;
+        const bool is_local = (sp.url.rfind("file://", 0) == 0) ||
+                              (!sp.url.empty() && sp.url.find("://") == std::string::npos &&
+                               (sp.url.front() == '/' || sp.url.find('/') != std::string::npos));
+        if (!is_local) return false;
+        out_target = sp.url;
+        return true;
+    }
+    if (sp.kind == MdSpanKind::InlineCode && looks_like_file_path(sp.text)) {
+        out_target = sp.text;
+        return true;
+    }
+    return false;
 }
 
 Color syn_color(const Theme& tk, SynKind k) {
@@ -581,16 +657,16 @@ Color syn_color(const Theme& tk, SynKind k) {
 
 float block_gap_after(MdBlockKind kind) {
     switch (kind) {
-        case MdBlockKind::Paragraph: return 9.f;
-        case MdBlockKind::Heading: return 10.f;
+        case MdBlockKind::Paragraph: return 11.f;
+        case MdBlockKind::Heading: return 11.f;
         case MdBlockKind::BulletItem:
-        case MdBlockKind::NumberedItem: return 2.5f;
+        case MdBlockKind::NumberedItem: return 5.f;
         case MdBlockKind::CodeBlock:
-        case MdBlockKind::Table: return 12.f;
-        case MdBlockKind::BlockQuote: return 7.f;
-        case MdBlockKind::HorizontalRule: return 14.f;
+        case MdBlockKind::Table: return 13.f;
+        case MdBlockKind::BlockQuote: return 8.f;
+        case MdBlockKind::HorizontalRule: return 16.f;
     }
-    return 8.f;
+    return 9.f;
 }
 
 std::string format_duration_ms(uint64_t ms) {
@@ -1066,6 +1142,13 @@ BlockGeom layout_block(IRenderer& r, const MdBlock& b, float col_w) {
     g.text_x = indent + gutter;
 
     float text_w = col_w - g.text_x;
+    std::string chip_target;
+    for (const MdSpan& sp : b.spans) {
+        if (is_file_chip_span(sp, chip_target)) {
+            text_w -= kFileChipIconAdvance;
+            break;
+        }
+    }
     if (text_w < 40.f) text_w = 40.f;
     wrap_text_block(r, g.plain, text_w, size, style, g.line_h, 0.f, g.lines);
     g.h = g.lines.empty() ? g.line_h : g.lines.back().y + g.line_h;
@@ -1094,7 +1177,7 @@ SpanStyle span_style(const Theme& tk, MdSpanKind kind) {
             break;
         case MdSpanKind::InlineCode:
             s.font = FontStyle::Mono;
-            s.color = Color::mix(tk.foreground, tk.warning, 0.18f);
+            s.color = tk.foreground.with_alpha(0.92f);
             s.chip = true;
             break;
         case MdSpanKind::Link:
@@ -1166,29 +1249,92 @@ void render_text_block(IRenderer& r, ChatCtx& ctx, const MdBlock& b, const Block
             if (pe <= ps) continue;
             std::string_view piece(g.plain.data() + ps, pe - ps);
             SpanStyle ss_style = span_style(tk, b.spans[si].kind);
+            const std::string& url = b.spans[si].url;
+            const bool is_missing_img = b.spans[si].kind == MdSpanKind::Link &&
+                                        url.rfind("gc-missing-img://", 0) == 0;
+            std::string file_target;
+            const bool is_file_chip = !is_missing_img && is_file_chip_span(b.spans[si], file_target);
+            if (is_missing_img) {
+                const std::string target = url.substr(17);
+                const float card_w = std::min(300.f, std::max(160.f, text_width(r, piece, metrics::TEXT_UI_SM, FontStyle::Ui) + 120.f));
+                Rect card{x, sy, card_w, ln.h + 18.f};
+                r.push_quad(card, tk.code_block_bg, 8.f, 1.f, tk.border);
+                r.draw_icon(IconId::Image, Rect{card.x + 8.f, card.y + 8.f, 14.f, 14.f}, tk.text_tertiary);
+                draw_text(r, tr(ctx.state, "Couldn't open this image", "画像を開けませんでした"),
+                          card.x + 28.f, card.y + 7.f, metrics::TEXT_UI_XS, tk.text_secondary, FontStyle::UiMedium);
+                const char* retry_lbl = tr(ctx.state, "Retry", "再試行");
+                const char* dl_lbl = tr(ctx.state, "Download", "開く");
+                const float rw = text_width(r, retry_lbl, metrics::TEXT_UI_XS, FontStyle::UiMedium) + 12.f;
+                const float dw = text_width(r, dl_lbl, metrics::TEXT_UI_XS, FontStyle::UiMedium) + 12.f;
+                Rect rbtn{card.right() - 8.f - rw - 6.f - dw, card.y + 5.f, rw, 18.f};
+                Rect dbtn{card.right() - 8.f - dw, card.y + 5.f, dw, 18.f};
+                r.push_quad(rbtn, tk.btn_secondary_bg, 5.f);
+                draw_text(r, retry_lbl, rbtn.x + 6.f, rbtn.y + 2.f, metrics::TEXT_UI_XS, tk.foreground, FontStyle::UiMedium);
+                ctx.add_hit_clipped(rbtn, view, HitKind::MissingImageRetry, 0, target);
+                r.push_quad(dbtn, tk.btn_secondary_bg, 5.f);
+                draw_text(r, dl_lbl, dbtn.x + 6.f, dbtn.y + 2.f, metrics::TEXT_UI_XS, tk.foreground, FontStyle::UiMedium);
+                ctx.add_hit_clipped(dbtn, view, HitKind::MissingImageDownload, 0, target);
+                x += card_w + 6.f;
+                continue;
+            }
             FontStyle f = ss_style.font;
             Color col = ss_style.color;
-            // Headings set the base font for their text spans (matches the
-            // font used during wrap measurement in layout_block).
-            if (b.kind == MdBlockKind::Heading && b.spans[si].kind != MdSpanKind::InlineCode &&
-                b.spans[si].kind != MdSpanKind::Bold) {
-                f = base_font;
-            }
-            if (b.kind == MdBlockKind::BlockQuote && b.spans[si].kind == MdSpanKind::Plain) {
-                col = base_color;
-            }
             float piece_size = (b.spans[si].kind == MdSpanKind::InlineCode) ? metrics::TEXT_CHAT_CODE
                                                                             : base_size;
+            if (is_file_chip) {
+                f = (b.kind == MdBlockKind::Heading) ? base_font : FontStyle::Ui;
+                piece_size = base_size;
+                col = (tk.variant == ThemeVariant::Dark)
+                          ? tk.claude_accent
+                          : Color::mix(tk.claude_accent, tk.accent, 0.25f);
+                ss_style.chip = false;
+                ss_style.underline = false;
+            } else {
+                // Headings set the base font for their text spans (matches the
+                // font used during wrap measurement in layout_block).
+                if (b.kind == MdBlockKind::Heading && b.spans[si].kind != MdSpanKind::InlineCode &&
+                    b.spans[si].kind != MdSpanKind::Bold) {
+                    f = base_font;
+                }
+                if (b.kind == MdBlockKind::BlockQuote && b.spans[si].kind == MdSpanKind::Plain) {
+                    col = base_color;
+                }
+            }
+            const float chip_start_x = x;
+            if (is_file_chip && ps == ss) {
+                r.draw_icon(IconId::Code,
+                            Rect{x, sy + (ln.h - kFileChipIconSize) * 0.5f,
+                                 kFileChipIconSize, kFileChipIconSize},
+                            Color::mix(col, tk.text_tertiary, 0.35f));
+                x += kFileChipIconAdvance;
+            }
             float w = text_width(r, piece, piece_size, f);
             if (ss_style.chip) {
-                // Inline code pill: #272729 background, 4px radius, subtle border.
-                const ChatTokens ct = ChatTokens::from(tk);
+                // Soft borderless inline code pill (Synara style).
+                const bool dark = tk.variant == ThemeVariant::Dark;
                 float chip_h = nat_line_h(r, piece_size, f) + 3.f;
-                Rect chip_rect{x - 4.f, sy + (ln.h - chip_h) * 0.5f, w + 8.f, chip_h};
-                r.push_quad(chip_rect, ct.inline_code_bg, 4.f, 1.f, tk.border_light);
+                Rect chip_rect{x - 2.5f, sy + (ln.h - chip_h) * 0.5f, w + 5.f, chip_h};
+                r.push_quad(chip_rect, tk.foreground.with_alpha(dark ? 0.075f : 0.06f), 4.f);
+            }
+            if (ctx.sel_render_turn != std::string::npos) {
+                size_t hs, he;
+                if (sel_subrange(ctx, ctx.sel_render_turn, SelSection::Block, ctx.sel_render_block,
+                                 ps, pe, hs, he)) {
+                    const float hx0 = x + text_width(r, piece.substr(0, hs - ps), piece_size, f);
+                    const float hx1 = x + text_width(r, piece.substr(0, he - ps), piece_size, f);
+                    r.push_quad(Rect{hx0, sy + 1.f, hx1 - hx0, ln.h - 2.f},
+                                tk.accent.with_alpha(0.25f), 3.f);
+                }
             }
             draw_text(r, piece, x, ty + (nat_h - nat_line_h(r, piece_size, f)) * 0.5f, piece_size, col, f);
-            if (ss_style.underline) {
+            if (is_file_chip) {
+                const Rect chip_rc{chip_start_x, sy, (x + w) - chip_start_x, ln.h};
+                if (chip_rc.intersect(view).contains(ctx.mouse)) {
+                    float uy = ty + nat_h - 1.5f;
+                    r.push_line(Point{x, uy}, Point{x + w, uy}, 1.f, col.with_alpha(0.85f));
+                }
+                ctx.add_hit_clipped(chip_rc, view, HitKind::OpenLink, 0, file_target);
+            } else if (ss_style.underline) {
                 float uy = ty + nat_h - 1.5f;
                 r.push_line(Point{x, uy}, Point{x + w, uy}, 1.f, col.with_alpha(0.6f));
                 ctx.add_hit_clipped(Rect{x, sy, w, ln.h}, view, HitKind::OpenLink, 0, b.spans[si].url);
@@ -1201,8 +1347,14 @@ void render_text_block(IRenderer& r, ChatCtx& ctx, const MdBlock& b, const Block
 void render_code_block(IRenderer& r, ChatCtx& ctx, const MdBlock& b, const BlockGeom& g, Point origin,
                        Rect view) {
     const Theme& tk = r.theme();
+    const bool dark = tk.variant == ThemeVariant::Dark;
     Rect card{origin.x, origin.y, g.card_w, g.h};
     r.push_quad(card, tk.code_block_bg, metrics::RADIUS_LG, 1.f, tk.border);
+
+    // Subtle full-width header band + full-width hairline seam.
+    r.push_quad_radii(Rect{origin.x + 1.f, origin.y + 1.f, g.card_w - 2.f, g.header_h - 1.f},
+                      tk.foreground.with_alpha(dark ? 0.032f : 0.025f),
+                      Radii{metrics::RADIUS_LG - 1.f, metrics::RADIUS_LG - 1.f, 0.f, 0.f});
 
     // Header: language label (left) + Copy button (right).
     float header_cy = origin.y + g.header_h * 0.5f;
@@ -1212,21 +1364,31 @@ void render_code_block(IRenderer& r, ChatCtx& ctx, const MdBlock& b, const Block
     draw_text(r, lang_label, origin.x + g.pad + 2.f, header_cy - nat_line_h(r, label_size, FontStyle::Mono) * 0.5f,
               label_size, tk.text_tertiary, FontStyle::Mono);
 
+    const bool is_copied = ctx.anim_t < ctx.copied_until_t && ctx.copied_hash == fnv1a(b.code);
+    if (is_copied) r.request_animation_tick();
+    const char* copy_lbl = is_copied ? tr(ctx.state, "Copied", "コピー済み")
+                                     : tr(ctx.state, "Copy", "コピー");
     const float copy_size = metrics::TEXT_UI_XS;
     const float copy_icon = 11.f;
-    float copy_text_w = text_width(r, "Copy", copy_size, FontStyle::UiMedium);
+    float copy_text_w = text_width(r, copy_lbl, copy_size, FontStyle::UiMedium);
     float copy_w = copy_icon + 5.f + copy_text_w + 12.f;
     Rect copy_rect{origin.x + g.card_w - g.pad - copy_w, origin.y + 3.f, copy_w, g.header_h - 6.f};
-    r.draw_icon(IconId::Copy, Rect{copy_rect.x + 5.f, copy_rect.y + (copy_rect.h - copy_icon) * 0.5f, copy_icon, copy_icon},
-                tk.text_tertiary);
-    draw_text(r, "Copy", copy_rect.x + 5.f + copy_icon + 5.f,
+    const bool copy_hov = copy_rect.intersect(view).contains(ctx.mouse);
+    const float cht = r.animate_value(0xC0910000ull ^ fnv1a(b.code), copy_hov ? 1.f : 0.f, 22.f);
+    if (cht > 0.01f) {
+        r.push_quad(copy_rect, tk.list_hover.mul_alpha(cht), 6.f);
+    }
+    const Color copy_fg = is_copied ? tk.success : Color::mix(tk.text_tertiary, tk.foreground, cht);
+    r.draw_icon(is_copied ? IconId::Check : IconId::Copy,
+                Rect{copy_rect.x + 5.f, copy_rect.y + (copy_rect.h - copy_icon) * 0.5f, copy_icon, copy_icon},
+                copy_fg);
+    draw_text(r, copy_lbl, copy_rect.x + 5.f + copy_icon + 5.f,
               copy_rect.y + (copy_rect.h - nat_line_h(r, copy_size, FontStyle::UiMedium)) * 0.5f, copy_size,
-              tk.text_tertiary, FontStyle::UiMedium);
+              copy_fg, FontStyle::UiMedium);
     ctx.add_hit_clipped(copy_rect, view, HitKind::CopyCode, 0, b.code);
 
-    // Hairline under the header.
-    r.push_line(Point{origin.x + g.pad, origin.y + g.header_h}, Point{origin.x + g.card_w - g.pad, origin.y + g.header_h},
-                1.f, tk.border.with_alpha(0.6f));
+    // Full-width hairline under the header.
+    r.push_quad(Rect{origin.x, origin.y + g.header_h, g.card_w, 1.f}, tk.border);
 
     // Code lines with culling.
     r.push_clip(Rect{origin.x + 1.f, origin.y + g.header_h, g.card_w - 2.f, g.h - g.header_h - 1.f});
@@ -1254,6 +1416,18 @@ void render_code_block(IRenderer& r, ChatCtx& ctx, const MdBlock& b, const Block
             if (e <= s) return;
             std::string_view piece = line.substr(s, e - s);
             float w = text_width(r, piece, g.font_size, FontStyle::Mono);
+            if (ctx.sel_render_turn != std::string::npos) {
+                size_t hs, he;
+                if (sel_subrange(ctx, ctx.sel_render_turn, SelSection::Block, ctx.sel_render_block,
+                                 cl.start + s, cl.start + e, hs, he)) {
+                    const float hx0 = x + text_width(r, line.substr(s, hs - cl.start - s),
+                                                     g.font_size, FontStyle::Mono);
+                    const float hx1 = x + text_width(r, line.substr(s, he - cl.start - s),
+                                                     g.font_size, FontStyle::Mono);
+                    r.push_quad(Rect{hx0, sy + 1.f, hx1 - hx0, cl.h - 2.f},
+                                tk.accent.with_alpha(0.25f), 3.f);
+                }
+            }
             draw_text(r, piece, x, ty, g.font_size, col, FontStyle::Mono);
             x += w;
         };
@@ -1297,12 +1471,27 @@ void render_block(IRenderer& r, ChatCtx& ctx, const MdBlock& b, const BlockGeom&
     }
     if (b.kind == MdBlockKind::Table) {
         const Theme& tk = r.theme();
+        // Table cells lay out their own plain-text spaces; suppress selection
+        // highlights inside them (tables are not selection targets in v1).
+        const size_t saved_turn = ctx.sel_render_turn;
+        const size_t saved_block = ctx.sel_render_block;
+        ctx.sel_render_turn = std::string::npos;
         const Rect card{origin.x, origin.y, g.card_w, g.h};
+        const bool dark = tk.variant == ThemeVariant::Dark;
+        if (g.row_y.size() >= 2) {
+            r.push_quad_radii(Rect{card.x, card.y, card.w, g.row_y[1] - g.row_y[0]},
+                              tk.foreground.with_alpha(dark ? 0.035f : 0.028f),
+                              Radii{metrics::RADIUS_SM, metrics::RADIUS_SM, 0.f, 0.f});
+        }
         r.push_quad(card, Color{}, metrics::RADIUS_SM, 1.f, tk.border);
         for (size_t row = 0; row < g.cells.size(); ++row) {
             const float ry = origin.y + g.row_y[row];
             if (row > 0) r.push_line({card.x, ry}, {card.right(), ry}, 1.f, tk.border);
             for (size_t c = 0; c < g.cells[row].size(); ++c) {
+                if (c > 0) {
+                    r.push_quad(Rect{origin.x + g.col_x[c], ry, 1.f, g.row_y[row + 1] - g.row_y[row]},
+                                tk.border.with_alpha(0.45f));
+                }
                 const Rect cell{origin.x + g.col_x[c], ry, g.col_x[c + 1] - g.col_x[c],
                                 g.row_y[row + 1] - g.row_y[row]};
                 r.push_clip(cell);  // a long word must not run into the next column
@@ -1310,9 +1499,58 @@ void render_block(IRenderer& r, ChatCtx& ctx, const MdBlock& b, const BlockGeom&
                 r.pop_clip();
             }
         }
+        ctx.sel_render_turn = saved_turn;
+        ctx.sel_render_block = saved_block;
         return;
     }
     render_text_block(r, ctx, b, g, origin, view);
+}
+
+size_t text_block_hit_offset(IRenderer& r, const MdBlock& b, const BlockGeom& g, const LineGeom& ln,
+                             float x_rel) {
+    const float base_size = g.font_size;
+    FontStyle base_font = FontStyle::Ui;
+    if (b.kind == MdBlockKind::Heading) base_font = heading_font(b.level);
+    float x = 0.f;
+    const size_t ls = ln.start;
+    const size_t le = ln.end;
+    for (size_t si = 0; si < b.spans.size() && si < g.span_ranges.size(); ++si) {
+        const size_t ss = g.span_ranges[si].first;
+        const size_t se = g.span_ranges[si].second;
+        if (se <= ls || ss >= le) continue;
+        const size_t ps = std::max(ss, ls);
+        const size_t pe = std::min(se, le);
+        if (pe <= ps) continue;
+        const std::string_view piece(g.plain.data() + ps, pe - ps);
+        // Mirror render_text_block's per-span font choices.
+        std::string file_target;
+        const bool is_file_chip = is_file_chip_span(b.spans[si], file_target);
+        FontStyle f = FontStyle::Ui;
+        float piece_size = base_size;
+        if (is_file_chip) {
+            f = (b.kind == MdBlockKind::Heading) ? base_font : FontStyle::Ui;
+            if (ps == ss) {
+                if (x_rel < x + kFileChipIconAdvance) return ps;
+                x += kFileChipIconAdvance;
+            }
+        } else {
+            if (b.spans[si].kind == MdSpanKind::Bold) f = FontStyle::UiBold;
+            else if (b.spans[si].kind == MdSpanKind::InlineCode) f = FontStyle::Mono;
+            if (b.kind == MdBlockKind::Heading && b.spans[si].kind != MdSpanKind::InlineCode &&
+                b.spans[si].kind != MdSpanKind::Bold) {
+                f = base_font;
+            }
+            if (b.spans[si].kind == MdSpanKind::InlineCode) {
+                piece_size = metrics::TEXT_CHAT_CODE;
+            }
+        }
+        const float w = text_width(r, piece, piece_size, f);
+        if (x_rel < x + w) {
+            return ps + r.char_offset_at_x(piece, piece_size, f, x_rel - x);
+        }
+        x += w;
+    }
+    return le;
 }
 
 }  // namespace greencode::ui::chat

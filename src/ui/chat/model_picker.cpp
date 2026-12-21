@@ -32,12 +32,15 @@ constexpr float kPad = 8.f;
 constexpr float kTabH = 40.f;
 constexpr float kSearchH = 40.f;
 constexpr float kRowH = 32.f;
-constexpr float kFooterH = 44.f;
-constexpr float kFanoutH = 30.f;  // shift-click fan-out bar below the effort footer
+constexpr float kFooterH = 62.f;
+constexpr float kAutoCompactH = 34.f;
+constexpr float kFanoutH = 30.f;  // shift-click fan-out bar below the auto-compact row
+constexpr const char* kFavoritesTabId = "__favorites__";
 
 Color mode_color(const Theme& tk, PermissionMode m) {
     switch (m) {
         case PermissionMode::Full: return tk.full_access;
+        case PermissionMode::AutoApprove: return tk.accent;
         case PermissionMode::Ask: return tk.text_secondary;
         case PermissionMode::Plan: return tk.purple;
         case PermissionMode::ReadOnly: return tk.text_tertiary;
@@ -45,14 +48,20 @@ Color mode_color(const Theme& tk, PermissionMode m) {
     return tk.text_secondary;
 }
 
-const char* mode_label(PermissionMode m) {
+const char* mode_label(const AppState& st, PermissionMode m) {
     switch (m) {
-        case PermissionMode::Full: return "Full access";
-        case PermissionMode::Ask: return "Ask before edits";
-        case PermissionMode::Plan: return "Plan mode";
-        case PermissionMode::ReadOnly: return "Read-only";
+        case PermissionMode::Full: return tr(st, "Full access", "フルアクセス");
+        case PermissionMode::AutoApprove: return tr(st, "Approve for me", "自動で承認");
+        case PermissionMode::Ask: return tr(st, "Ask for approval", "承認を求める");
+        case PermissionMode::Plan: return tr(st, "Plan", "プラン");
+        case PermissionMode::ReadOnly: return tr(st, "Read-only", "読み取り専用");
     }
-    return "Ask before edits";
+    return tr(st, "Ask for approval", "承認を求める");
+}
+
+bool is_favorite_model(const Config& cfg, const std::string& payload) {
+    return std::find(cfg.favorite_models.begin(), cfg.favorite_models.end(), payload) !=
+           cfg.favorite_models.end();
 }
 
 std::string ascii_lower(std::string_view s) {
@@ -69,6 +78,10 @@ std::string row_brand(const std::string& model) {
         {"claude-", "anthropic"}, {"gpt-", "openai"},       {"o3", "openai"},       {"o4", "openai"},
         {"gemini-", "google"},    {"mistral-", "mistral"},  {"devstral-", "mistral"},
         {"codestral-", "mistral"}, {"magistral-", "mistral"}, {"grok-", "xai"},
+        {"deepseek-", "deepseek"}, {"kimi-", "moonshot"},   {"glm-", "zai"},
+        {"qwen", "dashscope"},    {"qwq", "dashscope"},     {"minimax-", "minimax"},
+        {"abab", "minimax"},      {"command-", "cohere"},   {"sonar", "perplexity"},
+        {"doubao-", "volcengine"}, {"step-", "stepfun"},    {"baichuan", "baichuan"},
     };
     for (const auto& [prefix, brand] : kFamilies)
         if (name.substr(0, prefix.size()) == prefix) return std::string(brand);
@@ -114,8 +127,10 @@ std::vector<PickerTab> build_tabs(const AppState& st, const ModelPickerState& mp
     }
     // Providers without credentials cannot run their models; keep only the active one.
     std::erase_if(tabs, [&](const PickerTab& t) {
-        if (!st.cfg.providers.count(t.id) || mp.connected.count(t.id) || mp.api_models.count(t.id))
-            return false;
+        if (mp.connected.count(t.id) || mp.api_models.count(t.id)) return false;
+        const auto pit = st.cfg.providers.find(t.id);
+        const bool is_api_provider = (pit != st.cfg.providers.end()) || (find_api_provider(t.id) != nullptr);
+        if (!is_api_provider) return false;
         return std::none_of(t.items.begin(), t.items.end(),
                             [&](const PickerItem& it) { return it.payload == cur_payload; });
     });
@@ -175,12 +190,35 @@ std::vector<PickerTab> build_tabs(const AppState& st, const ModelPickerState& mp
     else
         fold("claude", "anthropic");
     fold("openai", "codex");
+
+    // Prepend Favorites tab ("__favorites__") populated from cfg.favorite_models.
+    PickerTab fav;
+    fav.id = kFavoritesTabId;
+    fav.label = tr(st, "Favorites", "お気に入り");
+    for (const std::string& f : st.cfg.favorite_models) {
+        bool found = false;
+        for (const PickerTab& t : tabs) {
+            for (const PickerItem& it : t.items) {
+                if (it.payload == f) {
+                    fav.items.push_back(it);
+                    found = true;
+                    break;
+                }
+            }
+            if (found) break;
+        }
+        if (!found && !f.empty()) {
+            fav.items.push_back(PickerItem{humanize_model(f), f, f});
+        }
+    }
+    tabs.insert(tabs.begin(), std::move(fav));
     return tabs;
 }
 
 void select_tab(ModelPickerState& mp, std::string id) {
     mp.tab = std::move(id);
     mp.query.clear();
+    mp.marked.clear();
     mp.active = 0;
     mp.scroll = 0.f;
 }
@@ -331,6 +369,14 @@ void render_model_picker(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     const Theme& tk = r.theme();
     AppState& st = ctx.state;
     ModelPickerState& mp = ctx.model_picker;
+    const float appear = appear_progress(r, ctx.model_picker_appear, 0x0A11CE04ull, 32.f);
+    const FadeSlide layer(r, appear, 0.f, 2.f);
+
+    if (mp.last_providers_revision != st.providers_revision) {
+        mp.last_providers_revision = st.providers_revision;
+        mp.api_listed = false;
+        mp.sync->dirty = true;
+    }
 
     if (mp.sync->dirty.exchange(false)) {
         mp.backend_models = load_backend_models();
@@ -340,18 +386,44 @@ void render_model_picker(IRenderer& r, ChatCtx& ctx, Rect bounds) {
         }
         mp.connected.clear();
         mp.claude_cli_only = false;
+
+        // Scan union of configured providers (including custom) and all built-in API providers.
+        std::vector<std::string> all_providers;
+        std::set<std::string> seen_providers;
         for (const auto& [name, p] : st.cfg.providers) {
             if (!p.enabled) continue;
+            if (seen_providers.insert(name).second) all_providers.push_back(name);
+        }
+        for (const ApiProviderDef& def : api_provider_defs()) {
+            if (auto it = st.cfg.providers.find(def.name);
+                it != st.cfg.providers.end() && !it->second.enabled) {
+                continue;
+            }
+            if (seen_providers.insert(def.name).second) all_providers.emplace_back(def.name);
+        }
+
+        for (const std::string& name : all_providers) {
             const AuthStatus auth = AuthStore::status(name, st.cfg);
             if (auth.signed_in) mp.connected.insert(name);
             if (name == "anthropic") mp.claude_cli_only = auth.source == "claude-cli";
         }
-        // Ask each usable provider for its full model list once per run.
+        // Ask each usable provider for its full model list once per run (or revision change).
         if (!mp.api_listed) {
             mp.api_listed = true;
             std::vector<std::string> names;
-            for (const auto& [name, p] : st.cfg.providers)
-                if (p.enabled && (mp.connected.count(name) || p.api_key_env.empty())) names.push_back(name);
+            for (const std::string& name : all_providers) {
+                bool is_local = false;
+                if (auto it = st.cfg.providers.find(name); it != st.cfg.providers.end()) {
+                    const std::string& u = it->second.base_url;
+                    is_local = it->second.api_key_env.empty() &&
+                               (u.find("://localhost") != std::string::npos ||
+                                u.find("://127.0.0.1") != std::string::npos ||
+                                u.find("://[::1]") != std::string::npos);
+                } else if (const ApiProviderDef* def = find_api_provider(name)) {
+                    is_local = (def->env[0] == '\0');
+                }
+                if (mp.connected.count(name) || is_local) names.push_back(name);
+            }
             std::thread([cfg = st.cfg, names, sync = mp.sync, win = st.window]() {
                 for (const std::string& name : names) {
                     auto ids = ProviderRegistry::list_models(cfg, name);
@@ -397,12 +469,15 @@ void render_model_picker(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     for (const PickerTab& t : tabs)
         if (t.id == mp.tab) tab = &t;
     if (!tab) {
-        // Open on the tab holding the active model.
-        for (const PickerTab& t : tabs)
+        // Open on the tab holding the active model (skipping Favorites so provider tabs focus).
+        for (const PickerTab& t : tabs) {
+            if (t.id == kFavoritesTabId) continue;
             for (const PickerItem& it : t.items)
                 if (!tab && is_current(it)) tab = &t;
+        }
         // An agent on its default model, or a native model whose rows were folded away.
         for (const PickerTab& t : tabs) {
+            if (t.id == kFavoritesTabId) continue;
             const char* vendor = vendor_api(t.id);
             if (!tab && (t.id == cur_backend ||
                          (cur_backend == "native" && vendor && model_provider(cur_model) == vendor)))
@@ -429,12 +504,15 @@ void render_model_picker(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     if (mp.active >= rows.size()) mp.active = rows.empty() ? 0 : rows.size() - 1;
 
     // --- Geometry ------------------------------------------------------------
-    const float fixed_h = kTabH + 1.f + kSearchH + 1.f + 1.f + kFooterH + 1.f + kFanoutH;
+    const bool shift_now = shift_key_held();
+    const bool show_fanout = shift_now || !mp.fanout_selected.empty();
+    const float fixed_h = kTabH + 1.f + kSearchH + 1.f + 1.f + kFooterH + 1.f + kAutoCompactH +
+                          (show_fanout ? (1.f + kFanoutH) : 0.f);
     const float list_content = static_cast<float>(std::max<size_t>(rows.size(), 1)) * kRowH + 8.f;
     // Sized by the largest tab so the tab row stays put while switching tabs or typing.
     size_t tab_rows = 1;
     for (const PickerTab& t : tabs) tab_rows = std::max(tab_rows, t.items.size());
-    const float max_h = std::min(520.f, bounds.h - 180.f);
+    const float max_h = std::min(540.f, bounds.h - 170.f);
     const float list_h = std::max(kRowH + 8.f, std::min(static_cast<float>(tab_rows) * kRowH + 8.f,
                                                         max_h - fixed_h));
     const float pop_h = fixed_h + list_h;
@@ -447,32 +525,88 @@ void render_model_picker(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     Rect pop{x, bottom - pop_h, kPickerW, pop_h};
     ctx.model_picker_rect = pop;
 
-    r.push_quad(pop, tk.popover_bg, 14.f, 1.f, tk.popover_border, 24.f);
+    const bool dark = tk.variant == ThemeVariant::Dark;
+    r.push_surface(pop, tk.popover_bg, tk.popover_bg, Radii::all(14.f), 1.f,
+                   tk.popover_border, dark ? 0.06f : 0.f, 16.f);
     float y = pop.y;
 
-    // --- Tabs ----------------------------------------------------------------
-    if (!tabs.empty()) {
-        const float tab_w = std::min(36.f, (kPickerW - 2.f * kPad) / static_cast<float>(tabs.size()));
-        const float icon = std::min(18.f, tab_w - 8.f);
-        float tx = pop.x + kPad;
+    // --- Tabs (Favorites star first, providers, trailing '+' add button) ---
+    {
+        const float add_w = 28.f;
+        const float avail_w = kPickerW - 2.f * kPad - add_w - 4.f;
+        constexpr float kMinTabW = 28.f;
+        constexpr float kMaxTabW = 34.f;
+        constexpr float kArrowW = 18.f;
+        const bool scrollable = static_cast<float>(tabs.size()) * kMinTabW > avail_w;
+        const float strip_x = pop.x + kPad + (scrollable ? kArrowW + 2.f : 0.f);
+        const float strip_w = avail_w - (scrollable ? 2.f * (kArrowW + 2.f) : 0.f);
+        const float tab_w = tabs.empty()
+                                ? 0.f
+                                : (scrollable
+                                       ? kMinTabW
+                                       : std::min(kMaxTabW, strip_w / static_cast<float>(tabs.size())));
+        const float total_w = static_cast<float>(tabs.size()) * tab_w;
+        const float max_scroll = std::max(0.f, total_w - strip_w);
+        mp.tab_max_scroll = max_scroll;
+        mp.tab_scroll = clampf(mp.tab_scroll, 0.f, max_scroll);
+        mp.tab_bar_rect = Rect{pop.x + kPad, y, avail_w, kTabH};
+
+        // Keep the active tab revealed when overflowed.
+        if (scrollable && tab) {
+            for (size_t i = 0; i < tabs.size(); ++i) {
+                if (&tabs[i] != tab) continue;
+                const float lx = static_cast<float>(i) * tab_w;
+                if (lx < mp.tab_scroll) mp.tab_scroll = lx;
+                if (lx + tab_w > mp.tab_scroll + strip_w) mp.tab_scroll = lx + tab_w - strip_w;
+                break;
+            }
+            mp.tab_scroll = clampf(mp.tab_scroll, 0.f, max_scroll);
+        } else {
+            mp.tab_scroll = 0.f;
+        }
+
+        const Rect strip_clip{strip_x, y, strip_w, kTabH};
+        if (scrollable) {
+            Rect left_btn{pop.x + kPad, y + (kTabH - 24.f) * 0.5f, kArrowW, 24.f};
+            r.draw_icon(IconId::ChevronLeft, Rect{left_btn.x + 3.f, left_btn.y + 6.f, 12.f, 12.f},
+                        mp.tab_scroll > 0.5f ? tk.text_secondary : tk.text_tertiary.with_alpha(0.35f));
+            ctx.add_hit(left_btn, HitKind::PickerTabScroll, 0);
+
+            Rect right_btn{strip_x + strip_w + 2.f, y + (kTabH - 24.f) * 0.5f, kArrowW, 24.f};
+            r.draw_icon(IconId::ChevronRight, Rect{right_btn.x + 3.f, right_btn.y + 6.f, 12.f, 12.f},
+                        mp.tab_scroll < max_scroll - 0.5f ? tk.text_secondary
+                                                          : tk.text_tertiary.with_alpha(0.35f));
+            ctx.add_hit(right_btn, HitKind::PickerTabScroll, 1);
+        }
+
+        const float icon = std::min(17.f, std::max(12.f, tab_w - 8.f));
+        float tx = strip_x - mp.tab_scroll;
+        r.push_clip(strip_clip);
         for (const PickerTab& t : tabs) {
-            Rect tr{tx, y + 4.f, tab_w, kTabH - 4.f};
-            const float cx = tr.x + tab_w * 0.5f;
-            const float cy = tr.y + (tr.h - 4.f) * 0.5f;
-            r.draw_provider_badge(t.id, Rect{cx - icon * 0.5f, cy - icon * 0.5f, icon, icon},
-                                  tk.accent);
-            if (&t == tab) r.push_quad(Rect{cx - 9.f, tr.bottom() - 4.f, 18.f, 2.f}, tk.accent, 1.f);
-            ctx.add_hit(tr, HitKind::PickerTab, 0, t.id);
+            Rect tr_rect{tx, y + 4.f, tab_w, kTabH - 4.f};
+            if (tr_rect.right() >= strip_clip.x && tr_rect.x <= strip_clip.right()) {
+                const float cx = tr_rect.x + tab_w * 0.5f;
+                const float cy = tr_rect.y + (tr_rect.h - 4.f) * 0.5f;
+                if (t.id == kFavoritesTabId) {
+                    r.draw_icon(&t == tab ? IconId::StarFilled : IconId::Star,
+                                Rect{cx - icon * 0.5f, cy - icon * 0.5f, icon, icon},
+                                &t == tab ? tk.accent : tk.text_tertiary);
+                } else {
+                    r.draw_provider_badge(t.id, Rect{cx - icon * 0.5f, cy - icon * 0.5f, icon, icon},
+                                          tk.accent);
+                }
+                if (&t == tab) {
+                    r.push_quad(Rect{cx - 9.f, tr_rect.bottom() - 4.f, 18.f, 2.f}, tk.accent, 1.f);
+                }
+                ctx.add_hit_clipped(tr_rect, strip_clip, HitKind::PickerTab, 0, t.id);
+            }
             tx += tab_w;
         }
-        if (tab && !tab->label.empty()) {
-            const float label_w = text_width(r, tab->label, metrics::TEXT_UI_XS, FontStyle::UiMedium);
-            if (tx + label_w + 12.f <= pop.right() - kPad) {
-                draw_text(r, tab->label, pop.right() - kPad - label_w,
-                          y + (kTabH - nat_line_h(r, metrics::TEXT_UI_XS, FontStyle::UiMedium)) * 0.5f,
-                          metrics::TEXT_UI_XS, tk.text_tertiary, FontStyle::UiMedium);
-            }
-        }
+        r.pop_clip();
+        Rect add_btn{pop.right() - kPad - add_w, y + (kTabH - 24.f) * 0.5f, add_w, 24.f};
+        r.push_quad(add_btn, tk.foreground.with_alpha(0.05f), 6.f);
+        r.draw_icon(IconId::Plus, add_btn.inset(6.f), tk.text_secondary);
+        ctx.add_hit(add_btn, HitKind::PickerAddProvider);
     }
     y += kTabH;
     r.push_quad(Rect{pop.x, y, pop.w, 1.f}, tk.border);
@@ -485,14 +619,18 @@ void render_model_picker(IRenderer& r, ChatCtx& ctx, Rect bounds) {
         r.draw_icon(IconId::Search, Rect{sr.x + 14.f, cy - 7.f, 14.f, 14.f}, tk.text_tertiary);
         const float tx = sr.x + 38.f;
         const float size = metrics::TEXT_UI_SM;
-        const bool empty = mp.query.empty();
+        const std::string qdisp = mp.query + mp.marked;
+        const bool empty = qdisp.empty();
         const std::string shown =
-            empty ? "Search " + (tab ? tab->label : std::string("models")) + " models..." : mp.query;
+            empty ? (is_ja(st) ? (tab ? tab->label : std::string("モデル")) + " を検索..."
+                               : "Search " + (tab ? tab->label : std::string("models")) + " models...")
+                  : qdisp;
         r.push_clipped_text(shown, Rect{tx, sr.y, sr.w - 52.f, sr.h}, size,
                             empty ? tk.text_tertiary : tk.foreground, FontStyle::Ui, true);
         if (!empty) {
-            const float caret_x = std::min(tx + text_width(r, mp.query, size) + 1.f, sr.right() - 14.f);
-            r.push_quad(Rect{caret_x, cy - 8.f, 1.5f, 16.f}, tk.accent);
+            const float caret_x = std::min(tx + text_width(r, qdisp, size) + 1.f, sr.right() - 14.f);
+            const float caret_a = caret_blink(r, r.animation_time());
+            r.push_quad(Rect{caret_x, cy - 8.f, 1.5f, 16.f}, tk.accent.mul_alpha(caret_a));
         }
         if (st.window) st.window->set_ime_rect(sr);
     }
@@ -513,16 +651,20 @@ void render_model_picker(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     r.push_clip(list);
     const float size = metrics::TEXT_UI_SM;
     if (rows.empty()) {
-        draw_text(r, "No models match", list.x + 16.f,
+        const char* empty_msg =
+            (tab && tab->id == kFavoritesTabId && mp.query.empty())
+                ? tr(st, "Star models to pin them here", "モデルに星を付けてここに追加")
+                : tr(st, "No models match", "一致するモデルがありません");
+        draw_text(r, empty_msg, list.x + 16.f,
                   list.y + 4.f + (kRowH - nat_line_h(r, size)) * 0.5f, size, tk.text_tertiary);
     }
-    const bool shift_now = shift_key_held();
     float ry = list.y + 4.f - mp.scroll;
     for (size_t i = 0; i < rows.size(); ++i, ry += kRowH) {
         if (ry + kRowH < list.y || ry > list.bottom()) continue;
         const PickerItem& it = *rows[i];
         const bool selected = is_current(it);
         const bool fanout = mp.fanout_selected.count(it.payload) != 0;
+        const bool starred = is_favorite_model(st.cfg, it.payload);
         Rect rr{list.x + 6.f, ry + 1.f, list.w - 12.f, kRowH - 2.f};
         if (selected) r.push_quad(rr, tk.list_active, 7.f);
         else if (i == mp.active) r.push_quad(rr, tk.list_hover, 7.f);
@@ -533,30 +675,33 @@ void render_model_picker(IRenderer& r, ChatCtx& ctx, Rect bounds) {
         }
         const float cy = rr.y + rr.h * 0.5f;
         float ix = rr.x + 10.f;
-        // Agents like omp serve several providers; badge rows whose provider differs from the tab.
+        // Badge rows on Favorites tab or when provider differs from the tab.
         const std::string prov = model_provider(it.model).empty() ? std::string() : row_brand(it.model);
         const char* vendor = vendor_api(tab->id);
-        if (!prov.empty() && prov != tab->id && !(vendor && prov == vendor)) {
+        const bool show_badge = (tab->id == kFavoritesTabId && !prov.empty()) ||
+                                (!prov.empty() && prov != tab->id && !(vendor && prov == vendor));
+        if (show_badge) {
             r.draw_provider_badge(prov, Rect{ix, cy - 7.f, 14.f, 14.f}, tk.accent);
             ix += 14.f + 8.f;
         }
-        float right = rr.right() - 8.f;
+        float right = rr.right() - 6.f;
+        Rect star_btn{right - 22.f, cy - 11.f, 22.f, 22.f};
+        r.draw_icon(starred ? IconId::StarFilled : IconId::Star, star_btn.inset(4.f),
+                    starred ? tk.accent : tk.text_tertiary.with_alpha(i == mp.active ? 0.9f : 0.45f));
+        right = star_btn.x - 4.f;
         if (i < 9) {
             const std::string key = "\xE2\x8C\x98" + std::to_string(i + 1);  // ⌘N
-            const float kw = text_width(r, key, metrics::TEXT_UI_XS) + 12.f;
-            Rect pill{right - kw, cy - 10.f, kw, 20.f};
-            r.push_quad(pill, tk.btn_secondary_bg, 10.f);
-            draw_text(r, key, pill.x + 6.f, cy - nat_line_h(r, metrics::TEXT_UI_XS) * 0.5f,
+            const float kw = text_width(r, key, metrics::TEXT_UI_XS) + 10.f;
+            Rect pill{right - kw, cy - 9.f, kw, 18.f};
+            r.push_quad(pill, tk.foreground.with_alpha(0.06f), 5.f, 0.5f, tk.border);
+            draw_text(r, key, pill.x + 5.f, cy - nat_line_h(r, metrics::TEXT_UI_XS) * 0.5f,
                       metrics::TEXT_UI_XS, tk.text_tertiary);
             right = pill.x - 8.f;
         }
         if (fanout) {
-            // In the fan-out selection (shift-clicked): accent check.
             r.draw_icon(IconId::Check, Rect{right - 12.f, cy - 6.f, 12.f, 12.f}, tk.accent);
             right -= 20.f;
         } else if (shift_now && i == mp.active) {
-            // Shift is held over the highlighted row: this click will add it
-            // to the fan-out selection instead of switching the model.
             r.draw_icon(IconId::Plus, Rect{right - 12.f, cy - 6.f, 12.f, 12.f}, tk.accent);
             right -= 20.f;
         }
@@ -567,57 +712,108 @@ void render_model_picker(IRenderer& r, ChatCtx& ctx, Rect bounds) {
         r.push_clipped_text(it.label, Rect{ix, rr.y, std::max(0.f, right - ix), rr.h}, size,
                             selected ? tk.foreground : tk.text_secondary,
                             selected ? FontStyle::UiSemiBold : FontStyle::Ui, true);
+        // Row hit first, star toggle on top so clicking the star toggles without closing.
         ctx.add_hit_clipped(rr, list, HitKind::ModelSelect, static_cast<uint32_t>(i), it.payload);
+        ctx.add_hit_clipped(star_btn, list, HitKind::ModelFavoriteToggle, static_cast<uint32_t>(i), it.payload);
     }
     r.pop_clip();
     y += list_h;
     r.push_quad(Rect{pop.x, y, pop.w, 1.f}, tk.border);
     y += 1.f;
 
-    // --- Effort footer -------------------------------------------------------
+    // --- Effort stepped orange slider ----------------------------------------
     {
-        const std::string cur = ascii_lower(current_effort(ctx).value_or(""));
-        const float cy = y + kFooterH * 0.5f;
-        draw_text(r, "Effort", pop.x + 14.f, cy - nat_line_h(r, metrics::TEXT_UI_XS, FontStyle::UiSemiBold) * 0.5f,
-                  metrics::TEXT_UI_XS, tk.text_tertiary, FontStyle::UiSemiBold);
-        const float gap = 6.f;
-        const float left = pop.x + 70.f;
-        const float pw = (pop.right() - kPad - left - (kEffortLevelCount - 1) * gap) / kEffortLevelCount;
-        const float ph = 26.f;
+        const std::optional<std::string> cur_opt = current_effort(ctx);
+        const std::string cur = ascii_lower(cur_opt.value_or(""));
+        int active_idx = -1;
         for (int i = 0; i < kEffortLevelCount; ++i) {
-            const std::string label = effort_label(kEffortLevels[i]);
-            Rect pill{left + static_cast<float>(i) * (pw + gap), cy - ph * 0.5f, pw, ph};
-            const bool sel = (cur == kEffortLevels[i]);
-            if (sel) {
-                r.push_quad(pill, Color::mix(tk.accent, tk.popover_bg, 0.22f), ph * 0.5f, 1.f,
-                            tk.accent.with_alpha(0.7f));
-            } else {
-                r.push_quad(pill, Color{}, ph * 0.5f, 1.f, tk.border);
-            }
-            const float tw = text_width(r, label, metrics::TEXT_UI_XS, FontStyle::UiMedium);
-            draw_text(r, label, pill.x + (pw - tw) * 0.5f,
-                      pill.y + (ph - nat_line_h(r, metrics::TEXT_UI_XS, FontStyle::UiMedium)) * 0.5f,
-                      metrics::TEXT_UI_XS, sel ? tk.foreground : tk.text_tertiary, FontStyle::UiMedium);
-            ctx.add_hit(pill, HitKind::EffortSelect, 0, kEffortLevels[i]);
+            if (cur == kEffortLevels[i]) { active_idx = i; break; }
         }
+        const float top_y = y + 7.f;
+        r.draw_icon(IconId::Zap, Rect{pop.x + 14.f, top_y + 1.f, 13.f, 13.f}, tk.text_tertiary);
+        const std::string lvl_lbl = active_idx >= 0 ? effort_label(kEffortLevels[active_idx])
+                                                    : tr(st, "Default", "デフォルト");
+        const float lvl_w = text_width(r, lvl_lbl, metrics::TEXT_UI_XS, FontStyle::UiSemiBold);
+        draw_text(r, lvl_lbl, pop.x + (pop.w - lvl_w) * 0.5f, top_y,
+                  metrics::TEXT_UI_XS, tk.accent, FontStyle::UiSemiBold);
+        Rect reset_btn{pop.right() - 32.f, top_y - 3.f, 20.f, 20.f};
+        r.draw_icon(IconId::RotateCcw, reset_btn.inset(4.f),
+                    active_idx >= 0 ? tk.text_secondary : tk.text_tertiary.with_alpha(0.45f));
+        ctx.add_hit(reset_btn, HitKind::EffortSelect, 0, "");
+
+        const float track_x = pop.x + 14.f;
+        const float track_w = pop.w - 28.f;
+        const float track_h = 22.f;
+        const float track_y = y + 40.f;
+        const float pill_top = track_y - track_h * 0.5f;
+        const float thumb_d = 24.f;
+        const float thumb_r = thumb_d * 0.5f;
+        const float travel_x0 = track_x + 11.f;
+        const float travel_w = std::max(1.f, track_w - 22.f);
+        ctx.effort_slider_rect = Rect{travel_x0, pill_top - 4.f, travel_w, track_h + 8.f};
+        r.push_quad(Rect{track_x, pill_top, track_w, track_h},
+                    tk.foreground.with_alpha(0.07f), 11.f, 1.f, tk.border);
+        const int fill_idx = active_idx >= 0 ? active_idx : 1;
+        const float frac = static_cast<float>(fill_idx) / static_cast<float>(kEffortLevelCount - 1);
+        const float thumb_x = travel_x0 + frac * travel_w;
+        const float fill_w = std::min(track_w, std::max(track_h, (thumb_x + 11.f) - track_x));
+        r.push_quad(Rect{track_x, pill_top, fill_w, track_h}, tk.accent, 11.f);
+        for (int i = 0; i < kEffortLevelCount; ++i) {
+            const float tx = travel_x0 +
+                             (static_cast<float>(i) / static_cast<float>(kEffortLevelCount - 1)) * travel_w;
+            r.push_quad(Rect{tx - 2.f, track_y - 2.f, 4.f, 4.f},
+                        i <= fill_idx ? Color::hex(0xffffff, 0.45f) : tk.text_tertiary.with_alpha(0.65f),
+                        2.f);
+        }
+        r.push_quad(Rect{thumb_x - thumb_r, track_y - thumb_r, thumb_d, thumb_d},
+                    Color::hex(0xffffff), thumb_r, 1.f, Color::hex(0x000000, 0.25f), 4.f);
+        ctx.add_hit(Rect{track_x, pill_top - 4.f, track_w, track_h + 8.f}, HitKind::EffortSliderTrack, 0, "");
     }
     y += kFooterH;
     r.push_quad(Rect{pop.x, y, pop.w, 1.f}, tk.border);
     y += 1.f;
 
-    // --- Fan-out bar (t3code "same prompt, multiple models") ------------------
-    // Discoverability hint + selection count + launch/clear actions. The
-    // actions ride through HitKind::ModelSelect payloads (see the note next to
-    // kFanoutLaunchPayload); a = mp.active keeps row-hover tracking a no-op.
+    // --- Auto-compact row ----------------------------------------------------
     {
+        std::string active_h = cur_backend;
+        if (active_h.empty() || active_h == "native") {
+            const std::string prov = model_provider(cur_model);
+            if (!prov.empty()) active_h = prov;
+        }
+        const HarnessSettings hs = st.cfg.effective_harness(active_h);
+        const std::string val = !hs.compaction_enabled
+                                    ? std::string(tr(st, "Off", "オフ"))
+                                    : (hs.auto_compact_mode || hs.compact_at == 0
+                                           ? (is_ja(st) ? "自動 (" + Config::harness_display_name(active_h) + ")"
+                                                        : "Auto (" + Config::harness_display_name(active_h) + ")")
+                                           : std::to_string(hs.compact_at / 1000) + "K");
+        Rect ac_row{pop.x + 6.f, y + 3.f, pop.w - 12.f, kAutoCompactH - 6.f};
+        const float cy = ac_row.y + ac_row.h * 0.5f;
+        draw_text(r, tr(st, "Auto-compact", "自動圧縮"), ac_row.x + 8.f,
+                  cy - nat_line_h(r, metrics::TEXT_UI_XS, FontStyle::UiMedium) * 0.5f,
+                  metrics::TEXT_UI_XS, tk.text_secondary, FontStyle::UiMedium);
+        const float vw = text_width(r, val, metrics::TEXT_UI_XS, FontStyle::Ui);
+        const float chev_x = ac_row.right() - 16.f;
+        r.draw_icon(IconId::ChevronRightSm, Rect{chev_x, cy - 5.f, 10.f, 10.f}, tk.text_tertiary);
+        draw_text(r, val, chev_x - 6.f - vw,
+                  cy - nat_line_h(r, metrics::TEXT_UI_XS, FontStyle::Ui) * 0.5f,
+                  metrics::TEXT_UI_XS, tk.text_tertiary, FontStyle::Ui);
+        ctx.add_hit(ac_row, HitKind::AutoCompactToggle, 0, active_h);
+    }
+    y += kAutoCompactH;
+
+    // --- Fan-out bar (only visible while Shift is held or models selected) ---
+    if (show_fanout) {
+        r.push_quad(Rect{pop.x, y, pop.w, 1.f}, tk.border);
+        y += 1.f;
         const size_t n = mp.fanout_selected.size();
         const float cy = y + kFanoutH * 0.5f;
-        const float size = metrics::TEXT_UI_XS;
+        const float fsize = metrics::TEXT_UI_XS;
         float right = pop.right() - 10.f;
 
         const std::string pill_label = n >= 2 ? "Fan out " + std::to_string(n) : "Fan out";
         const float pill_h = 22.f;
-        const float pill_w = text_width(r, pill_label, size, FontStyle::UiMedium) + 20.f;
+        const float pill_w = text_width(r, pill_label, fsize, FontStyle::UiMedium) + 20.f;
         Rect pill{right - pill_w, cy - pill_h * 0.5f, pill_w, pill_h};
         if (n >= 2) {
             r.push_quad(pill, Color::mix(tk.accent, tk.popover_bg, 0.25f), pill_h * 0.5f, 1.f,
@@ -625,36 +821,32 @@ void render_model_picker(IRenderer& r, ChatCtx& ctx, Rect bounds) {
         } else {
             r.push_quad(pill, Color{}, pill_h * 0.5f, 1.f, tk.border);
         }
-        const float tw = text_width(r, pill_label, size, FontStyle::UiMedium);
+        const float tw = text_width(r, pill_label, fsize, FontStyle::UiMedium);
         draw_text(r, pill_label, pill.x + (pill_w - tw) * 0.5f,
-                  pill.y + (pill_h - nat_line_h(r, size, FontStyle::UiMedium)) * 0.5f, size,
+                  pill.y + (pill_h - nat_line_h(r, fsize, FontStyle::UiMedium)) * 0.5f, fsize,
                   n >= 2 ? tk.foreground : tk.text_tertiary, FontStyle::UiMedium);
         ctx.add_hit(pill, HitKind::ModelSelect, static_cast<uint32_t>(mp.active),
                     kFanoutLaunchPayload);
         right = pill.x - 10.f;
 
         if (n > 0) {
-            const std::string clear_label = "Clear";
-            const float cw = text_width(r, clear_label, size) + 12.f;
+            const std::string clear_label = tr(st, "Clear", "クリア");
+            const float cw = text_width(r, clear_label, fsize) + 12.f;
             Rect clear{right - cw, cy - pill_h * 0.5f, cw, pill_h};
             draw_text(r, clear_label, clear.x + 6.f,
-                      clear.y + (pill_h - nat_line_h(r, size)) * 0.5f, size, tk.text_tertiary);
+                      clear.y + (pill_h - nat_line_h(r, fsize)) * 0.5f, fsize, tk.text_tertiary);
             ctx.add_hit(clear, HitKind::ModelSelect, static_cast<uint32_t>(mp.active),
                         kFanoutClearPayload);
             right = clear.x - 8.f;
         }
 
         std::string hint;
-        if (n == 0) {
-            hint = "Shift-click models to fan out";
-        } else if (n == 1) {
-            hint = "1 selected - shift-click one more";
-        } else {
-            hint = std::to_string(n) + " selected - Cmd+Enter launches";
-        }
+        if (n == 0) hint = tr(st, "Shift-click models to fan out", "Shift+クリックで複数モデル比較");
+        else if (n == 1) hint = tr(st, "1 selected - shift-click one more", "1件選択中 - もう1つ選択");
+        else hint = std::to_string(n) + (is_ja(st) ? "件選択 - Cmd+Enterで実行" : " selected - Cmd+Enter launches");
         r.push_clipped_text(hint,
                             Rect{pop.x + 14.f, y, std::max(0.f, right - (pop.x + 14.f)), kFanoutH},
-                            size, (shift_now || n >= 2) ? tk.accent : tk.text_tertiary,
+                            fsize, (shift_now || n >= 2) ? tk.accent : tk.text_tertiary,
                             FontStyle::Ui, true);
     }
 }
@@ -682,8 +874,13 @@ bool model_picker_handle_key(ChatCtx& ctx, const InputEvent& ev) {
     };
     switch (ev.key) {
         case KeyCode::Escape:
+            if (!mp.marked.empty()) {
+                mp.marked.clear();
+                break;
+            }
             ctx.state.model_picker_open = false;
             ctx.model_picker.handoff_on_select = false;
+            mp.marked.clear();
             break;
         case KeyCode::Enter:
             // Shift+Enter toggles the highlighted row into the fan-out
@@ -720,8 +917,22 @@ bool model_picker_handle_key(ChatCtx& ctx, const InputEvent& ev) {
 }
 
 void model_picker_handle_text(ChatCtx& ctx, const InputEvent& ev) {
-    if (ev.type != InputEvent::Type::TextInput) return;  // IME composition: wait for the commit
     ModelPickerState& mp = ctx.model_picker;
+    if (ev.type == InputEvent::Type::ImeMarkedText) {
+        mp.marked = ev.text;
+        return;
+    }
+    if (ev.type == InputEvent::Type::ImeUnmark) {
+        if (!mp.marked.empty()) {
+            mp.query += mp.marked;
+            mp.marked.clear();
+            mp.active = 0;
+            mp.scroll = 0.f;
+        }
+        return;
+    }
+    if (ev.type != InputEvent::Type::TextInput) return;
+    mp.marked.clear();
     mp.query += ev.text;
     mp.active = 0;
     mp.scroll = 0.f;
@@ -733,42 +944,80 @@ void model_picker_select_tab(ChatCtx& ctx, const std::string& id) {
 
 void render_mode_menu(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     const Theme& tk = r.theme();
-    static const PermissionMode kModes[] = {
-        PermissionMode::Full,
-        PermissionMode::Ask,
-        PermissionMode::Plan,
-        PermissionMode::ReadOnly,
+    const AppState& st = ctx.state;
+    const float appear = appear_progress(r, ctx.mode_menu_appear, 0x0A11CE05ull, 32.f);
+    const FadeSlide layer(r, appear, 0.f, 2.f);
+    struct ModeCard {
+        PermissionMode mode;
+        const char* title_en;
+        const char* title_ja;
+        const char* desc_en;
+        const char* desc_ja;
     };
+    static const ModeCard kCards[] = {
+        {PermissionMode::Ask, "Ask for approval", "承認を求める",
+         "Prompt before editing files or running commands.",
+         "ファイル編集やコマンド実行前に確認します。"},
+        {PermissionMode::AutoApprove, "Approve for me", "自動で判断して承認",
+         "Auto-approve routine edits and safe commands; ask on risky ops.",
+         "通常の編集と安全なコマンドは自動承認し、危険な操作のみ確認。"},
+        {PermissionMode::Full, "Full access", "フルアクセス",
+         "Run all tools without confirmation prompts.",
+         "確認なしで全てのツールを実行します。"},
+    };
+    static const PermissionMode kCompact[] = {PermissionMode::Plan, PermissionMode::ReadOnly};
     const PermissionMode cur = current_mode(ctx);
 
-    const float w = 230.f;
-    const float row_h = 30.f;
-    const float h = 2.f * kPad + 4.f * row_h;
+    const float w = 310.f;
+    const float card_h = 52.f;
+    const float compact_h = 34.f;
+    const float h = 2.f * kPad + 3.f * card_h + 1.f + 4.f + compact_h;
     float x = ctx.mode_button_rect.x;
     if (x + w > bounds.x + bounds.w - 8.f) x = bounds.x + bounds.w - 8.f - w;
     if (x < bounds.x + 8.f) x = bounds.x + 8.f;
-    // Position above the entire tray (not just the control bar).
     const float bottom = ctx.tray_rect.y - 8.f;
     Rect pop{x, bottom - h, w, h};
     ctx.mode_menu_rect = pop;
 
-    r.push_quad(pop, tk.popover_bg, 12.f, 1.f, tk.popover_border, 20.f);
-    const float size = metrics::TEXT_UI_SM;
-    for (size_t i = 0; i < 4; ++i) {
-        Rect row{pop.x + 4.f, pop.y + kPad + static_cast<float>(i) * row_h, w - 8.f, row_h};
-        const bool sel = (kModes[i] == cur);
-        if (sel) r.push_quad(row, tk.list_active, 7.f);
-        const float cy = row.y + row_h * 0.5f;
-        Color col = mode_color(tk, kModes[i]);
-        r.draw_icon(IconId::Shield, Rect{row.x + 8.f, cy - 6.5f, 13.f, 13.f}, col);
-        draw_text(r, mode_label(kModes[i]), row.x + 27.f,
-                  cy - nat_line_h(r, size, FontStyle::Ui) * 0.5f, size,
-                  sel ? tk.foreground : tk.text_secondary,
-                  sel ? FontStyle::UiSemiBold : FontStyle::Ui);
+    const bool dark = tk.variant == ThemeVariant::Dark;
+    r.push_surface(pop, tk.popover_bg, tk.popover_bg, Radii::all(12.f), 1.f,
+                   tk.popover_border, dark ? 0.06f : 0.f, 16.f);
+    float ry = pop.y + kPad;
+    for (size_t i = 0; i < 3; ++i) {
+        Rect row{pop.x + 6.f, ry, w - 12.f, card_h - 4.f};
+        const bool sel = (kCards[i].mode == cur);
+        if (sel) r.push_quad(row, tk.list_active, 8.f, 1.f, mode_color(tk, cur).with_alpha(0.35f));
+        Color col = mode_color(tk, kCards[i].mode);
+        r.draw_icon(IconId::Shield, Rect{row.x + 10.f, row.y + 10.f, 14.f, 14.f}, col);
+        const char* title = tr(st, kCards[i].title_en, kCards[i].title_ja);
+        const char* desc = tr(st, kCards[i].desc_en, kCards[i].desc_ja);
+        draw_text(r, title, row.x + 31.f, row.y + 7.f, metrics::TEXT_UI_SM,
+                  sel ? tk.foreground : tk.text_secondary, FontStyle::UiSemiBold);
+        r.push_clipped_text(desc, Rect{row.x + 31.f, row.y + 24.f, row.w - 58.f, 18.f},
+                            metrics::TEXT_UI_XS, tk.text_tertiary, FontStyle::Ui, true);
         if (sel) {
-            r.draw_icon(IconId::Check, Rect{row.x + row.w - 20.f, cy - 6.f, 12.f, 12.f}, tk.success);
+            r.draw_icon(IconId::Check, Rect{row.right() - 22.f, row.y + (row.h - 12.f) * 0.5f, 12.f, 12.f},
+                        tk.success);
         }
         ctx.add_hit(row, HitKind::ModeSelect, static_cast<uint32_t>(i));
+        ry += card_h;
+    }
+    r.push_quad(Rect{pop.x + 10.f, ry, w - 20.f, 1.f}, tk.border);
+    ry += 5.f;
+    const float pw = (w - 12.f - 6.f) * 0.5f;
+    for (size_t j = 0; j < 2; ++j) {
+        const PermissionMode pm = kCompact[j];
+        const bool sel = (pm == cur);
+        Rect pill{pop.x + 6.f + static_cast<float>(j) * (pw + 6.f), ry, pw, compact_h - 4.f};
+        r.push_quad(pill, sel ? tk.list_active : tk.foreground.with_alpha(0.04f), 7.f,
+                    sel ? 1.f : 0.f, sel ? mode_color(tk, pm).with_alpha(0.5f) : Color{});
+        const float cy = pill.y + pill.h * 0.5f;
+        const char* lbl = mode_label(st, pm);
+        const float lw = text_width(r, lbl, metrics::TEXT_UI_XS, FontStyle::UiMedium);
+        draw_text(r, lbl, pill.x + (pill.w - lw) * 0.5f,
+                  cy - nat_line_h(r, metrics::TEXT_UI_XS, FontStyle::UiMedium) * 0.5f,
+                  metrics::TEXT_UI_XS, sel ? tk.foreground : tk.text_secondary, FontStyle::UiMedium);
+        ctx.add_hit(pill, HitKind::ModeSelect, static_cast<uint32_t>(3 + j));
     }
 }
 

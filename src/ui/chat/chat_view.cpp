@@ -1,6 +1,10 @@
 #include "internal.hpp"
 
+#include <cstdio>
 #include <filesystem>
+#include <fstream>
+#include <sys/stat.h>
+#include <thread>
 
 namespace greencode::ui {
 namespace {
@@ -35,12 +39,80 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
         }
         case HitKind::CopyCode: {
             if (st.window) st.window->clipboard_set(hit.payload);
+            ctx.copied_hash = chat::fnv1a(hit.payload);
+            ctx.copied_until_t = ctx.anim_t + 1.5f;
             st.push_toast("Copied to clipboard");
             return true;
         }
+        case HitKind::SelMenuCopy: {
+            const std::string text = chat::transcript_selected_text(ctx);
+            if (!text.empty() && st.window) {
+                st.window->clipboard_set(text);
+                st.push_toast("Copied to clipboard");
+            }
+            chat::transcript_clear_selection(ctx);
+            return true;
+        }
+        case HitKind::SelMenuQuote:
+            chat::quote_selection_into_composer(ctx);
+            return true;
         case HitKind::OpenLink:
             st.open_link(hit.payload);
             return true;
+        case HitKind::OpenSubagentThread:
+            if (!hit.payload.empty()) st.open_thread(hit.payload);
+            return true;
+        case HitKind::OpenComputerScreen:
+            st.open_right_tab(RightTab::Screen);
+            return true;
+        case HitKind::EditedFilesToggle: {
+            if (!rt || static_cast<size_t>(hit.a) >= rt->turns.size()) return false;
+            TranscriptTurn& t = rt->turns[hit.a];
+            t.edited_files_expanded = !t.edited_files_expanded;
+            return true;
+        }
+        case HitKind::EditedFilesReview:
+            if (!hit.payload.empty()) st.pending_diff_file = hit.payload;
+            st.open_right_tab(RightTab::Diff);
+            return true;
+        case HitKind::EditedFilesUndo:
+            st.undo_turn_edits(hit.a);
+            ctx.file_diff_cache.clear();
+            return true;
+        case HitKind::EditedFileOpen: {
+            std::filesystem::path p(hit.payload);
+            if (p.is_relative() && !st.active_cwd.empty()) p = st.active_cwd / p;
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(p, ec)) {
+                st.open_preview_file(p.lexically_normal());
+            } else {
+                st.open_right_tab(RightTab::Diff);
+            }
+            return true;
+        }
+        case HitKind::EditedFileReveal: {
+            std::filesystem::path p(hit.payload);
+            if (p.is_relative() && !st.active_cwd.empty()) p = st.active_cwd / p;
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(p, ec)) {
+                st.open_preview_file(p.lexically_normal());
+            } else if (std::filesystem::is_directory(p, ec)) {
+                st.open_right_tab(RightTab::Explorer);
+            } else {
+                st.open_right_tab(RightTab::Diff);
+            }
+            return true;
+        }
+        case HitKind::EditedFileToggleDiff: {
+            const std::string key = std::to_string(hit.a) + ":" + hit.payload;
+            if (ctx.expanded_file_diffs.count(key) != 0) {
+                ctx.expanded_file_diffs.erase(key);
+                ctx.file_diff_cache.erase(key);
+            } else {
+                ctx.expanded_file_diffs.insert(key);
+            }
+            return true;
+        }
         case HitKind::ScrollToBottom:
             ctx.stick_bottom = true;
             return true;
@@ -53,7 +125,11 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             open_project_picker_at(st, hit.rect, hit.a == 1, hit.a != 1);
             return true;
         case HitKind::ComposerArea:
-            chat::composer_focus_click(ctx, ev.pos);
+            if (ev.click_count >= 2) {
+                chat::composer_select_word(ctx, ev.pos, ev.click_count >= 3);
+            } else {
+                chat::composer_focus_click(ctx, ev.pos);
+            }
             return true;
         case HitKind::ComposerSend:
             chat::composer_send(ctx);
@@ -64,6 +140,7 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
         case HitKind::ComposerAttach: {
             st.plus_menu_open = !st.plus_menu_open || !ctx.composer.branch_menu.empty();
             ctx.composer.branch_menu.clear();
+            ctx.composer.window_submenu_open = false;
             if (st.plus_menu_open) {
                 st.model_picker_open = false;
                 st.access_picker_open = false;
@@ -110,6 +187,7 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
         }
         case HitKind::PlusMenuFiles: {
             st.plus_menu_open = false;
+            ctx.composer.window_submenu_open = false;
             ctx.composer.focused = true;
             if (st.window) {
                 std::optional<std::string> picked = st.window->open_file_dialog();
@@ -119,6 +197,70 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             }
             return true;
         }
+        case HitKind::PlusMenuAttachWindow: {
+            if (hit.a == 1) {
+                ctx.composer.window_submenu_open = false;
+                return true;
+            }
+            ctx.composer.window_menu_items = st.window
+                                                 ? st.window->list_capturable_windows()
+                                                 : std::vector<PlatformWindow::CapturableWindow>{};
+            ctx.composer.window_submenu_open = true;
+            return true;
+        }
+        case HitKind::PlusMenuWindowSelect: {
+            st.plus_menu_open = false;
+            ctx.composer.window_submenu_open = false;
+            ctx.composer.focused = true;
+            if (st.window) {
+                if (auto img = st.window->capture_window_image(hit.a)) {
+                    img->name = hit.payload.empty() ? "Window screenshot" : hit.payload;
+                    chat::composer_add_image(ctx, std::move(*img));
+                    st.push_toast(tr(st, "Window attached", "ウィンドウを添付しました"), img->name);
+                } else {
+                    st.push_toast(tr(st, "Capture failed", "ウィンドウの取得に失敗しました"),
+                                  tr(st, "Grant Screen Recording permission in System Settings",
+                                     "システム設定で画面収録の権限を許可してください"), true);
+                }
+            }
+            return true;
+        }
+        case HitKind::PlusMenuDebug:
+            st.plus_menu_open = false;
+            ctx.composer.pending_debug_mode = !ctx.composer.pending_debug_mode;
+            ctx.composer.focused = true;
+            return true;
+        case HitKind::PlusMenuFast:
+            st.plus_menu_open = false;
+            ctx.composer.pending_fast_mode = !ctx.composer.pending_fast_mode;
+            st.set_active_effort(ctx.composer.pending_fast_mode ? std::optional<std::string>("low")
+                                                                : std::nullopt);
+            (void)st.save_config();
+            return true;
+        case HitKind::ErrorToggleDetails:
+            if (ctx.expanded_error_details.count(hit.a) != 0) ctx.expanded_error_details.erase(hit.a);
+            else ctx.expanded_error_details.insert(hit.a);
+            return true;
+        case HitKind::TurnFork:
+            (void)st.fork_active_thread();
+            return true;
+        case HitKind::TurnPin:
+            for (auto& m : st.sessions) {
+                if (m.id == st.active_session_id) {
+                    m.pinned = !m.pinned;
+                    (void)st.save_session_meta(m);
+                    st.push_toast(m.pinned ? tr(st, "Thread pinned", "スレッドをピン留め")
+                                           : tr(st, "Thread unpinned", "ピン留めを解除"));
+                    break;
+                }
+            }
+            return true;
+        case HitKind::MissingImageRetry:
+            if (st.window) st.window->request_redraw();
+            return true;
+        case HitKind::MissingImageDownload:
+            if (st.window && !hit.payload.empty()) st.window->open_url_external(hit.payload);
+            return true;
         case HitKind::PlusMenuGoal: {
             st.plus_menu_open = false;
             ctx.composer.pending_goal_mode = !ctx.composer.pending_goal_mode;
@@ -165,6 +307,67 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             return true;
         case HitKind::DraftWorktreeToggle:
             ctx.composer.draft_use_worktree = !ctx.composer.draft_use_worktree;
+            if (ctx.composer.draft_use_worktree && st.is_temporary_draft(st.active_session_id)) {
+                st.set_draft_temporary(st.active_session_id, false);
+            }
+            return true;
+        case HitKind::DraftTemporaryToggle: {
+            if (st.route != RouteKind::Thread || st.active_session_id.empty()) {
+                const std::string sid = st.create_new_thread(st.active_cwd);
+                if (!sid.empty()) {
+                    st.set_draft_temporary(sid, true);
+                    ctx.composer.draft_use_worktree = false;
+                }
+            } else if (st.is_ephemeral_draft(st.active_session_id)) {
+                const bool next = !st.is_temporary_draft(st.active_session_id);
+                st.set_draft_temporary(st.active_session_id, next);
+                if (next) ctx.composer.draft_use_worktree = false;
+            }
+            return true;
+        }
+        case HitKind::PickerAddProvider:
+            st.model_picker_open = false;
+            ctx.model_picker.handoff_on_select = false;
+            st.settings_tab = SettingsTab::Providers;
+            st.navigate(RouteKind::Settings);
+            return true;
+        case HitKind::ModelFavoriteToggle: {
+            if (!st.model_picker_open || hit.payload.empty()) return false;
+            auto& favs = st.cfg.favorite_models;
+            auto it = std::find(favs.begin(), favs.end(), hit.payload);
+            if (it != favs.end()) favs.erase(it);
+            else favs.push_back(hit.payload);
+            (void)st.save_config();
+            return true;
+        }
+        case HitKind::EffortSliderTrack: {
+            if (!st.model_picker_open || ctx.effort_slider_rect.w <= 1.f) return false;
+            const float t = chat::clampf((ev.pos.x - ctx.effort_slider_rect.x) / ctx.effort_slider_rect.w, 0.f, 1.f);
+            const int idx = std::clamp(static_cast<int>(std::lround(t * (kEffortLevelCount - 1))), 0, kEffortLevelCount - 1);
+            st.set_active_effort(kEffortLevels[idx]);
+            ctx.dragging_effort_slider = true;
+            return true;
+        }
+        case HitKind::AutoCompactToggle: {
+            if (!st.model_picker_open) return false;
+            const std::string harness = hit.payload.empty() ? "native" : hit.payload;
+            HarnessSettings hs = st.cfg.effective_harness(harness);
+            if (!hs.compaction_enabled) {
+                hs.compaction_enabled = true;
+                hs.auto_compact_mode = true;
+                hs.compact_at = 0;
+            } else if (hs.auto_compact_mode || hs.compact_at == 0) {
+                hs.auto_compact_mode = false;
+                hs.compact_at = 160000;
+            } else {
+                hs.compaction_enabled = false;
+            }
+            st.cfg.harness_settings[harness] = hs;
+            (void)st.save_config();
+            return true;
+        }
+        case HitKind::ContextCompact:
+            chat::run_slash_command(ctx, "compact");
             return true;
         case HitKind::QuestionOption:
             st.answer_question(hit.payload);
@@ -184,9 +387,95 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
                 st.right_dock_open = true;
             }
             return true;
-        case HitKind::ComposerMic:
-            st.push_toast("Microphone", "Voice input is not wired up in this build");
+        case HitKind::ComposerMic: {
+            if (!st.window) return true;
+            if (st.window->voice_recording_active()) {
+                auto wav = st.window->stop_voice_recording();
+                if (!wav.ok) {
+                    st.push_toast(tr(st, "Recording empty", "音声が録音されませんでした"), wav.err, true);
+                    return true;
+                }
+                ctx.voice_transcribing = true;
+                auto sync = ctx.voice_sync;
+                auto win = st.window;
+                const std::string api_key = st.cfg.providers.count("openai")
+                                                ? st.cfg.providers.at("openai").api_key
+                                                : std::string();
+                const std::filesystem::path wav_path = wav.value();
+                std::thread([sync, win, wav_path, api_key]() {
+                    std::string out_text;
+                    std::string err_text;
+                    // Offline whisper-cli first, else actionable error (keyed API upload handled if present).
+                    auto whisper = Config::find_executable("whisper-cli");
+                    if (whisper) {
+                        const std::string cmd = "'" + whisper->string() + "' -nt -f '" + wav_path.string() + "' 2>/dev/null";
+                        FILE* fp = ::popen(cmd.c_str(), "r");
+                        if (fp) {
+                            char buf[1024];
+                            while (std::fgets(buf, sizeof(buf), fp)) out_text += buf;
+                            ::pclose(fp);
+                            out_text = chat::trim_copy(out_text);
+                        }
+                    } else if (!api_key.empty()) {
+                        auto sq = [](std::string_view s) {
+                            std::string r;
+                            for (char ch : s) {
+                                if (ch == '\'') r += "'\\''";
+                                else r.push_back(ch);
+                            }
+                            return r;
+                        };
+                        // Use a temp header file (0600) so the API key never appears in argv.
+                        const std::filesystem::path hdr = wav_path.parent_path() / "voice-hdr.tmp";
+                        {
+                            std::ofstream hf(hdr, std::ios::trunc);
+                            hf << "Authorization: Bearer " << api_key << "\n";
+                        }
+                        ::chmod(hdr.c_str(), 0600);
+                        const std::string cmd2 = "curl -sS -X POST https://api.openai.com/v1/audio/transcriptions "
+                                                 "-H @'" + sq(hdr.string()) + "' "
+                                                 "-F file=@'" + sq(wav_path.string()) + "' "
+                                                 "-F model=whisper-1 -F response_format=text 2>/dev/null";
+                        FILE* rf = ::popen(cmd2.c_str(), "r");
+                        if (rf) {
+                            char buf[1024];
+                            while (std::fgets(buf, sizeof(buf), rf)) out_text += buf;
+                            ::pclose(rf);
+                            out_text = chat::trim_copy(out_text);
+                        }
+                        std::error_code hec;
+                        std::filesystem::remove(hdr, hec);
+                    } else {
+                        err_text = "Install whisper-cli or configure an OpenAI API key for voice transcription";
+                    }
+                    std::error_code ec;
+                    std::filesystem::remove(wav_path, ec);
+                    if (sync->destroyed.load(std::memory_order_acquire)) return;
+                    {
+                        std::lock_guard<std::mutex> lk(sync->mu);
+                        sync->text = std::move(out_text);
+                        sync->error = std::move(err_text);
+                    }
+                    sync->ready.store(true, std::memory_order_release);
+                    if (win) win->request_redraw();
+                }).detach();
+                return true;
+            }
+            const std::filesystem::path wav_out = home_dir() / "voice-tmp.wav";
+            if (auto started = st.window->start_voice_recording(wav_out); started.ok) {
+                st.push_toast(tr(st, "Listening…", "録音中…"),
+                              tr(st, "Click the mic button again to transcribe",
+                                 "マイクをもう一度押すと文字起こしします"));
+            } else {
+                st.push_toast(tr(st, "Microphone unavailable", "マイクを使用できません"),
+                              started.err.empty()
+                                  ? std::string(tr(st, "Grant Microphone permission in System Settings",
+                                                   "システム設定でマイクの権限を許可してください"))
+                                  : started.err,
+                              true);
+            }
             return true;
+        }
         case HitKind::PermAllow:
             st.answer_permission(Decision::Allow);
             return true;
@@ -206,12 +495,13 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
         case HitKind::ModeSelect: {
             if (!st.access_picker_open) return false;
             static const PermissionMode kModes[] = {
-                PermissionMode::Full,
                 PermissionMode::Ask,
+                PermissionMode::AutoApprove,
+                PermissionMode::Full,
                 PermissionMode::Plan,
                 PermissionMode::ReadOnly,
             };
-            if (hit.a < 4) st.set_active_mode(kModes[hit.a]);
+            if (hit.a < 5) st.set_active_mode(kModes[hit.a]);
             st.access_picker_open = false;
             return true;
         }
@@ -233,17 +523,27 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             if (!st.model_picker_open) return false;
             chat::model_picker_select_tab(ctx, hit.payload);
             return true;
+        case HitKind::PickerTabScroll: {
+            if (!st.model_picker_open) return false;
+            const float step = 84.f;
+            if (hit.a == 0) ctx.model_picker.tab_scroll -= step;
+            else ctx.model_picker.tab_scroll += step;
+            ctx.model_picker.tab_scroll =
+                chat::clampf(ctx.model_picker.tab_scroll, 0.f, ctx.model_picker.tab_max_scroll);
+            return true;
+        }
         case HitKind::EffortSelect: {
             if (!st.model_picker_open) return false;
-            st.set_active_effort(hit.payload);
-            (void)st.cfg.save();
+            if (hit.payload.empty()) st.set_active_effort(std::nullopt);
+            else st.set_active_effort(hit.payload);
+            (void)st.save_config();
             return true;
         }
         case HitKind::EffortBarClick: {
             // Direct click on the effort meter in the control bar.
             if (hit.a < kEffortLevelCount) {
                 st.set_active_effort(kEffortLevels[hit.a]);
-                (void)st.cfg.save();
+                (void)st.save_config();
             }
             return true;
         }
@@ -270,8 +570,8 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             if (hit.kind == HitKind::QueuedSteer) {
                 steer_queued(st, hit.a);
             } else if (hit.kind == HitKind::QueuedEdit) {
-                if (auto text = edit_queued(st, hit.a)) {
-                    chat::composer_apply_queued_edit(ctx, *text);
+                if (auto turn = edit_queued(st, hit.a)) {
+                    chat::composer_apply_queued_edit(ctx, *turn);
                     st.push_toast("Recalled queued message", "Edit and press Enter to resend",
                                   false);
                 }
@@ -457,19 +757,99 @@ void ChatView::render(IRenderer& r, Rect bounds) {
     chat::ChatCtx& ctx = impl_->ctx;
     ctx.hits.clear();
     ctx.anim_t = r.animation_time();
+    ctx.renderer = &r;  // event handlers hit-test text through this
 
-    // Session switch: drop transient view state tied to the previous thread.
+    // Drain any completed voice transcription on the UI thread.
+    if (ctx.voice_sync->ready.exchange(false, std::memory_order_acquire)) {
+        ctx.voice_transcribing = false;
+        std::string vtext;
+        std::string verr;
+        {
+            std::lock_guard<std::mutex> lk(ctx.voice_sync->mu);
+            vtext = std::move(ctx.voice_sync->text);
+            verr = std::move(ctx.voice_sync->error);
+        }
+        if (!vtext.empty()) {
+            ctx.composer.focused = true;
+            chat::composer_insert_text(ctx, vtext);
+        } else if (!verr.empty()) {
+            ctx.state.push_toast(tr(ctx.state, "Voice transcription unavailable", "音声文字起こしを利用できません"),
+                                 verr, true);
+        }
+    }
+
+    // Drain cross-pane composer handoffs (diff review comments, terminal selection, browser screenshot).
+    if (ctx.state.pending_composer_insert && !ctx.state.pending_composer_insert->empty()) {
+        std::string ins = std::move(*ctx.state.pending_composer_insert);
+        ctx.state.pending_composer_insert.reset();
+        if (!ctx.composer.text.empty() && ctx.composer.text.back() != '\n') {
+            ins.insert(ins.begin(), '\n');
+        }
+        ctx.composer.focused = true;
+        chat::composer_insert_text(ctx, ins);
+    }
+    if (!ctx.state.pending_composer_images.empty()) {
+        auto imgs = std::move(ctx.state.pending_composer_images);
+        ctx.state.pending_composer_images.clear();
+        for (auto& img : imgs) {
+            chat::composer_add_image(ctx, std::move(img));
+        }
+    }
+
+    // Session switch: persist old composer draft & restore new session's draft.
     if (ctx.layout_session != ctx.state.active_session_id) {
+        const std::string old_sid = ctx.layout_session;
+        if (!old_sid.empty()) {
+            ctx.drafts_by_session[old_sid] = ctx.composer.text;
+            if (!ctx.state.is_ephemeral_draft(old_sid) &&
+                !ctx.state.is_temporary_draft(old_sid)) {
+                for (auto& m : ctx.state.sessions) {
+                    if (m.id == old_sid && m.draft != ctx.composer.text) {
+                        m.draft = ctx.composer.text;
+                        (void)ctx.state.save_session_meta(m);
+                        break;
+                    }
+                }
+            }
+        }
         ctx.layout_session = ctx.state.active_session_id;
+        std::string next_draft;
+        if (auto it = ctx.drafts_by_session.find(ctx.layout_session);
+            it != ctx.drafts_by_session.end()) {
+            next_draft = it->second;
+        } else if (!ctx.layout_session.empty()) {
+            for (const auto& m : ctx.state.sessions) {
+                if (m.id == ctx.layout_session) {
+                    next_draft = m.draft;
+                    break;
+                }
+            }
+        }
+        ctx.composer.text = next_draft;
+        ctx.composer.cursor = ctx.composer.text.size();
+        ctx.composer.clear_selection();
+        ctx.composer.marked.clear();
+        ctx.composer.ime_active = false;
+        if (ctx.state.window) ctx.state.window->discard_ime_marked_text();
+        ctx.composer.scroll = 0.f;
+        ctx.composer.at_open = false;
+        ctx.composer.slash_open = false;
+        ctx.composer.clear_history_recall();
         ctx.turn_layouts.clear();
         ctx.scroll_y = 0.f;
         ctx.stick_bottom = true;
         ctx.expanded_outputs.clear();
         ctx.expanded_thinking.clear();
+        ctx.expanded_file_diffs.clear();
+        ctx.file_diff_cache.clear();
+        ctx.copied_hash = 0;
+        ctx.copied_until_t = -1.f;
         ctx.model_picker.scroll = 0.f;
         ctx.hovered_queue_action = -1;
         ctx.hovered_error_turn = -1;
         ctx.hovered_error_action = -1;
+        ctx.dragging_effort_slider = false;
+        chat::transcript_clear_selection(ctx);
     }
 
     // Bottom block first: the transcript viewport is whatever remains above it.
@@ -484,7 +864,9 @@ void ChatView::render_overlays(IRenderer& r, Rect bounds) {
     chat::ChatCtx& ctx = impl_->ctx;
     ctx.anim_t = r.animation_time();
     chat::render_composer_overlays(r, ctx, bounds);
+    ctx.model_picker_appear.sync(ctx.state.model_picker_open);
     if (ctx.state.model_picker_open) chat::render_model_picker(r, ctx, bounds);
+    ctx.mode_menu_appear.sync(ctx.state.access_picker_open);
     if (ctx.state.access_picker_open) chat::render_mode_menu(r, ctx, bounds);
 }
 
@@ -493,14 +875,38 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
 
     switch (ev.type) {
         case InputEvent::Type::MouseMove: {
+            ctx.mouse = ev.pos;
+            if (ctx.dragging_effort_slider && ctx.effort_slider_rect.w > 1.f) {
+                const float t = chat::clampf((ev.pos.x - ctx.effort_slider_rect.x) / ctx.effort_slider_rect.w, 0.f, 1.f);
+                const int idx = std::clamp(static_cast<int>(std::lround(t * (kEffortLevelCount - 1))), 0, kEffortLevelCount - 1);
+                ctx.state.set_active_effort(kEffortLevels[idx]);
+                if (ctx.state.window) ctx.state.window->request_redraw();
+                return true;
+            }
+            if (ctx.composer.drag_selecting) {
+                chat::composer_drag_to(ctx, ev.pos);
+                if (ctx.state.window) ctx.state.window->request_redraw();
+                return true;
+            }
+            if (ctx.transcript_selecting) {
+                if (auto pt = chat::transcript_hit_test(ctx, ev.pos,
+                                                        &ctx.transcript_sel_focus_rect)) {
+                    ctx.transcript_sel_focus = *pt;
+                    ctx.transcript_has_selection = !(ctx.transcript_sel_anchor == *pt);
+                    if (ctx.state.window) ctx.state.window->request_redraw();
+                }
+                return true;
+            }
             if (ctx.state.window && bounds.contains(ev.pos)) {
                 CursorStyle cur = CursorStyle::Arrow;
                 int hovered_bar = -1;
                 int hovered_q = -1;
                 int hovered_err_turn = -1;
                 int hovered_err_action = -1;
+                int hovered_idx = -1;
                 for (auto it = ctx.hits.rbegin(); it != ctx.hits.rend(); ++it) {
                     if (it->rect.contains(ev.pos)) {
+                        hovered_idx = static_cast<int>(std::distance(it, ctx.hits.rend()) - 1);
                         if (it->kind == chat::HitKind::ComposerArea) {
                             cur = CursorStyle::IBeam;
                         } else if (it->kind == chat::HitKind::ErrorBoxHover) {
@@ -547,6 +953,10 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
                         break;
                     }
                 }
+                if (hovered_idx != ctx.hovered_hit_index) {
+                    ctx.hovered_hit_index = hovered_idx;
+                    if (ctx.state.window) ctx.state.window->request_redraw();
+                }
                 if (hovered_bar != ctx.hovered_effort_bar) {
                     ctx.hovered_effort_bar = hovered_bar;
                     if (ctx.state.window) ctx.state.window->request_redraw();
@@ -567,6 +977,11 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
         }
         case InputEvent::Type::MouseDown: {
             if (ev.button != 0) return false;
+            // A new click re-evaluates any in-progress drag selection. Clicks
+            // on the floating selection menu keep the selection alive so the
+            // menu's actions can read it.
+            ctx.composer.drag_selecting = false;
+            if (!ctx.sel_menu_rect.contains(ev.pos)) chat::transcript_clear_selection(ctx);
             // A click outside an open popover dismisses it and still reaches what is under it, so
             // typing never lands in a popover left open. Toggle buttons close their own.
             bool dismissed = false;
@@ -591,12 +1006,54 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
                 ctx.composer.slash_open = false;
                 return true;
             }
-            if (ctx.transcript_rect.contains(ev.pos)) ctx.composer.focused = false;
+            if (ctx.transcript_rect.contains(ev.pos)) {
+                ctx.composer.focused = false;
+                ctx.composer.marked.clear();
+                ctx.composer.ime_active = false;
+                if (ctx.state.window) ctx.state.window->discard_ime_marked_text();
+                if (ev.button == 0) {
+                    if (auto pt = chat::transcript_hit_test(ctx, ev.pos,
+                                                            &ctx.transcript_sel_focus_rect)) {
+                        ctx.transcript_selecting = true;
+                        ctx.transcript_sel_anchor = *pt;
+                        ctx.transcript_sel_focus = *pt;
+                        ctx.transcript_has_selection = false;
+                        ctx.transcript_sel_session = ctx.layout_session;
+                        if (ctx.state.window) ctx.state.window->request_redraw();
+                        return true;
+                    }
+                }
+            }
             return false;
+        }
+        case InputEvent::Type::MouseUp: {
+            bool was = false;
+            if (ctx.dragging_effort_slider) {
+                ctx.dragging_effort_slider = false;
+                (void)ctx.state.save_config();
+                was = true;
+            }
+            if (ctx.composer.drag_selecting) {
+                chat::composer_drag_end(ctx);
+                was = true;
+            }
+            if (ctx.transcript_selecting) {
+                ctx.transcript_selecting = false;
+                was = true;
+            }
+            return was;
         }
         case InputEvent::Type::Scroll: {
             // Convention: delta.y > 0 scrolls toward the top (macOS natural).
             if (ctx.state.model_picker_open && ctx.model_picker_rect.contains(ev.pos)) {
+                if (ctx.model_picker.tab_max_scroll > 0.f &&
+                    ctx.model_picker.tab_bar_rect.contains(ev.pos)) {
+                    const float d = std::abs(ev.delta.x) > 0.5f ? ev.delta.x : ev.delta.y;
+                    ctx.model_picker.tab_scroll =
+                        chat::clampf(ctx.model_picker.tab_scroll - d, 0.f,
+                                     ctx.model_picker.tab_max_scroll);
+                    return true;
+                }
                 ctx.model_picker.scroll -= ev.delta.y;
                 return true;
             }
@@ -604,6 +1061,7 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
                 const float max_scroll = std::max(0.f, ctx.content_h - ctx.transcript_rect.h);
                 ctx.scroll_y = chat::clampf(ctx.scroll_y - ev.delta.y, 0.f, max_scroll);
                 ctx.stick_bottom = ctx.scroll_y >= max_scroll - 2.f;
+                ctx.transcript_sel_focus_rect = Rect{};  // hide the floating menu on scroll
                 return true;
             }
             if (ctx.composer_rect.contains(ev.pos)) {
@@ -617,6 +1075,10 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
             return false;
         }
         case InputEvent::Type::KeyDown: {
+            // A key press ends any armed drag (the button may have been
+            // released over a region that consumed the MouseUp).
+            ctx.composer.drag_selecting = false;
+            ctx.transcript_selecting = false;
             if (ctx.state.model_picker_open) return chat::model_picker_handle_key(ctx, ev);
             if (ev.key == KeyCode::Escape) {
                 if (ctx.state.plus_menu_open) {
@@ -639,6 +1101,32 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
                 (void)send_oldest_queued(ctx.state);
                 return true;
             }
+            if (ctx.transcript_has_selection) {
+                const bool cmd = ev.mods.cmd && !ev.mods.alt;
+                // Quote the selection into the composer (Synara/t3code-style
+                // citation): Shift+Cmd+C or Cmd+L.
+                if (cmd && ev.key == KeyCode::Char &&
+                    ((ev.mods.shift && ev.codepoint == 'c') ||
+                     (!ev.mods.shift && ev.codepoint == 'l'))) {
+                    chat::quote_selection_into_composer(ctx);
+                    return true;
+                }
+                if (!ctx.composer.focused) {
+                    if (cmd && !ev.mods.shift && ev.key == KeyCode::Char && ev.codepoint == 'c') {
+                        const std::string text = chat::transcript_selected_text(ctx);
+                        if (!text.empty() && ctx.state.window) {
+                            ctx.state.window->clipboard_set(text);
+                            ctx.state.push_toast("Copied to clipboard");
+                        }
+                        return true;
+                    }
+                    if (ev.key == KeyCode::Escape) {
+                        chat::transcript_clear_selection(ctx);
+                        if (ctx.state.window) ctx.state.window->request_redraw();
+                        return true;
+                    }
+                }
+            }
             if (!ctx.composer.focused) return false;
             return chat::composer_handle_key(ctx, ev);
         }
@@ -649,7 +1137,27 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
                 chat::model_picker_handle_text(ctx, ev);
                 return true;
             }
+            // Typing while transcript text is selected starts a citation: the
+            // selection is quoted into the composer and the typed text becomes
+            // the start of the comment (t3code's cite-by-typing).
+            if (ev.type == InputEvent::Type::TextInput && !ctx.composer.focused &&
+                ctx.transcript_has_selection && !ev.text.empty()) {
+                if (chat::quote_selection_into_composer(ctx)) {
+                    chat::composer_insert_text(ctx, ev.text);
+                    return true;
+                }
+            }
             return chat::composer_handle_text(ctx, ev);
+        case InputEvent::Type::FileDrop: {
+            bool any = false;
+            for (const std::string& path : ev.dropped_paths) {
+                if (path.empty()) continue;
+                chat::composer_attach_file(ctx, path);
+                any = true;
+            }
+            if (any) ctx.composer.focused = true;
+            return any;
+        }
         default:
             return false;
     }

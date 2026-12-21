@@ -6,8 +6,17 @@
 #include <fstream>
 #include <sstream>
 
+#include "../../core/tools/computer.hpp"
+
 namespace greencode::ui::chat {
 namespace {
+
+// Space IDs for per-overlay entrance keys in the renderer's transition map.
+constexpr uint64_t kAppearPlus = 0x0A11CE01ull;
+constexpr uint64_t kAppearAt = 0x0A11CE02ull;
+constexpr uint64_t kAppearSlash = 0x0A11CE03ull;
+constexpr uint64_t kAppearQuestion = 0x0A11CE07ull;
+constexpr uint64_t kAppearPermission = 0x0A11CE08ull;
 
 constexpr float kComposerMaxW = 760.f;
 constexpr float kMinSideMargin = 24.f;
@@ -56,10 +65,10 @@ constexpr float kQueuedMoreH = 16.f;     // "+N more" overflow line height
 constexpr size_t kQueuedMaxRows = 4;     // rows shown before the overflow line
 
 // Effort meter, one bar per kEffortLevels entry, geometry (Synara clickable signal bars).
-constexpr float kEffortBarW = 3.f;
+constexpr float kEffortBarW = 3.5f;
 constexpr float kEffortBarGap = 3.f;
-constexpr float kEffortBarHeights[kEffortLevelCount] = {4.f, 5.5f, 7.f, 8.5f, 10.f};
-constexpr float kEffortBarBaseline = 10.f;
+constexpr float kEffortBarHeights[kEffortLevelCount] = {4.5f, 6.5f, 8.5f, 10.5f, 12.5f};
+constexpr float kEffortBarBaseline = 12.5f;
 
 struct SlashCmd {
     const char* name;
@@ -71,6 +80,7 @@ const SlashCmd kSlashCmds[] = {
     {"goal", "Run autonomously until criteria are met", true},
     {"side", "Ask a side question without context pollution", true},
     {"plan", "Switch to plan mode", false},
+    {"auto", "Approve safe edits and commands automatically", false},
     {"full", "Switch to full access", false},
     {"ask", "Ask before edits", false},
     {"readonly", "Switch to read-only mode", false},
@@ -421,6 +431,7 @@ bool stash_or_restore_prompt(ChatCtx& ctx) {
     c.clear_selection();
     c.marked.clear();
     c.ime_active = false;
+    if (ctx.state.window) ctx.state.window->discard_ime_marked_text();
     c.clear_history_recall();
     c.at_open = false;
     c.slash_open = false;
@@ -522,6 +533,7 @@ void restore_live_draft_after_submit(ChatCtx& ctx, const RecallDraftSnapshot& sa
     c.clear_selection();
     c.marked.clear();
     c.ime_active = false;
+    if (ctx.state.window) ctx.state.window->discard_ime_marked_text();
     c.clear_history_recall();
     c.at_open = false;
     c.slash_open = false;
@@ -824,8 +836,10 @@ void render_question_card(IRenderer& r, ChatCtx& ctx, const PendingQuestion& pq)
     const Rect b = ctx.question_rect;
     if (b.empty()) return;
     const Theme& tk = r.theme();
-    r.push_quad(b, Color::mix(tk.card_bg, tk.blue, 0.08f), 12.f, 1.f,
-                Color::mix(tk.border, tk.blue, 0.45f));
+    const float appear = appear_progress(r, ctx.question_appear, kAppearQuestion, 32.f);
+    const FadeSlide layer(r, appear, 0.f, 2.f);
+    r.push_surface(b, tk.popover_bg, tk.popover_bg, Radii::all(12.f), 1.f,
+                   tk.border_heavy, 0.f, 8.f);
 
     const float x0 = b.x + kQuestionCardPad;
     const float inner_w = std::max(80.f, b.w - 2.f * kQuestionCardPad);
@@ -859,7 +873,9 @@ void render_question_card(IRenderer& r, ChatCtx& ctx, const PendingQuestion& pq)
             y += kQuestionPillH + kQuestionPillGap;
         }
         const Rect pill{x, y, w, kQuestionPillH};
-        r.push_quad(pill, tk.btn_secondary_bg, kQuestionPillH * 0.5f, 1.f, tk.border);
+        const float pht = r.animate_value(0x90E57000ull + i, pill.contains(ctx.mouse) ? 1.f : 0.f, 22.f);
+        r.push_quad(pill, Color::mix(tk.btn_secondary_bg, tk.list_hover, pht),
+                    kQuestionPillH * 0.5f, 1.f, tk.border);
         const std::string shown = truncate_to_width(r, ch.label, pill_size, FontStyle::UiMedium,
                                                     std::max(12.f, w - 2.f * pad_x));
         const float tw = text_width(r, shown, pill_size, FontStyle::UiMedium);
@@ -875,8 +891,9 @@ void render_question_card(IRenderer& r, ChatCtx& ctx, const PendingQuestion& pq)
         y += kQuestionPillH + kQuestionPillGap;
     }
     const Rect dismiss{x, y, dismiss_w, kQuestionPillH};
-    r.push_quad(dismiss, Color::mix(tk.card_bg, tk.foreground, 0.04f), kQuestionPillH * 0.5f,
-                1.f, tk.border_light);
+    const float dht = r.animate_value(0x90E57FFFull, dismiss.contains(ctx.mouse) ? 1.f : 0.f, 22.f);
+    r.push_quad(dismiss, Color::mix(tk.foreground.with_alpha(0.04f), tk.list_hover, dht),
+                kQuestionPillH * 0.5f, 1.f, tk.border_light);
     const float dtw = text_width(r, "Dismiss", pill_size, FontStyle::UiMedium);
     draw_text(r, "Dismiss", dismiss.x + (dismiss.w - dtw) * 0.5f,
               dismiss.y + (dismiss.h - pill_nat) * 0.5f, pill_size, tk.text_secondary,
@@ -887,8 +904,11 @@ void render_question_card(IRenderer& r, ChatCtx& ctx, const PendingQuestion& pq)
 void render_permission_banner(IRenderer& r, ChatCtx& ctx, const PendingPermission& pp) {
     const Theme& tk = r.theme();
     Rect b = ctx.banner_rect;
-    r.push_quad(b, Color::mix(tk.card_bg, tk.warning, 0.07f), 12.f, 1.f,
-                Color::mix(tk.border, tk.warning, 0.45f));
+    if (b.empty()) return;
+    const float appear = appear_progress(r, ctx.permission_appear, kAppearPermission, 32.f);
+    const FadeSlide layer(r, appear, 0.f, 2.f);
+    r.push_surface(b, tk.popover_bg, tk.popover_bg, Radii::all(12.f), 1.f,
+                   tk.border_heavy, 0.f, 8.f);
 
     const float cy = b.y + b.h * 0.5f;
     const float size = metrics::TEXT_UI_SM;
@@ -937,28 +957,31 @@ void render_control_strip(IRenderer& r, ChatCtx& ctx) {
     const Theme& tk = r.theme();
     Rect strip = ctx.control_rect;
     if (strip.empty()) return;
-    auto rt = ctx.state.active_runtime();
     const float cy = strip.y + strip.h * 0.5f;
 
     // --- Left: access mode trigger (Shield 13x13 + label + ChevronDown) ---
     PermissionMode mode = current_mode(ctx);
-    const char* label = "Ask";
+    const char* label = tr(ctx.state, "Ask", "確認");
     Color col = tk.text_secondary;
     switch (mode) {
         case PermissionMode::Full:
-            label = "Full access";
+            label = tr(ctx.state, "Full access", "フルアクセス");
             col = tk.full_access;  // #fe8549
             break;
+        case PermissionMode::AutoApprove:
+            label = tr(ctx.state, "Approve for me", "自動で承認");
+            col = tk.accent;
+            break;
         case PermissionMode::Ask:
-            label = "Ask";
+            label = tr(ctx.state, "Ask", "確認");
             col = tk.text_secondary;
             break;
         case PermissionMode::Plan:
-            label = "Plan";
+            label = tr(ctx.state, "Plan", "プラン");
             col = tk.purple;
             break;
         case PermissionMode::ReadOnly:
-            label = "Read-only";
+            label = tr(ctx.state, "Read-only", "読み取り専用");
             col = tk.text_tertiary;
             break;
     }
@@ -974,9 +997,14 @@ void render_control_strip(IRenderer& r, ChatCtx& ctx) {
     r.draw_icon(IconId::ChevronDown, Rect{x, cy - chev * 0.5f, chev, chev}, tk.text_tertiary);
     x += chev + 2.f;
     ctx.mode_button_rect = Rect{strip.x, strip.y, x - strip.x, strip.h};
+    const bool mode_hov = ctx.state.access_picker_open || ctx.mode_button_rect.contains(ctx.mouse);
+    const float mode_ht = r.animate_value(0x40DE8701ull, mode_hov ? 1.f : 0.f, 18.f);
+    if (mode_ht > 0.01f) {
+        r.push_quad(ctx.mode_button_rect.inset(0.f, 3.f), tk.list_hover.mul_alpha(mode_ht), 12.f);
+    }
     ctx.add_hit(ctx.mode_button_rect, HitKind::ModeButton);
 
-    // --- Right side: model pill + effort bars + context ring (right-aligned) ---
+    // --- Right side: model pill + effort bars (right-aligned) ---
     // Compute widths right-to-left so everything hugs the right edge.
     const std::string spec = current_model_spec(ctx);
     const std::string cur_backend = current_backend(ctx);
@@ -997,34 +1025,54 @@ void render_control_strip(IRenderer& r, ChatCtx& ctx) {
     }
     const std::string eff = effort_label(current_effort(ctx));
 
-    // Context ring (16x16, rightmost) — Synara-style: shows explicit override if set,
-    // otherwise the model's context window capacity.
-    const uint64_t used = rt ? rt->usage.context() : 0;
-    std::string active_h = current_backend(ctx);
-    if (active_h.empty() || active_h == "native") {
-        std::string prov = model_provider(current_model_spec(ctx));
-        if (!prov.empty()) active_h = prov;
+    float right_x = strip.x + strip.w - kControlPadX;
+
+    // Context window label (left of effort bars) + 5 effort bars + 16x16 live usage ring (rightmost).
+    // Right-to-left order matches Synara: [ring] <- [(128K)] <- [bars] <- [model pill].
+    const bool dark = tk.variant == ThemeVariant::Dark;
+    auto rt = ctx.state.active_runtime();
+    std::string ctx_harness = cur_backend;
+    if (ctx_harness.empty() || ctx_harness == "native") {
+        const std::string prov = model_provider(spec);
+        if (!prov.empty()) ctx_harness = prov;
     }
-    uint64_t limit = ctx.state.cfg.effective_context_window(active_h, spec);
-    if (limit == 0) limit = 200000;
-    const float ratio = clampf(static_cast<float>(used) / static_cast<float>(limit), 0.f, 1.f);
+    const uint64_t window_tokens = ctx.state.cfg.effective_context_window(ctx_harness, spec);
+    const uint64_t used_tokens = rt ? rt->usage.context() : 0;
+    const float progress = window_tokens > 0
+                               ? clampf(static_cast<float>(used_tokens) / static_cast<float>(window_tokens), 0.f, 1.f)
+                               : 0.f;
+    const Color arc_col = progress >= 0.85f ? tk.destructive
+                          : progress >= 0.70f ? tk.warning
+                                              : tk.text_secondary;
     const float ring_d = 16.f;
-    Rect ring{strip.x + strip.w - kControlPadX - ring_d, cy - ring_d * 0.5f, ring_d, ring_d};
-    Color ring_track = tk.border_heavy;
-    Color ring_arc = ratio > 0.8f ? tk.warning : tk.text_secondary;
-    r.push_ring(ring, 2.2f, ring_track, ring_arc, ratio);
+    const Rect ring_rc{right_x - ring_d, cy - ring_d * 0.5f, ring_d, ring_d};
+    r.push_ring(ring_rc, 2.f, tk.border_heavy, arc_col, progress);
+    ctx.context_ring_rect = ring_rc.inset(-2.f);
+    ctx.add_hit(ctx.context_ring_rect, HitKind::ContextCompact);
+    right_x = ring_rc.x - 8.f;
 
-    // Context badge text "(250K)" to the left of the ring.
-    const float badge_size = 11.5f;
-    const std::string ctx_badge = "(" + format_count(limit) + ")";
-    const float ctx_badge_w = text_width(r, ctx_badge, badge_size, FontStyle::Ui);
-    float right_x = ring.x - 6.f;
-    draw_text(r, ctx_badge, right_x - ctx_badge_w,
-              cy - nat_line_h(r, badge_size, FontStyle::Ui) * 0.5f, badge_size, tk.text_tertiary,
-              FontStyle::Ui);
-    right_x -= ctx_badge_w + 8.f;
+    // Context window label "(1M)" / "(400K)" / "(128K)" between effort bars and context ring.
+    std::string win_lbl;
+    if (window_tokens >= 950000) {
+        win_lbl = "(" + std::to_string(std::llround(static_cast<double>(window_tokens) / 1000000.0)) + "M)";
+    } else if (window_tokens >= 32768 && (window_tokens % 1024 == 0)) {
+        win_lbl = "(" + std::to_string(window_tokens / 1024) + "K)";
+    } else if (window_tokens >= 1000) {
+        win_lbl = "(" + std::to_string(std::llround(static_cast<double>(window_tokens) / 1000.0)) + "K)";
+    }
+    ctx.context_label_rect = Rect{};
+    if (!win_lbl.empty()) {
+        const float lw = text_width(r, win_lbl, metrics::TEXT_UI_XS, FontStyle::Ui);
+        const Rect lbl_rc{right_x - lw - 2.f, cy - 11.f, lw + 4.f, 22.f};
+        draw_text(r, win_lbl, right_x - lw,
+                  cy - nat_line_h(r, metrics::TEXT_UI_XS, FontStyle::Ui) * 0.5f,
+                  metrics::TEXT_UI_XS, tk.text_tertiary, FontStyle::Ui);
+        ctx.context_label_rect = lbl_rc;
+        ctx.add_hit(lbl_rc, HitKind::ContextCompact);
+        right_x -= lw + 10.f;
+    }
 
-    // Clickable effort meter (directly left of the context badge).
+    // Clickable effort meter (5 signal bars, left of context window label).
     const float bars_w = kEffortLevelCount * kEffortBarW + (kEffortLevelCount - 1) * kEffortBarGap;
     const float bars_x = right_x - bars_w;
     const float bars_baseline_y = cy + kEffortBarBaseline * 0.5f;
@@ -1037,14 +1085,17 @@ void render_control_strip(IRenderer& r, ChatCtx& ctx) {
         }
     }
     const int filled_through = ctx.hovered_effort_bar >= 0 ? ctx.hovered_effort_bar : active_idx;
+    ctx.effort_bars_rect = Rect{bars_x - 2.f, cy - 10.f, bars_w + 4.f, 20.f};
+    const float fill_alpha = ctx.hovered_effort_bar >= 0 ? 0.85f : (dark ? 0.65f : 0.68f);
     for (int i = 0; i < kEffortLevelCount; ++i) {
         const float bh = kEffortBarHeights[i];
         const float bx = bars_x + static_cast<float>(i) * (kEffortBarW + kEffortBarGap);
         const float by = bars_baseline_y - bh;
         Rect bar{bx, by, kEffortBarW, bh};
         const bool filled = (i <= filled_through);
-        Color bar_col = filled ? tk.text_secondary : tk.text_tertiary.with_alpha(0.28f);
-        r.push_quad(bar, bar_col, 1.5f);
+        Color bar_col = filled ? tk.foreground.with_alpha(fill_alpha)
+                               : tk.text_tertiary.with_alpha(0.28f);
+        r.push_quad(bar, bar_col, 1.75f);
         // Generous hit target around each thin bar.
         Rect hit{bx - 2.f, cy - 10.f, kEffortBarW + 4.f, 20.f};
         ctx.add_hit(hit, HitKind::EffortBarClick, static_cast<uint32_t>(i));
@@ -1064,12 +1115,21 @@ void render_control_strip(IRenderer& r, ChatCtx& ctx) {
     model_content_w += 4.f + mchev;
     const float model_pill_w = model_content_w + 16.f;  // 8px pad each side
     Rect model_pill{right_x - model_pill_w, cy - 14.f, model_pill_w, 28.f};
-    // Subtle hover/active background.
+    const bool model_hov = ctx.state.model_picker_open || model_pill.contains(ctx.mouse);
+    const float model_ht = r.animate_value(0x40DE1001ull, model_hov ? 1.f : 0.f, 18.f);
     if (ctx.state.model_picker_open) {
-        r.push_quad(model_pill, tk.list_hover, 14.f);
+        r.push_quad(model_pill, tk.list_active, 14.f, 0.5f, tk.border);
+    } else if (model_ht > 0.01f) {
+        r.push_quad(model_pill, tk.list_hover.mul_alpha(model_ht), 14.f);
     }
     float mx = model_pill.x + 8.f;
-    r.draw_provider_badge(provider, Rect{mx, cy - mbadge * 0.5f, mbadge, mbadge}, tk.accent);
+    const Color prov_col = (provider == "anthropic" || provider == "claude") ? tk.claude_accent
+                         : (provider == "openai")                            ? Color::hex(0x10a37f)
+                         : (provider == "google" || provider == "gemini")    ? tk.blue
+                         : (provider == "native" || provider == "greencode") ? tk.success
+                         : (provider == "mistral")                           ? Color::hex(0xf2612d)
+                                                                             : tk.text_secondary;
+    r.draw_provider_badge(provider, Rect{mx, cy - mbadge * 0.5f, mbadge, mbadge}, prov_col);
     mx += mbadge + 6.f;
     draw_text(r, name, mx, cy - nat_line_h(r, model_size, FontStyle::Ui) * 0.5f, model_size,
               tk.foreground, FontStyle::Ui);
@@ -1089,6 +1149,8 @@ void render_control_strip(IRenderer& r, ChatCtx& ctx) {
 void render_at_popup(IRenderer& r, ChatCtx& ctx) {
     ComposerState& c = ctx.composer;
     const Theme& tk = r.theme();
+    const float appear = appear_progress(r, ctx.at_appear, kAppearAt, 32.f);
+    const FadeSlide layer(r, appear, 0.f, 2.f);
     Rect tray = ctx.tray_rect;
     if (tray.empty()) return;
 
@@ -1103,7 +1165,9 @@ void render_at_popup(IRenderer& r, ChatCtx& ctx) {
     const float h = static_cast<float>(rows) * row_h + 8.f;
     Rect pop{x, tray.y - kGap - h, w, h};
 
-    r.push_quad(pop, tk.popover_bg, 12.f, 1.f, tk.popover_border, 16.f);
+    const bool dark = tk.variant == ThemeVariant::Dark;
+    r.push_surface(pop, tk.popover_bg, tk.popover_bg, Radii::all(12.f), 1.f,
+                   tk.popover_border, dark ? 0.06f : 0.f, 14.f);
     r.push_clip(pop.inset(1.f));
     const float nat = nat_line_h(r, metrics::TEXT_UI_SM, FontStyle::Ui);
     for (size_t i = 0; i < rows; ++i) {
@@ -1123,6 +1187,8 @@ void render_at_popup(IRenderer& r, ChatCtx& ctx) {
 void render_slash_popup(IRenderer& r, ChatCtx& ctx) {
     ComposerState& c = ctx.composer;
     const Theme& tk = r.theme();
+    const float appear = appear_progress(r, ctx.slash_appear, kAppearSlash, 32.f);
+    const FadeSlide layer(r, appear, 0.f, 2.f);
     Rect tray = ctx.tray_rect;
     if (tray.empty()) return;
 
@@ -1150,7 +1216,9 @@ void render_slash_popup(IRenderer& r, ChatCtx& ctx) {
     }
     const float desc_col_offset = std::clamp(max_nw + 14.f, 92.f, 150.f);
 
-    r.push_quad(pop, tk.popover_bg, 12.f, 1.f, tk.popover_border, 16.f);
+    const bool dark = tk.variant == ThemeVariant::Dark;
+    r.push_surface(pop, tk.popover_bg, tk.popover_bg, Radii::all(12.f), 1.f,
+                   tk.popover_border, dark ? 0.06f : 0.f, 14.f);
     r.push_clip(pop.inset(1.f));
     const float nat = nat_line_h(r, metrics::TEXT_UI_SM, FontStyle::Ui);
     for (size_t vi = 0; vi < rows; ++vi) {
@@ -1199,12 +1267,16 @@ void render_slash_popup(IRenderer& r, ChatCtx& ctx) {
 
 void render_plus_menu(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     const Theme& tk = r.theme();
+    const float appear = appear_progress(r, ctx.plus_appear, kAppearPlus, 32.f);
+    const FadeSlide layer(r, appear, 0.f, 2.f);
     if (const auto& branches = ctx.composer.branch_menu; !branches.empty()) {
         const float h = 2.f * kPlusMenuPad + static_cast<float>(branches.size()) * kPlusMenuRowH;
         const Rect anchor = ctx.project_context_rect;
         const Rect pop{anchor.x, std::max(bounds.y + 8.f, anchor.y - 8.f - h), kPlusMenuW, h};
         ctx.plus_menu_rect = pop;
-        r.push_quad(pop, tk.popover_bg, 12.f, 1.f, tk.popover_border, 20.f);
+        const bool dark = tk.variant == ThemeVariant::Dark;
+        r.push_surface(pop, tk.popover_bg, tk.popover_bg, Radii::all(12.f), 1.f,
+                       tk.popover_border, dark ? 0.06f : 0.f, 14.f);
         const std::string current = current_branch_chip_text(ctx.state);
         float ry = pop.y + kPlusMenuPad;
         for (const std::string& name : branches) {
@@ -1225,59 +1297,130 @@ void render_plus_menu(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     struct PlusMenuItem {
         IconId icon;
         const char* label;
-        const char* hint;
+        const char* desc;
         HitKind kind;
         bool checked;
+        bool submenu;
     };
+    const AppState& st = ctx.state;
+    const float menu_w = ctx.composer.window_submenu_open
+                             ? 290.f
+                             : std::min(420.f, std::max(280.f, bounds.w - 24.f));
+    const Rect anchor = ctx.plus_btn_rect.empty() ? ctx.composer_rect : ctx.plus_btn_rect;
+
+    if (ctx.composer.window_submenu_open) {
+        const auto& wins = ctx.composer.window_menu_items;
+        const size_t row_count = std::max<size_t>(1, wins.size()) + 1;
+        const float h = 2.f * kPlusMenuPad + 22.f + static_cast<float>(row_count) * kPlusMenuRowH;
+        float x = clampf(anchor.x, bounds.x + 8.f, std::max(bounds.x + 8.f, bounds.right() - menu_w - 8.f));
+        float y = std::max(bounds.y + 8.f, anchor.y - 8.f - h);
+        Rect pop{x, y, menu_w, h};
+        ctx.plus_menu_rect = pop;
+        const bool dark = tk.variant == ThemeVariant::Dark;
+        r.push_surface(pop, tk.popover_bg, tk.popover_bg, Radii::all(12.f), 1.f,
+                       tk.popover_border, dark ? 0.06f : 0.f, 14.f);
+        draw_text(r, tr(st, "Attach window", "ウィンドウを添付"), pop.x + 12.f, pop.y + 7.f,
+                  metrics::TEXT_UI_XS, tk.text_tertiary, FontStyle::UiSemiBold);
+        float ry = pop.y + kPlusMenuPad + 22.f;
+        Rect back_row{pop.x + 5.f, ry, menu_w - 10.f, kPlusMenuRowH};
+        r.draw_icon(IconId::ChevronLeft, {back_row.x + 8.f, back_row.y + 8.5f, 13.f, 13.f}, tk.text_secondary);
+        draw_text(r, tr(st, "Back", "戻る"), back_row.x + 28.f,
+                  back_row.y + (back_row.h - nat_line_h(r, metrics::TEXT_UI_SM)) * 0.5f,
+                  metrics::TEXT_UI_SM, tk.text_secondary);
+        ctx.add_hit(back_row, HitKind::PlusMenuAttachWindow, 1);
+        ry += kPlusMenuRowH;
+        if (wins.empty()) {
+            draw_text(r, tr(st, "No capturable windows", "添付できるウィンドウがありません"),
+                      pop.x + 14.f, ry + 7.f, metrics::TEXT_UI_XS, tk.text_tertiary);
+        } else {
+            for (const auto& winfo : wins) {
+                Rect row{pop.x + 5.f, ry, menu_w - 10.f, kPlusMenuRowH};
+                std::string label = winfo.owner;
+                if (!winfo.title.empty()) {
+                    if (!label.empty()) label += " — ";
+                    label += winfo.title;
+                }
+                r.draw_icon(IconId::Window, {row.x + 8.f, row.y + 8.5f, 13.f, 13.f}, tk.text_secondary);
+                r.push_clipped_text(truncate_to_width(r, label, metrics::TEXT_UI_SM, FontStyle::Ui, row.w - 38.f),
+                                    {row.x + 28.f, row.y, row.w - 34.f, row.h}, metrics::TEXT_UI_SM,
+                                    tk.foreground, FontStyle::Ui, true);
+                ctx.add_hit(row, HitKind::PlusMenuWindowSelect, winfo.window_id, label);
+                ry += kPlusMenuRowH;
+            }
+        }
+        return;
+    }
+
     const PermissionMode mode = current_mode(ctx);
     bool goal_on = ctx.composer.pending_goal_mode;
-    if (!goal_on && ctx.state.route == RouteKind::Thread) {
-        for (const auto& m : ctx.state.sessions) {
-            if (m.id == ctx.state.active_session_id && m.goal && !m.goal->paused) {
+    if (!goal_on && st.route == RouteKind::Thread) {
+        for (const auto& m : st.sessions) {
+            if (m.id == st.active_session_id && m.goal && !m.goal->paused) {
                 goal_on = true;
                 break;
             }
         }
     }
     const PlusMenuItem items[] = {
-        {IconId::File, "Add files & images\u2026", "", HitKind::PlusMenuFiles, false},
-        {IconId::Sparkles, "Goal", "Auto-loop", HitKind::PlusMenuGoal, goal_on},
-        {IconId::Layout, "Plan mode", "Read-only", HitKind::PlusMenuPlan,
-         mode == PermissionMode::Plan},
-        {IconId::Shield, "Full access", "Auto-approve", HitKind::PlusMenuFullAccess,
-         mode == PermissionMode::Full},
-        {IconId::NewThread, "Side chat", "/side", HitKind::PlusMenuSideChat, false},
-        {IconId::GitBranch, "New worktree thread", "", HitKind::PlusMenuWorktree, false},
+        {IconId::File, tr(st, "Files and folders", "ファイルとフォルダ"),
+         tr(st, "Attach images or mention workspace files", "画像添付またはファイルを@参照"),
+         HitKind::PlusMenuFiles, false, false},
+        {IconId::Window, tr(st, "Attach window", "ウィンドウを添付"),
+         tr(st, "Capture a screenshot of another app window", "他のウィンドウをスクリーンショット添付"),
+         HitKind::PlusMenuAttachWindow, false, true},
+        {IconId::Sparkles, tr(st, "Goal", "ゴールモード"),
+         tr(st, "Keep iterating until criteria are met", "条件達成まで自律的に反復実行"),
+         HitKind::PlusMenuGoal, goal_on, false},
+        {IconId::Layout, tr(st, "Plan mode", "プランモード"),
+         tr(st, "Read-only exploration with a plan first", "読み取り専用で計画を先に作成"),
+         HitKind::PlusMenuPlan, mode == PermissionMode::Plan, false},
+        {IconId::Bug, tr(st, "Debug mode", "デバッグモード"),
+         tr(st, "Inject diagnostic logging and root-cause checks", "原因特定と診断チェックを優先"),
+         HitKind::PlusMenuDebug, ctx.composer.pending_debug_mode, false},
+        {IconId::Zap, tr(st, "Fast mode", "高速モード"),
+         tr(st, "Use low effort for quick turnarounds", "低推論レベルで高速に応答"),
+         HitKind::PlusMenuFast, ctx.composer.pending_fast_mode, false},
     };
     constexpr size_t kItemCount = sizeof(items) / sizeof(items[0]);
-    const float h = 2.f * kPlusMenuPad + static_cast<float>(kItemCount) * kPlusMenuRowH;
-    const Rect anchor = ctx.plus_btn_rect.empty() ? ctx.composer_rect : ctx.plus_btn_rect;
-    float x = clampf(anchor.x, bounds.x + 8.f, std::max(bounds.x + 8.f, bounds.right() - kPlusMenuW - 8.f));
+    const float row_h = 34.f;
+    const float h = 2.f * kPlusMenuPad + static_cast<float>(kItemCount) * row_h;
+    float x = clampf(anchor.x, bounds.x + 8.f, std::max(bounds.x + 8.f, bounds.right() - menu_w - 8.f));
     float y = anchor.y - 8.f - h;
     if (y < bounds.y + 8.f) y = bounds.y + 8.f;
-    Rect pop{x, y, kPlusMenuW, h};
+    Rect pop{x, y, menu_w, h};
     ctx.plus_menu_rect = pop;
 
-    r.push_quad(pop, tk.popover_bg, 12.f, 1.f, tk.popover_border, 20.f);
-    const float sz = metrics::TEXT_UI_SM;
-    const float nat = nat_line_h(r, sz, FontStyle::Ui);
+    const bool dark = tk.variant == ThemeVariant::Dark;
+    r.push_surface(pop, tk.popover_bg, tk.popover_bg, Radii::all(12.f), 1.f,
+                   tk.popover_border, dark ? 0.06f : 0.f, 14.f);
     float ry = pop.y + kPlusMenuPad;
-    for (size_t i = 0; i < kItemCount; ++i, ry += kPlusMenuRowH) {
+    for (size_t i = 0; i < kItemCount; ++i, ry += row_h) {
         const auto& it = items[i];
-        Rect row{pop.x + 5.f, ry, kPlusMenuW - 10.f, kPlusMenuRowH};
-        if (it.checked) r.push_quad(row, tk.list_active, 7.f);
-        const float cy = row.y + row.h * 0.5f;
-        r.draw_icon(it.icon, Rect{row.x + 8.f, cy - 6.5f, 13.f, 13.f},
+        Rect row{pop.x + 6.f, ry + 1.f, menu_w - 12.f, row_h - 2.f};
+        const float rcy = row.y + row.h * 0.5f;
+        const float pht = r.animate_value(0x91050000ull + i, row.contains(ctx.mouse) ? 1.f : 0.f, 20.f);
+        if (it.checked) r.push_quad(row, tk.list_active, 8.f);
+        else if (pht > 0.01f) r.push_quad(row, tk.list_hover.mul_alpha(pht), 8.f);
+        r.draw_icon(it.icon, Rect{row.x + 10.f, rcy - 7.f, 14.f, 14.f},
                     it.checked ? tk.accent : tk.text_secondary);
-        draw_text(r, it.label, row.x + 28.f, cy - nat * 0.5f, sz,
-                  it.checked ? tk.foreground : tk.text_secondary, FontStyle::Ui);
+        const float label_x = row.x + 32.f;
+        const float label_y = rcy - nat_line_h(r, metrics::TEXT_UI_SM, FontStyle::UiMedium) * 0.5f;
+        draw_text(r, it.label, label_x, label_y, metrics::TEXT_UI_SM,
+                  tk.foreground, FontStyle::UiMedium);
+        const float label_w = text_width(r, it.label, metrics::TEXT_UI_SM, FontStyle::UiMedium);
+        const float right_pad = (it.checked || it.submenu) ? 26.f : 12.f;
+        const float desc_x = label_x + label_w + 8.f;
+        const float desc_w = row.right() - right_pad - desc_x;
+        if (desc_w > 24.f) {
+            r.push_clipped_text(truncate_to_width(r, it.desc, metrics::TEXT_UI_XS, FontStyle::Ui, desc_w),
+                                Rect{desc_x, row.y, desc_w, row.h},
+                                metrics::TEXT_UI_XS, tk.text_tertiary, FontStyle::Ui, true);
+        }
         if (it.checked) {
-            r.draw_icon(IconId::Check, Rect{row.right() - 20.f, cy - 6.f, 12.f, 12.f}, tk.accent);
-        } else if (it.hint[0] != '\0') {
-            const float hw = text_width(r, it.hint, metrics::TEXT_UI_XS, FontStyle::Ui);
-            draw_text(r, it.hint, row.right() - 8.f - hw,
-                      cy - nat_line_h(r, metrics::TEXT_UI_XS, FontStyle::Ui) * 0.5f,
-                      metrics::TEXT_UI_XS, tk.text_tertiary, FontStyle::Ui);
+            r.draw_icon(IconId::Check, Rect{row.right() - 22.f, rcy - 6.f, 12.f, 12.f}, tk.accent);
+        } else if (it.submenu) {
+            r.draw_icon(IconId::ChevronRightSm, Rect{row.right() - 18.f, rcy - 5.f, 10.f, 10.f},
+                        tk.text_tertiary);
         }
         ctx.add_hit(row, it.kind);
     }
@@ -1295,7 +1438,9 @@ void render_goal_bar(IRenderer& r, ChatCtx& ctx) {
         r.push_quad(bar, Color::mix(tk.card_bg, tk.accent, 0.08f), 10.f, 1.f,
                     Color::mix(tk.border, tk.accent, 0.40f));
         r.draw_icon(IconId::Sparkles, Rect{bar.x + 10.f, cy - 6.5f, 13.f, 13.f}, tk.accent);
-        const std::string msg = "Goal mode \u00b7 next message runs autonomously until met";
+        const std::string msg = tr(ctx.state,
+                                   "Goal mode \u00b7 next message runs autonomously until met",
+                                   "ゴールモード \u00b7 条件達成まで自律実行");
         const Rect close_rc{bar.right() - 28.f, cy - 11.f, 22.f, 22.f};
         draw_text(r, truncate_to_width(r, msg, sz, FontStyle::UiMedium, close_rc.x - (bar.x + 30.f)),
                   bar.x + 29.f, cy - nat_line_h(r, sz, FontStyle::UiMedium) * 0.5f, sz,
@@ -1331,9 +1476,11 @@ void render_goal_bar(IRenderer& r, ChatCtx& ctx) {
 
     // Right-side action pills: [Pause|Resume] [Clear]
     const float pill_h = 22.f;
-    const float clear_w = text_width(r, "Clear", metrics::TEXT_UI_XS, FontStyle::UiMedium) + 14.f;
+    const char* clear_lbl = tr(ctx.state, "Clear", "解除");
+    const float clear_w = text_width(r, clear_lbl, metrics::TEXT_UI_XS, FontStyle::UiMedium) + 14.f;
     const Rect clear_rc{bar.right() - 8.f - clear_w, cy - pill_h * 0.5f, clear_w, pill_h};
-    const char* toggle_lbl = active_loop ? "Pause" : "Resume";
+    const char* toggle_lbl = active_loop ? tr(ctx.state, "Pause", "一時停止")
+                                         : tr(ctx.state, "Resume", "再開");
     const float toggle_w =
         text_width(r, toggle_lbl, metrics::TEXT_UI_XS, FontStyle::UiMedium) + 14.f;
     const Rect toggle_rc{clear_rc.x - 6.f - toggle_w, cy - pill_h * 0.5f, toggle_w, pill_h};
@@ -1348,7 +1495,7 @@ void render_goal_bar(IRenderer& r, ChatCtx& ctx) {
     };
     draw_goal_pill(toggle_rc, toggle_lbl, active_loop ? HitKind::GoalPause : HitKind::GoalResume,
                    tk.foreground);
-    draw_goal_pill(clear_rc, "Clear", HitKind::GoalClear, tk.text_secondary);
+    draw_goal_pill(clear_rc, clear_lbl, HitKind::GoalClear, tk.text_secondary);
 
     float gx = bar.x + 10.f;
     r.push_quad(Rect{gx, cy - 3.5f, 7.f, 7.f}, accent_col, 3.5f);
@@ -1561,16 +1708,24 @@ void layout_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     const float new_text_w = std::max(40.f, inner_w - 2.f * kInnerPadX - lead_w - kTrailW);
     const float new_line_h = nat_line_h(r, metrics::TEXT_CHAT, FontStyle::Ui) + 4.f;
     static std::string s_last_layout_text;
+    static std::string s_last_layout_marked;
+    static size_t s_last_layout_cursor = 0;
     static float s_last_layout_w = -1.f;
     static float s_last_layout_lh = -1.f;
+    const std::string cur_marked = c.ime_active ? c.marked : std::string{};
     const bool layout_dirty = (c.text != s_last_layout_text) ||
+                              (cur_marked != s_last_layout_marked) ||
+                              (c.ime_active && c.cursor != s_last_layout_cursor) ||
                               (std::fabs(new_text_w - s_last_layout_w) > 0.5f) ||
                               (std::fabs(new_line_h - s_last_layout_lh) > 0.5f) ||
                               c.visual_lines.empty();
     c.text_w = new_text_w;
     c.line_h = new_line_h;
+    size_t caret_line = 0;
     if (layout_dirty) {
         s_last_layout_text = c.text;
+        s_last_layout_marked = cur_marked;
+        s_last_layout_cursor = c.cursor;
         s_last_layout_w = new_text_w;
         s_last_layout_lh = new_line_h;
         c.visual_lines.clear();
@@ -1578,7 +1733,30 @@ void layout_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
         c.line_cp_x.clear();
         wrap_text_block(r, c.text, c.text_w, metrics::TEXT_CHAT, FontStyle::Ui, c.line_h, 0.f,
                         c.visual_lines);
-        c.content_h = c.visual_lines.empty() ? c.line_h : c.visual_lines.back().y + c.line_h;
+        if (!cur_marked.empty()) {
+            std::string disp;
+            disp.reserve(c.text.size() + cur_marked.size());
+            const size_t split = std::min(c.cursor, c.text.size());
+            disp.append(c.text, 0, split);
+            disp.append(cur_marked);
+            const size_t marked_end = disp.size();
+            disp.append(c.text, split, std::string::npos);
+            std::vector<LineGeom> disp_lines;
+            wrap_text_block(r, disp, c.text_w, metrics::TEXT_CHAT, FontStyle::Ui, c.line_h, 0.f,
+                            disp_lines);
+            c.content_h = disp_lines.empty() ? c.line_h : disp_lines.back().y + c.line_h;
+            for (size_t i = 0; i < disp_lines.size(); ++i) {
+                const LineGeom& ln = disp_lines[i];
+                if (marked_end >= ln.start && marked_end < ln.end) {
+                    caret_line = i;
+                    break;
+                }
+                if (marked_end >= ln.start) caret_line = i;
+            }
+        } else {
+            c.content_h = c.visual_lines.empty() ? c.line_h : c.visual_lines.back().y + c.line_h;
+            caret_line = line_index_for_offset(c, c.cursor);
+        }
         c.view_h = std::min(c.content_h, kMaxVisualLines * c.line_h);
         if (c.view_h < c.line_h) c.view_h = c.line_h;
 
@@ -1605,10 +1783,30 @@ void layout_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
             c.line_cp_off.push_back(std::move(offs));
             c.line_cp_x.push_back(std::move(xs));
         }
+    } else if (!cur_marked.empty()) {
+        std::string disp;
+        disp.reserve(c.text.size() + cur_marked.size());
+        const size_t split = std::min(c.cursor, c.text.size());
+        disp.append(c.text, 0, split);
+        disp.append(cur_marked);
+        const size_t marked_end = disp.size();
+        disp.append(c.text, split, std::string::npos);
+        std::vector<LineGeom> disp_lines;
+        wrap_text_block(r, disp, c.text_w, metrics::TEXT_CHAT, FontStyle::Ui, c.line_h, 0.f,
+                        disp_lines);
+        for (size_t i = 0; i < disp_lines.size(); ++i) {
+            const LineGeom& ln = disp_lines[i];
+            if (marked_end >= ln.start && marked_end < ln.end) {
+                caret_line = i;
+                break;
+            }
+            if (marked_end >= ln.start) caret_line = i;
+        }
+    } else {
+        caret_line = line_index_for_offset(c, c.cursor);
     }
 
     // Keep the caret visible when the draft overflows the max height.
-    const size_t caret_line = line_index_for_offset(c, c.cursor);
     const float caret_top = static_cast<float>(caret_line) * c.line_h;
     const float max_scroll = std::max(0.f, c.content_h - c.view_h);
     c.scroll = clampf(c.scroll, 0.f, max_scroll);
@@ -1768,8 +1966,9 @@ void render_queued_strip(IRenderer& r, ChatCtx& ctx) {
 
     // Header: "Queued (N)".
     const float header_size = metrics::TEXT_UI_XS;
-    const std::string header =
-        "Queued (" + std::to_string(ctx.queued_preview.size()) + ")";
+    const std::string header = is_ja(ctx.state)
+        ? "キュー (" + std::to_string(ctx.queued_preview.size()) + ")"
+        : "Queued (" + std::to_string(ctx.queued_preview.size()) + ")";
     draw_text(r, header, x,
               y + (kQueuedHeaderH - nat_line_h(r, header_size, FontStyle::UiSemiBold)) * 0.5f,
               header_size, tk.text_tertiary, FontStyle::UiSemiBold);
@@ -1782,16 +1981,19 @@ void render_queued_strip(IRenderer& r, ChatCtx& ctx) {
     bool queue_paused = false;
     if (auto art = ctx.state.active_runtime()) queue_paused = art->agent && !art->running;
     if (queue_paused) {
+        const char* resume_lbl = tr(ctx.state, "Resume", "再開");
         const float resume_pad_x = 7.f;
         const float resume_w =
-            text_width(r, "Resume", header_size, FontStyle::UiMedium) + 2.f * resume_pad_x;
+            text_width(r, resume_lbl, header_size, FontStyle::UiMedium) + 2.f * resume_pad_x;
         const Rect resume{x + w - resume_w, y + (kQueuedHeaderH - kQueuedBtnH) * 0.5f,
                           resume_w, kQueuedBtnH};
-        if (ctx.hovered_queue_action == kQueueHoverResume) {
-            r.push_quad(resume, tk.list_hover, metrics::RADIUS_SM);
+        const float resume_ht = r.animate_value(
+            0x51DEAE01ull, ctx.hovered_queue_action == kQueueHoverResume ? 1.f : 0.f, 24.f);
+        if (resume_ht > 0.01f) {
+            r.push_quad(resume, tk.list_hover.mul_alpha(resume_ht), metrics::RADIUS_SM);
         }
-        const float resume_tw = text_width(r, "Resume", header_size, FontStyle::UiMedium);
-        draw_text(r, "Resume", resume.x + (resume.w - resume_tw) * 0.5f,
+        const float resume_tw = text_width(r, resume_lbl, header_size, FontStyle::UiMedium);
+        draw_text(r, resume_lbl, resume.x + (resume.w - resume_tw) * 0.5f,
                   resume.y + (resume.h - nat_line_h(r, header_size, FontStyle::UiMedium)) * 0.5f,
                   header_size, tk.blue, FontStyle::UiMedium);
         // a = 0 (oldest item), payload = its text (stale-frame guard).
@@ -1803,8 +2005,10 @@ void render_queued_strip(IRenderer& r, ChatCtx& ctx) {
     const size_t rows = std::min(total, kQueuedMaxRows);
     const float btn_size = metrics::TEXT_UI_XS;
     const float btn_pad_x = 7.f;
-    const float steer_w = text_width(r, "Steer", btn_size, FontStyle::UiMedium) + 2.f * btn_pad_x;
-    const float edit_w = text_width(r, "Edit", btn_size, FontStyle::UiMedium) + 2.f * btn_pad_x;
+    const char* steer_lbl = tr(ctx.state, "Steer", "ステア");
+    const char* edit_lbl = tr(ctx.state, "Edit", "編集");
+    const float steer_w = text_width(r, steer_lbl, btn_size, FontStyle::UiMedium) + 2.f * btn_pad_x;
+    const float edit_w = text_width(r, edit_lbl, btn_size, FontStyle::UiMedium) + 2.f * btn_pad_x;
     const float del_w = kQueuedBtnH;  // square icon button
     const float btn_gap = 4.f;
     const float row_pad_x = 8.f;
@@ -1831,8 +2035,11 @@ void render_queued_strip(IRenderer& r, ChatCtx& ctx) {
         const int base = static_cast<int>(i) * 3;
         auto draw_text_btn = [&](Rect rc, const char* label, Color fg, int action,
                                  HitKind kind) {
-            if (ctx.hovered_queue_action == base + action) {
-                r.push_quad(rc, tk.list_hover, metrics::RADIUS_SM);
+            const float ht = r.animate_value(
+                0x51DE0000ull + static_cast<uint64_t>(base + action),
+                ctx.hovered_queue_action == base + action ? 1.f : 0.f, 24.f);
+            if (ht > 0.01f) {
+                r.push_quad(rc, tk.list_hover.mul_alpha(ht), metrics::RADIUS_SM);
             }
             const float tw = text_width(r, label, btn_size, FontStyle::UiMedium);
             draw_text(r, label, rc.x + (rc.w - tw) * 0.5f,
@@ -1840,19 +2047,24 @@ void render_queued_strip(IRenderer& r, ChatCtx& ctx) {
                       btn_size, fg, FontStyle::UiMedium);
             ctx.add_hit(rc, kind, static_cast<uint32_t>(i), ctx.queued_preview[i]);
         };
-        draw_text_btn(steer, "Steer", tk.blue, 0, HitKind::QueuedSteer);
-        draw_text_btn(edit, "Edit", tk.text_secondary, 1, HitKind::QueuedEdit);
-        const bool del_hovered = ctx.hovered_queue_action == base + 2;
-        if (del_hovered) r.push_quad(del, tk.list_hover, metrics::RADIUS_SM);
+        draw_text_btn(steer, steer_lbl, tk.blue, 0, HitKind::QueuedSteer);
+        draw_text_btn(edit, edit_lbl, tk.text_secondary, 1, HitKind::QueuedEdit);
+        const float del_ht = r.animate_value(
+            0x51DE0000ull + static_cast<uint64_t>(base + 2),
+            ctx.hovered_queue_action == base + 2 ? 1.f : 0.f, 24.f);
+        if (del_ht > 0.01f) r.push_quad(del, tk.list_hover.mul_alpha(del_ht), metrics::RADIUS_SM);
         r.draw_icon(IconId::Close, del.inset(5.f),
-                    del_hovered ? tk.destructive : tk.text_tertiary);
+                    Color::mix(tk.text_tertiary, tk.destructive, del_ht));
         ctx.add_hit(del, HitKind::QueuedDelete, static_cast<uint32_t>(i), ctx.queued_preview[i]);
 
         y += kQueuedRowH + kQueuedRowGap;
     }
 
     if (total > rows) {
-        draw_text(r, "+" + std::to_string(total - rows) + " more", x + 2.f, y - kQueuedRowGap,
+        const std::string more = is_ja(ctx.state)
+            ? "他 " + std::to_string(total - rows) + " 件"
+            : "+" + std::to_string(total - rows) + " more";
+        draw_text(r, more, x + 2.f, y - kQueuedRowGap,
                   metrics::TEXT_UI_XS, tk.text_tertiary, FontStyle::Ui);
     }
 }
@@ -1873,22 +2085,34 @@ void render_project_context(IRenderer& r, ChatCtx& ctx) {
     const float gap = 6.f;
 
     // The computer label yields first at narrow widths; the project trigger is
-    // always preserved. Worktree yields before branch; branch yields before project.
+    // always preserved. Right-side Temporary + Worktree controls yield before branch/project.
     const bool narrow = bounds.w < 430.f;
-    float computer_w = narrow ? 28.f : text_width(r, "This computer", metrics::TEXT_UI_XS,
+    const char* computer_lbl = tr(ctx.state, "This computer", "このコンピュータ");
+    float computer_w = narrow ? 28.f : text_width(r, computer_lbl, metrics::TEXT_UI_XS,
                                                   FontStyle::UiMedium) + 34.f;
     const std::string branch = current_branch_chip_text(ctx.state);
     if (branch.empty()) ctx.composer.draft_use_worktree = false;
     float branch_w = branch.empty() ? 0.f
                                     : std::min(150.f, text_width(r, branch, metrics::TEXT_UI_XS,
                                                                  FontStyle::Ui) + 32.f);
+    const bool can_toggle_temp = ctx.state.route == RouteKind::Home ||
+                                 ctx.state.is_ephemeral_draft(ctx.state.active_session_id);
+    const bool temp_on = ctx.state.is_temporary_draft(ctx.state.active_session_id);
+    const char* temp_lbl = tr(ctx.state, "Temporary", "一時チャット");
+    float temp_w = can_toggle_temp
+                       ? text_width(r, temp_lbl, metrics::TEXT_UI_XS, FontStyle::UiMedium) + 28.f
+                       : 0.f;
+    const char* wt_lbl = tr(ctx.state, "Worktree", "Worktree");
     float wt_w = branch.empty() ? 0.f
-                                : text_width(r, "Worktree", metrics::TEXT_UI_XS,
-                                             FontStyle::UiMedium) + 32.f;
+                                : text_width(r, wt_lbl, metrics::TEXT_UI_XS,
+                                             FontStyle::UiMedium) + 30.f;
     auto project_width = [&]() {
-        const float gaps = gap * (1.f + (branch_w > 0.f ? 1.f : 0.f) + (wt_w > 0.f ? 1.f : 0.f));
-        return bounds.w - computer_w - branch_w - wt_w - gaps;
+        const float left_gaps = gap * (1.f + (branch_w > 0.f ? 1.f : 0.f));
+        const float right_gaps = (temp_w > 0.f && wt_w > 0.f) ? gap : 0.f;
+        const float sep = (temp_w > 0.f || wt_w > 0.f) ? 10.f : 0.f;
+        return bounds.w - computer_w - branch_w - temp_w - wt_w - left_gaps - right_gaps - sep;
     };
+    if (temp_w > 0.f && project_width() < 76.f) temp_w = 0.f;
     if (wt_w > 0.f && project_width() < 76.f) wt_w = 0.f;
     if (branch_w > 0.f && project_width() < 76.f) branch_w = 0.f;
     if (project_width() < 76.f) computer_w = 28.f;
@@ -1900,18 +2124,31 @@ void render_project_context(IRenderer& r, ChatCtx& ctx) {
     const float project_w = std::clamp(natural_proj_w, 40.f, std::max(40.f, project_width()));
 
     const Rect computer{bounds.x, y, computer_w, chip_h};
+    const bool comp_hov = computer.contains(ctx.mouse);
+    const bool comp_on = ctx.state.cfg.computer_use;
+    const bool comp_paused = comp_on && computer::is_input_paused();
+    if (comp_hov) r.push_quad(computer, tk.list_hover, chip_h * 0.5f);
     r.draw_icon(IconId::Terminal,
-                {computer.x + 8.f, cy - 6.5f, 13.f, 13.f}, tk.text_secondary);
-    if (!narrow && computer_w > 40.f) {
-        r.push_clipped_text("This computer",
-                            {computer.x + 25.f, computer.y, computer.w - 29.f, computer.h},
-                            metrics::TEXT_UI_XS, tk.text_secondary, FontStyle::UiMedium, true);
+                {computer.x + 8.f, cy - 6.5f, 13.f, 13.f},
+                comp_hov ? tk.foreground : tk.text_secondary);
+    if (comp_on) {
+        r.push_quad({computer.x + 17.f, cy - 7.f, 5.f, 5.f},
+                    comp_paused ? tk.warning : tk.success, 2.5f);
     }
+    if (!narrow && computer_w > 40.f) {
+        r.push_clipped_text(computer_lbl,
+                            {computer.x + 25.f, computer.y, computer.w - 29.f, computer.h},
+                            metrics::TEXT_UI_XS,
+                            comp_hov ? tk.foreground : tk.text_secondary,
+                            FontStyle::UiMedium, true);
+    }
+    ctx.add_hit(computer, HitKind::OpenComputerScreen);
 
     const Rect project{computer.right() + gap, y, project_w, chip_h};
     const bool open = project_picker_is_open(ctx.state);
-    r.push_quad(project, open ? tk.list_active : tk.card_bg, chip_h * 0.5f, 0.5f,
-                open ? tk.border_focus : tk.border);
+    if (open) {
+        r.push_quad(project, tk.list_active, chip_h * 0.5f, 0.5f, tk.border_focus);
+    }
     r.draw_icon(IconId::Folder, {project.x + 8.f, cy - 6.5f, 13.f, 13.f},
                 open ? tk.foreground : tk.text_secondary);
     const float text_x = project.x + 25.f;
@@ -1937,7 +2174,6 @@ void render_project_context(IRenderer& r, ChatCtx& ctx) {
 
     if (branch_w > 0.f) {
         const Rect branch_chip{project.right() + gap, y, branch_w, chip_h};
-        r.push_quad(branch_chip, tk.card_bg, chip_h * 0.5f, 0.5f, tk.border);
         r.draw_icon(IconId::GitBranch,
                     {branch_chip.x + 8.f, cy - 6.5f, 13.f, 13.f}, tk.text_tertiary);
         r.push_clipped_text(
@@ -1946,21 +2182,44 @@ void render_project_context(IRenderer& r, ChatCtx& ctx) {
             {branch_chip.x + 25.f, branch_chip.y, branch_chip.w - 29.f, branch_chip.h},
             metrics::TEXT_UI_XS, tk.text_secondary, FontStyle::Ui, true);
         ctx.add_hit(branch_chip, HitKind::BranchMenuToggle);
-        if (wt_w > 0.f) {
-            const bool wt_on = ctx.composer.draft_use_worktree;
-            const Rect wt_chip{branch_chip.right() + gap, y, wt_w, chip_h};
-            r.push_quad(wt_chip, wt_on ? tk.accent.with_alpha(0.18f) : tk.card_bg,
-                        chip_h * 0.5f, wt_on ? 1.f : 0.5f, wt_on ? tk.accent : tk.border);
-            r.draw_icon(IconId::GitBranch,
-                        {wt_chip.x + 8.f, cy - 6.5f, 13.f, 13.f},
-                        wt_on ? tk.accent : tk.text_tertiary);
-            r.push_clipped_text(
-                "Worktree",
-                {wt_chip.x + 25.f, wt_chip.y, wt_chip.w - 29.f, wt_chip.h},
-                metrics::TEXT_UI_XS, wt_on ? tk.accent : tk.text_secondary,
-                FontStyle::UiMedium, true);
-            ctx.add_hit(wt_chip, HitKind::DraftWorktreeToggle);
+    }
+
+    // Right-aligned Temporary toggle chip + Worktree [ ] checkbox.
+    float rx = bounds.right();
+    if (wt_w > 0.f) {
+        const bool wt_on = ctx.composer.draft_use_worktree && !temp_on;
+        const Rect wt_chip{rx - wt_w, y, wt_w, chip_h};
+        if (wt_on) {
+            r.push_quad(wt_chip, tk.accent.with_alpha(0.14f), chip_h * 0.5f, 1.f, tk.accent);
         }
+        const Rect cb{wt_chip.x + 9.f, cy - 6.f, 12.f, 12.f};
+        r.push_quad(cb, wt_on ? tk.accent : Color{}, 3.f, 1.f,
+                    wt_on ? tk.accent : tk.text_tertiary);
+        if (wt_on) {
+            r.draw_icon(IconId::Check, cb.inset(1.5f), Color::hex(0xffffff));
+        }
+        r.push_clipped_text(
+            wt_lbl,
+            {cb.right() + 6.f, wt_chip.y, wt_chip.right() - (cb.right() + 6.f) - 4.f, wt_chip.h},
+            metrics::TEXT_UI_XS, wt_on ? tk.accent : tk.text_secondary,
+            FontStyle::UiMedium, true);
+        ctx.add_hit(wt_chip, HitKind::DraftWorktreeToggle);
+        rx = wt_chip.x - gap;
+    }
+    if (temp_w > 0.f) {
+        const Rect temp_chip{rx - temp_w, y, temp_w, chip_h};
+        if (temp_on) {
+            r.push_quad(temp_chip, tk.purple.with_alpha(0.16f), chip_h * 0.5f, 1.f, tk.purple);
+        }
+        r.draw_icon(IconId::MessageSquare,
+                    {temp_chip.x + 8.f, cy - 6.f, 12.f, 12.f},
+                    temp_on ? tk.purple : tk.text_tertiary);
+        r.push_clipped_text(
+            temp_lbl,
+            {temp_chip.x + 24.f, temp_chip.y, temp_chip.w - 28.f, temp_chip.h},
+            metrics::TEXT_UI_XS, temp_on ? tk.purple : tk.text_secondary,
+            FontStyle::UiMedium, true);
+        ctx.add_hit(temp_chip, HitKind::DraftTemporaryToggle);
     }
 }
 
@@ -1973,6 +2232,14 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     Rect card = ctx.composer_rect;
     if (tray.empty() || card.empty()) return;
     (void)bounds;
+    const bool running = rt && rt->running;
+    const bool steer_default = ctx.state.cfg.follow_up != "queue";
+    const bool question_open =
+        !ctx.question_rect.empty() && rt && rt->pending_question.has_value();
+    const bool permission_open =
+        !ctx.banner_rect.empty() && rt && rt->pending_permission.has_value();
+    ctx.question_appear.sync(question_open);
+    ctx.permission_appear.sync(permission_open);
 
     // Display text: IME marked text renders inline at the caret.
     std::string disp_storage;
@@ -1990,16 +2257,27 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
         disp = disp_storage;
     }
 
-    // --- Outer tray: wraps inner surface + control bar ---
-    r.push_quad(tray, ct.composer_tray_bg, metrics::RADIUS_COMPOSER_TRAY, 1.f,
-                ct.composer_tray_border);
+    const bool dark = tk.variant == ThemeVariant::Dark;
+    const bool full_access = (current_mode(ctx) == PermissionMode::Full);
+    // --- Outer tray: crisp matte shell wrapping inner surface + control bar ---
+    const Color tray_border = full_access
+                                  ? Color::mix(ct.composer_tray_border, tk.full_access, 0.30f)
+                                  : ct.composer_tray_border;
+    r.push_quad(tray, ct.composer_tray_bg, metrics::RADIUS_COMPOSER_TRAY, 1.f, tray_border);
 
     // --- Minimal-draft computer / project / branch context row ---
     render_project_context(r, ctx);
 
-    // --- Inner composer surface ---
-    r.push_quad(card, ct.composer_inner_bg, metrics::RADIUS_COMPOSER, 1.f,
-                c.focused ? tk.border_focus : tk.border_light, c.focused ? 12.f : 6.f);
+    // --- Inner composer surface: flat fill, quiet neutral focus border + subtle lift ---
+    const float focus_t = r.animate_value(0xC04905E1ull, c.focused ? 1.f : 0.f, 16.f);
+    const Color focused_rim = tk.foreground.with_alpha(dark ? 0.22f : 0.18f);
+    const Color rim_col = Color::mix(tk.border_light, focused_rim, focus_t);
+    r.push_surface(card, ct.composer_inner_bg, ct.composer_inner_bg,
+                   Radii::all(metrics::RADIUS_COMPOSER), 1.f, rim_col, 0.f, 4.f * focus_t);
+    if (full_access) {
+        r.push_quad(Rect{card.x + 12.f, card.bottom() - 0.75f, card.w - 24.f, 1.5f},
+                    tk.full_access.with_alpha(dark ? 0.82f : 0.88f), 0.75f);
+    }
     ctx.add_hit(card, HitKind::ComposerArea);  // lowest priority: added first
 
     // --- Text area ---
@@ -2070,9 +2348,9 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
             c.text_x + text_width(r, disp.substr(ln.start, caret_off - ln.start), metrics::TEXT_CHAT,
                                   FontStyle::Ui);
         const float caret_y = c.text_y + ln.y - c.scroll + (ln.h - nat) * 0.5f;
-        const bool blink_on = composing || std::fmod(ctx.anim_t, 1.06f) < 0.53f;
-        if (blink_on && caret_y + nat >= text_area.y && caret_y <= text_area.y + text_area.h) {
-            r.push_quad(Rect{caret_x, caret_y, 2.f, nat}, tk.accent, 1.f);
+        const float caret_a = composing ? 1.f : caret_blink(r, ctx.anim_t);
+        if (caret_y + nat >= text_area.y && caret_y <= text_area.y + text_area.h) {
+            r.push_quad(Rect{caret_x, caret_y, 2.f, nat}, tk.foreground.mul_alpha(caret_a), 1.f);
         }
         if (ctx.state.window) {
             // macOS Japanese/Chinese candidate popup follows this rect.
@@ -2086,22 +2364,17 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
         const bool started = rt && !rt->turns.empty();
         const bool answering_question = rt && rt->pending_question &&
                                         rt->pending_question->allow_custom;
-        const char* kPlaceholder = answering_question
-                                       ? "Type a custom answer..."
-                                       : (started ? "Ask for follow-up changes"
-                                                  : "Ask anything, @ to mention files, / for commands");
+        const char* kPlaceholder =
+            answering_question
+                ? tr(ctx.state, "Type a custom answer...", "自由に入力して回答...")
+                : (running
+                       ? (steer_default
+                              ? tr(ctx.state, "Steer the running turn...", "実行中のターンをステア...")
+                              : tr(ctx.state, "Queue a follow-up...", "フォローアップをキュー..."))
+                       : (started ? tr(ctx.state, "Ask for follow-up changes", "追加の変更を依頼...")
+                                  : tr(ctx.state, "Do anything in GreenCode", "GreenCode で何でも依頼...")));
         draw_text(r, kPlaceholder, c.text_x, c.text_y + (c.line_h - nat) * 0.5f, metrics::TEXT_CHAT,
                   tk.text_tertiary, FontStyle::Ui);
-        const float ph_w = text_width(r, kPlaceholder, metrics::TEXT_CHAT, FontStyle::Ui);
-        const float tab_size = 10.5f;
-        const float tab_w = text_width(r, "Tab", tab_size, FontStyle::UiMedium) + 12.f;
-        if (!started && !answering_question && ph_w + 10.f + tab_w <= c.text_w) {
-            Rect tab_pill{c.text_x + ph_w + 10.f, c.text_y + (c.line_h - 18.f) * 0.5f, tab_w, 18.f};
-            r.push_quad(tab_pill, ct.tab_pill_bg, 4.f);
-            draw_text(r, "Tab", tab_pill.x + 6.f,
-                      tab_pill.y + (18.f - nat_line_h(r, tab_size, FontStyle::UiMedium)) * 0.5f,
-                      tab_size, tk.text_tertiary, FontStyle::UiMedium);
-        }
     }
 
     // --- Attached-image chips row (between text area and bottom row) ---
@@ -2113,11 +2386,15 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     const float row_y = card.y + kInnerPadY + std::max(c.view_h, kBottomRowH) - kBottomRowH;
     Rect attach_btn{card.x + kInnerPadX - 4.f, row_y, kBottomRowH, kBottomRowH};
     ctx.plus_btn_rect = attach_btn;
+    const float attach_ht = r.animate_value(0xC0490501ull, attach_btn.contains(ctx.mouse) ? 1.f : 0.f, 20.f);
     r.push_quad(attach_btn,
-                ctx.state.plus_menu_open ? tk.list_active : tk.foreground.with_alpha(0.06f),
+                ctx.state.plus_menu_open
+                    ? tk.list_active
+                    : tk.foreground.with_alpha(0.06f + 0.05f * attach_ht),
                 kBottomRowH * 0.5f);
     r.draw_icon(IconId::Plus, attach_btn.inset(8.5f),
-                ctx.state.plus_menu_open ? tk.foreground : tk.foreground.with_alpha(0.85f));
+                ctx.state.plus_menu_open ? tk.foreground
+                                         : tk.foreground.with_alpha(0.80f + 0.20f * attach_ht));
     ctx.plus_button_rect = attach_btn;
     ctx.add_hit(attach_btn, HitKind::ComposerAttach);
     if (ctx.has_plan) {
@@ -2127,28 +2404,85 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
         ctx.add_hit(panels_btn, HitKind::ComposerPanels);
     }
 
-    const bool running = rt && rt->running;
     Rect send_btn{card.x + card.w - kInnerPadX - kBottomRowH, row_y, kBottomRowH, kBottomRowH};
+    const bool recording = ctx.state.window && ctx.state.window->voice_recording_active();
     Rect mic_btn{send_btn.x - 4.f - kBottomRowH, row_y, kBottomRowH, kBottomRowH};
-    r.draw_icon(IconId::Mic, mic_btn.inset(7.5f), tk.text_tertiary);
+    const bool has_text = !trim_copy(c.text).empty() || !c.images.empty();
+
+    // Mid-turn submit pill: one click sends the draft the same way Enter
+    // would (Steer by default, Queue when that setting is chosen).
+    const std::string submit_pill_label =
+        steer_default ? tr(ctx.state, "Steer", "ステア") : tr(ctx.state, "Queue", "キュー");
+    const float pill_w =
+        text_width(r, submit_pill_label, metrics::TEXT_UI_SM, FontStyle::UiMedium) + 24.f;
+    const float pill_h = 28.f;
+    const Rect submit_pill{mic_btn.x - 8.f - pill_w, row_y + (kBottomRowH - pill_h) * 0.5f,
+                           pill_w, pill_h};
+    const bool show_submit_pill = running && has_text;
+
+    const float hint_right = show_submit_pill ? submit_pill.x - 10.f : mic_btn.x - 6.f;
+    const float hint_left = attach_btn.right() + 8.f + (ctx.has_plan ? 28.f : 0.f);
+    if (running && hint_right - hint_left > 44.f) {
+        const std::string hint =
+            steer_default ? tr(ctx.state, "Enter steers · ⌘⇧↵ queues", "Enter でステア · ⌘⇧↵ でキュー")
+                          : tr(ctx.state, "Enter queues · ⌘⇧↵ steers", "Enter でキュー · ⌘⇧↵ でステア");
+        const std::string shown =
+            truncate_to_width(r, hint, metrics::TEXT_UI_XS, FontStyle::Ui, hint_right - hint_left);
+        if (!shown.empty()) {
+            const float hw = text_width(r, shown, metrics::TEXT_UI_XS, FontStyle::Ui);
+            const float hy =
+                row_y + (kBottomRowH - nat_line_h(r, metrics::TEXT_UI_XS, FontStyle::Ui)) * 0.5f;
+            draw_text(r, shown, hint_right - hw, hy, metrics::TEXT_UI_XS, tk.text_tertiary,
+                      FontStyle::Ui);
+        }
+    }
+
+    const float mic_ht = r.animate_value(0xC0490502ull, mic_btn.contains(ctx.mouse) ? 1.f : 0.f, 20.f);
+    if (recording) {
+        r.push_quad(mic_btn, tk.destructive.with_alpha(0.20f), kBottomRowH * 0.5f, 1.f,
+                    tk.destructive.with_alpha(0.7f));
+    } else if (mic_ht > 0.01f) {
+        r.push_quad(mic_btn, tk.list_hover.mul_alpha(mic_ht), kBottomRowH * 0.5f);
+    }
+    r.draw_icon(IconId::Mic, mic_btn.inset(7.5f),
+                recording ? tk.destructive
+                          : (ctx.voice_transcribing ? tk.accent
+                                                    : Color::mix(tk.text_tertiary, tk.foreground, mic_ht)));
     ctx.add_hit(mic_btn, HitKind::ComposerMic);
+
+    if (show_submit_pill) {
+        const float pill_ht =
+            r.animate_value(0xC04905A1ull, submit_pill.contains(ctx.mouse) ? 1.f : 0.f, 20.f);
+        r.push_quad(submit_pill, tk.foreground.with_alpha(0.06f + 0.06f * pill_ht), pill_h * 0.5f,
+                    1.f, Color::mix(tk.border_light, tk.foreground.with_alpha(0.35f), pill_ht));
+        const float lh = nat_line_h(r, metrics::TEXT_UI_SM, FontStyle::UiMedium);
+        const float lw = text_width(r, submit_pill_label, metrics::TEXT_UI_SM, FontStyle::UiMedium);
+        draw_text(r, submit_pill_label, submit_pill.x + (submit_pill.w - lw) * 0.5f,
+                  submit_pill.y + (submit_pill.h - lh) * 0.5f, metrics::TEXT_UI_SM,
+                  Color::mix(tk.text_secondary, tk.foreground, pill_ht), FontStyle::UiMedium);
+        ctx.add_hit(submit_pill, HitKind::ComposerSend);
+    }
+
+    const float send_ht = r.animate_value(0xC0490503ull, send_btn.contains(ctx.mouse) ? 1.f : 0.f, 20.f);
     if (running) {
-        // Stop button: accent fill with white square.
-        r.push_quad(send_btn, tk.accent, kBottomRowH * 0.5f);
-        r.draw_icon(IconId::StopSquare, send_btn.inset(9.f), Color::rgba(1.f, 1.f, 1.f, 0.95f));
+        // Stop button: plain Synara-style primary circle with a dark stop
+        // square. No accent fill, no glow.
+        r.push_quad(send_btn, Color::mix(tk.btn_primary_bg, tk.btn_primary_fg, 0.10f * send_ht),
+                    kBottomRowH * 0.5f);
+        r.draw_icon(IconId::StopSquare, send_btn.inset(9.f), tk.btn_primary_fg);
         ctx.add_hit(send_btn, HitKind::ComposerStop);
     } else {
-        const bool has_text = !trim_copy(c.text).empty() || !c.images.empty();
         if (has_text) {
-            // Ready: #fcfcfc fill with dark arrow.
-            r.push_quad(send_btn, tk.btn_primary_bg, kBottomRowH * 0.5f);
+            // Ready: crisp flat primary circle (Codex / Synara).
+            r.push_quad(send_btn, Color::mix(tk.btn_primary_bg, tk.btn_primary_fg, 0.08f * send_ht),
+                        kBottomRowH * 0.5f);
             r.draw_icon(IconId::SendUp, send_btn.inset(8.f), tk.btn_primary_fg);
         } else {
             // Empty: muted disabled fill matching the active theme.
-            const Color empty_bg = tk.variant == ThemeVariant::Dark
-                                       ? Color::hex(0x3a3a3c)
+            const Color empty_bg = dark
+                                       ? Color::hex(0x323238)
                                        : Color::hex(0xe4e4e7);
-            r.push_quad(send_btn, empty_bg, kBottomRowH * 0.5f);
+            r.push_quad(send_btn, Color::mix(empty_bg, tk.foreground, 0.04f * send_ht), kBottomRowH * 0.5f);
             r.draw_icon(IconId::SendUp, send_btn.inset(8.f), tk.text_tertiary);
         }
         ctx.add_hit(send_btn, HitKind::ComposerSend);
@@ -2160,7 +2494,7 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
         const Rect chip = ctx.tasks_chip_rect;
         r.push_quad(chip, tk.foreground.with_alpha(0.05f), chip.h * 0.5f);
         r.draw_icon(IconId::Spinner, Rect{chip.x + 10.f, chip.y + (chip.h - 12.f) * 0.5f, 12.f, 12.f},
-                    tk.text_secondary, ctx.anim_t * 1.6f);
+                    tk.text_secondary, ctx.anim_t * 1.15f);
         draw_text(r, ctx.tasks_chip_label, chip.x + 29.f,
                   chip.y + (chip.h - nat_line_h(r, metrics::TEXT_UI_SM, FontStyle::Ui)) * 0.5f,
                   metrics::TEXT_UI_SM, tk.foreground, FontStyle::Ui);
@@ -2171,12 +2505,12 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     render_goal_bar(r, ctx);
 
     // --- Interactive question card (ask_user, docked above the goal bar / tray) ---
-    if (!ctx.question_rect.empty() && rt && rt->pending_question.has_value()) {
+    if (question_open && rt) {
         render_question_card(r, ctx, *rt->pending_question);
     }
 
     // --- Permission banner (docked above the question card / goal bar / tray) ---
-    if (!ctx.banner_rect.empty() && rt && rt->pending_permission.has_value()) {
+    if (permission_open && rt) {
         render_permission_banner(r, ctx, *rt->pending_permission);
     }
 
@@ -2184,15 +2518,100 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     render_control_strip(r, ctx);
 }
 
+static std::string format_tokens_compact(uint64_t tokens) {
+    char buf[32] = {};
+    if (tokens >= 950000) {
+        const double m = static_cast<double>(tokens) / 1000000.0;
+        if (std::fabs(m - std::round(m)) < 0.05) {
+            std::snprintf(buf, sizeof(buf), "%.0fM", std::round(m));
+        } else {
+            std::snprintf(buf, sizeof(buf), "%.1fM", m);
+        }
+        return buf;
+    }
+    if (tokens >= 32768 && (tokens % 1024 == 0)) {
+        return std::to_string(tokens / 1024) + "K";
+    }
+    if (tokens >= 1000) {
+        const double k = static_cast<double>(tokens) / 1000.0;
+        if (tokens >= 10000 || std::fabs(k - std::round(k)) < 0.05) {
+            std::snprintf(buf, sizeof(buf), "%.0fK", std::round(k));
+        } else {
+            std::snprintf(buf, sizeof(buf), "%.1fK", k);
+        }
+        return buf;
+    }
+    return std::to_string(tokens);
+}
+
+static void render_composer_tooltip(IRenderer& r, Rect anchor, Rect bounds, std::string_view text) {
+    if (anchor.empty() || text.empty()) return;
+    const Theme& tk = r.theme();
+    const float sz = metrics::TEXT_UI_XS;
+    const float tw = text_width(r, text, sz, FontStyle::Ui);
+    const float pad_x = 9.f;
+    const float th = 24.f;
+    const float w = tw + 2.f * pad_x;
+    float x = anchor.x + (anchor.w - w) * 0.5f;
+    x = clampf(x, bounds.x + 8.f, std::max(bounds.x + 8.f, bounds.right() - w - 8.f));
+    float y = anchor.y - 6.f - th;
+    if (y < bounds.y + 8.f) y = anchor.bottom() + 6.f;
+    const Rect tip{x, y, w, th};
+    r.push_surface(tip, tk.popover_bg, tk.popover_bg, Radii::all(7.f), 1.f,
+                   tk.popover_border, 0.f, 10.f);
+    draw_text(r, text, tip.x + pad_x,
+              tip.y + (tip.h - nat_line_h(r, sz, FontStyle::Ui)) * 0.5f,
+              sz, tk.foreground, FontStyle::Ui);
+}
+
 void render_composer_overlays(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     ComposerState& c = ctx.composer;
-    if (ctx.state.plus_menu_open) {
+    const bool plus_open = ctx.state.plus_menu_open;
+    const bool at_open = c.at_open && !c.at_candidates.empty();
+    const bool slash_open = !at_open && c.slash_open && !c.slash_matches.empty();
+    ctx.plus_appear.sync(plus_open);
+    ctx.at_appear.sync(at_open);
+    ctx.slash_appear.sync(slash_open);
+    if (plus_open) {
         render_plus_menu(r, ctx, bounds);
     }
-    if (c.at_open && !c.at_candidates.empty()) {
+    if (at_open) {
         render_at_popup(r, ctx);
-    } else if (c.slash_open && !c.slash_matches.empty()) {
+    } else if (slash_open) {
         render_slash_popup(r, ctx);
+    }
+    // Control-bar hover tooltips when no popup/menu covers the composer.
+    const bool any_overlay = plus_open || at_open || slash_open ||
+                             ctx.state.model_picker_open || ctx.state.access_picker_open;
+    if (!any_overlay) {
+        const bool hov_ring = !ctx.context_ring_rect.empty() && ctx.context_ring_rect.contains(ctx.mouse);
+        const bool hov_lbl = !ctx.context_label_rect.empty() && ctx.context_label_rect.contains(ctx.mouse);
+        if (hov_ring || hov_lbl) {
+            const std::string spec = current_model_spec(ctx);
+            std::string ctx_harness = current_backend(ctx);
+            if (ctx_harness.empty() || ctx_harness == "native") {
+                const std::string prov = model_provider(spec);
+                if (!prov.empty()) ctx_harness = prov;
+            }
+            const uint64_t win_tok = ctx.state.cfg.effective_context_window(ctx_harness, spec);
+            auto rt = ctx.state.active_runtime();
+            const uint64_t used_tok = rt ? rt->usage.context() : 0;
+            const int pct = win_tok > 0 ? static_cast<int>(std::min<uint64_t>(100, std::llround(
+                                              static_cast<double>(used_tok) * 100.0 /
+                                              static_cast<double>(win_tok))))
+                                        : 0;
+            const std::string tip = format_tokens_compact(used_tok) + " / " +
+                                    format_tokens_compact(win_tok) + " (" + std::to_string(pct) +
+                                    "%) \u00b7 " +
+                                    tr(ctx.state, "Click to compact", "クリックで圧縮");
+            render_composer_tooltip(r, hov_ring ? ctx.context_ring_rect : ctx.context_label_rect,
+                                    bounds, tip);
+        } else if (ctx.hovered_effort_bar >= 0 && ctx.hovered_effort_bar < kEffortLevelCount &&
+                   !ctx.effort_bars_rect.empty()) {
+            const std::string tip = std::string(tr(ctx.state, "Effort: ", "推論強度: ")) +
+                                    effort_label(kEffortLevels[ctx.hovered_effort_bar]);
+            render_composer_tooltip(r, ctx.effort_bars_rect, bounds, tip);
+        }
     }
 }
 
@@ -2237,6 +2656,14 @@ void composer_apply_queued_edit(ChatCtx& ctx, const std::string& text) {
     c.clear_selection();
     c.clear_history_recall();
     c.focused = true;
+    update_popups(ctx);
+}
+
+void composer_apply_queued_edit(ChatCtx& ctx, const QueuedTurn& turn) {
+    if (!turn.text.empty()) composer_apply_queued_edit(ctx, turn.text);
+    for (const auto& image : turn.images) composer_add_image(ctx, image);
+    ctx.composer.clear_selection();
+    ctx.composer.focused = true;
     update_popups(ctx);
 }
 
@@ -2307,7 +2734,7 @@ bool composer_handle_text(ChatCtx& ctx, const InputEvent& ev) {
             return true;
         case InputEvent::Type::ImeMarkedText:
             c.marked = ev.text;
-            c.ime_active = true;
+            c.ime_active = !ev.text.empty();
             return true;
         case InputEvent::Type::ImeUnmark:
             if (c.ime_active && !c.marked.empty()) {
@@ -2536,7 +2963,8 @@ bool composer_handle_key(ChatCtx& ctx, const InputEvent& ev) {
                     return true;
                 }
                 if (auto recalled = ctx.state.recall_last_queued()) {
-                    c.text = std::move(*recalled);
+                    c.text = std::move(recalled->text);
+                    c.images = std::move(recalled->images);
                     c.cursor = c.text.size();
                     c.clear_selection();
                     c.clear_history_recall();
@@ -2596,8 +3024,10 @@ static bool apply_setting_command(ChatCtx& ctx, const std::string& cmd, const st
     AppState& st = ctx.state;
     if (cmd == "mode") {
         static const std::map<std::string, PermissionMode> kModes = {
-            {"ask", PermissionMode::Ask}, {"full", PermissionMode::Full}, {"plan", PermissionMode::Plan},
-            {"readonly", PermissionMode::ReadOnly}, {"read-only", PermissionMode::ReadOnly}};
+            {"ask", PermissionMode::Ask}, {"auto", PermissionMode::AutoApprove},
+            {"approve-for-me", PermissionMode::AutoApprove}, {"full", PermissionMode::Full},
+            {"plan", PermissionMode::Plan}, {"readonly", PermissionMode::ReadOnly},
+            {"read-only", PermissionMode::ReadOnly}};
         const auto it = kModes.find(lower_copy(value));
         if (it == kModes.end()) return false;  // the core command explains the usage
         st.set_active_mode(it->second);
@@ -2609,7 +3039,7 @@ static bool apply_setting_command(ChatCtx& ctx, const std::string& cmd, const st
         if (!reset && std::find(std::begin(kEffortLevels), std::end(kEffortLevels), level) == std::end(kEffortLevels))
             return false;
         st.set_active_effort(reset ? std::nullopt : std::optional<std::string>(level));
-        (void)st.cfg.save();
+        (void)st.save_config();
         return true;
     }
     if (cmd == "model" && st.cfg.backend_spec(value)) {
@@ -2635,6 +3065,7 @@ void composer_send(ChatCtx& ctx, FollowUp follow_up) {
         c.clear_selection();
         c.marked.clear();
         c.ime_active = false;
+        if (ctx.state.window) ctx.state.window->discard_ime_marked_text();
         c.at_open = false;
         c.slash_open = false;
         return;
@@ -2671,7 +3102,9 @@ void composer_send(ChatCtx& ctx, FollowUp follow_up) {
             c.clear_history_recall();
             c.at_open = false;
             c.slash_open = false;
+            c.marked.clear();
             c.ime_active = false;
+            if (ctx.state.window) ctx.state.window->discard_ime_marked_text();
         };
 
         // Settings the composer shows too: change them here so both stay in step.
@@ -2706,8 +3139,8 @@ void composer_send(ChatCtx& ctx, FollowUp follow_up) {
                 return;
             }
             // "/plan fix the tests" switches first and then sends the rest.
-            if (cmd == "plan" || cmd == "ask" || cmd == "full" || cmd == "readonly" || cmd == "new" ||
-                cmd == "clear") {
+            if (cmd == "plan" || cmd == "auto" || cmd == "ask" || cmd == "full" || cmd == "readonly" ||
+                cmd == "new" || cmd == "clear") {
                 run_slash_command(ctx, cmd);
                 send_text = trailing;
             }
@@ -2731,20 +3164,12 @@ void composer_send(ChatCtx& ctx, FollowUp follow_up) {
         // routes them to the agent, which runs them locally with no model call
         // and no persisted user message, so they must not be blocked here.
     }
-    // Steering is text-only: keep the draft when images are attached mid-turn
-    // (send_user_prompt rejects this combination on the active thread).
-    if (!c.images.empty() && ctx.state.route == RouteKind::Thread) {
-        if (auto rt = ctx.state.active_runtime(); rt && rt->running) {
-            ctx.state.push_toast("Turn in progress",
-                                 "Wait for the current turn to finish before sending images", true);
-            return;
-        }
-    }
     AppState& st = ctx.state;
     const bool on_draft_send = st.route != RouteKind::Thread ||
                                st.active_session_id.empty() ||
                                st.is_ephemeral_draft(st.active_session_id);
-    if (c.draft_use_worktree && on_draft_send && !side_chat_command &&
+    if (c.draft_use_worktree && on_draft_send && !st.is_temporary_draft(st.active_session_id) &&
+        !side_chat_command &&
         (goal_start_request || !AgentSession::is_slash_command(send_text)) &&
         !current_branch_chip_text(st).empty()) {
         const std::string wt_id = st.create_worktree_thread(st.active_cwd);
@@ -2765,6 +3190,9 @@ void composer_send(ChatCtx& ctx, FollowUp follow_up) {
         (void)st.create_new_thread(st.active_cwd);
         st.set_active_model(ctx.model_picker.pending);
     }
+    if (c.pending_debug_mode && !side_chat_command && !send_text.empty() && send_text.front() != '/') {
+        send_text = "[Debug mode: diagnose the root cause with minimal assumptions, inspect logs/state, and verify fixes.]\n\n" + send_text;
+    }
     // Pass a copy: c.text, c.images, selection and history-recall state stay
     // intact unless the submission is actually accepted.
     const bool accepted = goal_start_request
@@ -2780,10 +3208,12 @@ void composer_send(ChatCtx& ctx, FollowUp follow_up) {
     ensure_prompt_history(ctx, false);
     c.images.clear();
     c.text.clear();
+    ctx.drafts_by_session.erase(ctx.state.active_session_id);
     c.cursor = 0;
     c.clear_selection();
     c.marked.clear();
     c.ime_active = false;
+    if (ctx.state.window) ctx.state.window->discard_ime_marked_text();
     c.clear_history_recall();
     c.at_open = false;
     c.slash_open = false;
@@ -2819,6 +3249,10 @@ void run_slash_command(ChatCtx& ctx, const std::string& cmd) {
         st.set_active_mode(PermissionMode::Plan);
         return;
     }
+    if (cmd == "auto") {
+        st.set_active_mode(PermissionMode::AutoApprove);
+        return;
+    }
     if (cmd == "full") {
         st.set_active_mode(PermissionMode::Full);
         return;
@@ -2852,11 +3286,70 @@ void composer_focus_click(ChatCtx& ctx, Point pos) {
     if (c.visual_lines.empty()) return;
     if (pos.y < c.text_y - 6.f || pos.y > c.text_y + c.view_h + 6.f) return;  // focus only
     float ly = pos.y - c.text_y + c.scroll;
+    if (ly < 0.f) ly = 0.f;
     size_t li = static_cast<size_t>(ly / c.line_h);
     if (li >= c.visual_lines.size()) li = c.visual_lines.size() - 1;
     c.cursor = closest_offset_in_line(c, li, pos.x - c.text_x);
     c.clear_selection();
+    c.drag_selecting = true;
     update_popups(ctx);
+}
+
+void composer_drag_to(ChatCtx& ctx, Point pos) {
+    ComposerState& c = ctx.composer;
+    if (c.visual_lines.empty()) return;
+    float ly = pos.y - c.text_y + c.scroll;
+    if (ly < 0.f) ly = 0.f;
+    size_t li = static_cast<size_t>(ly / c.line_h);
+    if (li >= c.visual_lines.size()) li = c.visual_lines.size() - 1;
+    c.cursor = closest_offset_in_line(c, li, pos.x - c.text_x);
+    c.has_selection = (c.cursor != c.sel_anchor);
+}
+
+void composer_drag_end(ChatCtx& ctx) {
+    ctx.composer.drag_selecting = false;
+}
+
+namespace {
+
+bool word_break_char(char ch) {
+    const unsigned char u = static_cast<unsigned char>(ch);
+    if (u < 0x80) return std::isspace(u) || std::ispunct(u);
+    return false;  // non-ASCII (e.g. CJK) stays inside the word
+}
+
+}  // namespace
+
+void composer_select_word(ChatCtx& ctx, Point pos, bool whole_line) {
+    composer_focus_click(ctx, pos);
+    ComposerState& c = ctx.composer;
+    c.drag_selecting = false;
+    if (c.visual_lines.empty()) return;
+    float ly = pos.y - c.text_y + c.scroll;
+    if (ly < 0.f) ly = 0.f;
+    size_t li = static_cast<size_t>(ly / c.line_h);
+    if (li >= c.visual_lines.size()) li = c.visual_lines.size() - 1;
+    if (whole_line) {
+        const LineGeom& ln = c.visual_lines[li];
+        c.sel_anchor = ln.start;
+        c.cursor = ln.end;
+        c.has_selection = (c.cursor != c.sel_anchor);
+        return;
+    }
+    const std::string& text = c.text;
+    size_t a = c.cursor, b = c.cursor;
+    while (a > 0) {
+        const size_t prev = utf8_prev(text, a);
+        if (word_break_char(text[prev])) break;
+        a = prev;
+    }
+    while (b < text.size()) {
+        if (word_break_char(text[b])) break;
+        b = utf8_next(text, b);
+    }
+    c.sel_anchor = a;
+    c.cursor = b;
+    c.has_selection = (a != b);
 }
 
 void composer_accept_at(ChatCtx& ctx, const std::string& path) {
