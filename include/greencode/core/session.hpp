@@ -124,6 +124,10 @@ inline constexpr size_t kPromptStashLimit = 100;
 // stale temp files, quarantines an unloadable original with mode 0600, and
 // clamps over-limit files to the newest 100 entries. After a failed load, saves
 // for that path are refused until a later load succeeds.
+// Atomically replaces a file through a synced temp file beside it, keeping its
+// permissions. The previous contents survive any failure.
+bool replace_file_contents(const std::filesystem::path& path, std::string_view content);
+
 std::filesystem::path prompt_stash_path();
 Result<std::vector<PromptStashEntry>> load_prompt_stash();
 Result<void> save_prompt_stash(const std::vector<PromptStashEntry>& entries);

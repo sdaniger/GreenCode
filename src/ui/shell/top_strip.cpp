@@ -1605,6 +1605,7 @@ bool ShellView::handle_event(const InputEvent& ev, Size viewport) {
     // Inspector resize seam (centered on the main/inspector split).
     if (ev.type == InputEvent::Type::MouseDown && ev.button == 0 &&
         impl.hits.inspector_seam.contains(ev.pos)) {
+        if (st.right_tab == RightTab::Diff) st.review_wide = false;
         if (ev.click_count >= 2) {
             st.right_dock_width = metrics::INSPECTOR_DEFAULT_WIDTH;
         } else {
@@ -1958,7 +1959,9 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
                                     metrics::TEXT_UI_SM, fg, FontStyle::Ui, true);
             }
             const Rect close_rc{rc.right() - 20.f, rc.y + (rc.h - 14.f) * 0.5f, 14.f, 14.f};
-            if (active || hovered) {
+            if (st.unsaved_files.count(file) != 0 && !close_rc.contains(m)) {
+                r.push_quad(close_rc.inset(4.f), tk.foreground, 3.f);
+            } else if (active || hovered) {
                 r.draw_icon(IconId::Close, close_rc.inset(2.f),
                             close_rc.contains(m) ? tk.foreground : tk.text_tertiary);
             }

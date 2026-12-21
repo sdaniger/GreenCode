@@ -503,8 +503,24 @@ void render_edited_files_card(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& 
         ctx.add_hit_clipped(rev_btn, view, HitKind::EditedFilesReview, static_cast<uint32_t>(idx));
         rx = rev_btn.x - 14.f;
 
-        const char* undo_lbl = tr(ctx.state, "Undo", "元に戻す");
-        const float undo_tw = text_width(r, undo_lbl, 13.f, FontStyle::Ui);
+        const std::string title = is_ja(ctx.state)
+            ? std::to_string(t.edited_files.size()) + " 個のファイルを編集"
+            : (t.edited_files.size() == 1
+                   ? std::string("Edited 1 file")
+                   : "Edited " + std::to_string(t.edited_files.size()) + " files");
+        const std::string add_s = "+" + std::to_string(total_add);
+        const std::string del_s = total_del > 0 ? "-" + std::to_string(total_del) : std::string();
+        const float left_end = card.x + kEditedPadX + text_width(r, title, 13.5f, FontStyle::UiMedium) +
+                               12.f + text_width(r, add_s, 12.5f, FontStyle::Ui) + 6.f +
+                               text_width(r, del_s, 12.5f, FontStyle::Ui) + 12.f;
+
+        // A narrow chat (beside a wide review) keeps the icon and drops the word.
+        std::string undo_lbl = tr(ctx.state, "Undo", "元に戻す");
+        float undo_tw = text_width(r, undo_lbl, 13.f, FontStyle::Ui);
+        if (rx - undo_tw - 28.f < left_end) {
+            undo_lbl.clear();
+            undo_tw = 0.f;
+        }
         const float undo_w = undo_tw + 5.f + 13.f + 10.f;
         const Rect undo_btn{rx - undo_w, hcy - 14.f, undo_w, 28.f};
         const bool undo_hov = undo_btn.intersect(view).contains(ctx.mouse);
@@ -519,20 +535,14 @@ void render_edited_files_card(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& 
         rx = undo_btn.x - 8.f;
 
         // Left: title, then the totals on the same line.
-        const std::string title = is_ja(ctx.state)
-            ? std::to_string(t.edited_files.size()) + " 個のファイルを編集"
-            : (t.edited_files.size() == 1
-                   ? std::string("Edited 1 file")
-                   : "Edited " + std::to_string(t.edited_files.size()) + " files");
         float tx = card.x + kEditedPadX;
         draw_text(r, title, tx, hcy - nat_line_h(r, 13.5f, FontStyle::UiMedium) * 0.5f, 13.5f,
                   tk.foreground, FontStyle::UiMedium);
         tx += text_width(r, title, 13.5f, FontStyle::UiMedium) + 12.f;
         const float stat_y = hcy - nat_line_h(r, 12.5f, FontStyle::Ui) * 0.5f;
-        const std::string add_s = "+" + std::to_string(total_add);
         draw_text(r, add_s, tx, stat_y, 12.5f, add_fg, FontStyle::Ui);
         if (total_del > 0)
-            draw_text(r, "-" + std::to_string(total_del),
+            draw_text(r, del_s,
                       tx + text_width(r, add_s, 12.5f, FontStyle::Ui) + 6.f, stat_y, 12.5f, del_fg,
                       FontStyle::Ui);
 

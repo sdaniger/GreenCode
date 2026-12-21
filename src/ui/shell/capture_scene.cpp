@@ -73,6 +73,12 @@ void load_capture_scene(AppState& st, std::string_view scene) {
     reply.edited_files = {{"src/core/session.cpp", 38, 14, ""},
                           {"src/ui/shell/app_state.cpp", 9, 7, ""},
                           {"tests/session_tests.cpp", 45, 0, ""}};
+    if (scene == "review" || scene == "edit") {
+        rt->turns = {ask, reply};
+        if (scene == "review") st.open_review("src/core/session.cpp");
+        else st.open_preview_file(st.active_cwd / "src/core/session.cpp");
+        return;
+    }
     if (scene == "done" || scene == "failed") {
         rt->turns = {ask, reply};
         // Narrow captures keep the pane closed, as the app itself would.

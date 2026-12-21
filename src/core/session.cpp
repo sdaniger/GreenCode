@@ -339,6 +339,10 @@ bool write_string_to_file(const std::filesystem::path& path, std::string_view co
 
 }  // namespace
 
+bool replace_file_contents(const std::filesystem::path& path, std::string_view content) {
+    return write_string_to_file(path, content);
+}
+
 // ---------------------------------------------------------------------------
 // Persistent composer prompt stash
 // ---------------------------------------------------------------------------

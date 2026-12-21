@@ -86,6 +86,7 @@ inline constexpr uint64_t kUsageRefreshMs = 5000;
 // Sidebar (Synara proportions)
 // The chat and the right dock are separate plates resting on the window glass.
 inline constexpr float kPlateGap = 8.f;
+inline constexpr float kReviewChatWidth = 400.f;  // chat beside a wide review
 inline constexpr float kPlateRadius = 11.f;
 
 inline constexpr float kSidebarPadX = 10.f;
@@ -416,7 +417,12 @@ inline FrameLayout compute_layout(const AppState& st, Size viewport) {
                                        metrics::INSPECTOR_MAX_WIDTH);
         const float card_right = card_x + card_w;
         const float max_split = card_w - metrics::MAIN_CONTENT_MIN_WIDTH - kPlateGap;
-        if (max_split >= metrics::INSPECTOR_MIN_WIDTH) {
+        const float review_w = card_w - kReviewChatWidth - kPlateGap;
+        const bool wide_review = st.review_wide && st.right_tab == RightTab::Diff &&
+                                 review_w > metrics::INSPECTOR_DEFAULT_WIDTH;
+        if (wide_review) {
+            L.inspector = {card_right - review_w, card_y, review_w, card_h};
+        } else if (max_split >= metrics::INSPECTOR_MIN_WIDTH) {
             // Wide enough for a side-by-side split; the dock keeps at least its
             // usable min width (identical to the legacy behavior whenever the
             // legacy clamp stayed >= INSPECTOR_MIN_WIDTH).

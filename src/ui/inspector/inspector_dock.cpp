@@ -59,7 +59,7 @@ std::vector<std::pair<std::string, bool>> build_breadcrumb(const AppState& state
                 segments.emplace_back(parent_name, false);
             }
             segments.emplace_back(repo_name, false);
-            segments.emplace_back("Git Changes", true);
+            segments.emplace_back(tr(state, "Git changes", "Git の変更"), true);
             break;
         case RightTab::Terminal:
             if (!parent_name.empty()) {
@@ -244,6 +244,9 @@ struct InspectorDock::Impl {
     inspector::FilePreview file_preview;
 
     std::filesystem::path last_preview_path;
+    bool diff_shown = false;       // Review was on screen last frame
+    uint64_t diff_revision = 0;    // files_revision the diff was read at
+    Rect hit_save{};
     InspectorDock::MediaView media;
     Rect browser_area{};
     PlatformWindow::ScreenOverlay screen_ov{};
@@ -359,11 +362,13 @@ struct InspectorDock::Impl {
     }
 
     void sync_preview_from_state() {
+        if (!state.preview_file) last_preview_path.clear();
         if (state.preview_file && *state.preview_file != last_preview_path) {
             last_preview_path = *state.preview_file;
             file_preview.open_file(*state.preview_file);
             state.right_tab = RightTab::Preview;
         }
+        file_preview.show_line(std::exchange(state.preview_line, 0));
     }
 
     ~Impl() {
@@ -455,6 +460,10 @@ void InspectorDock::refresh() {
     impl_->source_control.refresh();
 }
 
+bool InspectorDock::editing() const {
+    return impl_->state.right_tab == RightTab::Preview && impl_->file_preview.capture_input();
+}
+
 bool InspectorDock::poll_terminal() {
     if (impl_->state.right_tab != RightTab::Terminal) return false;
     if (!impl_->state.right_dock_open) return false;
@@ -468,6 +477,7 @@ void InspectorDock::render(IRenderer& r, Rect bounds) {
     auto& impl = *impl_;
 
     impl.sync_preview_from_state();
+    impl.hit_save = Rect{};
     impl.media = {};
     impl.browser_area = {};
     impl.screen_ov = {};
@@ -503,11 +513,18 @@ void InspectorDock::render(IRenderer& r, Rect bounds) {
                 ? (kIconButtonSize + kButtonGap + open_pill_w)
                 : (kIconButtonSize * 2.f + kButtonGap * 2.f + kOpenPillWidth + kButtonGap);
 
+        // Save shows only while there is something to save.
+        const bool can_save = state.right_tab == RightTab::Preview && impl.file_preview.dirty();
+        const char* save_label = tr(state, "Save", "保存");
+        const float save_w = can_save
+            ? std::ceil(r.measure_text(save_label, metrics::TEXT_UI_SM, FontStyle::UiMedium).w) + 25.f
+            : 0.f;
+
         auto segments = build_breadcrumb(state, impl.cwd);
         float bx = bounds.x + 12.f;
         const float text_y = header.y + (kSubHeaderHeight - metrics::TEXT_UI_SM) * 0.5f - 1.f;
         const float max_breadcrumb_w =
-            std::max(0.f, bounds.w - 12.f - kRightMargin - buttons_w - 8.f);
+            std::max(0.f, bounds.w - 12.f - kRightMargin - buttons_w - 8.f - save_w);
 
         if (!segments.empty() && max_breadcrumb_w > 8.f) {
             const char* sep = "  >  ";
@@ -557,7 +574,7 @@ void InspectorDock::render(IRenderer& r, Rect bounds) {
                         {open_left.x + 8.f, open_left.y + (open_left.h - 13.f) * 0.5f, 13.f, 13.f},
                         th.foreground);
             if (!compact_header) {
-                r.push_clipped_text("Open",
+                r.push_clipped_text(tr(state, "Open", "開く"),
                                     {open_left.x + 25.f, open_left.y, open_left.w - 27.f, open_left.h},
                                     metrics::TEXT_UI_SM, th.foreground, FontStyle::UiMedium, true);
                 Rect pill_divider = {open_pill.right() - 24.f, open_pill.y + 6.f, 1.f,
@@ -595,8 +612,17 @@ void InspectorDock::render(IRenderer& r, Rect bounds) {
                          kIconSize, kIconSize},
                         th.text_secondary);
             impl.hit_refresh = refresh_btn;
+            if (can_save) {
+                const Rect save{refresh_btn.x - kButtonGap - save_w, open_pill.y, save_w, kOpenPillHeight};
+                r.push_quad(save, th.accent, kOpenPillRadius);
+                r.push_clipped_text(save_label, {save.x + 12.f, save.y, save_w - 24.f, save.h},
+                                    metrics::TEXT_UI_SM, th.on_accent(), FontStyle::UiMedium, true);
+                impl.hit_save = save;
+            }
         }
     }
+
+    impl.diff_shown = impl.diff_shown && state.right_tab == RightTab::Diff;
 
     // --- Active pane content ---
     if (!view_area.empty()) {
@@ -605,13 +631,20 @@ void InspectorDock::render(IRenderer& r, Rect bounds) {
                 impl.explorer.render(r, view_area);
                 break;
             case RightTab::Diff:
-                if (state.pending_diff_file.has_value()) {
-                    std::string target = std::move(*state.pending_diff_file);
-                    state.pending_diff_file.reset();
+                // Re-read when shown and after each turn or save, but never
+                // under a selection the user is about to act on.
+                if (state.pending_diff_file || !impl.diff_shown ||
+                    (impl.diff_revision != state.files_revision && !impl.diff_viewer.has_selection())) {
+                    impl.diff_revision = state.files_revision;
                     impl.diff_viewer.refresh();
-                    impl.diff_viewer.select_file(target);
                 }
                 impl.diff_viewer.render(r, view_area);
+                impl.diff_shown = true;
+                if (state.pending_diff_file) {
+                    // The first pass measured the cards; scroll there and draw again.
+                    impl.diff_viewer.select_file(*std::exchange(state.pending_diff_file, std::nullopt));
+                    impl.diff_viewer.render(r, view_area);
+                }
                 break;
             case RightTab::Terminal:
                 impl.terminal.render(r, view_area);
@@ -1175,7 +1208,8 @@ bool InspectorDock::handle_event(const InputEvent& ev, Rect bounds) {
                          : bounds;
 
     // A click outside the pane drops any preview/diff text selection or field focus.
-    if (ev.type == InputEvent::Type::MouseDown && ev.button == 0 && !view_area.contains(ev.pos)) {
+    if (ev.type == InputEvent::Type::MouseDown && ev.button == 0 && !view_area.contains(ev.pos) &&
+        !impl.hit_save.contains(ev.pos)) {
         impl.file_preview.unfocus();
         impl.diff_viewer.unfocus();
         impl.side_chat_input_focused = false;
@@ -1193,6 +1227,10 @@ bool InspectorDock::handle_event(const InputEvent& ev, Rect bounds) {
                             ev.type == InputEvent::Type::ImeUnmark);
     if (!is_key_ev && !header.empty() && header.contains(ev.pos)) {
         if (ev.type == InputEvent::Type::MouseDown && ev.button == 0) {
+            if (impl.hit_save.contains(ev.pos)) {
+                (void)impl.file_preview.save();
+                return true;
+            }
             if (impl.hit_refresh.contains(ev.pos)) {
                 impl.refresh_active_pane();
                 return true;
@@ -1228,8 +1266,7 @@ bool InspectorDock::handle_event(const InputEvent& ev, Rect bounds) {
                 if (ev.type == InputEvent::Type::MouseDown && ev.button == 0) {
                     for (const StatusHit& hit : impl.status_hits) {
                         if (!hit.rect.contains(ev.pos)) continue;
-                        if (!hit.file.empty()) state.pending_diff_file = hit.file;
-                        state.open_right_tab(RightTab::Diff);
+                        state.open_review(hit.file);
                         break;
                     }
                 }

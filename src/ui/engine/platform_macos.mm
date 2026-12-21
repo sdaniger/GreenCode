@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <malloc/malloc.h>
+#include <sstream>
 #include <string>
 #include <utility>
 
@@ -791,7 +792,9 @@ public:
     std::string browser_eval_js(std::string_view script) override;
     void show_screen_frame(const ScreenOverlay& overlay) override;
     void release_unused_memory() override;
+    void set_quit_guard(std::function<bool()> may_quit) override { may_quit_ = std::move(may_quit); }
     void quit() override;
+    bool running() const noexcept { return running_.load(std::memory_order_acquire); }
 
     bool handle_event(const InputEvent& event);
     void update_appearance(bool dark, GlassStyle glass = GlassStyle::Frosted);
@@ -831,6 +834,7 @@ private:
     std::function<bool(const InputEvent&)> on_event_;
     std::function<void()> on_tick_;
     std::atomic<bool> running_{false};
+    std::function<bool()> may_quit_;
     std::atomic<bool> needs_redraw_{true};
     bool valid_ = false;
     bool launched_ = false;
@@ -2152,8 +2156,9 @@ KeyCode key_code_for_event(NSEvent* event) {
 - (BOOL)windowShouldClose:(NSWindow*)sender {
     (void)sender;
     greencode::ui::MacPlatformWindow* owner = [self owner];
-    if (owner) owner->quit();
-    return YES;
+    if (!owner) return YES;
+    owner->quit();
+    return owner->running() ? NO : YES;
 }
 
 - (void)windowDidResize:(NSNotification*)notification {
@@ -2563,10 +2568,38 @@ void MacPlatformWindow::update_appearance(bool dark, GlassStyle glass) {
 // writes a PNG, then times scrolling frames. Used by scripts/ui_capture.sh.
 void MacPlatformWindow::run_capture(const char* path) {
     metal_renderer_->set_capture(true);
-    for (int i = 0; i < 30; ++i) {  // let polling and entrance fades settle
-        if (on_tick_) on_tick_();
-        render_frame();
-        [NSThread sleepForTimeInterval:0.02];
+    auto settle = [this] {  // let polling and entrance fades finish
+        for (int i = 0; i < 30; ++i) {
+            if (on_tick_) on_tick_();
+            render_frame();
+            [NSThread sleepForTimeInterval:0.02];
+        }
+    };
+    settle();
+    // GREENCODE_CAPTURE_INPUT: "x,y" clicks, "x,y>x,y" drags, "=text" types; ';' between.
+    if (const char* script = std::getenv("GREENCODE_CAPTURE_INPUT"); script && on_event_) {
+        std::istringstream steps(script);
+        for (std::string step; std::getline(steps, step, ';');) {
+            InputEvent ev{};
+            Point to{};
+            if (step.rfind('=', 0) == 0) {
+                ev.type = InputEvent::Type::TextInput;
+                ev.text = step.substr(1);
+                on_event_(ev);
+            } else if (const int n = std::sscanf(step.c_str(), "%f,%f>%f,%f", &ev.pos.x, &ev.pos.y,
+                                                 &to.x, &to.y); n >= 2) {
+                ev.type = InputEvent::Type::MouseDown;
+                on_event_(ev);
+                if (n == 4) {
+                    ev.type = InputEvent::Type::MouseMove;
+                    ev.pos = to;
+                    on_event_(ev);
+                }
+                ev.type = InputEvent::Type::MouseUp;
+                on_event_(ev);
+            }
+            settle();
+        }
     }
     const bool wrote = metal_renderer_->write_capture(path);
 
@@ -3160,6 +3193,10 @@ void MacPlatformWindow::release_unused_memory() {
 }
 
 void MacPlatformWindow::quit() {
+    if (may_quit_ && !may_quit_()) {
+        request_redraw();
+        return;
+    }
     running_ = false;
     GCMetalView* view = view_;
     NSApplication* application = NSApp;

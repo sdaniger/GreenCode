@@ -295,6 +295,7 @@ public:
 
     void set_cwd(const std::filesystem::path& cwd);
     void refresh();
+    bool has_selection() const;
     void select_file(std::string_view rel_path);
     void set_split_mode(bool split);
     bool split_mode() const;
@@ -348,7 +349,7 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// FilePreview: source code previewer with line numbers.
+// FilePreview: source viewer with line numbers and plain-text editing.
 // ---------------------------------------------------------------------------
 
 // Files the dock shows with a native image/video view instead of as text.
@@ -375,6 +376,12 @@ public:
     void set_cwd(const std::filesystem::path& cwd);
     MediaKind media() const;
     const std::filesystem::path& file() const;
+    void show_line(int line_1based);
+    std::string text() const;
+    bool dirty() const;
+    // Writes the edits. When the file changed on disk since it was read this
+    // writes nothing and shows a choice instead, unless `overwrite` is set.
+    bool save(bool overwrite = false);
 
     void render(IRenderer& r, Rect bounds);
     bool handle_event(const InputEvent& ev, Rect bounds);

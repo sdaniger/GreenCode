@@ -4461,6 +4461,12 @@ void AppState::open_right_tab(RightTab tab) {
     right_dock_open = true;
 }
 
+void AppState::open_review(const std::string& file) {
+    if (!file.empty()) pending_diff_file = file;
+    review_wide = true;
+    open_right_tab(RightTab::Diff);
+}
+
 void AppState::close_right_tab(RightTab tab) {
     auto it = std::find(open_right_tabs.begin(), open_right_tabs.end(), tab);
     if (it != open_right_tabs.end()) {
@@ -4486,18 +4492,42 @@ void AppState::close_right_tab(RightTab tab) {
     }
 }
 
-void AppState::open_preview_file(const std::filesystem::path& p) {
+void AppState::open_preview_file(const std::filesystem::path& p, int line) {
     if (std::find(open_files.begin(), open_files.end(), p) == open_files.end()) {
         open_files.push_back(p);
     }
     preview_file = p;
+    preview_line = line;
     right_dock_open = true;
     right_tab = RightTab::Preview;
+}
+
+bool AppState::confirm_discard(const std::filesystem::path& p) {
+    const uint64_t now = unix_time_ms();
+    if (discard_asked_ == p && now < discard_asked_until_ms_) return true;
+    discard_asked_ = p;
+    discard_asked_until_ms_ = now + shell::kToastLifetimeMs;
+    return false;
+}
+
+bool AppState::confirm_quit() {
+    if (unsaved_files.empty() || confirm_discard({})) return true;
+    push_toast(tr(*this, "Unsaved changes", "未保存の変更があります"),
+               tr(*this, "Quit again to discard them", "もう一度終了すると破棄します"));
+    return false;
 }
 
 void AppState::close_preview_file(const std::filesystem::path& p) {
     auto it = std::find(open_files.begin(), open_files.end(), p);
     if (it == open_files.end()) return;
+    if (unsaved_files.count(p) != 0) {
+        if (!confirm_discard(p)) {
+            push_toast(tr(*this, "Unsaved changes", "未保存の変更があります"),
+                       tr(*this, "Close again to discard them", "もう一度閉じると破棄します"));
+            return;
+        }
+        unsaved_files.erase(p);
+    }
     const size_t idx = static_cast<size_t>(it - open_files.begin());
     open_files.erase(it);
     if (preview_file != p) return;
@@ -4842,6 +4872,7 @@ bool AppState::poll_agent_events() {
                 }
                 case Event::Kind::Done: {
                     rt->running = false;
+                    ++files_revision;
                     if (!rt->turns.empty()) settle_answer(rt->turns.back());
                     if (rt->pending_permission) answer_pending_permission(*rt, Decision::Deny);
                     if (rt->pending_question) answer_pending_question(*rt, "");

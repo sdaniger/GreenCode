@@ -213,6 +213,7 @@ public:
     float sidebar_width = metrics::SIDEBAR_DEFAULT_WIDTH;
     bool right_dock_open = true;
     float right_dock_width = metrics::INSPECTOR_DEFAULT_WIDTH;
+    bool review_wide = false;  // Review takes the window and the chat narrows beside it
     RightTab right_tab = RightTab::Plan;  // the Status pane
     bool composer_has_text = false;       // then Send is the next action, not Review
 
@@ -250,12 +251,16 @@ public:
     std::vector<RightTab> open_right_tabs = {RightTab::Plan};
     std::vector<std::filesystem::path> open_files;
     std::optional<std::filesystem::path> preview_file;
+    int preview_line = 0;                           // 1-based line to show next, 0 = leave
+    std::set<std::filesystem::path> unsaved_files;  // edited in the dock, not yet on disk
+    uint64_t files_revision = 0;                    // bumped when a turn or a save changed files
     std::optional<std::string> pending_diff_file;
     // Cross-pane handoffs into ChatView composer (drained in ChatView::render).
     std::optional<std::string> pending_composer_insert;
     std::vector<ImageAttachment> pending_composer_images;
 
     void open_right_tab(RightTab tab);
+    void open_review(const std::string& file = "");  // wide, on `file` when given
     void close_right_tab(RightTab tab);
 
     void reload_sessions();
@@ -329,13 +334,21 @@ public:
 
     void push_toast(std::string title, std::string detail = "", bool is_error = false);
     void open_link(std::string_view url);
-    void open_preview_file(const std::filesystem::path& p);
+    void open_preview_file(const std::filesystem::path& p, int line = 0);
     void close_preview_file(const std::filesystem::path& p);
+    // False once per toast lifetime while edits are unsaved, so a second
+    // request within that time discards them.
+    bool confirm_quit();
 
     // Called on UI tick / event wakeup to drain events from active AgentSessions.
     // Returns true if UI state changed and needs redraw.
     bool poll_agent_events();
     bool any_running() const noexcept;
+
+private:
+    bool confirm_discard(const std::filesystem::path& p);
+    std::filesystem::path discard_asked_;
+    uint64_t discard_asked_until_ms_ = 0;
 };
 
 // A task thread of a parallel run. It is opened from the run itself, so thread
@@ -518,6 +531,7 @@ public:
     void render_overlays(IRenderer& r, Rect bounds);
     bool handle_event(const InputEvent& ev, Rect bounds);
     void focus_composer();
+    void blur_composer();
     void insert_text_into_composer(std::string_view text);
     // Appends without replacing a selection or an in-progress draft.
     void append_text_to_composer(std::string_view text);
@@ -544,6 +558,7 @@ public:
     void render(IRenderer& r, Rect bounds);
     bool handle_event(const InputEvent& ev, Rect bounds);
     bool poll_terminal();
+    bool editing() const;  // the file editor has the keyboard
 
     // Image/video shown in the last rendered frame (empty path = none); the
     // platform layer overlays a native view on `rect`.

@@ -818,6 +818,7 @@ int main(int argc, char* argv[]) {
 
     // --- Wire up callbacks ---
 
+    window->set_quit_guard([&state] { return state.confirm_quit(); });
     window->run(
         // on_render
         [&, layout](IRenderer& r, Size viewport) {
@@ -943,6 +944,9 @@ int main(int argc, char* argv[]) {
             if (!handled && state.right_dock_open &&
                 !layout->inspector_rect.empty()) {
                 handled = inspector.handle_event(ev, layout->inspector_rect);
+                // One caret at a time: the editor takes the keyboard from the chat.
+                if (ev.type == InputEvent::Type::MouseDown && inspector.editing())
+                    chat.blur_composer();
             }
 
             // 5. Main content (Chat or Routes). At narrow widths the inspector

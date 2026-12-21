@@ -671,6 +671,7 @@ const char* sf_symbol_name(IconId id) noexcept {
         case IconId::Refresh: return "sf:arrow.clockwise";
         case IconId::RotateCcw: return "sf:arrow.counterclockwise";
         case IconId::Undo: return "sf:arrow.uturn.backward";
+        case IconId::Expand: return "sf:arrow.up.left.and.arrow.down.right";
         case IconId::ExternalOpen: return "sf:arrow.up.forward.square";
         case IconId::Command: return "sf:command";
         case IconId::Layout:

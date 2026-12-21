@@ -15714,6 +15714,202 @@ TEST(status_pane_sums_changes_and_opens_review) {
     ASSERT_TRUE(file && all);
 }
 
+TEST(file_editor_edits_saves_and_never_overwrites_silently) {
+    TestHomeGuard home("gc_file_editor");
+    const fs::path file = home.dir / "a.txt";
+    const fs::path other = home.dir / "b.txt";
+    write_file(file, "one\r\n  two\r\nthree");  // CRLF, no final newline
+    write_file(other, "other\n");
+    fs::permissions(file, fs::perms::owner_all);
+    ui::AppState st(Config::defaults(), std::make_shared<SessionStore>(2), nullptr);
+    ui::inspector::FilePreview ed(st);
+    MockUiRenderer r;
+    const ui::Rect bounds{0.f, 0.f, 600.f, 300.f};
+    auto key = [&](ui::KeyCode k, bool cmd = false, bool shift = false, uint32_t ch = 0) {
+        ui::InputEvent ev;
+        ev.type = ui::InputEvent::Type::KeyDown;
+        ev.key = k;
+        ev.codepoint = ch;
+        ev.mods.cmd = cmd;
+        ev.mods.shift = shift;
+        return ed.handle_event(ev, bounds);
+    };
+    auto text = [&](const char* t, ui::InputEvent::Type type = ui::InputEvent::Type::TextInput) {
+        ui::InputEvent ev;
+        ev.type = type;
+        ev.text = t;
+        return ed.handle_event(ev, bounds);
+    };
+    auto click = [&](ui::Point p) {
+        ui::InputEvent ev;
+        ev.type = ui::InputEvent::Type::MouseDown;
+        ev.pos = p;
+        (void)ed.handle_event(ev, bounds);
+        ev.type = ui::InputEvent::Type::MouseUp;
+        return ed.handle_event(ev, bounds);
+    };
+    st.open_preview_file(file);
+    ed.open_file(file);
+    ed.render(r, bounds);
+    ASSERT_FALSE(text("x"));  // no keyboard until clicked
+    ASSERT_TRUE(click({580.f, 4.f + 18.f + 6.f}));  // end of line 2
+    ASSERT_TRUE(key(ui::KeyCode::Enter));           // keeps the indent
+    ASSERT_TRUE(text("n"));
+    ASSERT_TRUE(text("e"));
+    ASSERT_TRUE(text("日", ui::InputEvent::Type::ImeMarkedText));
+    ASSERT_EQ(ed.text(), "one\r\n  two\r\n  ne\r\nthree");  // composing is not text yet
+    ASSERT_TRUE(text("日本"));
+    ASSERT_EQ(ed.text(), "one\r\n  two\r\n  ne日本\r\nthree");
+    ASSERT_TRUE(key(ui::KeyCode::Backspace));  // one whole character
+    ASSERT_EQ(ed.text(), "one\r\n  two\r\n  ne日\r\nthree");
+    ASSERT_TRUE(ed.dirty() && st.unsaved_files.count(file) == 1);
+    for (int i = 0; i < 6; ++i) (void)key(ui::KeyCode::Char, true, false, 'z');
+    ASSERT_EQ(ed.text(), "one\r\n  two\r\nthree");
+    ASSERT_FALSE(ed.dirty());  // undone back to what is on disk
+    for (int i = 0; i < 6; ++i) (void)key(ui::KeyCode::Char, true, true, 'z');
+    ASSERT_EQ(ed.text(), "one\r\n  two\r\n  ne日\r\nthree");
+
+    // Unsaved text survives a visit to another file and a refresh.
+    ed.open_file(other);
+    ASSERT_EQ(ed.text(), "other\n");
+    ed.open_file(file);
+    ed.open_file(file);
+    ASSERT_EQ(ed.text(), "one\r\n  two\r\n  ne日\r\nthree");
+    ed.render(r, bounds);
+    (void)click({580.f, 10.f});
+    ASSERT_TRUE(key(ui::KeyCode::Char, true, false, 's'));
+    ASSERT_EQ(read_file(file), "one\r\n  two\r\n  ne日\r\nthree");
+    ASSERT_TRUE(fs::status(file).permissions() == fs::perms::owner_all);
+    ASSERT_TRUE(st.unsaved_files.empty());
+    const uint64_t saved_revision = st.files_revision;
+    ASSERT_TRUE(saved_revision > 0);
+
+    // Someone else writes the file: clean text follows, edited text asks first.
+    write_file(file, "theirs, longer than before\n");
+    ed.render(r, bounds);
+    ASSERT_EQ(ed.text(), "theirs, longer than before\n");
+    (void)click({580.f, 10.f});
+    (void)text("!");
+    write_file(file, "again\n");
+    ASSERT_FALSE(ed.save());
+    ASSERT_EQ(read_file(file), "again\n");
+    r.clear_frame();
+    ed.render(r, bounds);
+    ASSERT_TRUE(r.box_of("Keep mine").has_value() && r.box_of("Load theirs").has_value());
+    ASSERT_TRUE(ed.save(/*overwrite=*/true));
+    ASSERT_EQ(read_file(file), "theirs, longer than before!\n");
+
+    // A link is written through, not replaced.
+    const fs::path link = home.dir / "link.txt";
+    fs::create_symlink(file, link);
+    ed.open_file(link);
+    ed.render(r, bounds);
+    (void)click({580.f, 10.f});
+    (void)text("?");
+    ASSERT_TRUE(ed.save());
+    ASSERT_TRUE(fs::is_symlink(link));
+    ASSERT_EQ(read_file(file), "theirs, longer than before!?\n");
+
+    // Closing or quitting with edits needs a second go.
+    ed.open_file(file);
+    ed.render(r, bounds);
+    (void)click({580.f, 10.f});
+    (void)text("z");
+    ASSERT_FALSE(st.confirm_quit());
+    ASSERT_TRUE(st.confirm_quit());
+    st.close_preview_file(file);
+    ASSERT_EQ(st.open_files.size(), size_t{1});
+    st.close_preview_file(file);
+    ASSERT_TRUE(st.open_files.empty() && st.unsaved_files.empty());
+    ed.open_file(file);
+    ASSERT_EQ(ed.text(), "theirs, longer than before!?\n");  // discarded, as asked
+}
+
+TEST(review_lines_become_a_fix_request) {
+    TestHomeGuard home("gc_review_lines");
+    const fs::path repo = home.dir / "repo";
+    fs::create_directories(repo);
+    ASSERT_EQ(git::run_command(repo, {"git", "init"}).exit_code, 0);
+    ASSERT_EQ(git::run_command(repo, {"git", "config", "user.email", "t@example.com"}).exit_code, 0);
+    ASSERT_EQ(git::run_command(repo, {"git", "config", "user.name", "Test"}).exit_code, 0);
+    write_file(repo / "a.txt", "top\nold one\nold two\nend\n");
+    ASSERT_EQ(git::run_command(repo, {"git", "add", "."}).exit_code, 0);
+    ASSERT_EQ(git::run_command(repo, {"git", "commit", "-m", "init"}).exit_code, 0);
+    write_file(repo / "a.txt", "top\nnew one\nnew two\nend\n");
+
+    Config cfg = Config::defaults();
+    cfg.ui_language = "en";
+    ui::AppState st(cfg, std::make_shared<SessionStore>(2), nullptr);
+    st.active_cwd = repo;
+    ui::InspectorDock dock(st);
+    st.open_review("a.txt");
+    ASSERT_TRUE(st.review_wide);
+    MockUiRenderer r;
+    r.vp = {1440.f, 900.f};
+    // A wide review leaves the chat its narrow column; leaving Review restores it.
+    const auto wide = ui::shell::compute_layout(st, r.vp);
+    ASSERT_TRUE(std::fabs(wide.main.w - ui::shell::kReviewChatWidth) < 0.5f);
+    ASSERT_FALSE(wide.inspector_overlay);
+    st.right_tab = ui::RightTab::Plan;
+    ASSERT_TRUE(std::fabs(ui::shell::compute_layout(st, r.vp).inspector.w - st.right_dock_width) < 0.5f);
+    st.right_tab = ui::RightTab::Diff;
+
+    const ui::Rect bounds = wide.inspector;
+    auto send = [&](ui::InputEvent::Type type, ui::Point p, ui::KeyCode k = ui::KeyCode::Unknown) {
+        ui::InputEvent ev;
+        ev.type = type;
+        ev.pos = p;
+        ev.key = k;
+        return dock.handle_event(ev, bounds);
+    };
+    auto mid = [](ui::Rect b) { return ui::Point{b.x + 6.f, b.y + b.h * 0.5f}; };
+    auto draw = [&] {
+        r.clear_frame();
+        dock.render(r, bounds);
+    };
+    auto pick = [&] {  // drag over both changed rows
+        draw();
+        const auto a = r.box_of("new one"), b = r.box_of("new two");
+        if (!a || !b) return false;
+        (void)send(ui::InputEvent::Type::MouseDown, mid(*a));
+        (void)send(ui::InputEvent::Type::MouseMove, mid(*b));
+        (void)send(ui::InputEvent::Type::MouseUp, mid(*b));
+        draw();
+        return r.box_of("Request fix").has_value() && r.box_of("Lines 2-3").has_value();
+    };
+    ASSERT_TRUE(pick());
+    ASSERT_TRUE(send(ui::InputEvent::Type::MouseDown, mid(*r.box_of("Request fix"))));
+    ASSERT_EQ(st.pending_composer_insert.value_or(""),
+              "`a.txt:2-3`\n```diff\n-old one\n-old two\n+new one\n+new two\n```\n");
+    draw();
+    ASSERT_FALSE(r.box_of("Request fix").has_value());
+
+    // Edit opens the file at the line; Escape drops the selection, then the width.
+    ASSERT_TRUE(pick());
+    ASSERT_TRUE(send(ui::InputEvent::Type::MouseDown, mid(*r.box_of("Edit"))));
+    ASSERT_TRUE(st.right_tab == ui::RightTab::Preview);
+    ASSERT_EQ(st.preview_line, 2);
+    draw();
+    st.right_tab = ui::RightTab::Diff;
+    ASSERT_TRUE(pick());
+    ASSERT_TRUE(send(ui::InputEvent::Type::KeyDown, {}, ui::KeyCode::Escape));
+    ASSERT_TRUE(st.review_wide);
+    ASSERT_TRUE(send(ui::InputEvent::Type::KeyDown, {}, ui::KeyCode::Escape));
+    ASSERT_FALSE(st.review_wide);
+
+    // Files in a new folder are reviewed one by one, not as a bare folder name.
+    fs::create_directories(repo / "fresh/deep");
+    write_file(repo / "fresh/deep/new.txt", "brand new line\n");
+
+    // A finished turn re-reads the files.
+    write_file(repo / "a.txt", "top\nnewer\nend\n");
+    ++st.files_revision;
+    draw();
+    ASSERT_TRUE(r.has_text_containing("newer"));
+    ASSERT_TRUE(r.has_text_containing("fresh/deep/new.txt"));
+    ASSERT_TRUE(r.has_text_containing("brand new line"));
+}
+
 TEST(run_tasks_stay_out_of_thread_lists) {
     TestHomeGuard home("gc_run_tasks");
     ui::AppState st(Config::defaults(), std::make_shared<SessionStore>(2), nullptr);

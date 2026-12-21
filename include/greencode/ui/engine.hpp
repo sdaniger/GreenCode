@@ -426,6 +426,7 @@ enum class IconId : uint16_t {
     Code,
     DiffBadge,
     Undo,
+    Expand,
 };
 
 enum class CursorStyle : uint8_t {
@@ -712,6 +713,8 @@ public:
     virtual void show_screen_frame(const ScreenOverlay& /*overlay*/) {}
 
     virtual void release_unused_memory() = 0;
+    // Asked before every quit; returning false keeps the app running.
+    virtual void set_quit_guard(std::function<bool()> /*may_quit*/) {}
     virtual void quit() = 0;
 };
 

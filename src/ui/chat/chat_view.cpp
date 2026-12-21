@@ -72,8 +72,7 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             return true;
         }
         case HitKind::EditedFilesReview:
-            if (!hit.payload.empty()) st.pending_diff_file = hit.payload;
-            st.open_right_tab(RightTab::Diff);
+            st.open_review(hit.payload);
             return true;
         case HitKind::EditedFilesUndo:
             st.undo_turn_edits(hit.a);
@@ -1165,6 +1164,10 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
 
 void ChatView::focus_composer() {
     impl_->ctx.composer.focused = true;
+}
+
+void ChatView::blur_composer() {
+    impl_->ctx.composer.focused = false;
 }
 
 void ChatView::insert_text_into_composer(std::string_view text) {

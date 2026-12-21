@@ -505,6 +505,11 @@ void draw_icon(IRenderer& renderer, IconId id, Rect bounds, Color color, float p
                           {0.80f, 0.55f}, {0.75f, 0.68f}, {0.62f, 0.74f},
                           {0.34f, 0.74f}}, 0.90f);
             break;
+        case IconId::Expand:
+            pen.polyline({{0.20f, 0.44f}, {0.20f, 0.20f}, {0.44f, 0.20f}}, 0.90f);
+            pen.polyline({{0.80f, 0.56f}, {0.80f, 0.80f}, {0.56f, 0.80f}}, 0.90f);
+            pen.line(0.20f, 0.20f, 0.80f, 0.80f, 0.90f);
+            break;
     }
 }
 

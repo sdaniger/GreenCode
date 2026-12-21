@@ -1,10 +1,12 @@
 #include "internal.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <set>
 #include <sstream>
 
 #include "../shell/internal.hpp"
@@ -70,7 +72,7 @@ Color status_color(char ch, const Theme& th) {
         case 'M': return th.warning;
         case 'A': return th.success;
         case 'D': return th.destructive;
-        case '?': return th.purple;
+        case '?': return th.success;  // a new file
         default: return th.text_tertiary;
     }
 }
@@ -273,7 +275,6 @@ struct DiffViewer::Impl {
     bool focused = false;
     bool selecting = false;
     bool has_selection = false;
-    std::string sel_text_cache;
 
     // Toolbar & dynamic hits
     Rect hit_summary{};
@@ -297,13 +298,24 @@ struct DiffViewer::Impl {
         int count = 0;
     };
     std::vector<GapHit> hit_gaps;
-    struct CommentHit {
+    struct RowHit {
         Rect rc;
         std::string path;
-        int line = 0;
-        std::string text;
+        int row = 0;
     };
-    std::vector<CommentHit> hit_comments;
+    std::vector<RowHit> hit_rows;  // code rows on screen
+    // Selected rows: indices into the card's split_rows or lines, whichever
+    // the last frame drew (`split_drawn`).
+    std::string sel_path;
+    int sel_anchor = 0;
+    int sel_cursor = 0;
+    bool split_drawn = true;
+    bool chat_covered = false;  // the dock floats over the composer
+    Rect hit_wide{};
+    Rect hit_request{};
+    Rect hit_copy{};
+    Rect hit_edit{};
+    std::vector<std::pair<Rect, std::string>> hit_open_files;
     std::vector<float> hunk_y_positions;
 
     explicit Impl(AppState& s) : state(s) {}
@@ -311,7 +323,6 @@ struct DiffViewer::Impl {
     void clear_selection() {
         has_selection = false;
         selecting = false;
-        sel_text_cache.clear();
     }
 
     FileCard* find_card(std::string_view path) {
@@ -329,6 +340,10 @@ struct DiffViewer::Impl {
     }
 
     void do_refresh() {
+        std::set<std::string> folded;
+        for (const auto& c : cards)
+            if (c.collapsed) folded.insert(c.path);
+        clear_selection();  // row indices are about to change
         cards.clear();
         is_partial = false;
         if (cwd.empty()) {
@@ -358,6 +373,7 @@ struct DiffViewer::Impl {
             card.deletions = del;
             card.lines = parse_unified_diff_lines(raw_diff);
             card.split_rows = build_split_rows(card.lines);
+            card.collapsed = folded.count(path) != 0;
             cards.push_back(std::move(card));
         };
 
@@ -392,9 +408,31 @@ struct DiffViewer::Impl {
             }
         } else {
             const bool staged_only = (scope == DiffScope::Staged);
+            // git names a new folder once; review needs the files inside it.
+            std::vector<git::GitFileChange> files;
             for (const auto& f : status.files) {
+                if (!f.untracked || f.path.empty() || f.path.back() != '/') {
+                    files.push_back(f);
+                    continue;
+                }
+                const auto listed = git::run_command(
+                    cwd, {"git", "ls-files", "-z", "--others", "--exclude-standard", "--", f.path});
+                std::istringstream names(listed.stdout_str);
+                for (std::string name; std::getline(names, name, '\0');) {
+                    if (name.empty() || name.back() == '/') continue;  // a nested repository
+                    if (!load_all && files.size() >= kPartialFileLimit) {
+                        is_partial = true;
+                        break;
+                    }
+                    git::GitFileChange inner = f;
+                    inner.path = name;
+                    files.push_back(std::move(inner));
+                }
+            }
+            for (const auto& f : files) {
                 if (staged_only && (f.untracked || f.index_status == ' ')) continue;
                 std::string raw;
+                int added = f.additions;
                 if (f.untracked && !staged_only) {
                     // Synthesize an added-file diff from disk.
                     std::ifstream in(cwd / f.path);
@@ -402,12 +440,20 @@ struct DiffViewer::Impl {
                     int ln = 0;
                     std::string line;
                     std::string body;
-                    while (std::getline(in, line) && ln < 400) {
+                    bool binary = false;
+                    while (std::getline(in, line)) {
+                        if (!load_all && ln >= 400) {
+                            is_partial = true;
+                            break;
+                        }
+                        binary = binary || line.find('\0') != std::string::npos;
                         if (!line.empty() && line.back() == '\r') line.pop_back();
                         body += "+" + line + "\n";
                         ++ln;
                     }
-                    oss << "@@ -0,0 +1," << ln << " @@\n" << body;
+                    if (binary) oss << "Binary files differ\n";
+                    else oss << "@@ -0,0 +1," << ln << " @@\n" << body;
+                    added = binary ? 0 : ln;
                     raw = oss.str();
                 } else {
                     auto dr = git::diff(cwd, f.path, staged_only);
@@ -415,7 +461,7 @@ struct DiffViewer::Impl {
                 }
                 const char sc = staged_only ? f.index_status
                                             : (f.untracked ? '?' : (f.worktree_status != ' ' ? f.worktree_status : f.index_status));
-                add_card(f.path, sc, f.additions, f.deletions, raw);
+                add_card(f.path, sc, added, f.deletions, raw);
             }
         }
 
@@ -425,6 +471,7 @@ struct DiffViewer::Impl {
     }
 
     void expand_gap_in_card(std::string_view rel_path, int gap_start, int gap_count) {
+        clear_selection();
         FileCard* card = find_card(rel_path);
         if (!card || gap_count <= 0) return;
         const auto file_lines = read_file_lines_range(cwd / std::string(rel_path), gap_start, gap_count);
@@ -461,16 +508,160 @@ struct DiffViewer::Impl {
         }
     }
 
-    void queue_review_comment(const std::string& path, int line, const std::string& text) {
-        std::string snippet = "Review comment on `" + path;
-        if (line > 0) snippet += ":" + std::to_string(line);
-        snippet += "`:\n> " + text + "\n";
-        if (state.pending_composer_insert && !state.pending_composer_insert->empty()) {
-            *state.pending_composer_insert += "\n" + snippet;
+    struct Picked {
+        std::vector<std::string> diff;  // "+", "-" or " " in front
+        std::vector<std::string> code;  // the new side, or the old one for pure removals
+        int first = 0;
+        int last = 0;
+        bool old_side = false;  // only removed lines, so the numbers are the old ones
+    };
+
+    Picked picked() const {
+        Picked out;
+        const FileCard* card = has_selection ? find_card(sel_path) : nullptr;
+        if (!card) return out;
+        const size_t lo = static_cast<size_t>(std::min(sel_anchor, sel_cursor));
+        const size_t hi = static_cast<size_t>(std::max(sel_anchor, sel_cursor));
+        std::vector<std::string> removed, added, old_code;
+        int old_first = 0, old_last = 0;
+        auto flush = [&] {  // a changed block reads as all removals, then all additions
+            for (auto& l : removed) out.diff.push_back("-" + l);
+            for (auto& l : added) out.diff.push_back("+" + l);
+            removed.clear();
+            added.clear();
+        };
+        auto take = [&](bool has_old, int old_no, const std::string& left, bool has_new, int new_no,
+                        const std::string& right) {
+            if (has_old && has_new && left == right) {
+                flush();
+                out.diff.push_back(" " + left);
+            } else {
+                if (has_old) removed.push_back(left);
+                if (has_new) added.push_back(right);
+            }
+            if (has_old) {
+                old_code.push_back(left);
+                if (old_first == 0) old_first = old_no;
+                old_last = old_no;
+            }
+            if (has_new) {
+                out.code.push_back(right);
+                if (out.first == 0) out.first = new_no;
+                out.last = new_no;
+            }
+        };
+        if (split_drawn) {
+            for (size_t i = lo; i <= hi && i < card->split_rows.size(); ++i) {
+                const SplitRow& row = card->split_rows[i];
+                if (row.old_line == 0 && row.new_line == 0) continue;  // hunk, meta, gap
+                take(row.old_line > 0, row.old_line, row.left, row.new_line > 0, row.new_line, row.right);
+            }
         } else {
-            state.pending_composer_insert = snippet;
+            for (size_t i = lo; i <= hi && i < card->lines.size(); ++i) {
+                const DiffLine& l = card->lines[i];
+                if (l.old_lineno == 0 && l.new_lineno == 0) continue;
+                take(l.old_lineno > 0, l.old_lineno, l.text, l.new_lineno > 0, l.new_lineno, l.text);
+            }
         }
-        state.push_toast(tr(state, "Added review comment to composer", "レビューコメントをコンポーザーに追加しました"));
+        flush();
+        if (out.code.empty()) {
+            out.code = std::move(old_code);
+            out.first = old_first;
+            out.last = old_last;
+            out.old_side = true;
+        }
+        return out;
+    }
+
+    // Puts the selected lines in the composer and hands it the keyboard, so
+    // the request itself is typed (and edited, and stacked) there.
+    void request_fix() {
+        const Picked p = picked();
+        if (p.diff.empty()) return;
+        std::string text = "`" + sel_path + ":" + std::to_string(p.first);
+        if (p.last > p.first) text += "-" + std::to_string(p.last);
+        text += "`";
+        if (p.old_side) text += " (removed lines)";
+        text += "\n";
+        // The agent can open the file; past this size a quote only fills the composer.
+        constexpr size_t kMaxQuotedLines = 40;
+        if (p.diff.size() <= kMaxQuotedLines) {
+            std::string fence = "```";
+            for (const auto& l : p.diff)
+                while (l.find(fence) != std::string::npos) fence += '`';
+            text += fence + "diff\n";
+            for (const auto& l : p.diff) text += l + "\n";
+            text += fence + "\n";
+        }
+        if (state.pending_composer_insert && !state.pending_composer_insert->empty())
+            *state.pending_composer_insert += "\n" + text;
+        else
+            state.pending_composer_insert = std::move(text);
+        clear_selection();
+        focused = false;
+        find_focused = false;
+        if (chat_covered) state.right_dock_open = false;
+    }
+
+    void copy_selection() {
+        std::string text;
+        for (const auto& l : picked().code) text += l + "\n";
+        if (!text.empty() && state.window) state.window->clipboard_set(text);
+    }
+
+    void open_in_editor(const std::string& path, int line) {
+        std::error_code ec;
+        const auto file = (cwd / path).lexically_normal();
+        if (std::filesystem::is_regular_file(file, ec)) state.open_preview_file(file, line);
+    }
+
+    // Registers a code row and paints its hover and selection.
+    void code_row(IRenderer& r, const Rect& row, const std::string& path, int index) {
+        hit_rows.push_back({row, path, index});
+        const Theme& th = r.theme();
+        if (has_selection && path == sel_path && index >= std::min(sel_anchor, sel_cursor) &&
+            index <= std::max(sel_anchor, sel_cursor)) {
+            r.push_quad(row, th.accent.with_alpha(0.20f));
+        } else if (!selecting && row.contains(mouse)) {
+            r.push_quad(row, th.list_hover);
+        }
+    }
+
+    void draw_selection_bar(IRenderer& r, const Rect& body, float bottom) {
+        const Theme& th = r.theme();
+        const Picked p = picked();
+        if (p.diff.empty()) return;
+        std::string range = std::to_string(p.first);
+        if (p.last > p.first) range += "-" + std::to_string(p.last);
+        const std::string where = is_ja(state) ? range + " 行" : (p.last > p.first ? "Lines " : "Line ") + range;
+        const char* labels[] = {tr(state, "Copy", "コピー"), tr(state, "Edit", "編集"),
+                                tr(state, "Request fix", "修正を依頼")};
+        Rect* hits[] = {&hit_copy, &hit_edit, &hit_request};
+        auto width = [&](std::string_view s) {
+            return std::ceil(r.measure_text(s, metrics::TEXT_UI_XS, FontStyle::UiMedium).w) + 1.f;
+        };
+        const float where_w = width(where);
+        float w = 12.f + where_w + 8.f + 6.f;
+        for (const char* l : labels) w += width(l) + 20.f + 4.f;
+        const float h = 34.f;
+        const Rect bar{std::max(body.x + 6.f, body.right() - w - 14.f),
+                       std::clamp(bottom + 5.f, body.y + 6.f, std::max(body.y + 6.f, body.bottom() - h - 8.f)),
+                       w, h};
+        r.push_quad(bar, th.popover_bg, 8.f, 1.f, th.popover_border, 10.f);
+        r.push_clipped_text(where, {bar.x + 12.f, bar.y, where_w, h}, metrics::TEXT_UI_XS,
+                            th.text_secondary, FontStyle::UiMedium, true);
+        float x = bar.x + 12.f + where_w + 8.f;
+        for (int i = 0; i < 3; ++i) {
+            const float bw = width(labels[i]) + 20.f;
+            const Rect rc{x, bar.y + 5.f, bw, h - 10.f};
+            const bool main = i == 2;
+            if (main) r.push_quad(rc, th.accent, 6.f);
+            else if (rc.contains(mouse)) r.push_quad(rc, th.list_hover, 6.f);
+            r.push_clipped_text(labels[i], {rc.x + 10.f, rc.y, bw - 20.f, rc.h}, metrics::TEXT_UI_XS,
+                                main ? th.on_accent() : th.foreground, FontStyle::UiMedium, true);
+            *hits[i] = rc;
+            x = rc.right() + 4.f;
+        }
     }
 };
 
@@ -487,6 +678,7 @@ void DiffViewer::set_cwd(const std::filesystem::path& cwd) {
 }
 
 void DiffViewer::refresh() { impl_->do_refresh(); }
+bool DiffViewer::has_selection() const { return impl_->has_selection; }
 
 void DiffViewer::select_file(std::string_view rel_path) {
     impl_->selected_file = std::string(rel_path);
@@ -569,14 +761,16 @@ void DiffViewer::render(IRenderer& r, Rect bounds) {
     impl.hit_scope_rows.clear();
     impl.hit_card_headers.clear();
     impl.hit_gaps.clear();
-    impl.hit_comments.clear();
+    impl.hit_rows.clear();
+    impl.hit_open_files.clear();
+    impl.hit_wide = impl.hit_request = impl.hit_copy = impl.hit_edit = Rect{};
+    impl.chat_covered = shell::compute_layout(st, r.viewport()).inspector_overlay;
     impl.hunk_y_positions.clear();
 
     float y = bounds.y;
     // --- Toolbar ---
     const Rect tb{bounds.x, y, bounds.w, kToolbarH};
     y += kToolbarH;
-    r.push_quad(tb, th.chat_surface_bg);
     r.push_quad({tb.x, tb.bottom() - 1.f, tb.w, 1.f}, th.surface_divider);
 
     int total_add = 0, total_del = 0;
@@ -597,7 +791,7 @@ void DiffViewer::render(IRenderer& r, Rect bounds) {
     impl.hit_summary = {tb.x + 8.f, tb.y + 5.f, sum_w, 24.f};
     r.push_quad(impl.hit_summary,
                 impl.jumper_open ? th.list_active : (impl.hit_summary.contains(impl.mouse) ? th.list_hover : th.btn_secondary_bg),
-                12.f, 1.f, th.border);
+                7.f);
     r.push_clip({impl.hit_summary.x + 6.f, impl.hit_summary.y, std::max(0.f, sum_w - 22.f), 24.f});
     float sx = impl.hit_summary.x + 8.f;
     const float sy_mid = impl.hit_summary.y + (24.f - r.line_height(metrics::TEXT_UI_XS, FontStyle::UiMedium)) * 0.5f;
@@ -618,30 +812,31 @@ void DiffViewer::render(IRenderer& r, Rect bounds) {
     float rx = tb.right() - 8.f;
     const char* sc_lbl = scope_label(st, impl.scope);
     const float sc_w = std::min(104.f, r.measure_text(sc_lbl, metrics::TEXT_UI_XS, FontStyle::Ui).w + 22.f);
-    if (rx - sc_w > impl.hit_summary.right() + 132.f) {
+    if (rx - sc_w > impl.hit_summary.right() + 158.f) {
         impl.hit_scope = {rx - sc_w, tb.y + 5.f, sc_w, 24.f};
         r.push_quad(impl.hit_scope, impl.scope_open ? th.list_active : th.btn_secondary_bg,
-                    12.f, 1.f, th.border);
+                    7.f);
         r.push_clipped_text(sc_lbl, {impl.hit_scope.x + 8.f, impl.hit_scope.y, sc_w - 20.f, 24.f},
                             metrics::TEXT_UI_XS, th.text_secondary, FontStyle::Ui, true);
         r.draw_icon(IconId::ChevronDown, {impl.hit_scope.right() - 14.f, impl.hit_scope.y + 7.f, 10.f, 10.f},
                     th.text_tertiary);
         rx = impl.hit_scope.x - 6.f;
     }
+    const int group_buttons = impl.chat_covered ? 5 : 6;  // no room to widen into
     constexpr float kGrpBtnW = 24.f;
     constexpr float kGrpBtnGap = 2.f;
     constexpr float kGrpPad = 3.f;
-    const float grp_w = 5.f * kGrpBtnW + 4.f * kGrpBtnGap + 2.f * kGrpPad;
+    const float grp_w = static_cast<float>(group_buttons) * kGrpBtnW +
+                        static_cast<float>(group_buttons - 1) * kGrpBtnGap + 2.f * kGrpPad;
     const Rect grp_pill{rx - grp_w, tb.y + 5.f, grp_w, 24.f};
-    r.push_quad(grp_pill, th.btn_secondary_bg, 12.f, 1.f, th.border);
     float gx = grp_pill.x + kGrpPad;
     auto icon_btn = [&](IconId icon, bool active, Rect& out) {
         out = {gx, grp_pill.y + 2.f, kGrpBtnW, 20.f};
         const bool hov = out.contains(impl.mouse);
-        if (active) r.push_quad(out, th.accent.with_alpha(0.18f), 9.f);
-        else if (hov) r.push_quad(out, th.list_hover, 9.f);
+        if (active) r.push_quad(out, th.list_active, 6.f);
+        else if (hov) r.push_quad(out, th.list_hover, 6.f);
         r.draw_icon(icon, {out.x + 5.f, out.y + 3.f, 14.f, 14.f},
-                    active ? th.accent : (hov ? th.foreground : th.text_secondary));
+                    active ? th.foreground : (hov ? th.foreground : th.text_secondary));
         gx = out.right() + kGrpBtnGap;
     };
     icon_btn(IconId::Refresh, false, impl.hit_refresh);
@@ -649,6 +844,7 @@ void DiffViewer::render(IRenderer& r, Rect bounds) {
     icon_btn(IconId::ChevronDown, false, impl.hit_next_hunk);
     icon_btn(IconId::Search, impl.find_open, impl.hit_find_toggle);
     icon_btn(IconId::Columns, impl.split_mode, impl.hit_mode_toggle);
+    if (!impl.chat_covered) icon_btn(IconId::Expand, st.review_wide, impl.hit_wide);
 
     // Inline find bar
     if (impl.find_open) {
@@ -716,10 +912,12 @@ void DiffViewer::render(IRenderer& r, Rect bounds) {
         return;
     }
 
-    r.push_quad(body, th.code_block_bg);
     r.push_clip(body);
 
     const bool use_split = impl.split_mode && body.w >= 340.f;
+    if (use_split != impl.split_drawn) impl.clear_selection();
+    impl.split_drawn = use_split;
+    std::optional<float> selection_bottom;
     float content_y = 6.f;
     const float draw_base = body.y - impl.scroll_y;
     std::vector<std::pair<float, Color>> minimap_marks;
@@ -731,15 +929,24 @@ void DiffViewer::render(IRenderer& r, Rect bounds) {
         const Rect hdr{cx, draw_base + content_y, cw, kCardHdrH};
         impl.hit_card_headers.emplace_back(hdr, card.path);
         if (hdr.bottom() >= body.y && hdr.y <= body.bottom()) {
-            r.push_quad(hdr, th.card_bg, metrics::RADIUS_SM, 1.f, th.border);
+            r.push_quad(hdr, th.btn_secondary_bg, metrics::RADIUS_SM);
             r.draw_icon(card.collapsed ? IconId::ChevronRight : IconId::ChevronDown,
                         {hdr.x + 6.f, hdr.y + 8.f, 12.f, 12.f}, th.text_tertiary);
             const Color sc_col = status_color(card.status_char, th);
             const Rect pill{hdr.x + 22.f, hdr.y + 6.f, 16.f, 16.f};
-            r.push_quad(pill, sc_col.with_alpha(0.18f), 4.f);
-            r.push_clipped_text(std::string(1, card.status_char), pill, metrics::TEXT_UI_2XS,
+            const std::string sc_text(1, card.status_char == '?' ? 'A' : card.status_char);
+            const float sc_text_w = r.measure_text(sc_text, metrics::TEXT_UI_2XS, FontStyle::UiBold).w;
+            r.push_clipped_text(sc_text, {pill.x + (pill.w - sc_text_w) * 0.5f, pill.y, pill.w, pill.h}, metrics::TEXT_UI_2XS,
                                 sc_col, FontStyle::UiBold, true);
             float right_edge = hdr.right() - 8.f;
+            if (card.status_char != 'D') {
+                const Rect open{right_edge - 20.f, hdr.y + 4.f, 20.f, 20.f};
+                const bool hov = open.contains(impl.mouse);
+                if (hov) r.push_quad(open, th.list_hover, 5.f);
+                r.draw_icon(IconId::File, open.inset(4.f), hov ? th.foreground : th.text_tertiary);
+                impl.hit_open_files.emplace_back(open, card.path);
+                right_edge = open.x - 8.f;
+            }
             if (card.deletions > 0) {
                 const std::string ds = "-" + std::to_string(card.deletions);
                 const float dw = r.measure_text(ds, metrics::TEXT_UI_2XS, FontStyle::Mono).w;
@@ -765,12 +972,16 @@ void DiffViewer::render(IRenderer& r, Rect bounds) {
         if (!card.collapsed) {
             if (use_split) {
                 const float half_w = cw * 0.5f;
-                for (const auto& sr : card.split_rows) {
+                for (size_t row_i = 0; row_i < card.split_rows.size(); ++row_i) {
+                    const SplitRow& sr = card.split_rows[row_i];
                     if (!impl.find_query.empty() && sr.kind != SplitRow::Kind::Gap &&
                         !contains_ci(sr.left, impl.find_query) && !contains_ci(sr.right, impl.find_query)) {
                         continue;
                     }
                     const Rect row{cx, draw_base + content_y, cw, kRowH};
+                    if (impl.has_selection && card.path == impl.sel_path &&
+                        static_cast<int>(row_i) == std::max(impl.sel_anchor, impl.sel_cursor))
+                        selection_bottom = row.bottom();
                     if (sr.kind == SplitRow::Kind::Hunk) impl.hunk_y_positions.push_back(content_y);
                     if (sr.kind == SplitRow::Kind::Added) minimap_marks.emplace_back(content_y, diff_add_color(th));
                     else if (sr.kind == SplitRow::Kind::Removed) minimap_marks.emplace_back(content_y, diff_del_color(th));
@@ -778,7 +989,6 @@ void DiffViewer::render(IRenderer& r, Rect bounds) {
 
                     if (row.bottom() >= body.y && row.y <= body.bottom()) {
                         if (sr.kind == SplitRow::Kind::Gap) {
-                            r.push_quad(row, th.sidebar_bg);
                             const std::string gl = std::to_string(sr.gap_count) +
                                                    tr(st, " unmodified lines — click to expand",
                                                       " 行の変更なし — クリックで展開");
@@ -786,9 +996,8 @@ void DiffViewer::render(IRenderer& r, Rect bounds) {
                                                 th.text_tertiary, FontStyle::Ui, true);
                             impl.hit_gaps.push_back({row, card.path, sr.gap_start, sr.gap_count});
                         } else if (sr.kind == SplitRow::Kind::Hunk || sr.kind == SplitRow::Kind::Meta) {
-                            r.push_quad(row, th.blue.with_alpha(0.08f));
                             r.push_clipped_text(sr.left, row.inset(8.f, 0.f), metrics::TEXT_UI_2XS,
-                                                th.blue, FontStyle::Mono, true);
+                                                th.text_tertiary, FontStyle::Mono, true);
                         } else {
                             const Rect left_rc{cx, row.y, half_w, kRowH};
                             const Rect right_rc{cx + half_w, row.y, half_w, kRowH};
@@ -801,6 +1010,7 @@ void DiffViewer::render(IRenderer& r, Rect bounds) {
                                 r.push_quad({right_rc.x, row.y, 2.f, kRowH}, diff_add_color(th).with_alpha(0.75f));
                             }
                             r.push_quad({right_rc.x, row.y, 1.f, kRowH}, th.surface_divider);
+                            impl.code_row(r, row, card.path, static_cast<int>(row_i));
                             if (sr.old_line > 0) {
                                 r.push_text(std::to_string(sr.old_line), {left_rc.x + 4.f, row.y + 3.f},
                                             metrics::TEXT_UI_2XS, th.text_tertiary, FontStyle::Mono);
@@ -816,33 +1026,29 @@ void DiffViewer::render(IRenderer& r, Rect bounds) {
                             }
                             const Color rfg = (sr.kind == SplitRow::Kind::Added || sr.kind == SplitRow::Kind::Changed)
                                                   ? diff_add_color(th) : th.text_secondary;
-                            r.push_clipped_text(sr.right, {right_rc.x + 34.f, row.y, half_w - 56.f, kRowH},
+                            r.push_clipped_text(sr.right, {right_rc.x + 34.f, row.y, half_w - 38.f, kRowH},
                                                 metrics::TEXT_UI_XS, line_syntax_fg(sr.right, rfg, th),
                                                 FontStyle::Mono, true);
-                            if (row.contains(impl.mouse)) {
-                                const Rect cbtn{right_rc.right() - 18.f, row.y + 2.f, 16.f, 16.f};
-                                r.push_quad(cbtn, th.accent.with_alpha(0.2f), 3.f);
-                                r.push_clipped_text("+", cbtn, metrics::TEXT_UI_XS, th.accent, FontStyle::UiBold, true);
-                                impl.hit_comments.push_back({cbtn, card.path, sr.new_line ? sr.new_line : sr.old_line,
-                                                             sr.right.empty() ? sr.left : sr.right});
-                            }
                         }
                     }
                     content_y += kRowH;
                 }
             } else {
-                for (const auto& dl : card.lines) {
+                for (size_t row_i = 0; row_i < card.lines.size(); ++row_i) {
+                    const DiffLine& dl = card.lines[row_i];
                     if (!impl.find_query.empty() && dl.kind != DiffLine::Kind::Gap &&
                         !contains_ci(dl.text, impl.find_query)) {
                         continue;
                     }
                     const Rect row{cx, draw_base + content_y, cw, kRowH};
+                    if (impl.has_selection && card.path == impl.sel_path &&
+                        static_cast<int>(row_i) == std::max(impl.sel_anchor, impl.sel_cursor))
+                        selection_bottom = row.bottom();
                     if (dl.kind == DiffLine::Kind::Hunk) impl.hunk_y_positions.push_back(content_y);
                     if (dl.kind == DiffLine::Kind::Added) minimap_marks.emplace_back(content_y, diff_add_color(th));
                     else if (dl.kind == DiffLine::Kind::Removed) minimap_marks.emplace_back(content_y, diff_del_color(th));
                     if (row.bottom() >= body.y && row.y <= body.bottom()) {
                         if (dl.kind == DiffLine::Kind::Gap) {
-                            r.push_quad(row, th.sidebar_bg);
                             const std::string gl = std::to_string(dl.gap_count) +
                                                    tr(st, " unmodified lines — click to expand",
                                                       " 行の変更なし — クリックで展開");
@@ -850,9 +1056,8 @@ void DiffViewer::render(IRenderer& r, Rect bounds) {
                                                 th.text_tertiary, FontStyle::Ui, true);
                             impl.hit_gaps.push_back({row, card.path, dl.gap_start, dl.gap_count});
                         } else if (dl.kind == DiffLine::Kind::Hunk || dl.kind == DiffLine::Kind::Meta) {
-                            r.push_quad(row, th.blue.with_alpha(0.08f));
                             r.push_clipped_text(dl.text, row.inset(8.f, 0.f), metrics::TEXT_UI_2XS,
-                                                th.blue, FontStyle::Mono, true);
+                                                th.text_tertiary, FontStyle::Mono, true);
                         } else {
                             Color bg;
                             Color fg = th.text_secondary;
@@ -868,6 +1073,7 @@ void DiffViewer::render(IRenderer& r, Rect bounds) {
                                             (dl.kind == DiffLine::Kind::Added ? diff_add_color(th) : diff_del_color(th))
                                                 .with_alpha(0.75f));
                             }
+                            impl.code_row(r, row, card.path, static_cast<int>(row_i));
                             if (dl.old_lineno > 0) {
                                 r.push_text(std::to_string(dl.old_lineno), {row.x + 4.f, row.y + 3.f},
                                             metrics::TEXT_UI_2XS, th.text_tertiary, FontStyle::Mono);
@@ -878,15 +1084,9 @@ void DiffViewer::render(IRenderer& r, Rect bounds) {
                             }
                             r.push_text(sign, {row.x + 64.f, row.y + 3.f}, metrics::TEXT_UI_XS,
                                         fg, FontStyle::Mono);
-                            r.push_clipped_text(dl.text, {row.x + 76.f, row.y, std::max(16.f, cw - 98.f), kRowH},
+                            r.push_clipped_text(dl.text, {row.x + 76.f, row.y, std::max(16.f, cw - 80.f), kRowH},
                                                 metrics::TEXT_UI_XS, line_syntax_fg(dl.text, fg, th),
                                                 FontStyle::Mono, true);
-                            if (row.contains(impl.mouse)) {
-                                const Rect cbtn{row.right() - 18.f, row.y + 2.f, 16.f, 16.f};
-                                r.push_quad(cbtn, th.accent.with_alpha(0.2f), 3.f);
-                                r.push_clipped_text("+", cbtn, metrics::TEXT_UI_XS, th.accent, FontStyle::UiBold, true);
-                                impl.hit_comments.push_back({cbtn, card.path, dl.new_lineno ? dl.new_lineno : dl.old_lineno, dl.text});
-                            }
                         }
                     }
                     content_y += kRowH;
@@ -898,10 +1098,10 @@ void DiffViewer::render(IRenderer& r, Rect bounds) {
 
     impl.max_scroll_y = std::max(0.f, content_y - body.h);
     impl.scroll_y = std::clamp(impl.scroll_y, 0.f, impl.max_scroll_y);
+    if (selection_bottom && !impl.selecting) impl.draw_selection_bar(r, body, *selection_bottom);
     r.pop_clip();
 
     // Right-edge 8px minimap
-    r.push_quad(minimap, th.sidebar_bg);
     if (content_y > 0.f) {
         for (const auto& [my, col] : minimap_marks) {
             const float py = minimap.y + (my / content_y) * minimap.h;
@@ -956,7 +1156,25 @@ bool DiffViewer::handle_event(const InputEvent& ev, Rect bounds) {
 
     if (ev.type == InputEvent::Type::MouseMove) {
         impl.mouse = ev.pos;
-        return false;
+        if (!impl.selecting) return false;
+        // Dragging past an edge scrolls; the nearest row of the same file wins.
+        if (ev.pos.y < bounds.y + kToolbarH) impl.scroll_y = std::max(0.f, impl.scroll_y - kRowH);
+        else if (ev.pos.y > bounds.bottom())
+            impl.scroll_y = std::min(impl.max_scroll_y, impl.scroll_y + kRowH);
+        float best = 1e9f;
+        for (const auto& hit : impl.hit_rows) {
+            if (hit.path != impl.sel_path) continue;
+            const float d = std::fabs(hit.rc.y + kRowH * 0.5f - ev.pos.y);
+            if (d < best) {
+                best = d;
+                impl.sel_cursor = hit.row;
+            }
+        }
+        return true;
+    }
+    if (ev.type == InputEvent::Type::MouseUp && ev.button == 0 && impl.selecting) {
+        impl.selecting = false;
+        return true;
     }
     if (ev.type == InputEvent::Type::Scroll) {
         impl.scroll_y = std::clamp(impl.scroll_y - ev.delta.y, 0.f, impl.max_scroll_y);
@@ -985,6 +1203,7 @@ bool DiffViewer::handle_event(const InputEvent& ev, Rect bounds) {
             if (!impl.hit_scope_card.contains(ev.pos)) impl.scope_open = false;
             return true;
         }
+        impl.focused = true;
         impl.find_focused = impl.find_open && impl.hit_find_input.contains(ev.pos);
         if (impl.find_focused) return true;
         if (impl.hit_summary.contains(ev.pos)) {
@@ -1004,6 +1223,10 @@ bool DiffViewer::handle_event(const InputEvent& ev, Rect bounds) {
         }
         if (impl.hit_mode_toggle.contains(ev.pos)) {
             impl.split_mode = !impl.split_mode;
+            return true;
+        }
+        if (impl.hit_wide.contains(ev.pos)) {
+            impl.state.review_wide = !impl.state.review_wide;
             return true;
         }
         if (impl.hit_refresh.contains(ev.pos)) {
@@ -1032,11 +1255,38 @@ bool DiffViewer::handle_event(const InputEvent& ev, Rect bounds) {
             }
             return true;
         }
-        for (const auto& ch : impl.hit_comments) {
-            if (ch.rc.contains(ev.pos)) {
-                impl.queue_review_comment(ch.path, ch.line, ch.text);
+        if (impl.hit_request.contains(ev.pos)) {
+            impl.request_fix();
+            return true;
+        }
+        if (impl.hit_copy.contains(ev.pos)) {
+            impl.copy_selection();
+            return true;
+        }
+        if (impl.hit_edit.contains(ev.pos)) {
+            const auto p = impl.picked();
+            impl.open_in_editor(impl.sel_path, p.old_side ? 0 : p.first);
+            return true;
+        }
+        for (const auto& [rc, path] : impl.hit_open_files) {
+            if (rc.contains(ev.pos)) {
+                impl.open_in_editor(path, 0);
                 return true;
             }
+        }
+        for (const auto& hit : impl.hit_rows) {
+            if (!hit.rc.contains(ev.pos)) continue;
+            const bool same = impl.has_selection && impl.sel_path == hit.path;
+            if (same && !ev.mods.shift && impl.sel_anchor == hit.row && impl.sel_cursor == hit.row) {
+                impl.clear_selection();  // clicking the one selected line again lets go
+                return true;
+            }
+            if (!(same && ev.mods.shift)) impl.sel_anchor = hit.row;
+            impl.sel_cursor = hit.row;
+            impl.sel_path = hit.path;
+            impl.has_selection = true;
+            impl.selecting = true;
+            return true;
         }
         for (const auto& gh : impl.hit_gaps) {
             if (gh.rc.contains(ev.pos)) {
@@ -1073,6 +1323,22 @@ bool DiffViewer::handle_event(const InputEvent& ev, Rect bounds) {
         if (ev.key == KeyCode::Enter) {
             impl.find_focused = false;
             impl.find_marked.clear();
+            return true;
+        }
+    }
+    if (ev.type == InputEvent::Type::KeyDown && impl.focused) {
+        if (ev.key == KeyCode::Escape) {
+            if (impl.has_selection) impl.clear_selection();
+            else if (impl.state.review_wide) impl.state.review_wide = false;
+            else return false;
+            return true;
+        }
+        if (impl.has_selection && ev.key == KeyCode::Enter && !ev.mods.cmd && !ev.mods.ctrl) {
+            impl.request_fix();
+            return true;
+        }
+        if (impl.has_selection && ev.mods.cmd && ev.key == KeyCode::Char && ev.codepoint == 'c') {
+            impl.copy_selection();
             return true;
         }
     }
