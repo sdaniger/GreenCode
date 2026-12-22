@@ -1027,6 +1027,11 @@ void render_control_strip(IRenderer& r, ChatCtx& ctx) {
         name = humanize_model(spec);
     }
     const std::string eff = effort_label(current_effort(ctx));
+    std::string helper;  // the model that writes the code, while orchestrating
+    if (orchestrating(ctx) && strip.w > 620.f) {
+        helper = ctx.state.cfg.helper_model(cur_backend);
+        helper = "\xE2\x86\x92 " + (helper.empty() ? tr(ctx.state, "Helpers", "ヘルパー") : humanize_model(helper));  // →
+    }
 
     float right_x = strip.x + strip.w - kControlPadX;
 
@@ -1115,6 +1120,7 @@ void render_control_strip(IRenderer& r, ChatCtx& ctx) {
     if (!eff.empty()) {
         model_content_w += 6.f + text_width(r, eff, eff_size, FontStyle::Ui);
     }
+    if (!helper.empty()) model_content_w += 6.f + text_width(r, helper, model_size, FontStyle::Ui);
     model_content_w += 4.f + mchev;
     const float model_pill_w = model_content_w + 16.f;  // 8px pad each side
     Rect model_pill{right_x - model_pill_w, cy - 14.f, model_pill_w, 28.f};
@@ -1142,6 +1148,12 @@ void render_control_strip(IRenderer& r, ChatCtx& ctx) {
         draw_text(r, eff, mx, cy - nat_line_h(r, eff_size, FontStyle::Ui) * 0.5f, eff_size,
                   tk.text_tertiary, FontStyle::Ui);
         mx += text_width(r, eff, eff_size, FontStyle::Ui);
+    }
+    if (!helper.empty()) {
+        mx += 6.f;
+        draw_text(r, helper, mx, cy - nat_line_h(r, model_size, FontStyle::Ui) * 0.5f, model_size,
+                  tk.text_secondary, FontStyle::Ui);
+        mx += text_width(r, helper, model_size, FontStyle::Ui);
     }
     mx += 4.f;
     r.draw_icon(IconId::ChevronDown, Rect{mx, cy - mchev * 0.5f, mchev, mchev}, tk.text_tertiary);
@@ -1660,6 +1672,10 @@ std::string current_backend(const ChatCtx& ctx) {
     auto rt = ctx.state.active_runtime();
     if (rt && rt->agent) return rt->agent->meta().backend;
     return ctx.state.active_backend.empty() ? "native" : ctx.state.active_backend;
+}
+
+bool orchestrating(const ChatCtx& ctx) {
+    return ctx.state.cfg.orchestration && Config::can_orchestrate(current_backend(ctx));
 }
 
 std::optional<std::string> current_effort(const ChatCtx& ctx) {

@@ -792,6 +792,25 @@ static std::optional<std::string> turn_effort(const Config& cfg, const SessionMe
     return cfg.effective_effort(ProviderRegistry::split_model_spec(model).first);
 }
 
+// Tells the thread's model to hand the coding to its helpers.
+static constexpr const char* kOrchestrationPrompt =
+    "Orchestration mode is on. You are the lead; your subagents run on a lighter model and do the implementation.\n"
+    "- You do: understand the request, read the code you need, decide the approach, split the work, review.\n"
+    "- Delegate every file change and its test runs to subagents with your subagent tool, even when you could do "
+    "it faster yourself. Only fix a line or two yourself, during review.\n"
+    "- A subagent does not see this conversation. Give it the goal, the exact files, the decisions you made, the "
+    "limits, and how to check the result.\n"
+    "- Run subagents in parallel only when they touch different files.\n"
+    "- When one finishes, read the actual changes yourself. Send it back with specific corrections if they are "
+    "wrong, and finish only when the work is right.\n"
+    "- Answer questions that need no file change directly, without subagents.";
+
+static bool orchestrates(const Config& cfg, const SessionMeta& meta) {
+    return cfg.orchestration && Config::can_orchestrate(meta.backend) &&
+           meta.mode != PermissionMode::Plan && meta.mode != PermissionMode::ReadOnly &&  // nothing to implement
+           !meta.orchestration_run_id && cfg.raw_extra.get_int("_delegate_depth", 0) == 0;  // is a helper itself
+}
+
 void AgentSession::route_to_agent(const Config& cfg, SessionMeta& meta) {
     if (meta.backend != "native") return;
     if (auto spec = cfg.backend_spec(meta.model)) {
@@ -2876,6 +2895,8 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
                     turn.history = history;
                     turn.images = images;
                     turn.computer_use = cfg.computer_use;
+                    turn.subagent_model = cfg.helper_model(meta.backend);
+                    if (orchestrates(cfg, meta)) turn.instructions = kOrchestrationPrompt;
                     backend_status = backend->run_prompt(turn, backend_events, cancel_flag_);
                 } catch (const std::exception& exception) {
                     backend_status = Result<void>::failure(std::string("External backend failed: ") + exception.what());
@@ -2940,7 +2961,11 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
         std::unique_ptr<IProvider> provider = std::move(provider_result.value());
         // APIs take the bare id; "anthropic/claude-x" only picks the provider.
         const std::string api_model = ProviderRegistry::split_model_spec(model).second;
-        const std::string system = build_system_prompt(cfg, meta.cwd);
+        std::string system = build_system_prompt(cfg, meta.cwd);
+        if (orchestrates(cfg, meta)) {
+            system += std::string("\n\n") + kOrchestrationPrompt;
+            if (!cfg.tools.empty()) cfg.tools.push_back("subagent");  // off by default
+        }
         auto registry = ToolRegistry::create_default(cfg);
         const int64_t delegate_depth = cfg.raw_extra.get_int("_delegate_depth", 0);
         if (delegate_depth == 0) {

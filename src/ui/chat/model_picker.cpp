@@ -34,6 +34,8 @@ constexpr float kSearchH = 40.f;
 constexpr float kRowH = 32.f;
 constexpr float kFooterH = 62.f;
 constexpr float kAutoCompactH = 34.f;
+constexpr float kOrchestrationH = 48.f;
+constexpr float kRolesH = 44.f;  // main / implementation switch above the list
 constexpr float kFanoutH = 30.f;  // shift-click fan-out bar below the auto-compact row
 constexpr const char* kFavoritesTabId = "__favorites__";
 
@@ -215,6 +217,35 @@ std::vector<PickerTab> build_tabs(const AppState& st, const ModelPickerState& mp
     return tabs;
 }
 
+// Helpers run inside the thread's own agent, so only its models (or, for an API thread, the
+// API models) can be picked for them.
+void keep_helper_tabs(std::vector<PickerTab>& tabs, const Config& cfg, const std::string& backend) {
+    std::erase_if(tabs, [&](const PickerTab& t) {
+        if (backend != "native") return t.id != backend;
+        return t.id == kFavoritesTabId || std::any_of(cfg.backends.begin(), cfg.backends.end(),
+                                                      [&](const BackendCfg& b) { return b.name == t.id; });
+    });
+}
+
+// "<backend>/<model>" -> the id the agent takes; native specs keep their provider.
+std::string helper_id(const std::string& backend, const std::string& payload) {
+    if (backend == "native") return payload;
+    return payload == backend ? std::string() : payload.substr(backend.size() + 1);
+}
+
+// First pick when orchestration is turned on: a lighter family than the main model's, same vendor.
+std::string lighter_model(const std::vector<PickerTab>& tabs, const std::string& tab_id, const std::string& main) {
+    for (const char* family : {"sonnet", "luna", "haiku", "mini", "flash"}) {
+        if (main.find(family) != std::string::npos) continue;
+        for (const PickerTab& t : tabs) {
+            if (t.id != tab_id) continue;
+            for (const PickerItem& it : t.items)
+                if (it.model.find(family) != std::string::npos) return it.payload;
+        }
+    }
+    return {};
+}
+
 void select_tab(ModelPickerState& mp, std::string id) {
     mp.tab = std::move(id);
     mp.query.clear();
@@ -230,7 +261,7 @@ void pick_row(ChatCtx& ctx, size_t i, bool shift) {
     if (i >= ctx.model_picker.row_payloads.size()) return;
     // Keyboard path: the KeyDown event carries exact mods, so Shift+Enter /
     // Shift+Cmd+N toggle the row without any polling.
-    if (shift) {
+    if (shift && !ctx.model_picker.picking_helper) {
         picker_toggle_fanout(ctx, ctx.model_picker.row_payloads[i]);
         return;
     }
@@ -336,8 +367,14 @@ void model_picker_choose(ChatCtx& ctx, const std::string& payload) {
         const Modifiers pointer_mods = last_pointer_mods(&mods_ms);
         if (pointer_mods.shift && mods_ms != 0 && unix_time_ms() - mods_ms <= 750) shift = true;
     }
-    if (shift) {
+    if (shift && !ctx.model_picker.picking_helper) {
         picker_toggle_fanout(ctx, payload);
+        return;
+    }
+    if (ctx.model_picker.picking_helper) {
+        const std::string backend = current_backend(ctx);
+        st.cfg.set_helper_model(backend, helper_id(backend, payload));
+        st.save_and_apply_config();
         return;
     }
     if (ctx.model_picker.handoff_on_select) {
@@ -360,9 +397,29 @@ void model_picker_choose(ChatCtx& ctx, const std::string& payload) {
         return;
     }
     st.set_active_model(payload);
+    (void)st.save_config();
     // Outside a thread the next prompt creates one; remember the choice for it.
     // The picker stays open so effort can be set next.
     ctx.model_picker.pending = st.route == RouteKind::Thread ? std::string() : payload;
+}
+
+void model_picker_toggle_orchestration(ChatCtx& ctx) {
+    AppState& st = ctx.state;
+    ModelPickerState& mp = ctx.model_picker;
+    const std::string backend = current_backend(ctx);
+    if (!Config::can_orchestrate(backend)) return;
+    st.cfg.orchestration = !st.cfg.orchestration;
+    mp.picking_helper = false;
+    mp.fanout_selected.clear();
+    if (st.cfg.orchestration && st.cfg.helper_model(backend).empty()) {
+        const std::string main = current_model_spec(ctx);
+        const std::string payload = backend == "native" ? main : backend + "/" + main;
+        const std::string light = lighter_model(build_tabs(st, mp, payload),
+                                                backend == "native" ? model_provider(main) : backend, main);
+        if (!light.empty()) st.cfg.set_helper_model(backend, helper_id(backend, light));
+    }
+    select_tab(mp, "");
+    st.save_and_apply_config();
 }
 
 void render_model_picker(IRenderer& r, ChatCtx& ctx, Rect bounds) {
@@ -455,8 +512,16 @@ void render_model_picker(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     const std::string cur_backend = current_backend(ctx);
     const std::string cur_payload =
         cur_backend == "native" ? cur_model : cur_backend + "/" + cur_model;
-    const std::vector<PickerTab> tabs = build_tabs(st, mp, cur_payload);
+    std::vector<PickerTab> tabs = build_tabs(st, mp, cur_payload);
+    // Sized by the largest tab so the rows above the list stay put while switching tabs, roles or typing.
+    size_t tab_rows = 1;
+    for (const PickerTab& t : tabs) tab_rows = std::max(tab_rows, t.items.size());
+    const bool orchestrate = orchestrating(ctx);
+    const std::string helper = st.cfg.helper_model(cur_backend);
+    if (!orchestrate) mp.picking_helper = false;
+    if (mp.picking_helper) keep_helper_tabs(tabs, st.cfg, cur_backend);
     auto is_current = [&](const PickerItem& it) {
+        if (mp.picking_helper) return helper_id(cur_backend, it.payload) == helper;
         if (it.payload == cur_payload || it.payload == cur_backend) return true;
         if (cur_backend == "native" && cur_model.find('/') == std::string::npos &&
             !cur_model.empty()) {
@@ -475,6 +540,7 @@ void render_model_picker(IRenderer& r, ChatCtx& ctx, Rect bounds) {
             for (const PickerItem& it : t.items)
                 if (!tab && is_current(it)) tab = &t;
         }
+        if (!tab && mp.picking_helper && !tabs.empty()) tab = &tabs.front();
         // An agent on its default model, or a native model whose rows were folded away.
         for (const PickerTab& t : tabs) {
             if (t.id == kFavoritesTabId) continue;
@@ -504,14 +570,12 @@ void render_model_picker(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     if (mp.active >= rows.size()) mp.active = rows.empty() ? 0 : rows.size() - 1;
 
     // --- Geometry ------------------------------------------------------------
-    const bool shift_now = shift_key_held();
+    const bool shift_now = shift_key_held() && !mp.picking_helper;
     const bool show_fanout = shift_now || !mp.fanout_selected.empty();
-    const float fixed_h = kTabH + 1.f + kSearchH + 1.f + 1.f + kFooterH + 1.f + kAutoCompactH +
+    const float fixed_h = (orchestrate ? kRolesH : 0.f) + kTabH + 1.f + kSearchH + 1.f + 1.f + kFooterH + 1.f +
+                          kOrchestrationH + 1.f + kAutoCompactH +
                           (show_fanout ? (1.f + kFanoutH) : 0.f);
     const float list_content = static_cast<float>(std::max<size_t>(rows.size(), 1)) * kRowH + 8.f;
-    // Sized by the largest tab so the tab row stays put while switching tabs or typing.
-    size_t tab_rows = 1;
-    for (const PickerTab& t : tabs) tab_rows = std::max(tab_rows, t.items.size());
     const float max_h = std::min(540.f, bounds.h - 170.f);
     const float list_h = std::max(kRowH + 8.f, std::min(static_cast<float>(tab_rows) * kRowH + 8.f,
                                                         max_h - fixed_h));
@@ -527,6 +591,28 @@ void render_model_picker(IRenderer& r, ChatCtx& ctx, Rect bounds) {
 
     r.push_popover(pop, 14.f, 16.f);
     float y = pop.y;
+
+    // --- Which of the two models the list below sets ---
+    if (orchestrate) {
+        const float half = (pop.w - 2.f * kPad) * 0.5f;
+        const std::string names[] = {
+            humanize_model(cur_model),
+            helper.empty() ? std::string(tr(st, "Agent default", "エージェントに任せる")) : humanize_model(helper)};
+        const char* roles[] = {tr(st, "Main", "メイン"), tr(st, "Implementation", "実装")};
+        for (int i = 0; i < 2; ++i) {
+            const Rect seg{pop.x + kPad + static_cast<float>(i) * half, y + 6.f, half, kRolesH - 8.f};
+            const bool sel = mp.picking_helper == (i == 1);
+            if (sel) r.push_quad(seg, tk.list_active, 7.f);
+            else if (seg.contains(ctx.mouse)) r.push_quad(seg, tk.list_hover, 7.f);
+            r.push_clipped_text(roles[i], Rect{seg.x + 10.f, seg.y + 3.f, seg.w - 20.f, 14.f},
+                                metrics::TEXT_UI_XS, tk.text_tertiary, FontStyle::Ui, true);
+            r.push_clipped_text(names[i], Rect{seg.x + 10.f, seg.y + 17.f, seg.w - 20.f, 16.f},
+                                metrics::TEXT_UI_SM, sel ? tk.foreground : tk.text_secondary,
+                                FontStyle::UiMedium, true);
+            ctx.add_hit(seg, HitKind::OrchestrationRole, static_cast<uint32_t>(i));
+        }
+        y += kRolesH;
+    }
 
     // --- Tabs (Favorites star first, providers, trailing '+' add button) ---
     {
@@ -768,6 +854,32 @@ void render_model_picker(IRenderer& r, ChatCtx& ctx, Rect bounds) {
         ctx.add_hit(Rect{track_x, pill_top - 4.f, track_w, track_h + 8.f}, HitKind::EffortSliderTrack, 0, "");
     }
     y += kFooterH;
+    r.push_quad(Rect{pop.x, y, pop.w, 1.f}, tk.border);
+    y += 1.f;
+
+    // --- Orchestration switch ------------------------------------------------
+    {
+        const bool can = Config::can_orchestrate(cur_backend);
+        const Rect row{pop.x + 6.f, y + 3.f, pop.w - 12.f, kOrchestrationH - 6.f};
+        if (can && row.contains(ctx.mouse)) r.push_quad(row, tk.list_hover, 7.f);
+        const float text_w = row.w - 60.f;
+        r.push_clipped_text(tr(st, "Orchestration", "オーケストレーション"),
+                            Rect{row.x + 8.f, row.y + 4.f, text_w, 16.f}, metrics::TEXT_UI_XS,
+                            can ? tk.text_secondary : tk.text_tertiary, FontStyle::UiMedium, true);
+        r.push_clipped_text(can ? tr(st, "Main plans and reviews, a lighter model codes",
+                                     "メインが計画と確認、軽いモデルが実装")
+                                : tr(st, "Works with Claude Code, Codex and API models",
+                                     "Claude Code・Codex・APIモデルで使えます"),
+                            Rect{row.x + 8.f, row.y + 21.f, text_w, 16.f}, metrics::TEXT_UI_XS,
+                            tk.text_tertiary, FontStyle::Ui, true);
+        const Rect sw{row.right() - 40.f, row.y + (row.h - 18.f) * 0.5f, 32.f, 18.f};
+        const float on = r.animate_value(0x04C4E57Aull, orchestrate ? 1.f : 0.f, 18.f);
+        r.push_quad(sw, Color::mix(tk.border_heavy, tk.accent, on).mul_alpha(can ? 1.f : 0.5f), 9.f);
+        r.push_quad(Rect{sw.x + 2.f + 14.f * on, sw.y + 2.f, 14.f, 14.f},
+                    Color::hex(0xffffff, can ? 1.f : 0.6f), 7.f);
+        if (can) ctx.add_hit(row, HitKind::OrchestrationToggle);
+    }
+    y += kOrchestrationH;
     r.push_quad(Rect{pop.x, y, pop.w, 1.f}, tk.border);
     y += 1.f;
 

@@ -2411,6 +2411,12 @@ bool AppState::save_config() {
     return true;
 }
 
+void AppState::save_and_apply_config() {
+    if (!save_config()) return;
+    for (auto& [id, rt] : runtimes)
+        if (rt && rt->agent) rt->agent->update_config(cfg);
+}
+
 Result<void> AppState::persist_ephemeral_draft(const std::string& session_id) {
     auto draft = ephemeral_drafts.find(session_id);
     if (draft == ephemeral_drafts.end())

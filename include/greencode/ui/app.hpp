@@ -287,6 +287,8 @@ public:
     // Saves cfg to disk and surfaces a toast on failure so settings changes
     // never vanish silently.
     bool save_config();
+    // Saves, and open threads use the settings from their next turn on.
+    void save_and_apply_config();
     // Memory-only discard; never calls SessionStore::delete_session.
     void discard_ephemeral_draft(const std::string& session_id);
     void navigate(RouteKind r, const std::string& session_id = "");

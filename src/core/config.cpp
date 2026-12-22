@@ -204,6 +204,11 @@ Result<Config> Config::load_from(const std::filesystem::path& path) {
     if (root.contains("subagent_model")) {
         cfg.subagent_model = root.get_str("subagent_model");
     }
+    if (const Json& helpers = root["subagent_models"]; helpers.is_object()) {
+        for (const auto& [k, v] : helpers.as_object())
+            if (v.is_string() && !v.as_string().empty()) cfg.subagent_models[k] = v.as_string();
+    }
+    cfg.orchestration = root.get_bool("orchestration", cfg.orchestration);
     if (root.contains("effort")) {
         cfg.effort = root.get_str("effort");
     }
@@ -464,6 +469,13 @@ Result<void> Config::save_to(const std::filesystem::path& path) const {
     root["model"] = model;
     if (new_thread_model) root["new_thread_model"] = *new_thread_model; else erase_key("new_thread_model");
     if (subagent_model) root["subagent_model"] = *subagent_model; else erase_key("subagent_model");
+    erase_key("subagent_models");
+    if (!subagent_models.empty()) {
+        Json helpers = Json::object();
+        for (const auto& [k, v] : subagent_models) helpers[k] = v;
+        root["subagent_models"] = std::move(helpers);
+    }
+    root["orchestration"] = orchestration;
     if (effort) root["effort"] = *effort; else erase_key("effort");
     if (advisor_model) root["advisor_model"] = *advisor_model; else erase_key("advisor_model");
     if (system_prompt) root["system_prompt"] = *system_prompt; else erase_key("system_prompt");
@@ -1468,6 +1480,27 @@ std::string nearest_effort(const std::vector<std::string>& offered, std::string_
     for (auto it = at; it != end; ++it)
         if (offers(*it)) return std::string(*it);
     return {};
+}
+
+bool Config::can_orchestrate(std::string_view backend) {
+    return backend.empty() || backend == "native" || backend == "claude" || backend == "codex";
+}
+
+std::string Config::helper_model(std::string_view backend) const {
+    if (backend.empty() || backend == "native") return subagent_model.value_or("");
+    const auto it = subagent_models.find(std::string(backend));
+    return it == subagent_models.end() ? std::string() : it->second;
+}
+
+void Config::set_helper_model(const std::string& backend, const std::string& model) {
+    if (backend.empty() || backend == "native") {
+        if (model.empty()) subagent_model.reset();
+        else subagent_model = model;
+    } else if (model.empty()) {
+        subagent_models.erase(backend);
+    } else {
+        subagent_models[backend] = model;
+    }
 }
 
 HarnessSettings Config::effective_harness(std::string_view harness_id) const {

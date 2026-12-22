@@ -1539,6 +1539,118 @@ cat > /dev/null
     ASSERT_TRUE(read_file(home.dir / "log").find("\"sandbox\":\"read-only\"") != std::string::npos);
 }
 
+TEST(helpers_run_on_the_picked_model) {
+    TestHomeGuard home("gc_helper_model");
+    BackendTurn turn;
+    turn.prompt = "hi";
+    turn.cwd = home.dir;
+    turn.subagent_model = "claude-haiku-x";
+    turn.instructions = "LEAD";
+    Result<void> st;
+    std::string models;
+    for (const Event& ev : run_duplex_agent(home, "claude", R"(ask
+printf '%s\n' "$CLAUDE_CODE_SUBAGENT_MODEL/$CLAUDE_CODE_SUBAGENT_MODEL_FORCE" "$@" > args
+echo '{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m1","content":[{"type":"tool_use","id":"h","name":"Agent","input":{"description":"Do it"}}]}}'
+echo '{"type":"assistant","parent_tool_use_id":"h","message":{"id":"s1","model":"claude-haiku-x-1","content":[{"type":"tool_use","id":"b","name":"Bash","input":{"command":"ls"}}]}}'
+printf '%s\n' '{"type":"user","parent_tool_use_id":null,"message":{"content":[{"type":"tool_result","tool_use_id":"h","content":"  <x>Bash</x>\n[Subagent hand-back] Notes. The report follows:\n  Done.\n  \n  Two files.\nagentId: 1"}]}}'
+echo '{"type":"result","is_error":false}'
+cat > /dev/null
+)", turn, "", Decision::Allow, st)) {
+        if (ev.kind == Event::Kind::SubagentUpdate) models += ev.input.get_str("model");
+        if (ev.kind == Event::Kind::ToolEnd) models += "|" + ev.text;
+    }
+    ASSERT_OK(st);
+    ASSERT_EQ(models, "claude-haiku-x-1|Done.\n\nTwo files.");
+    const std::string args = read_file(home.dir / "args");
+    ASSERT_TRUE(args.starts_with("claude-haiku-x/1\n"));
+    ASSERT_TRUE(args.find("--append-system-prompt\nLEAD\n") != std::string::npos);
+
+    // Codex: the helper is a thread of its own; its edits join the turn, its commands and text do not.
+    turn.subagent_model = "gpt-light";
+    std::string seen;
+    for (const Event& ev : run_duplex_agent(home, "codex", R"(ask; echo '{"id":1,"result":{}}'
+ask; ask; echo '{"id":2,"result":{"thread":{"id":"T"}}}'
+ask; echo '{"id":3,"result":{"turn":{"id":"A"}}}'
+echo '{"method":"item/started","params":{"threadId":"T","item":{"type":"subAgentActivity","id":"c1","kind":"started","agentThreadId":"H","agentPath":"/root/add_test","model":"gpt-light"}}}'
+echo '{"method":"item/completed","params":{"threadId":"T","item":{"type":"subAgentActivity","id":"c1","kind":"started","agentThreadId":"H","agentPath":"/root/add_test","model":"gpt-light"}}}'
+echo '{"method":"item/started","params":{"threadId":"H","item":{"type":"commandExecution","id":"x","command":"ls"}}}'
+echo '{"method":"item/started","params":{"threadId":"H","item":{"type":"fileChange","id":"f","changes":[{"path":"a.txt","kind":{"type":"add"}}]}}}'
+echo '{"method":"item/completed","params":{"threadId":"H","item":{"type":"fileChange","id":"f","status":"completed","changes":[{"path":"a.txt","kind":{"type":"add"}}]}}}'
+echo '{"method":"item/completed","params":{"threadId":"H","item":{"type":"agentMessage","id":"m","text":"added"}}}'
+echo '{"method":"turn/completed","params":{"threadId":"H","turn":{"id":"B","status":"completed"}}}'
+echo '{"method":"item/started","params":{"threadId":"T","item":{"type":"subAgentActivity","id":"c2","kind":"completed","agentThreadId":"H","agentPath":"/root/add_test"}}}'
+echo '{"method":"turn/completed","params":{"threadId":"T","turn":{"id":"A","status":"completed"}}}'
+cat > /dev/null
+)", turn, "", Decision::Allow, st)) {
+        if (ev.kind == Event::Kind::ToolStart)
+            seen += "<" + ev.id + " " + ev.input.get_str("role") + " " + ev.input.get_str("model") + ">";
+        if (ev.kind == Event::Kind::ToolEnd) seen += "</" + ev.id + ":" + ev.text + ">";
+        if (ev.kind == Event::Kind::SubagentUpdate) seen += "[" + ev.id + ":" + ev.text + "]";
+        if (ev.kind == Event::Kind::TextDelta) seen += "T:" + ev.text;
+    }
+    ASSERT_OK(st);
+    ASSERT_EQ(seen, "<H add test gpt-light>[H:shell ls]<f  >[H:edit a.txt]</f:add a.txt></H:added>");
+    const std::string log = read_file(home.dir / "log");
+    ASSERT_TRUE(log.find("\"agents.default_subagent_model\":\"gpt-light\"") != std::string::npos);
+    ASSERT_TRUE(log.find("\"developerInstructions\":\"LEAD\"") != std::string::npos);
+}
+
+TEST(orchestration_reaches_the_agent_and_survives_a_restart) {
+    TestHomeGuard home("gc_orchestration");
+    const fs::path tool = home.dir / "agent.sh";
+    write_file(tool, "#!/bin/sh\nread -r l\nprintf '%s\\n' \"$CLAUDE_CODE_SUBAGENT_MODEL\" \"$@\" > '" +
+                         (home.dir / "args").string() + "'\necho '{\"type\":\"result\",\"is_error\":false}'\ncat > /dev/null\n");
+    fs::permissions(tool, fs::perms::owner_all);
+    Config cfg = Config::defaults();
+    BackendCfg b;
+    b.name = "claude";
+    b.protocol = ExternalProtocol::CliStream;
+    b.available = b.enabled = true;
+    b.command = {tool.string()};
+    b.extra_models = {"claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"};
+    cfg.backends = {b};
+    ui::AppState st(cfg, std::make_shared<SessionStore>(), nullptr);
+    st.active_cwd = home.dir;
+    st.open_thread(st.create_new_thread(home.dir));
+    st.set_active_model("claude/claude-opus-5-6");
+    ui::chat::ChatCtx ctx(st);
+
+    // Turning it on picks a lighter model; the list then sets the helpers' model, not the main one.
+    ui::chat::model_picker_toggle_orchestration(ctx);
+    ASSERT_TRUE(ui::chat::orchestrating(ctx));
+    ASSERT_EQ(st.cfg.helper_model("claude"), "claude-sonnet-5-6");
+    ctx.model_picker.picking_helper = true;
+    ui::chat::model_picker_choose(ctx, "claude/claude-haiku-5-5");
+    ASSERT_EQ(st.cfg.helper_model("claude"), "claude-haiku-5-5");
+    ASSERT_EQ(ui::chat::current_model_spec(ctx), "claude-opus-5-6");
+    ASSERT_FALSE(st.cfg.subagent_model.has_value());
+
+    ctx.model_picker.picking_helper = false;
+    ui::chat::model_picker_choose(ctx, "claude/claude-opus-5-6");
+    const auto saved = Config::load();
+    ASSERT_OK(saved);
+    ASSERT_EQ(saved.value().thread_model(), "claude/claude-opus-5-6");
+    ASSERT_TRUE(saved.value().orchestration);
+    ASSERT_EQ(saved.value().helper_model("claude"), "claude-haiku-5-5");
+
+    auto sent = [&] {
+        fs::remove(home.dir / "args");
+        // The first prompt stores the draft thread; after that the agent takes the next one itself.
+        if (st.is_ephemeral_draft(st.active_session_id)) (void)st.send_user_prompt("go");
+        else (void)st.active_runtime()->agent->send_prompt("go");
+        st.active_runtime()->agent->wait_idle();
+        return read_file(home.dir / "args");
+    };
+    std::string args = sent();
+    ASSERT_TRUE(args.starts_with("claude-haiku-5-5\n"));
+    ASSERT_TRUE(args.find("Orchestration mode is on") != std::string::npos);
+    // Planning changes no files, so there is nothing to hand over; the picked model still counts.
+    st.set_active_mode(PermissionMode::Plan);
+    args = sent();
+    ASSERT_TRUE(args.starts_with("claude-haiku-5-5\n"));
+    ASSERT_TRUE(args.find("Orchestration mode is on") == std::string::npos);
+}
+
 TEST(composer_setting_commands_take_values) {
     TestHomeGuard home("gc_slash_values");
     ui::AppState st(Config::defaults(), std::make_shared<SessionStore>(), nullptr);
@@ -5274,12 +5386,12 @@ TEST(settings_interactions_dropdowns_toggles_fields) {
 
     // --- Subagent model: pick a model, then reset to "(same as active)" ---
     render();
-    ASSERT_TRUE(click_text("Subagent model"));
+    ASSERT_TRUE(click_text("Subagent model · API"));
     render();
     ASSERT_TRUE(click_text("anthropic/claude-haiku-5-5"));
     ASSERT_EQ(state.cfg.subagent_model.value_or(""), std::string("anthropic/claude-haiku-5-5"));
     render();
-    ASSERT_TRUE(click_text("Subagent model"));
+    ASSERT_TRUE(click_text("Subagent model · API"));
     render();
     ASSERT_TRUE(click_text("(same as active)"));
     ASSERT_TRUE(!state.cfg.subagent_model.has_value());

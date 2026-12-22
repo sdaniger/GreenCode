@@ -212,6 +212,7 @@ uint64_t turn_content_hash(ChatCtx& ctx, const TranscriptTurn& t, size_t idx, bo
         if (e.is_subagent) {
             fnv1a_mix(h, e.subagent_role);
             fnv1a_mix(h, e.subagent_backend);
+            fnv1a_mix(h, e.subagent_model);
             fnv1a_mix(h, e.subagent_session_id);
             fnv1a_mix(h, e.subagent_branch);
             fnv1a_mix(h, e.subagent_status_line);
@@ -1144,7 +1145,8 @@ void render_subagent_cards(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& t, 
             }
 
             const std::string backend = e.subagent_backend.empty() ? "native" : e.subagent_backend;
-            const std::string harness_lbl = subagent_backend_label(backend);
+            const std::string harness_lbl =
+                e.subagent_model.empty() ? subagent_backend_label(backend) : humanize_model(e.subagent_model);
             const float hw = text_width(r, harness_lbl, metrics::TEXT_UI_XS, FontStyle::Ui);
             if (rx - card.x > hw + 200.f) {
                 rx -= hw;

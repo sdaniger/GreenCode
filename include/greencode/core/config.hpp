@@ -69,7 +69,9 @@ struct Config {
     std::string model = "anthropic/claude-sonnet-5-5";
     // Picked last, when it runs an agent ("codex/gpt-..."); `model` always stays a native one.
     std::optional<std::string> new_thread_model;
-    std::optional<std::string> subagent_model;
+    std::optional<std::string> subagent_model;  // helpers of API models; agents have their own below
+    std::map<std::string, std::string> subagent_models;  // "claude" | "codex" -> bare model id
+    bool orchestration = false;  // the thread's model plans and reviews, its helpers write the code
     std::map<std::string, std::string> model_roles;
     std::vector<std::string> models;
 
@@ -130,6 +132,11 @@ struct Config {
     std::optional<std::pair<std::string, std::string>> backend_spec(std::string_view spec) const;
     // What a new thread starts with.
     const std::string& thread_model() const { return new_thread_model ? *new_thread_model : model; }
+    // Model the helpers of `backend` run on, "" = the agent's own choice.
+    std::string helper_model(std::string_view backend) const;
+    void set_helper_model(const std::string& backend, const std::string& model);
+    // Agents whose helpers GreenCode can put on another model.
+    static bool can_orchestrate(std::string_view backend);
     void detect_installed_backends();
     void load_backend_models(const std::filesystem::path& dir);
     void load_model_context_cache(const std::filesystem::path& cache_file);

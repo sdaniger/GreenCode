@@ -62,8 +62,7 @@ bool is_read_only(PermissionMode mode) {
 bool is_duplex(std::string_view backend) { return backend == "claude" || backend == "codex"; }
 
 // claude and codex take bare ids; a thread moved here from a native provider may carry its prefix.
-std::string cli_model(std::string_view backend, const BackendTurn& turn) {
-    std::string model(turn.model);
+std::string cli_model(std::string_view backend, std::string model) {
     if (is_duplex(backend)) {
         const std::string_view vendor = backend == "claude" ? "anthropic/" : "openai/";
         if (model.starts_with(vendor)) model.erase(0, vendor.size());
@@ -117,7 +116,7 @@ Result<std::vector<std::string>> build_cli_command(std::string_view backend, con
                                                    const std::vector<std::string>& image_files) {
     const bool read_only = is_read_only(turn.mode);
     const bool full = turn.mode == PermissionMode::Full;
-    const std::string model = cli_model(backend, turn);
+    const std::string model = cli_model(backend, std::string(turn.model));
     const std::string cli_path = turn.computer_use ? resolve_greencode_cli_path() : std::string{};
 
     std::vector<std::string> cmd;
@@ -141,6 +140,7 @@ Result<std::vector<std::string>> build_cli_command(std::string_view backend, con
         // "stdio" sends permission prompts and questions to us as control requests.
         else add({"--permission-mode", "default", "--permission-prompt-tool", "stdio"});
         if (full) add({"--allowedTools", "*"});
+        if (!turn.instructions.empty()) add({"--append-system-prompt", std::string(turn.instructions)});
         if (!cli_path.empty()) {
             const std::string mcp_json =
                 "{\"mcpServers\":{\"greencode-computer\":{\"command\":\"" +
@@ -220,6 +220,7 @@ struct CliStreamState {
     // Claude's background helpers outlive a `result`: each one that ends wakes it for another.
     std::map<std::string, std::string> agent_root;  // helper's tool call -> the top-level one shown
     std::map<std::string, int> agent_steps;
+    std::map<std::string, std::string> helper_reply;  // codex: a helper's last message
     std::set<std::string> background_agents;        // still working
     bool wake_pending = false;  // a helper ended after the current round began
     bool may_wake = false;      // the round ended; over unless another one starts soon
@@ -535,6 +536,23 @@ void claude_control_request(CliStreamState& st, const Json& j) {
 
 bool is_claude_agent(std::string_view tool) { return tool == "Agent" || tool == "Task"; }
 
+// Claude Code frames a helper's report with notes for the model; people only need the
+// report, whose lines are indented by two spaces.
+std::string claude_report(std::string text) {
+    static constexpr std::string_view kStart = "The report follows:\n";
+    const size_t frame = text.find("[Subagent hand-back]");
+    const size_t start = frame == std::string::npos ? frame : text.find(kStart, frame);
+    if (start == std::string::npos) return text;
+    std::string out;
+    for (size_t at = start + kStart.size(); text.compare(at, 2, "  ") == 0;) {
+        const size_t end = std::min(text.find('\n', at), text.size());
+        out += (out.empty() ? "" : "\n") + text.substr(at + 2, end - at - 2);
+        if (end == text.size()) break;
+        at = end + 1;
+    }
+    return out;
+}
+
 void claude_text(CliStreamState& st, const std::string& message_id, const std::string& text) {
     if (text.empty()) return;
     const bool new_message = !st.last_text_id.empty() && st.last_text_id != message_id;
@@ -588,6 +606,7 @@ void claude_helper_message(CliStreamState& st, const Json& j, const std::string&
             up.text = name + (detail.empty() ? "" : " " + detail.substr(0, detail.find('\n')));
             up.input = Json::object();
             up.input["steps"] = static_cast<int64_t>(++st.agent_steps[root]);
+            up.input["model"] = j["message"].get_str("model");
             st.events->push(std::move(up));
         } else if (btype == "tool_result" && st.open_items.erase(id) > 0) {
             Event ev;
@@ -679,8 +698,9 @@ void parse_claude_line(CliStreamState& st, const Json& j) {
                 // "Launched" is no answer: a background helper ends with its notification.
                 if (block.get_str("type") == "tool_result" &&
                     st.background_agents.count(block.get_str("tool_use_id")) == 0) {
-                    st.emit_tool_end(block.get_str("tool_use_id"),
-                                     content_text(block["content"]),
+                    const std::string id = block.get_str("tool_use_id");
+                    const std::string text = content_text(block["content"]);
+                    st.emit_tool_end(id, st.agent_root.count(id) > 0 ? claude_report(text) : text,
                                      block.get_bool("is_error", false));
                 }
             }
@@ -767,7 +787,7 @@ void codex_response(CliStreamState& st, const Json& j) {
         const PermissionMode mode = st.turn->mode;
         Json params = Json::object();
         params["cwd"] = st.turn->cwd.string();
-        if (const std::string model = cli_model("codex", *st.turn); !model.empty()) params["model"] = model;
+        if (const std::string model = cli_model("codex", std::string(st.turn->model)); !model.empty()) params["model"] = model;
         params["sandbox"] = is_read_only(mode)              ? "read-only"
                             : mode == PermissionMode::Full ? "danger-full-access"
                                                            : "workspace-write";
@@ -776,6 +796,11 @@ void codex_response(CliStreamState& st, const Json& j) {
         params["approvalPolicy"] = mode == PermissionMode::Ask           ? "untrusted"
                                    : mode == PermissionMode::AutoApprove ? "on-request"
                                                                          : "never";
+        if (const std::string helper = cli_model("codex", st.turn->subagent_model); !helper.empty()) {
+            params["config"] = Json::object();
+            params["config"]["agents.default_subagent_model"] = helper;
+        }
+        if (!st.turn->instructions.empty()) params["developerInstructions"] = std::string(st.turn->instructions);
         codex_request(st, "thread/start", std::move(params));
     } else if (method == "thread/start") {
         st.thread_id = j["result"]["thread"].get_str("id");
@@ -849,6 +874,25 @@ void codex_server_request(CliStreamState& st, const Json& j) {
     }
 }
 
+// A codex helper is a thread of its own; its card is keyed by that thread's id.
+void codex_helper_activity(CliStreamState& st, const Json& item) {
+    const std::string thread = item.get_str("agentThreadId");
+    const std::string kind = item.get_str("kind");
+    if (kind == "started") {
+        if (!st.background_agents.insert(thread).second) return;  // reported again when the item completes
+        std::string role = item.get_str("agentPath");
+        role.erase(0, role.rfind('/') + 1);
+        std::replace(role.begin(), role.end(), '_', ' ');
+        Json input = Json::object();
+        input["backend"] = "codex";
+        input["role"] = role;
+        input["model"] = item.get_str("model");
+        st.emit_tool_start(thread, "spawn_subagent", input);
+    } else if ((kind == "completed" || kind == "interrupted") && st.background_agents.erase(thread) > 0) {
+        st.emit_tool_end(thread, st.helper_reply[thread], kind == "interrupted");
+    }
+}
+
 void codex_item(CliStreamState& st, const Json& item, bool done) {
     const std::string id = item.get_str("id");
     const std::string kind = item.get_str("type");
@@ -863,6 +907,7 @@ void codex_item(CliStreamState& st, const Json& item, bool done) {
         for (const Json& part : item["summary"].as_array()) st.emit_thinking(part.as_string() + "\n");
         return;
     }
+    if (kind == "subAgentActivity") return codex_helper_activity(st, item);
     std::string name;
     Json input = Json::object();
     std::string output;
@@ -901,13 +946,36 @@ void codex_item(CliStreamState& st, const Json& item, bool done) {
     st.emit_tool_end(id, output, status == "failed" || status == "declined" || item.get_int("exitCode") != 0);
 }
 
+// As with claude, only a helper's file edits join the thread; its card shows the latest step.
+void codex_helper_item(CliStreamState& st, const std::string& thread, const Json& item, bool done) {
+    const std::string kind = item.get_str("type");
+    if (kind == "agentMessage") {
+        if (done) st.helper_reply[thread] = item.get_str("text");
+        return;
+    }
+    if (kind == "fileChange") codex_item(st, item, done);
+    if (done || (kind != "fileChange" && kind != "commandExecution")) return;
+    Event up;
+    up.kind = Event::Kind::SubagentUpdate;
+    up.id = thread;
+    up.text = kind == "fileChange" ? "edit " + st.edit_paths[item.get_str("id")] : "shell " + item.get_str("command");
+    up.text.resize(std::min(up.text.size(), up.text.find('\n')));
+    up.input = Json::object();
+    up.input["steps"] = static_cast<int64_t>(++st.agent_steps[thread]);
+    st.events->push(std::move(up));
+}
+
 // `codex app-server`: JSON-RPC over stdio, one thread and usually one turn per run.
 void parse_codex_line(CliStreamState& st, const Json& j) {
     const std::string method = j.get_str("method");
     if (method.empty()) return codex_response(st, j);
     if (j.contains("id")) return codex_server_request(st, j);
     const Json& params = j["params"];
-    if (params.get_str("threadId") != st.thread_id) return;  // a subagent's own thread
+    if (const std::string thread = params.get_str("threadId"); thread != st.thread_id) {
+        if (st.background_agents.count(thread) > 0 && (method == "item/started" || method == "item/completed"))
+            codex_helper_item(st, thread, params["item"], method == "item/completed");
+        return;
+    }
     if (method == "item/started" || method == "item/completed") {
         codex_item(st, params["item"], method == "item/completed");
     } else if (method == "item/agentMessage/delta") {
@@ -1118,6 +1186,8 @@ public:
         auto built = build_cli_command(backend_name, prompt, turn, cfg_, image_files.paths);
         if (!built) return Result<void>::failure(built.err);
         const std::vector<std::string>& cmd = built.value();
+        const std::string helper_model =
+            backend_name == "claude" ? cli_model(backend_name, turn.subagent_model) : std::string();
 
         PipePair stdout_pipe;
         PipePair stderr_pipe;
@@ -1163,6 +1233,11 @@ public:
 
             for (const auto& [k, v] : cfg_.env) {
                 setenv(k.c_str(), v.c_str(), 1);
+            }
+            if (!helper_model.empty()) {
+                setenv("CLAUDE_CODE_SUBAGENT_MODEL", helper_model.c_str(), 1);
+                // Without this an agent file or the main model may still pick another one.
+                setenv("CLAUDE_CODE_SUBAGENT_MODEL_FORCE", "1", 1);
             }
 
             std::vector<char*> argv;

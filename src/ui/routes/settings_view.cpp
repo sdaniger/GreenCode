@@ -68,7 +68,7 @@ std::string g_edit_buffer;
 bool g_edit_fresh = false;  // select-all-on-focus: first keystroke replaces
 Rect g_edit_rect;  // the field being edited
 
-// Model dropdowns: "model" | "subagent_model".
+// Model dropdowns: "model" | "subagent:<backend>".
 std::string g_dropdown;
 Rect g_dropdown_anchor{};
 Rect g_pop_rect{};
@@ -104,7 +104,6 @@ std::string g_ch_cmd;
 ExternalProtocol g_ch_proto = ExternalProtocol::Acp;
 std::shared_ptr<ProviderTestSync> g_test_sync = std::make_shared<ProviderTestSync>();
 
-constexpr const char* kSameAsActive = "(same as active)";
 
 const char* settings_tab_label(SettingsTab tab, const AppState& st) {
     switch (tab) {
@@ -123,12 +122,7 @@ void cancel_edit() {
     g_edit_fresh = false;
 }
 
-void save_cfg(AppState& st) {
-    if (!st.save_config()) return;
-    // Open threads use the new settings from their next turn on.
-    for (auto& [id, rt] : st.runtimes)
-        if (rt && rt->agent) rt->agent->update_config(st.cfg);
-}
+void save_cfg(AppState& st) { st.save_and_apply_config(); }
 
 // ---------------------------------------------------------------------------
 // Shared drawing helpers
@@ -358,12 +352,36 @@ void draw_inline_field(IRenderer& r, Rect row, const std::string& key, const std
 // Model dropdown popover (drawn last, on top of everything)
 // ---------------------------------------------------------------------------
 
+constexpr std::string_view kSubagentDropdown = "subagent:";
+
+// Label of the "" choice: an API model's helpers copy it, an agent picks for itself.
+const char* unset_subagent(const AppState& st, std::string_view dropdown) {
+    if (dropdown.ends_with(":native")) return tr(st, "(same as active)", "メインと同じ");
+    return tr(st, "Agent default", "エージェントに任せる");
+}
+
+// What `backend` can run its subagents on; agents take bare ids.
+std::vector<std::string> subagent_choices(const Config& cfg, const std::string& backend) {
+    std::vector<std::string> out{""};  // "" = no choice made
+    if (backend == "native") {
+        for (const std::string& m : cfg.all_picker_models())
+            if (!cfg.backend_spec(m)) out.push_back(m);
+        return out;
+    }
+    for (const std::string& m : cfg.models_for_harness(backend)) {
+        const size_t slash = m.find('/');
+        if (slash == std::string::npos) continue;  // the bare backend
+        std::string id = m.substr(slash + 1);
+        if (std::find(out.begin(), out.end(), id) == out.end()) out.push_back(std::move(id));
+    }
+    return out;
+}
+
 void choose_model(AppState& st, const std::string& dd, const std::string& spec) {
-    if (dd == "subagent_model") {
-        const std::string cur = st.cfg.subagent_model.value_or(kSameAsActive);
-        if (spec == cur) return;
-        if (spec == kSameAsActive) st.cfg.subagent_model.reset();
-        else st.cfg.subagent_model = spec;
+    if (dd.starts_with(kSubagentDropdown)) {
+        const std::string backend = dd.substr(kSubagentDropdown.size());
+        if (spec == st.cfg.helper_model(backend)) return;
+        st.cfg.set_helper_model(backend, spec);
     } else {
         st.set_default_model(spec);
     }
@@ -383,14 +401,18 @@ void toggle_dropdown(const std::string& id) {
 void render_dropdown(IRenderer& r, Rect content, Rect column, AppState& state) {
     if (g_dropdown.empty() || g_dropdown_anchor.empty()) return;
     auto& th = r.theme();
-    const bool subagent = (g_dropdown == "subagent_model");
-
     std::vector<std::string> options;
-    if (subagent) options.emplace_back(kSameAsActive);
-    for (const auto& m : state.cfg.all_picker_models()) options.push_back(m);
-    if (options.empty()) options.push_back(state.cfg.model);
-    const std::string current =
-        subagent ? state.cfg.subagent_model.value_or(kSameAsActive) : state.cfg.thread_model();
+    std::string current;
+    if (g_dropdown.starts_with(kSubagentDropdown)) {
+        const std::string backend = g_dropdown.substr(kSubagentDropdown.size());
+        options = subagent_choices(state.cfg, backend);
+        current = state.cfg.helper_model(backend);
+    } else {
+        // Agents too: they are what most threads run on.
+        options = state.cfg.models_for_harness("all");
+        current = state.cfg.thread_model();
+    }
+    if (std::find(options.begin(), options.end(), current) == options.end()) options.push_back(current);
 
     const float row_h = 28.f;
     const float pad = 6.f;
@@ -419,7 +441,7 @@ void render_dropdown(IRenderer& r, Rect content, Rect column, AppState& state) {
         const bool hover = orow.contains(g_mouse);
         const bool sel = (opt == current);
         if (hover) r.push_quad(orow, th.list_hover, metrics::RADIUS_SM);
-        r.push_clipped_text(opt, orow.inset(8.f, 0.f), metrics::TEXT_UI_SM,
+        r.push_clipped_text(opt.empty() ? unset_subagent(state, g_dropdown) : opt, orow.inset(8.f, 0.f), metrics::TEXT_UI_SM,
                             sel ? th.accent : (hover ? th.foreground : th.text_secondary),
                             sel ? FontStyle::UiMedium : FontStyle::Ui, true);
         if (sel) {
@@ -562,7 +584,7 @@ void draw_effort_row(IRenderer& r, Card& c, AppState& state, std::string_view ti
     const float ctrl_w = effort_segmented_width(r, labels);
     const float max_reserve = std::max(0.f, row.w - 2.f * kCardPadX - 120.f);
     const float reserve = std::min(ctrl_w + 20.f, max_reserve);
-    draw_row_text(r, row, title, "For API models and agents", 0.f, reserve);
+    draw_row_text(r, row, title, tr(state, "For API models and agents", "APIモデルとエージェントに共通"), 0.f, reserve);
     draw_effort_segmented(r, row, state, row.right() - kCardPadX);
 }
 
@@ -616,15 +638,34 @@ void draw_follow_up_segmented(IRenderer& r, Rect row, AppState& state, float rig
 void render_general(IRenderer& r, Rect column, AppState& state, float& y) {
     auto& cfg = state.cfg;
 
-    draw_section_header(r, y, column, "Model");
+    draw_section_header(r, y, column, tr(state, "Model", "モデル"));
     {
-        Card c = card_begin(r, column, y, 3);
-        draw_dropdown_row(c, r, "model", "Default model",
-                          "For new threads", cfg.thread_model());
-        draw_dropdown_row(c, r, "subagent_model", "Subagent model",
-                          "For tasks an API model delegates",
-                          cfg.subagent_model.value_or(kSameAsActive));
-        draw_effort_row(r, c, state, "Reasoning effort");
+        std::vector<std::pair<std::string, std::string>> helpers;  // dropdown id, title
+        const std::string title = tr(state, "Subagent model", "サブエージェントモデル");
+        for (const BackendCfg& b : cfg.backends) {
+            if (b.available && b.enabled && b.name != "native" && Config::can_orchestrate(b.name))
+                helpers.emplace_back(std::string(kSubagentDropdown) + b.name,
+                                     title + " · " + Config::harness_display_name(b.name));
+        }
+        helpers.emplace_back(std::string(kSubagentDropdown) + "native", title + " · API");
+        Card c = card_begin(r, column, y, 3 + static_cast<int>(helpers.size()));
+        draw_dropdown_row(c, r, "model", tr(state, "Default model", "メインモデル"),
+                          tr(state, "For new threads", "新しいスレッドで使います"), cfg.thread_model());
+        for (const auto& [id, name] : helpers) {
+            const std::string model = cfg.helper_model(id.substr(kSubagentDropdown.size()));
+            draw_dropdown_row(c, r, id, name,
+                              tr(state, "For work the main model hands over", "メインが任せた作業で使います"),
+                              model.empty() ? unset_subagent(state, id) : model);
+        }
+        Rect row = card_row(c, [](AppState& st) {
+            st.cfg.orchestration = !st.cfg.orchestration;
+            save_cfg(st);
+        });
+        draw_row_text(r, row, tr(state, "Orchestration", "オーケストレーション"),
+                      tr(state, "The main model plans and reviews, subagents write the code",
+                         "メインが計画と確認をし、サブエージェントが実装します"), 0.f, 60.f);
+        draw_toggle(r, row.right() - kCardPadX, row.y + row.h * 0.5f, cfg.orchestration);
+        draw_effort_row(r, c, state, tr(state, "Reasoning effort", "思考の深さ"));
         y = c.bottom();
     }
     y += kSectionGap;

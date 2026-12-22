@@ -367,6 +367,15 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             (void)st.save_config();
             return true;
         }
+        case HitKind::OrchestrationToggle:
+            if (!st.model_picker_open) return false;
+            chat::model_picker_toggle_orchestration(ctx);
+            return true;
+        case HitKind::OrchestrationRole:
+            if (!st.model_picker_open) return false;
+            ctx.model_picker.picking_helper = hit.a == 1;
+            chat::model_picker_select_tab(ctx, "");
+            return true;
         case HitKind::ContextCompact:
             chat::run_slash_command(ctx, "compact");
             return true;
@@ -509,6 +518,7 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
         case HitKind::ModelButton:
             st.model_picker_open = !st.model_picker_open;
             ctx.model_picker.handoff_on_select = false;
+            ctx.model_picker.picking_helper = false;
             if (st.model_picker_open) {
                 st.access_picker_open = false;
                 st.plus_menu_open = false;

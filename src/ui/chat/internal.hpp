@@ -318,6 +318,8 @@ enum class HitKind : uint8_t {
     ModelFavoriteToggle,
     EffortSliderTrack,
     AutoCompactToggle,
+    OrchestrationToggle,
+    OrchestrationRole,  // a = 1 when the list picks the helpers' model
     ContextCompact,
     ErrorContinue,
     ErrorChangeModel,
@@ -502,6 +504,7 @@ struct ModelPickerState {
     size_t active = 0;   // keyboard-highlighted row
     std::string pending;  // choice made outside a thread; composer_send applies it to the new one
     bool reveal_active = false;
+    bool picking_helper = false;     // orchestration: the list sets the helpers' model
     bool handoff_on_select = false;  // opened from error-card "Change model"
     // t3code "same prompt, multiple models": picker payloads toggled into the
     // fan-out selection by shift-click (or Shift+Enter). A plain click still
@@ -888,5 +891,8 @@ PermissionMode current_mode(const ChatCtx& ctx);
 std::string current_model_spec(const ChatCtx& ctx);
 std::string current_backend(const ChatCtx& ctx);
 std::optional<std::string> current_effort(const ChatCtx& ctx);
+// Orchestration is on and the current agent supports it.
+bool orchestrating(const ChatCtx& ctx);
+void model_picker_toggle_orchestration(ChatCtx& ctx);
 
 }  // namespace greencode::ui::chat
