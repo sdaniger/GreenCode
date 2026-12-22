@@ -1,4 +1,5 @@
 #include "greencode/core/agent.hpp"
+#include "helper_bridge.hpp"
 #include "greencode/core/auth.hpp"
 #include "greencode/core/git.hpp"
 
@@ -394,9 +395,13 @@ static void resolve_subagent_target(const Config& cfg, const SessionMeta& parent
             model = bs->second;
         }
     }
+    if (backend.empty() && model.empty() && parent_meta.backend != "native") {
+        backend = parent_meta.backend;
+        model = parent_meta.model;
+    }
     if (backend.empty()) backend = "native";
     if (backend == "native") {
-        if (model.empty()) model = cfg.subagent_model.value_or(cfg.model);
+        if (model.empty()) model = cfg.model;
         if (model.empty()) model = parent_meta.model;
     }
     out_backend = std::move(backend);
@@ -454,7 +459,7 @@ static std::string one_line_snippet(std::string_view s, size_t max_chars = 96) {
 
 void forward_subagent_control_event(EventQueue* parent, Event event, const std::string& child_id,
                                     uint32_t& step_count, std::string& last_action,
-                                    bool& had_error, bool& status_dirty) {
+                                    bool& had_error, bool& status_dirty, std::set<std::string>& edits) {
     if (event.kind == Event::Kind::Done || event.kind == Event::Kind::UserMessageCommitted) return;
     if (event.kind == Event::Kind::Error) {
         had_error = true;
@@ -464,7 +469,22 @@ void forward_subagent_control_event(EventQueue* parent, Event event, const std::
         }
         return;
     }
+    // File edits join the parent's turn: its file list and undo are built from them.
+    if (event.kind == Event::Kind::ToolEnd && edits.erase(event.id) > 0 && parent != nullptr) {
+        event.id = child_id + ":" + event.id;
+        return parent->push(std::move(event));
+    }
     if (event.kind == Event::Kind::ToolStart) {
+        static const std::set<std::string> kEdits = {"write", "write_file", "create_file", "edit", "edit_file",
+                                                     "multi_edit", "multiedit", "notebookedit"};
+        std::string lower = event.name;
+        for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (parent != nullptr && kEdits.count(lower) > 0) {
+            edits.insert(event.id);
+            Event edit = event;
+            edit.id = child_id + ":" + event.id;
+            parent->push(std::move(edit));
+        }
         ++step_count;
         const std::string detail = one_line_snippet(event.name.empty() ? event.text : event.name, 72);
         if (!detail.empty()) {
@@ -511,13 +531,23 @@ ToolOutput run_subagent_call(const std::shared_ptr<DelegateState>& state, const 
     if (depth > 0) return tools_internal::tool_error("Nested subagent calls are not allowed");
     child_cfg.raw_extra["_delegate_depth"] = Json(static_cast<int64_t>(depth + 1));
 
+    // The user's choice for this kind of work wins over whatever the main model asks for.
+    const SubagentRole* kind = find_subagent_role(tools_internal::first_string(input, {"agent"}));
+    Json target = input;
+    if (kind || tools_internal::first_string(input, {"model", "backend", "harness"}).empty()) {
+        const SubagentChoice choice = child_cfg.effective_subagent(kind ? kind->id : "task");
+        target = Json::object();
+        target["model"] = choice.model;
+        if (!choice.effort.empty()) child_cfg.effort = choice.effort;
+    }
     std::string backend;
     std::string model;
-    resolve_subagent_target(child_cfg, state->parent_meta, input, backend, model);
+    resolve_subagent_target(child_cfg, state->parent_meta, target, backend, model);
     const PermissionMode child_mode =
         resolve_subagent_mode(state->parent_meta.mode, tools_internal::first_string(input, {"mode"}));
     std::string role = tools_internal::first_string(input, {"role", "description", "title"});
     if (role.empty()) role = make_title(prompt);
+    std::set<std::string> forwarded_edits;
 
     std::filesystem::path child_cwd = state->parent_meta.cwd;
     std::string branch;
@@ -567,7 +597,10 @@ ToolOutput run_subagent_call(const std::shared_ptr<DelegateState>& state, const 
     std::string last_action = "Starting " + Config::harness_display_name(backend) + "...";
     emit_subagent_update("running", last_action, step_count);
 
-    auto started = child.send_prompt(prompt);
+    auto started = child.send_prompt(
+        kind ? std::string("You are a subagent. ") + kind->brief +
+                   " Do only this work, then report briefly what you did, which files, and how you checked it.\n\n" + prompt
+             : prompt);
     if (!started) {
         emit_subagent_update("error", started.err, step_count);
         return tools_internal::tool_error("Unable to start subagent: " + started.err);
@@ -580,7 +613,7 @@ ToolOutput run_subagent_call(const std::shared_ptr<DelegateState>& state, const 
         uint32_t steps_before = step_count;
         for (Event& event : child.events().drain()) {
             forward_subagent_control_event(state->events, std::move(event), child_meta.id,
-                                           step_count, last_action, had_error, status_dirty);
+                                           step_count, last_action, had_error, status_dirty, forwarded_edits);
         }
         const auto now = std::chrono::steady_clock::now();
         if (status_dirty &&
@@ -596,7 +629,7 @@ ToolOutput run_subagent_call(const std::shared_ptr<DelegateState>& state, const 
     bool tail_dirty = false;
     for (Event& event : child.events().drain()) {
         forward_subagent_control_event(state->events, std::move(event), child_meta.id,
-                                       step_count, last_action, had_error, tail_dirty);
+                                       step_count, last_action, had_error, tail_dirty, forwarded_edits);
     }
 
     if (state->cancel != nullptr && state->cancel->load(std::memory_order_acquire)) {
@@ -701,9 +734,11 @@ std::unique_ptr<ITool> make_spawn_subagent_tool(const std::shared_ptr<DelegateSt
     ToolDef definition{
         tool_name,
         "Run a subagent turn on another harness or native agent (returns its answer). "
-        "Omit model for external harnesses unless overriding their default.",
+        "Omit model for external harnesses unless overriding their default. "
+        "`agent` (task, sonic, scout or reviewer) picks the model the user chose for that kind of work.",
         tools_internal::make_schema(
             {{"prompt", tools_internal::string_schema()},
+             {"agent", tools_internal::string_schema()},
              {"role", tools_internal::string_schema()},
              {"backend", tools_internal::string_schema()},
              {"harness", tools_internal::string_schema()},
@@ -727,6 +762,7 @@ std::unique_ptr<ITool> make_spawn_subagent_tool(const std::shared_ptr<DelegateSt
 std::unique_ptr<ITool> make_spawn_subagents_tool(const std::shared_ptr<DelegateState>& state) {
     Json item_schema = tools_internal::make_schema(
         {{"prompt", tools_internal::string_schema()},
+         {"agent", tools_internal::string_schema()},
          {"role", tools_internal::string_schema()},
          {"backend", tools_internal::string_schema()},
          {"harness", tools_internal::string_schema()},
@@ -792,21 +828,128 @@ static std::optional<std::string> turn_effort(const Config& cfg, const SessionMe
     return cfg.effective_effort(ProviderRegistry::split_model_spec(model).first);
 }
 
-// Tells the thread's model to hand the coding to its helpers.
-static constexpr const char* kOrchestrationPrompt =
-    "Orchestration mode is on. You are the lead; your subagents run on a lighter model and do the implementation.\n"
-    "- You do: understand the request, read the code you need, decide the approach, split the work, review.\n"
-    "- Delegate every file change and its test runs to subagents with your subagent tool, even when you could do "
-    "it faster yourself. Only fix a line or two yourself, during review.\n"
-    "- A subagent does not see this conversation. Give it the goal, the exact files, the decisions you made, the "
-    "limits, and how to check the result.\n"
-    "- Run subagents in parallel only when they touch different files.\n"
-    "- When one finishes, read the actual changes yourself. Send it back with specific corrections if they are "
-    "wrong, and finish only when the work is right.\n"
-    "- Answer questions that need no file change directly, without subagents.";
+// Tells the thread's model to hand the coding to its subagents.
+static std::string orchestration_prompt() {
+    std::string out =
+        "Orchestration mode is on. You are the lead. Subagents, which run on models the user picked for each kind of "
+        "work, do the implementation. Start them with the `spawn_subagent` tool (from the `greencode` server if you "
+        "have MCP servers), not with subagents of your own.\n"
+        "`agent` is one of:\n";
+    for (const SubagentRole& role : subagent_roles())
+        out += std::string("- ") + role.id + ": " + role.purpose + "\n";
+    out +=
+        "Rules:\n"
+        "- You do: understand the request, read the code you need, decide the approach, split the work, review.\n"
+        "- Delegate every file change and its test runs, even when you could do it faster yourself. Only fix a line "
+        "or two yourself, during review.\n"
+        "- A subagent does not see this conversation. Give it the goal, the exact files, the decisions you made, the "
+        "limits, and how to check the result.\n"
+        "- Run subagents in parallel only when they touch different files.\n"
+        "- If a call returns an id because the subagent is still working, call `wait_subagent` until you have the "
+        "report. Work still running when you finish your reply is stopped.\n"
+        "- Then read the actual changes yourself. Send wrong work back with specific corrections, and finish only "
+        "when it is right.\n"
+        "- Answer questions that need no file change directly, without subagents.";
+    return out;
+}
+
+// The subagents an external agent started during one turn, through HelperBridge.
+class HelperJobs {
+public:
+    HelperJobs(std::shared_ptr<DelegateState> state, std::chrono::seconds patience)
+        : state_(std::move(state)), patience_(patience) {
+        state_->cancel = &stopped_;
+    }
+
+    Json call(const std::string& tool, const Json& input) {
+        const std::string id = tool == "wait_subagent" ? input.get_str("id") : start(input);
+        std::unique_lock<std::mutex> lk(mu_);
+        const auto job = jobs_.find(id);
+        if (job == jobs_.end()) return reply(id.empty() ? "GreenCode is stopping this turn" : "No such subagent: " + id, true);
+        // Many agents give up on a tool call after a minute, so a long job is waited for in pieces.
+        cv_.wait_for(lk, patience_, [&] { return job->second.done; });
+        if (!job->second.done)
+            return reply("Subagent " + id + " is still working. Call wait_subagent with id \"" + id + "\".", false);
+        return reply(job->second.out.content, job->second.out.is_error);
+    }
+
+    void stop() { stopped_ = true; }
+
+    // Ends every job; none touches the event queue afterwards.
+    void finish() {
+        stop();
+        std::vector<std::thread> threads;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (auto& [id, job] : jobs_) threads.push_back(std::move(job.thread));
+        }
+        for (std::thread& t : threads) t.join();
+    }
+
+private:
+    struct Job {
+        std::thread thread;
+        ToolOutput out;
+        bool done = false;
+    };
+
+    static Json reply(const std::string& text, bool error) {
+        Json out = Json::object();
+        out["text"] = text;
+        out["error"] = error;
+        return out;
+    }
+
+    std::string start(const Json& request) {
+        Json input = Json::object();
+        const SubagentRole* kind = find_subagent_role(request.get_str("agent"));
+        input["agent"] = kind ? kind->id : "task";
+        input["prompt"] = request.get_str("prompt");
+        input["role"] = request.get_str("title");
+        std::lock_guard<std::mutex> lk(mu_);
+        if (stopped_) return {};
+        const std::string id = "sub-" + std::to_string(jobs_.size() + 1);
+        jobs_[id].thread = std::thread([this, id, input] {
+            const std::string card = state_->parent_meta.id + ":" + std::to_string(unix_time_ms()) + ":" + id;
+            Event begin;
+            begin.kind = Event::Kind::ToolStart;
+            begin.id = card;
+            begin.name = "spawn_subagent";
+            begin.input = input;
+            state_->events->push(std::move(begin));
+            ToolOutput out;
+            try {
+                out = run_subagent_call(state_, input, card);
+            } catch (const std::exception& e) {
+                out = tools_internal::tool_error(std::string("Subagent failed: ") + e.what());
+            }
+            Event end;
+            end.kind = Event::Kind::ToolEnd;
+            end.id = card;
+            end.name = "spawn_subagent";
+            end.text = out.content;
+            end.is_error = out.is_error;
+            state_->events->push(std::move(end));
+            {
+                std::lock_guard<std::mutex> done(mu_);
+                jobs_[id].out = std::move(out);
+                jobs_[id].done = true;
+            }
+            cv_.notify_all();
+        });
+        return id;
+    }
+
+    std::shared_ptr<DelegateState> state_;
+    const std::chrono::seconds patience_;
+    std::atomic<bool> stopped_{false};
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::map<std::string, Job> jobs_;
+};
 
 static bool orchestrates(const Config& cfg, const SessionMeta& meta) {
-    return cfg.orchestration && Config::can_orchestrate(meta.backend) &&
+    return cfg.orchestration && cfg.can_orchestrate(meta.backend) &&
            meta.mode != PermissionMode::Plan && meta.mode != PermissionMode::ReadOnly &&  // nothing to implement
            !meta.orchestration_run_id && cfg.raw_extra.get_int("_delegate_depth", 0) == 0;  // is a helper itself
 }
@@ -2850,7 +2993,13 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
                     assistant.content.push_back(kind == Block::Kind::Text ? Block::make_text({}) : Block::make_thinking({}));
                 assistant.content.back().text += delta;
             };
+            std::set<std::string> helper_calls;
             auto forward = [&](Event event) {
+                // The subagent's own card already shows this call.
+                if (event.kind == Event::Kind::ToolStart && is_helper_tool(event.name)) helper_calls.insert(event.id);
+                if ((event.kind == Event::Kind::ToolStart || event.kind == Event::Kind::ToolEnd) &&
+                    helper_calls.count(event.id) > 0)
+                    return;
                 switch (event.kind) {
                     case Event::Kind::Done:
                         return;
@@ -2883,6 +3032,28 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
                 }
                 events_.push(std::move(event));
             };
+            const std::string instructions = orchestration_prompt();
+            std::shared_ptr<HelperJobs> jobs;
+            if (orchestrates(cfg, meta)) {
+                if (!helper_bridge_) helper_bridge_ = HelperBridge::open();
+                if (helper_bridge_ && !greencode_cli_path().empty()) {
+                    auto delegate = std::make_shared<DelegateState>();
+                    delegate->cfg = cfg;
+                    delegate->parent_meta = meta;
+                    delegate->store = store;
+                    delegate->events = &backend_events;  // so that `forward` also saves the cards
+                    jobs = std::make_shared<HelperJobs>(
+                        std::move(delegate),
+                        std::chrono::seconds(meta.backend == "claude" || meta.backend == "codex" ? 1500 : 45));
+                    helper_bridge_->set_handler(
+                        [jobs](const std::string& tool, const Json& input) { return jobs->call(tool, input); });
+                } else {
+                    Event ev;
+                    ev.kind = Event::Kind::Notify;
+                    ev.text = "Orchestration is unavailable: greencode-cli was not found next to GreenCode";
+                    events_.push(std::move(ev));
+                }
+            }
             std::thread backend_thread([&]() {
                 try {
                     BackendTurn turn;
@@ -2895,8 +3066,14 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
                     turn.history = history;
                     turn.images = images;
                     turn.computer_use = cfg.computer_use;
-                    turn.subagent_model = cfg.helper_model(meta.backend);
-                    if (orchestrates(cfg, meta)) turn.instructions = kOrchestrationPrompt;
+                    // The agent's own helpers can only run its own models.
+                    if (const auto own = cfg.backend_spec(cfg.effective_subagent("task").model);
+                        own && own->first == meta.backend)
+                        turn.subagent_model = own->second;
+                    if (jobs) {
+                        turn.instructions = instructions;
+                        turn.helper_socket = helper_bridge_->path();
+                    }
                     backend_status = backend->run_prompt(turn, backend_events, cancel_flag_);
                 } catch (const std::exception& exception) {
                     backend_status = Result<void>::failure(std::string("External backend failed: ") + exception.what());
@@ -2915,10 +3092,15 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
                         latch_cancel_observation_error(events_, cancel_flag_, observation_error);
                     if (file_cancelled || !observation_error.empty()) cancel();
                 }
+                if (jobs && cancel_flag_.load(std::memory_order_acquire)) jobs->stop();
                 for (Event& event : backend_events.drain()) forward(std::move(event));
                 std::this_thread::sleep_for(std::chrono::milliseconds(3));
             }
             backend_thread.join();
+            if (jobs) {
+                helper_bridge_->set_handler(nullptr);
+                jobs->finish();
+            }
             for (Event& event : backend_events.drain()) forward(std::move(event));
             flush();
             meta.backend_session = backend->session_id().empty() ? meta.backend_session : backend->session_id();
@@ -2963,7 +3145,7 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
         const std::string api_model = ProviderRegistry::split_model_spec(model).second;
         std::string system = build_system_prompt(cfg, meta.cwd);
         if (orchestrates(cfg, meta)) {
-            system += std::string("\n\n") + kOrchestrationPrompt;
+            system += "\n\n" + orchestration_prompt();
             if (!cfg.tools.empty()) cfg.tools.push_back("subagent");  // off by default
         }
         auto registry = ToolRegistry::create_default(cfg);

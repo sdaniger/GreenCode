@@ -59,6 +59,8 @@ struct ModelHandoffReport {
 
 // Manages one live conversation thread (native agent loop or external ACP/CLI backend)
 // on an asynchronous worker thread, emitting UI/CLI events via EventQueue.
+class HelperBridge;
+
 class AgentSession {
 public:
     AgentSession(Config cfg, SessionMeta meta, std::shared_ptr<SessionStore> store,
@@ -235,6 +237,7 @@ private:
     // finishing worker never waits on a finalizer that itself needs state_mu_.
     std::mutex worker_mu_;
     std::thread worker_;
+    std::unique_ptr<HelperBridge> helper_bridge_;  // worker thread only; outlives backend_
     std::shared_ptr<IBackend> backend_;       // external agent kept across turns; worker thread only
     std::atomic<bool> backend_reset_{false};  // drop backend_ before the next turn
     PermissionMode pre_plan_mode_ = PermissionMode::Ask;  // /plan toggle remembers the prior mode

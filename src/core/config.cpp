@@ -207,6 +207,13 @@ Result<Config> Config::load_from(const std::filesystem::path& path) {
     if (const Json& helpers = root["subagent_models"]; helpers.is_object()) {
         for (const auto& [k, v] : helpers.as_object())
             if (v.is_string() && !v.as_string().empty()) cfg.subagent_models[k] = v.as_string();
+        // The first version kept one bare model id per agent.
+        for (const char* agent : {"codex", "claude"}) {
+            const auto it = cfg.subagent_models.find(agent);
+            if (it == cfg.subagent_models.end()) continue;
+            cfg.subagent_models.try_emplace("task", std::string(agent) + "/" + it->second);
+            cfg.subagent_models.erase(it);
+        }
     }
     cfg.orchestration = root.get_bool("orchestration", cfg.orchestration);
     if (root.contains("effort")) {
@@ -1482,25 +1489,54 @@ std::string nearest_effort(const std::vector<std::string>& offered, std::string_
     return {};
 }
 
-bool Config::can_orchestrate(std::string_view backend) {
-    return backend.empty() || backend == "native" || backend == "claude" || backend == "codex";
+const std::vector<SubagentRole>& subagent_roles() {
+    static const std::vector<SubagentRole> kRoles = {
+        {"task", "Implementation", "実装", "implements a change: writes code and tests, runs them",
+         "Implement exactly what is asked and check that it works."},
+        {"sonic", "Small edits", "軽い修正", "small mechanical edits that need no judgement",
+         "Make exactly the edits asked for, nothing else."},
+        {"scout", "Research", "調査", "finds and explains things in the code; changes nothing",
+         "Look things up and report the facts with file paths. Do not change any file."},
+        {"reviewer", "Review", "レビュー", "checks a finished change for mistakes; changes nothing",
+         "Review the change and report real problems with file and line. Do not change any file."},
+    };
+    return kRoles;
 }
 
-std::string Config::helper_model(std::string_view backend) const {
-    if (backend.empty() || backend == "native") return subagent_model.value_or("");
-    const auto it = subagent_models.find(std::string(backend));
-    return it == subagent_models.end() ? std::string() : it->second;
+const SubagentRole* find_subagent_role(std::string_view id) {
+    for (const SubagentRole& role : subagent_roles())
+        if (id == role.id) return &role;
+    return nullptr;
 }
 
-void Config::set_helper_model(const std::string& backend, const std::string& model) {
-    if (backend.empty() || backend == "native") {
-        if (model.empty()) subagent_model.reset();
-        else subagent_model = model;
-    } else if (model.empty()) {
-        subagent_models.erase(backend);
-    } else {
-        subagent_models[backend] = model;
-    }
+bool Config::can_orchestrate(std::string_view backend) const {
+    if (backend.empty() || backend == "native" || backend == "claude" || backend == "codex") return true;
+    // The other one-shot CLIs take no tools from outside.
+    return std::any_of(backends.begin(), backends.end(), [&](const BackendCfg& b) {
+        return b.name == backend && b.protocol == ExternalProtocol::Acp;
+    });
+}
+
+SubagentChoice Config::subagent_choice(std::string_view role) const {
+    std::string spec;
+    if (const auto it = subagent_models.find(std::string(role)); it != subagent_models.end()) spec = it->second;
+    else if (role == "task") spec = subagent_model.value_or("");
+    // Model ids may contain ':' themselves ("qwen:7b"), so only a known level counts as one.
+    if (const size_t colon = spec.rfind(':'); colon != std::string::npos)
+        for (const char* level : kEffortLevels)
+            if (spec.compare(colon + 1, std::string::npos, level) == 0) return {spec.substr(0, colon), level};
+    return {spec, {}};
+}
+
+SubagentChoice Config::effective_subagent(std::string_view role) const {
+    SubagentChoice own = subagent_choice(role);
+    return own.model.empty() ? subagent_choice("task") : own;
+}
+
+void Config::set_subagent(const std::string& role, const SubagentChoice& choice) {
+    if (role == "task") subagent_model.reset();
+    if (choice.model.empty()) subagent_models.erase(role);
+    else subagent_models[role] = choice.model + (choice.effort.empty() ? "" : ":" + choice.effort);
 }
 
 HarnessSettings Config::effective_harness(std::string_view harness_id) const {

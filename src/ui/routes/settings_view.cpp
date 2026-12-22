@@ -68,11 +68,12 @@ std::string g_edit_buffer;
 bool g_edit_fresh = false;  // select-all-on-focus: first keystroke replaces
 Rect g_edit_rect;  // the field being edited
 
-// Model dropdowns: "model" | "subagent:<backend>".
+// Model dropdowns: "model" | "subagent:<role>".
 std::string g_dropdown;
 Rect g_dropdown_anchor{};
 Rect g_pop_rect{};
 float g_pop_scroll = 0.f;
+std::string g_pop_query;  // typed while a dropdown is open
 
 std::map<std::string, AuthStatus> g_auth;  // cached: Keychain lookups are slow per frame
 
@@ -354,34 +355,19 @@ void draw_inline_field(IRenderer& r, Rect row, const std::string& key, const std
 
 constexpr std::string_view kSubagentDropdown = "subagent:";
 
-// Label of the "" choice: an API model's helpers copy it, an agent picks for itself.
-const char* unset_subagent(const AppState& st, std::string_view dropdown) {
-    if (dropdown.ends_with(":native")) return tr(st, "(same as active)", "メインと同じ");
-    return tr(st, "Agent default", "エージェントに任せる");
-}
-
-// What `backend` can run its subagents on; agents take bare ids.
-std::vector<std::string> subagent_choices(const Config& cfg, const std::string& backend) {
-    std::vector<std::string> out{""};  // "" = no choice made
-    if (backend == "native") {
-        for (const std::string& m : cfg.all_picker_models())
-            if (!cfg.backend_spec(m)) out.push_back(m);
-        return out;
-    }
-    for (const std::string& m : cfg.models_for_harness(backend)) {
-        const size_t slash = m.find('/');
-        if (slash == std::string::npos) continue;  // the bare backend
-        std::string id = m.substr(slash + 1);
-        if (std::find(out.begin(), out.end(), id) == out.end()) out.push_back(std::move(id));
-    }
-    return out;
+// Label of the "" choice.
+std::string unset_subagent(const AppState& st, const std::string& role) {
+    if (role != "task" && !st.cfg.subagent_choice("task").model.empty())
+        return tr(st, "Same as implementation", "実装と同じ");
+    return tr(st, "Same as main", "メインと同じ");
 }
 
 void choose_model(AppState& st, const std::string& dd, const std::string& spec) {
     if (dd.starts_with(kSubagentDropdown)) {
-        const std::string backend = dd.substr(kSubagentDropdown.size());
-        if (spec == st.cfg.helper_model(backend)) return;
-        st.cfg.set_helper_model(backend, spec);
+        const std::string role = dd.substr(kSubagentDropdown.size());
+        const SubagentChoice before = st.cfg.subagent_choice(role);
+        if (spec == before.model) return;
+        st.cfg.set_subagent(role, {spec, before.effort});
     } else {
         st.set_default_model(spec);
     }
@@ -394,6 +380,7 @@ void toggle_dropdown(const std::string& id) {
     } else {
         g_dropdown = id;
         g_pop_scroll = 0.f;
+        g_pop_query.clear();
         cancel_edit();
     }
 }
@@ -401,25 +388,32 @@ void toggle_dropdown(const std::string& id) {
 void render_dropdown(IRenderer& r, Rect content, Rect column, AppState& state) {
     if (g_dropdown.empty() || g_dropdown_anchor.empty()) return;
     auto& th = r.theme();
-    std::vector<std::string> options;
-    std::string current;
+    // Every agent's and API's models: any of them can lead or do any role.
+    std::vector<std::string> options = state.cfg.models_for_harness("all");
+    std::string current = state.cfg.thread_model();
+    std::string unset;
     if (g_dropdown.starts_with(kSubagentDropdown)) {
-        const std::string backend = g_dropdown.substr(kSubagentDropdown.size());
-        options = subagent_choices(state.cfg, backend);
-        current = state.cfg.helper_model(backend);
-    } else {
-        // Agents too: they are what most threads run on.
-        options = state.cfg.models_for_harness("all");
-        current = state.cfg.thread_model();
+        const std::string role = g_dropdown.substr(kSubagentDropdown.size());
+        current = state.cfg.subagent_choice(role).model;
+        unset = unset_subagent(state, role);
+        options.insert(options.begin(), "");
     }
     if (std::find(options.begin(), options.end(), current) == options.end()) options.push_back(current);
+    auto lower = [](std::string s) {
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return s;
+    };
+    const std::string query = lower(g_pop_query);
+    if (!query.empty())
+        std::erase_if(options, [&](const std::string& o) { return lower(o).find(query) == std::string::npos; });
 
     const float row_h = 28.f;
     const float pad = 6.f;
     const float w = std::min(360.f, column.w - 24.f);
     const float list_total = static_cast<float>(options.size()) * row_h;
     const float list_h = std::min(list_total, std::min(320.f, content.h - 24.f));
-    const float pop_h = list_h + 2.f * pad;
+    const float search_h = 30.f;
+    const float pop_h = search_h + std::max(list_h, row_h) + 2.f * pad;
 
     float px = column.right() - w;
     float py = g_dropdown_anchor.bottom() + 4.f;
@@ -430,7 +424,12 @@ void render_dropdown(IRenderer& r, Rect content, Rect column, AppState& state) {
 
     r.push_clip(content);
     r.push_popover(pop, metrics::RADIUS_MD, 12.f);
-    Rect list = {pop.x + pad, pop.y + pad, pop.w - 2.f * pad, list_h};
+    const Rect search = {pop.x + pad, pop.y, pop.w - 2.f * pad, search_h};
+    r.push_clipped_text(g_pop_query.empty() ? std::string(tr(state, "Type to search", "入力して検索")) : g_pop_query,
+                        search.inset(8.f, 0.f), metrics::TEXT_UI_SM,
+                        g_pop_query.empty() ? th.text_tertiary : th.foreground, FontStyle::Ui, true);
+    r.push_quad({pop.x, search.bottom(), pop.w, 1.f}, th.surface_divider);
+    Rect list = {pop.x + pad, search.bottom() + pad, pop.w - 2.f * pad, list_h};
     r.push_clip(list);
     g_pop_scroll = std::clamp(g_pop_scroll, 0.f, std::max(0.f, list_total - list_h));
     float oy = list.y - g_pop_scroll;
@@ -441,7 +440,7 @@ void render_dropdown(IRenderer& r, Rect content, Rect column, AppState& state) {
         const bool hover = orow.contains(g_mouse);
         const bool sel = (opt == current);
         if (hover) r.push_quad(orow, th.list_hover, metrics::RADIUS_SM);
-        r.push_clipped_text(opt.empty() ? unset_subagent(state, g_dropdown) : opt, orow.inset(8.f, 0.f), metrics::TEXT_UI_SM,
+        r.push_clipped_text(opt.empty() ? unset : opt, orow.inset(8.f, 0.f), metrics::TEXT_UI_SM,
                             sel ? th.accent : (hover ? th.foreground : th.text_secondary),
                             sel ? FontStyle::UiMedium : FontStyle::Ui, true);
         if (sel) {
@@ -640,22 +639,16 @@ void render_general(IRenderer& r, Rect column, AppState& state, float& y) {
 
     draw_section_header(r, y, column, tr(state, "Model", "モデル"));
     {
-        std::vector<std::pair<std::string, std::string>> helpers;  // dropdown id, title
-        const std::string title = tr(state, "Subagent model", "サブエージェントモデル");
-        for (const BackendCfg& b : cfg.backends) {
-            if (b.available && b.enabled && b.name != "native" && Config::can_orchestrate(b.name))
-                helpers.emplace_back(std::string(kSubagentDropdown) + b.name,
-                                     title + " · " + Config::harness_display_name(b.name));
-        }
-        helpers.emplace_back(std::string(kSubagentDropdown) + "native", title + " · API");
-        Card c = card_begin(r, column, y, 3 + static_cast<int>(helpers.size()));
+        Card c = card_begin(r, column, y, 3 + static_cast<int>(subagent_roles().size()));
         draw_dropdown_row(c, r, "model", tr(state, "Default model", "メインモデル"),
                           tr(state, "For new threads", "新しいスレッドで使います"), cfg.thread_model());
-        for (const auto& [id, name] : helpers) {
-            const std::string model = cfg.helper_model(id.substr(kSubagentDropdown.size()));
-            draw_dropdown_row(c, r, id, name,
-                              tr(state, "For work the main model hands over", "メインが任せた作業で使います"),
-                              model.empty() ? unset_subagent(state, id) : model);
+        for (const SubagentRole& role : subagent_roles()) {
+            const SubagentChoice choice = cfg.subagent_choice(role.id);
+            draw_dropdown_row(c, r, std::string(kSubagentDropdown) + role.id,
+                              tr(state, role.label, role.label_ja), tr(state, "Subagent model", "サブエージェント"),
+                              choice.model.empty() ? unset_subagent(state, role.id)
+                              : choice.effort.empty() ? choice.model
+                                                      : choice.model + " · " + choice.effort);
         }
         Rect row = card_row(c, [](AppState& st) {
             st.cfg.orchestration = !st.cfg.orchestration;
@@ -2510,6 +2503,11 @@ bool handle_settings_event(const InputEvent& ev, Rect bounds, AppState& state) {
         }
 
         case InputEvent::Type::TextInput: {
+            if (g_edit_key.empty() && !g_dropdown.empty()) {
+                g_pop_query += ev.text;
+                g_pop_scroll = 0.f;
+                return true;
+            }
             if (g_edit_key.empty()) return false;
             append_input(ev.text);
             return true;
@@ -2536,6 +2534,12 @@ bool handle_settings_event(const InputEvent& ev, Rect bounds, AppState& state) {
                            state.window) {
                     append_input(state.window->clipboard_get());
                 }
+                return true;
+            }
+            if (ev.key == KeyCode::Backspace && !g_dropdown.empty()) {
+                while (!g_pop_query.empty() && (static_cast<unsigned char>(g_pop_query.back()) & 0xC0) == 0x80)
+                    g_pop_query.pop_back();
+                if (!g_pop_query.empty()) g_pop_query.pop_back();
                 return true;
             }
             if (ev.key == KeyCode::Escape && !g_dropdown.empty()) {

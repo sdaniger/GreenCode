@@ -84,6 +84,7 @@ int run_service(const CliOptions& opts, const Config& cfg);
 int run_acp_server(const CliOptions& opts, const Config& cfg);
 int run_mcp_server(const CliOptions& opts, const Config& cfg);
 int run_mcp_computer_server(const CliOptions& opts, const Config& cfg);
+int run_mcp_helpers_server();
 int run_subcommand(const CliOptions& opts, const Config& cfg);
 
 // Shared helpers defined in cli_shared.cpp.

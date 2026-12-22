@@ -366,6 +366,7 @@ private:
     std::map<std::string, Json> tool_calls_;  // first update of each, for permission prompts that omit fields
     std::set<std::string> open_tools_;
     std::string plan_;
+    std::string helper_socket_;
     std::string plan_id_;  // stable per turn so live updates and the final entry match
 
     std::mutex steer_mu_;
@@ -376,12 +377,18 @@ private:
         const bool opencode_asks = cfg_.name == "opencode" && turn.mode == PermissionMode::Ask;
         if (opencode_asks && !opencode_asks_) shutdown();
         opencode_asks_ = opencode_asks || (opencode_asks_ && pid_ > 0);
+        // Tools can only be given to a session as it opens.
+        if (!turn.helper_socket.empty() && turn.helper_socket != helper_socket_) shutdown();
+        helper_socket_ = turn.helper_socket.empty() ? helper_socket_ : turn.helper_socket;
         if (auto ready = ensure_session(turn.cwd, turn.resume_id); !ready) return ready;
         if (auto moded = apply_mode(turn.mode); !moded) return moded;
         if (auto modeled = apply_model(turn.model, events); !modeled) return modeled;
         apply_effort(turn.effort, events);
 
         std::string text(turn.prompt);
+        // ACP has no system prompt.
+        if (!turn.instructions.empty())
+            text = "<instructions>\n" + std::string(turn.instructions) + "\n</instructions>\n\n" + text;
         if (fresh_ && !turn.history.empty())
             text = "Earlier conversation in this thread, for context:\n" + std::string(turn.history) +
                    "\n\nCurrent request:\n" + text;
@@ -488,6 +495,19 @@ private:
         Json params = Json::object();
         params["cwd"] = cwd.string();
         params["mcpServers"] = Json::array();
+        if (!helper_socket_.empty()) {
+            Json env = Json::object();
+            env["name"] = "GREENCODE_HELPER_SOCKET";
+            env["value"] = helper_socket_;
+            Json server = Json::object();
+            server["name"] = "greencode";
+            server["command"] = greencode_cli_path();
+            server["args"] = Json::array();
+            server["args"].push_back("mcp-helpers");
+            server["env"] = Json::array();
+            server["env"].push_back(std::move(env));
+            params["mcpServers"].push_back(std::move(server));
+        }
         Json result;
         if (!resume_id.empty()) {
             // session/resume restores without replaying; session/load replays the history as updates.
@@ -1043,7 +1063,8 @@ private:
                     if (!call.contains(key)) call[key] = known->second[key];
         }
         const PermissionMode mode = mode_.load();
-        if (mode == PermissionMode::Full) return reply_permission(msg["id"], params["options"], Decision::Allow);
+        if (mode == PermissionMode::Full || is_helper_tool(call.get_str("title")))
+            return reply_permission(msg["id"], params["options"], Decision::Allow);
         if (mode == PermissionMode::AutoApprove) {
             const std::string kind = call.get_str("kind");
             if (read_only_kind(kind) || kind == "edit" || kind == "write")

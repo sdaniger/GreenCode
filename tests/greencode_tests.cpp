@@ -1595,11 +1595,56 @@ cat > /dev/null
     ASSERT_TRUE(log.find("\"developerInstructions\":\"LEAD\"") != std::string::npos);
 }
 
-TEST(orchestration_reaches_the_agent_and_survives_a_restart) {
+TEST(subagent_roles_keep_model_and_effort) {
+    TestHomeGuard home("gc_subagent_roles");
+    Config cfg = Config::defaults();
+    ASSERT_EQ(cfg.effective_subagent("scout").model, "");
+    cfg.set_subagent("task", {"ollama/qwen:7b", {}});  // ':' belongs to the id here
+    cfg.set_subagent("reviewer", {"claude/claude-opus-5-6", "max"});
+    ASSERT_OK(cfg.save());
+    auto loaded = Config::load();
+    ASSERT_OK(loaded);
+    ASSERT_EQ(loaded.value().subagent_choice("task").model, "ollama/qwen:7b");
+    ASSERT_EQ(loaded.value().effective_subagent("scout").model, "ollama/qwen:7b");  // follows "task"
+    ASSERT_EQ(loaded.value().subagent_choice("reviewer").model, "claude/claude-opus-5-6");
+    ASSERT_EQ(loaded.value().subagent_choice("reviewer").effort, "max");
+
+    // The first version saved one bare id per agent.
+    write_file(Config::config_path(), "[subagent_models]\nclaude = \"claude-haiku-5-5\"\n");
+    loaded = Config::load();
+    ASSERT_OK(loaded);
+    ASSERT_EQ(loaded.value().subagent_choice("task").model, "claude/claude-haiku-5-5");
+    ASSERT_EQ(loaded.value().subagent_models.size(), size_t(1));
+}
+
+TEST(orchestration_hands_work_to_the_model_picked_for_the_role) {
     TestHomeGuard home("gc_orchestration");
+    // Plays both sides. The lead gets GreenCode's tools and calls them through the real
+    // greencode-cli; the subagent edits a file and answers with the model it was started on.
     const fs::path tool = home.dir / "agent.sh";
-    write_file(tool, "#!/bin/sh\nread -r l\nprintf '%s\\n' \"$CLAUDE_CODE_SUBAGENT_MODEL\" \"$@\" > '" +
-                         (home.dir / "args").string() + "'\necho '{\"type\":\"result\",\"is_error\":false}'\ncat > /dev/null\n");
+    write_file(tool, R"SH(#!/bin/sh
+read -r l
+mcp=; model=; effort=; prev=
+for a in "$@"; do
+  case "$prev" in --mcp-config) mcp=$a ;; --model) model=$a ;; --effort) effort=$a ;; esac
+  prev=$a
+done
+if [ -n "$mcp" ]; then
+  printf '%s\n' "$@" > lead-args
+  export GREENCODE_HELPER_SOCKET=$(printf '%s' "$mcp" | sed 's/.*"GREENCODE_HELPER_SOCKET":"\([^"]*\)".*/\1/')
+  cli=$(printf '%s' "$mcp" | sed 's/.*"command":"\([^"]*\)".*/\1/')
+  echo '{"type":"assistant","message":{"id":"m0","content":[{"type":"tool_use","id":"c","name":"mcp__greencode__spawn_subagent","input":{}}]}}'
+  printf '%s\n' '{"id":1,"method":"tools/list"}' '{"id":2,"method":"tools/call","params":{"name":"spawn_subagent","arguments":{"agent":"scout","title":"Find it","prompt":"look"}}}' | "$cli" mcp-helpers > tools
+  echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c","content":"x"}]}}'
+else
+  printf '%s\n' "$l" > sub-prompt
+  echo '{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"e","name":"Write","input":{"file_path":"a","content":"b"}}]}}'
+  echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"e","content":"ok"}]}}'
+  echo '{"type":"assistant","message":{"id":"m2","content":[{"type":"text","text":"ran on '"$model $effort"'"}]}}'
+fi
+echo '{"type":"result","is_error":false}'
+cat > /dev/null
+)SH");
     fs::permissions(tool, fs::perms::owner_all);
     Config cfg = Config::defaults();
     BackendCfg b;
@@ -1609,46 +1654,67 @@ TEST(orchestration_reaches_the_agent_and_survives_a_restart) {
     b.command = {tool.string()};
     b.extra_models = {"claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"};
     cfg.backends = {b};
+    b.name = "antigravity";
+    b.protocol = ExternalProtocol::Acp;
+    b.extra_models = {"gemini-x"};
+    cfg.backends.push_back(b);
+    b.name = "hermes";
+    b.protocol = ExternalProtocol::CliStream;
+    cfg.backends.push_back(b);
     ui::AppState st(cfg, std::make_shared<SessionStore>(), nullptr);
     st.active_cwd = home.dir;
     st.open_thread(st.create_new_thread(home.dir));
-    st.set_active_model("claude/claude-opus-5-6");
     ui::chat::ChatCtx ctx(st);
 
-    // Turning it on picks a lighter model; the list then sets the helpers' model, not the main one.
+    // Agents reached over ACP can lead too; one-shot CLIs without tools cannot.
+    st.set_active_model("hermes");
+    ui::chat::model_picker_toggle_orchestration(ctx);
+    ASSERT_FALSE(st.cfg.orchestration);
+    st.set_active_model("antigravity/gemini-x");
     ui::chat::model_picker_toggle_orchestration(ctx);
     ASSERT_TRUE(ui::chat::orchestrating(ctx));
-    ASSERT_EQ(st.cfg.helper_model("claude"), "claude-sonnet-5-6");
-    ctx.model_picker.picking_helper = true;
+    ui::chat::model_picker_toggle_orchestration(ctx);
+
+    // Turning it on picks a lighter model; a role then takes any agent's model and its own effort.
+    st.set_active_model("claude/claude-opus-5-6");
+    ui::chat::model_picker_toggle_orchestration(ctx);
+    ASSERT_EQ(st.cfg.subagent_choice("task").model, "claude/claude-sonnet-5-6");
+    ctx.model_picker.picking_role = "reviewer";
+    ui::chat::model_picker_choose(ctx, "antigravity/gemini-x");
+    ASSERT_EQ(st.cfg.subagent_choice("reviewer").model, "antigravity/gemini-x");
+    ctx.model_picker.picking_role = "scout";
     ui::chat::model_picker_choose(ctx, "claude/claude-haiku-5-5");
-    ASSERT_EQ(st.cfg.helper_model("claude"), "claude-haiku-5-5");
+    ui::chat::model_picker_set_effort(ctx, "low");
+    st.save_and_apply_config();
     ASSERT_EQ(ui::chat::current_model_spec(ctx), "claude-opus-5-6");
-    ASSERT_FALSE(st.cfg.subagent_model.has_value());
+    ASSERT_TRUE(st.cfg.effort != std::optional<std::string>("low"));
 
-    ctx.model_picker.picking_helper = false;
-    ui::chat::model_picker_choose(ctx, "claude/claude-opus-5-6");
-    const auto saved = Config::load();
-    ASSERT_OK(saved);
-    ASSERT_EQ(saved.value().thread_model(), "claude/claude-opus-5-6");
-    ASSERT_TRUE(saved.value().orchestration);
-    ASSERT_EQ(saved.value().helper_model("claude"), "claude-haiku-5-5");
-
-    auto sent = [&] {
-        fs::remove(home.dir / "args");
-        // The first prompt stores the draft thread; after that the agent takes the next one itself.
-        if (st.is_ephemeral_draft(st.active_session_id)) (void)st.send_user_prompt("go");
-        else (void)st.active_runtime()->agent->send_prompt("go");
-        st.active_runtime()->agent->wait_idle();
-        return read_file(home.dir / "args");
+    AgentSession lead(st.cfg, SessionMeta::create_new(home.dir, "claude-opus-5-6", "claude"),
+                      std::make_shared<SessionStore>());
+    auto run = [&] {
+        ASSERT_OK(lead.send_prompt("go"));
+        lead.wait_idle();
     };
-    std::string args = sent();
-    ASSERT_TRUE(args.starts_with("claude-haiku-5-5\n"));
-    ASSERT_TRUE(args.find("Orchestration mode is on") != std::string::npos);
-    // Planning changes no files, so there is nothing to hand over; the picked model still counts.
-    st.set_active_mode(PermissionMode::Plan);
-    args = sent();
-    ASSERT_TRUE(args.starts_with("claude-haiku-5-5\n"));
-    ASSERT_TRUE(args.find("Orchestration mode is on") == std::string::npos);
+    run();
+    std::string seen;
+    for (const Event& ev : lead.events().drain()) {
+        if (ev.kind == Event::Kind::ToolStart) seen += "<" + ev.name + " " + ev.input.get_str("agent") + ">";
+        if (ev.kind == Event::Kind::ToolEnd && ev.name == "spawn_subagent") seen += ev.text;
+    }
+    // Its own call is not shown twice, and the subagent's edit counts for this turn.
+    ASSERT_EQ(seen, "<spawn_subagent scout><Write >[subagent harness=claude role=Find_it steps=1 branch=]\n"
+                    "ran on claude-haiku-5-5 low");
+    const std::string tools = read_file(home.dir / "tools");
+    ASSERT_TRUE(tools.find("\"reviewer\"") != std::string::npos);
+    ASSERT_TRUE(tools.find("ran on claude-haiku-5-5 low") != std::string::npos);
+    ASSERT_TRUE(read_file(home.dir / "sub-prompt").find("Do not change any file") != std::string::npos);
+    ASSERT_TRUE(read_file(home.dir / "lead-args").find("Orchestration mode is on") != std::string::npos);
+
+    // Planning changes no files, so there is nothing to hand over.
+    fs::remove(home.dir / "lead-args");
+    lead.set_mode(PermissionMode::Plan);
+    run();
+    ASSERT_FALSE(fs::exists(home.dir / "lead-args"));
 }
 
 TEST(composer_setting_commands_take_values) {
@@ -5386,15 +5452,15 @@ TEST(settings_interactions_dropdowns_toggles_fields) {
 
     // --- Subagent model: pick a model, then reset to "(same as active)" ---
     render();
-    ASSERT_TRUE(click_text("Subagent model · API"));
+    ASSERT_TRUE(click_text("Implementation"));
     render();
     ASSERT_TRUE(click_text("anthropic/claude-haiku-5-5"));
-    ASSERT_EQ(state.cfg.subagent_model.value_or(""), std::string("anthropic/claude-haiku-5-5"));
+    ASSERT_EQ(state.cfg.subagent_choice("task").model, std::string("anthropic/claude-haiku-5-5"));
     render();
-    ASSERT_TRUE(click_text("Subagent model · API"));
+    ASSERT_TRUE(click_text("Implementation"));
     render();
-    ASSERT_TRUE(click_text("(same as active)"));
-    ASSERT_TRUE(!state.cfg.subagent_model.has_value());
+    ASSERT_TRUE(click_text("Same as main"));
+    ASSERT_TRUE(state.cfg.subagent_choice("task").model.empty());
 
     // --- Toggle row: click flips + saves ---
     render();

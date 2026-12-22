@@ -345,7 +345,7 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             if (!st.model_picker_open || ctx.effort_slider_rect.w <= 1.f) return false;
             const float t = chat::clampf((ev.pos.x - ctx.effort_slider_rect.x) / ctx.effort_slider_rect.w, 0.f, 1.f);
             const int idx = std::clamp(static_cast<int>(std::lround(t * (kEffortLevelCount - 1))), 0, kEffortLevelCount - 1);
-            st.set_active_effort(kEffortLevels[idx]);
+            chat::model_picker_set_effort(ctx, kEffortLevels[idx]);
             ctx.dragging_effort_slider = true;
             return true;
         }
@@ -373,8 +373,13 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             return true;
         case HitKind::OrchestrationRole:
             if (!st.model_picker_open) return false;
-            ctx.model_picker.picking_helper = hit.a == 1;
+            ctx.model_picker.picking_role = hit.payload;
             chat::model_picker_select_tab(ctx, "");
+            return true;
+        case HitKind::OrchestrationClear:
+            if (!st.model_picker_open) return false;
+            st.cfg.set_subagent(hit.payload, {});
+            st.save_and_apply_config();
             return true;
         case HitKind::ContextCompact:
             chat::run_slash_command(ctx, "compact");
@@ -518,7 +523,7 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
         case HitKind::ModelButton:
             st.model_picker_open = !st.model_picker_open;
             ctx.model_picker.handoff_on_select = false;
-            ctx.model_picker.picking_helper = false;
+            ctx.model_picker.picking_role.clear();
             if (st.model_picker_open) {
                 st.access_picker_open = false;
                 st.plus_menu_open = false;
@@ -545,9 +550,9 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
         }
         case HitKind::EffortSelect: {
             if (!st.model_picker_open) return false;
-            if (hit.payload.empty()) st.set_active_effort(std::nullopt);
-            else st.set_active_effort(hit.payload);
-            (void)st.save_config();
+            if (hit.payload.empty()) chat::model_picker_set_effort(ctx, std::nullopt);
+            else chat::model_picker_set_effort(ctx, hit.payload);
+            st.save_and_apply_config();
             return true;
         }
         case HitKind::EffortBarClick: {
@@ -890,7 +895,7 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
             if (ctx.dragging_effort_slider && ctx.effort_slider_rect.w > 1.f) {
                 const float t = chat::clampf((ev.pos.x - ctx.effort_slider_rect.x) / ctx.effort_slider_rect.w, 0.f, 1.f);
                 const int idx = std::clamp(static_cast<int>(std::lround(t * (kEffortLevelCount - 1))), 0, kEffortLevelCount - 1);
-                ctx.state.set_active_effort(kEffortLevels[idx]);
+                chat::model_picker_set_effort(ctx, kEffortLevels[idx]);
                 if (ctx.state.window) ctx.state.window->request_redraw();
                 return true;
             }
@@ -1041,7 +1046,7 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
             bool was = false;
             if (ctx.dragging_effort_slider) {
                 ctx.dragging_effort_slider = false;
-                (void)ctx.state.save_config();
+                ctx.state.save_and_apply_config();
                 was = true;
             }
             if (ctx.composer.drag_selecting) {

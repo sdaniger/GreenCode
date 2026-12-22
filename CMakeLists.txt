@@ -127,6 +127,7 @@ set(GREENCODE_CORE_SOURCES
     src/core/agent/orchestrator.cpp
     src/core/agent/workflow.cpp
     src/core/agent/triage.cpp
+    src/core/agent/helper_bridge.cpp
     src/core/config_edit.cpp
     src/core/export.cpp
     src/core/guest_links.cpp
@@ -177,6 +178,7 @@ set(GREENCODE_CLI_SOURCES
     src/cli/acp_server.cpp
     src/cli/mcp_server.cpp
     src/cli/mcp_computer.cpp
+    src/cli/mcp_helpers.cpp
     src/cli/subcommands.cpp
     src/cli/serve.cpp
     src/cli/service.cpp
@@ -277,6 +279,7 @@ add_executable(greencode_tests
     src/ui/inspector/inspector_dock.cpp
 )
 target_link_libraries(greencode_tests PRIVATE greencode_ui_engine greencode_core)
+add_dependencies(greencode_tests greencode-cli)  # the orchestration test starts it
 foreach(shard RANGE 3)
     add_test(NAME greencode_tests_${shard} COMMAND greencode_tests)
     set_tests_properties(greencode_tests_${shard} PROPERTIES ENVIRONMENT "GC_TEST_SHARD=${shard}/4")

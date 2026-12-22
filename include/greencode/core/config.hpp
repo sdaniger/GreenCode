@@ -65,12 +65,30 @@ struct WorktreeCfg {
     std::string base_dir;
 };
 
+// Kinds of work the main model hands over, named as in omp.
+struct SubagentRole {
+    const char* id;
+    const char* label;
+    const char* label_ja;
+    const char* purpose;  // told to the main model
+    const char* brief;    // told to the subagent
+};
+const std::vector<SubagentRole>& subagent_roles();
+const SubagentRole* find_subagent_role(std::string_view id);
+
+struct SubagentChoice {
+    std::string model;   // picker spec, "" = same as the main model
+    std::string effort;  // one of kEffortLevels, "" = default
+};
+
 struct Config {
     std::string model = "anthropic/claude-sonnet-5-5";
     // Picked last, when it runs an agent ("codex/gpt-..."); `model` always stays a native one.
     std::optional<std::string> new_thread_model;
-    std::optional<std::string> subagent_model;  // helpers of API models; agents have their own below
-    std::map<std::string, std::string> subagent_models;  // "claude" | "codex" -> bare model id
+    std::optional<std::string> subagent_model;  // from before roles; stands in for an unset "task"
+    // Role ("task", "scout", ...) -> "<model>" or "<model>:<effort>", as omp's agentModelOverrides.
+    // The model is a picker spec, so any agent or API can do any role.
+    std::map<std::string, std::string> subagent_models;
     bool orchestration = false;  // the thread's model plans and reviews, its helpers write the code
     std::map<std::string, std::string> model_roles;
     std::vector<std::string> models;
@@ -132,11 +150,13 @@ struct Config {
     std::optional<std::pair<std::string, std::string>> backend_spec(std::string_view spec) const;
     // What a new thread starts with.
     const std::string& thread_model() const { return new_thread_model ? *new_thread_model : model; }
-    // Model the helpers of `backend` run on, "" = the agent's own choice.
-    std::string helper_model(std::string_view backend) const;
-    void set_helper_model(const std::string& backend, const std::string& model);
-    // Agents whose helpers GreenCode can put on another model.
-    static bool can_orchestrate(std::string_view backend);
+    // The user's choice for a role, {"", ""} when there is none.
+    SubagentChoice subagent_choice(std::string_view role) const;
+    // What the role runs on: its own choice, else the one for "task".
+    SubagentChoice effective_subagent(std::string_view role) const;
+    void set_subagent(const std::string& role, const SubagentChoice& choice);
+    // Whether GreenCode can hand `backend` the tool that starts subagents.
+    bool can_orchestrate(std::string_view backend) const;
     void detect_installed_backends();
     void load_backend_models(const std::filesystem::path& dir);
     void load_model_context_cache(const std::filesystem::path& cache_file);

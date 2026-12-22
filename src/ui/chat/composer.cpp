@@ -1029,8 +1029,8 @@ void render_control_strip(IRenderer& r, ChatCtx& ctx) {
     const std::string eff = effort_label(current_effort(ctx));
     std::string helper;  // the model that writes the code, while orchestrating
     if (orchestrating(ctx) && strip.w > 620.f) {
-        helper = ctx.state.cfg.helper_model(cur_backend);
-        helper = "\xE2\x86\x92 " + (helper.empty() ? tr(ctx.state, "Helpers", "ヘルパー") : humanize_model(helper));  // →
+        helper = ctx.state.cfg.subagent_choice("task").model;
+        helper = "\xE2\x86\x92 " + (helper.empty() ? tr(ctx.state, "Subagents", "サブエージェント") : spec_label(helper));  // →
     }
 
     float right_x = strip.x + strip.w - kControlPadX;
@@ -1675,7 +1675,7 @@ std::string current_backend(const ChatCtx& ctx) {
 }
 
 bool orchestrating(const ChatCtx& ctx) {
-    return ctx.state.cfg.orchestration && Config::can_orchestrate(current_backend(ctx));
+    return ctx.state.cfg.orchestration && ctx.state.cfg.can_orchestrate(current_backend(ctx));
 }
 
 std::optional<std::string> current_effort(const ChatCtx& ctx) {

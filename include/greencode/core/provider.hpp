@@ -83,9 +83,15 @@ struct BackendTurn {
     std::string_view history;    // earlier transcript, for an agent that starts without it
     std::vector<ImageAttachment> images;
     std::string subagent_model;     // model for its helpers ("" = the agent decides); claude and codex
-    std::string_view instructions;  // added to the agent's system prompt; claude and codex
+    std::string_view instructions;  // added to the agent's system prompt
+    std::string helper_socket;      // where the agent's spawn_subagent calls go ("" = not orchestrating)
     bool computer_use = false;   // inject greencode-cli mcp-computer when supported on macOS
 };
+
+// The greencode-cli next to this program (or on PATH), "" when missing.
+std::string greencode_cli_path();
+// How agents name the tools of `greencode-cli mcp-helpers`: "mcp__greencode__spawn_subagent", ...
+bool is_helper_tool(std::string_view name);
 
 class IBackend {
 public:

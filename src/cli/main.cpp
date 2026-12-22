@@ -303,7 +303,7 @@ int main(int argc, char** argv) {
     if (!positionals.empty()) {
         static const char* kKnown[] = {
             "auth", "thread", "config", "triage", "serve", "service", "guest-link",
-            "hubs", "hub", "side-chat", "workflow", "orchestrate", "update", "acp", "mcp", "mcp-computer",
+            "hubs", "hub", "side-chat", "workflow", "orchestrate", "update", "acp", "mcp", "mcp-computer", "mcp-helpers",
         };
         bool known = false;
         for (const char* k : kKnown) {
@@ -395,6 +395,7 @@ int main(int argc, char** argv) {
     if (!opts.subcommand.empty()) {
         if (opts.subcommand == "acp") return run_acp_server(opts, cfg);
         if (opts.subcommand == "mcp") return run_mcp_server(opts, cfg);
+        if (opts.subcommand == "mcp-helpers") return run_mcp_helpers_server();
         if (opts.subcommand == "mcp-computer") return run_mcp_computer_server(opts, cfg);
         if (opts.subcommand == "serve") return run_serve(opts, cfg);
         if (opts.subcommand == "service") return run_service(opts, cfg);

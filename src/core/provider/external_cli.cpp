@@ -76,7 +76,12 @@ std::string cli_effort(const BackendTurn& turn) {
     return nearest_effort(kLevels, turn.effort);
 }
 
-std::string resolve_greencode_cli_path() {
+}  // namespace
+}  // namespace greencode::provider::detail
+
+namespace greencode {
+
+std::string greencode_cli_path() {
 #ifdef __APPLE__
     uint32_t size = 0;
     _NSGetExecutablePath(nullptr, &size);
@@ -100,6 +105,20 @@ std::string resolve_greencode_cli_path() {
     return {};
 }
 
+bool is_helper_tool(std::string_view name) {
+    // Whole names only: a shell command that merely mentions one must still ask.
+    for (const char* tool : {"spawn_subagent", "wait_subagent"})
+        for (const char* prefix : {"mcp__greencode__", "mcp_greencode.", "mcp_greencode_", "greencode_", "greencode.",
+                                   "greencode/", "MCP Tool "})
+            if (name == std::string(prefix) + tool) return true;
+    return false;
+}
+
+}  // namespace greencode
+
+namespace greencode::provider::detail {
+namespace {
+
 std::string json_escape_str(std::string_view s) {
     std::string out;
     out.reserve(s.size() + 4);
@@ -117,7 +136,7 @@ Result<std::vector<std::string>> build_cli_command(std::string_view backend, con
     const bool read_only = is_read_only(turn.mode);
     const bool full = turn.mode == PermissionMode::Full;
     const std::string model = cli_model(backend, std::string(turn.model));
-    const std::string cli_path = turn.computer_use ? resolve_greencode_cli_path() : std::string{};
+    const std::string cli_path = turn.computer_use ? greencode_cli_path() : std::string{};
 
     std::vector<std::string> cmd;
     auto add = [&cmd](std::initializer_list<std::string> args) { cmd.insert(cmd.end(), args); };
@@ -141,11 +160,25 @@ Result<std::vector<std::string>> build_cli_command(std::string_view backend, con
         else add({"--permission-mode", "default", "--permission-prompt-tool", "stdio"});
         if (full) add({"--allowedTools", "*"});
         if (!turn.instructions.empty()) add({"--append-system-prompt", std::string(turn.instructions)});
-        if (!cli_path.empty()) {
-            const std::string mcp_json =
-                "{\"mcpServers\":{\"greencode-computer\":{\"command\":\"" +
-                json_escape_str(cli_path) + "\",\"args\":[\"mcp-computer\"]}}}";
-            add({"--mcp-config", mcp_json});
+        Json servers = Json::object();
+        auto serve = [&servers](const char* name, const std::string& cli, const char* command) -> Json& {
+            Json one = Json::object();
+            one["command"] = cli;
+            one["args"] = Json::array();
+            one["args"].push_back(command);
+            return servers[name] = std::move(one);
+        };
+        if (!cli_path.empty()) serve("greencode-computer", cli_path, "mcp-computer");
+        if (!turn.helper_socket.empty()) {
+            Json env = Json::object();
+            env["GREENCODE_HELPER_SOCKET"] = turn.helper_socket;
+            serve("greencode", greencode_cli_path(), "mcp-helpers")["env"] = std::move(env);
+            add({"--disallowedTools", "Agent,Task"});  // its own helpers would ignore the chosen models
+        }
+        if (!servers.as_object().empty()) {
+            Json mcp = Json::object();
+            mcp["mcpServers"] = std::move(servers);
+            add({"--mcp-config", mcp.dump()});
         }
     } else if (backend == "codex") {
         add({"codex", "app-server"});  // model, effort and sandbox go in the requests
@@ -233,7 +266,7 @@ struct CliStreamState {
     // Lets the mode or an earlier "Always" decide; otherwise the user does.
     void ask_permission(const std::string& id, const std::string& name, const Json& input,
                         std::function<void(bool)> reply) {
-        if (turn->mode == PermissionMode::Full) return reply(true);
+        if (turn->mode == PermissionMode::Full || is_helper_tool(name)) return reply(true);
         if (turn->mode == PermissionMode::AutoApprove) {
             const std::string summary = input.is_object()
                 ? (input.contains("command") ? input.get_str("command")
@@ -799,6 +832,19 @@ void codex_response(CliStreamState& st, const Json& j) {
         if (const std::string helper = cli_model("codex", st.turn->subagent_model); !helper.empty()) {
             params["config"] = Json::object();
             params["config"]["agents.default_subagent_model"] = helper;
+        }
+        if (!st.turn->helper_socket.empty()) {
+            Json server = Json::object();
+            server["command"] = greencode_cli_path();
+            server["args"] = Json::array();
+            server["args"].push_back("mcp-helpers");
+            server["env"] = Json::object();
+            server["env"]["GREENCODE_HELPER_SOCKET"] = st.turn->helper_socket;
+            server["tool_timeout_sec"] = static_cast<int64_t>(3600);
+            server["default_tools_approval_mode"] = "approve";
+            if (!params.contains("config")) params["config"] = Json::object();
+            params["config"]["mcp_servers.greencode"] = std::move(server);
+            params["config"]["agents.enabled"] = false;  // its own helpers would ignore the chosen models
         }
         if (!st.turn->instructions.empty()) params["developerInstructions"] = std::string(st.turn->instructions);
         codex_request(st, "thread/start", std::move(params));

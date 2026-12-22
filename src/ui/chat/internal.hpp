@@ -319,7 +319,8 @@ enum class HitKind : uint8_t {
     EffortSliderTrack,
     AutoCompactToggle,
     OrchestrationToggle,
-    OrchestrationRole,  // a = 1 when the list picks the helpers' model
+    OrchestrationRole,   // payload = SubagentRole id the list picks for, "" = the main model
+    OrchestrationClear,  // payload = SubagentRole id
     ContextCompact,
     ErrorContinue,
     ErrorChangeModel,
@@ -504,7 +505,7 @@ struct ModelPickerState {
     size_t active = 0;   // keyboard-highlighted row
     std::string pending;  // choice made outside a thread; composer_send applies it to the new one
     bool reveal_active = false;
-    bool picking_helper = false;     // orchestration: the list sets the helpers' model
+    std::string picking_role;  // orchestration: SubagentRole the list and effort set, "" = main model
     bool handoff_on_select = false;  // opened from error-card "Change model"
     // t3code "same prompt, multiple models": picker payloads toggled into the
     // fan-out selection by shift-click (or Shift+Enter). A plain click still
@@ -894,5 +895,9 @@ std::optional<std::string> current_effort(const ChatCtx& ctx);
 // Orchestration is on and the current agent supports it.
 bool orchestrating(const ChatCtx& ctx);
 void model_picker_toggle_orchestration(ChatCtx& ctx);
+// "Claude Haiku 5.5" for a picker spec; a bare agent shows its name.
+std::string spec_label(const std::string& spec);
+// The picker's effort control: the role being picked, else the thread.
+void model_picker_set_effort(ChatCtx& ctx, const std::optional<std::string>& effort);
 
 }  // namespace greencode::ui::chat
