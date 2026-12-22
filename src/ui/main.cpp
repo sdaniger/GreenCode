@@ -822,10 +822,8 @@ int main(int argc, char* argv[]) {
     window->run(
         // on_render
         [&, layout](IRenderer& r, Size viewport) {
-            // Accent overrides are not offered yet, so a saved one is left unused.
             r.set_theme_resolved(Theme::resolve(
-                Theme::offered_preset(state.cfg.color_theme, state.theme_variant),
-                state.theme_variant, "theme",
+                state.cfg.color_theme, state.theme_variant, state.cfg.accent_color,
                 window->reduce_transparency() ? GlassStyle::Solid : parse_glass_style(state.cfg.glass_style)));
 
             layout->viewport = viewport;

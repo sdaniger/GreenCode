@@ -197,9 +197,8 @@ std::vector<shell::PaletteEntry> ShellView::Impl::build_palette_entries() const 
     // empty-query and query-ranking order stays untouched).
     {
         const char* theme_sec = tr(st, "Themes", "テーマ");
-        const std::string_view active = Theme::offered_preset(st.cfg.color_theme, st.theme_variant);
+        const std::string_view active = Theme::active_preset(st.cfg.color_theme, st.theme_variant);
         for (const auto& p : Theme::presets()) {
-            if (!p.offered) continue;
             const std::string label =
                 std::string(tr(st, "Theme: ", "テーマ: ")) + (is_ja(st) ? p.name_ja : p.name_en);
             const bool matched = matches(label) || matches(p.id) || matches(p.name_en) ||

@@ -245,7 +245,6 @@ struct ThemePresetInfo {
     uint32_t preview_sidebar;
     uint32_t preview_accent;
     uint32_t preview_glow;
-    bool offered = false;  // finished for the current design and selectable
 };
 
 struct AccentSwatchInfo {
@@ -332,9 +331,9 @@ struct Theme {
     static const std::vector<ThemePresetInfo>& presets();
     static const std::vector<AccentSwatchInfo>& accent_swatches();
     static const ThemePresetInfo* find_preset(std::string_view id);
-    // The preset to draw with: `id` itself when it is offered, otherwise the
-    // default for `variant`. A saved older choice stays in the config.
-    static std::string_view offered_preset(std::string_view id, ThemeVariant variant) noexcept;
+    // The preset `resolve` draws for a saved id: itself, its light or dark
+    // counterpart, or the default when the id is unknown.
+    static std::string_view active_preset(std::string_view id, ThemeVariant variant) noexcept;
     static std::string_view counterpart_preset(std::string_view id, ThemeVariant target_variant) noexcept;
     static Theme resolve(
         std::string_view preset_id,

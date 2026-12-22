@@ -16288,20 +16288,21 @@ TEST(settings_appearance_studio_interactions) {
         return ui::handle_settings_event(ev, bounds, state);
     };
 
-    // Older palettes are not offered, but a saved one survives and is drawn
-    // with the default of the same variant.
-    state.cfg.color_theme = "midnight-ocean";
-    ASSERT_EQ(std::string(ui::Theme::offered_preset("midnight-ocean", ui::ThemeVariant::Dark)),
-              std::string("greencode-dark"));
-    ASSERT_EQ(std::string(ui::Theme::offered_preset("greencode-dark", ui::ThemeVariant::Light)),
-              std::string("greencode-light"));
+    // Every palette and accent can be picked, and a mode switch keeps the family.
+    ASSERT_EQ(std::string(ui::Theme::active_preset("gone", ui::ThemeVariant::Dark)), std::string("greencode-dark"));
     render();
-    ASSERT_FALSE(renderer.has_text_containing("Midnight Ocean"));
+    for (const auto& p : ui::Theme::presets()) ASSERT_TRUE(renderer.has_text_containing(p.name_en));
+    ASSERT_TRUE(click_text("Midnight Ocean"));
     ASSERT_EQ(state.cfg.color_theme, std::string("midnight-ocean"));
+    ASSERT_TRUE(state.theme_variant == ui::ThemeVariant::Dark);
+    render();
+    ASSERT_TRUE(click_text("Violet"));
+    ASSERT_EQ(state.cfg.accent_color, std::string("violet"));
 
     render();
     ASSERT_TRUE(click_text("Light"));
     ASSERT_TRUE(state.theme_variant == ui::ThemeVariant::Light);
+    ASSERT_EQ(state.cfg.color_theme, std::string("sky-mist"));
 
     render();
     ASSERT_TRUE(click_text("Liquid Glass"));

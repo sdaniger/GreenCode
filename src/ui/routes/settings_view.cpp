@@ -1891,6 +1891,65 @@ void select_theme(AppState& st, ThemeVariant v, bool system) {
     if (st.window) st.window->request_redraw();
 }
 
+void draw_preset_card(IRenderer& r, Rect card, const ThemePresetInfo& preset, bool selected,
+                      AppState& state) {
+    auto& th = r.theme();
+    const bool hover = !selected && card.contains(g_mouse);
+    const Theme pv = Theme::resolve(preset.id, preset.variant, "theme", GlassStyle::Frosted);
+    const bool dark_pv = preset.variant == ThemeVariant::Dark;
+    const Color border = selected ? th.accent : (hover ? th.border_heavy : th.border);
+    r.push_quad(card, hover ? Color::mix(th.card_bg, th.foreground, 0.025f) : th.card_bg,
+                metrics::RADIUS_LG, selected ? 1.5f : 1.f, border);
+
+    // Clean flat editorial miniature macOS window preview.
+    Rect prev = {card.x + 7.f, card.y + 7.f, card.w - 14.f, 52.f};
+    r.push_quad(prev, Color::hex(preset.preview_bg), metrics::RADIUS_SM, 0.5f,
+                dark_pv ? Color::hex(0xffffff, 0.10f) : Color::hex(0x000000, 0.09f));
+
+    // Tiny quiet titlebar strip with 3 muted window dots.
+    const float bar_h = 10.f;
+    r.push_quad({prev.x, prev.y + bar_h, prev.w, 0.5f},
+                dark_pv ? Color::hex(0xffffff, 0.07f) : Color::hex(0x000000, 0.06f));
+    const Color dot_col = dark_pv ? Color::hex(0xffffff, 0.18f) : Color::hex(0x000000, 0.16f);
+    for (int d = 0; d < 3; ++d) {
+        r.push_quad({prev.x + 5.f + static_cast<float>(d) * 5.5f, prev.y + 3.5f, 3.f, 3.f},
+                    dot_col, 1.5f);
+    }
+
+    Rect inner{prev.x + 4.f, prev.y + bar_h + 4.f, prev.w - 8.f, prev.h - bar_h - 8.f};
+    const float sw = std::max(16.f, inner.w * 0.25f);
+    r.push_quad({inner.x, inner.y, sw, inner.h},
+                Color::hex(preset.preview_sidebar), 3.f);
+    const float cx = inner.x + sw + 5.f;
+    const float cw = std::max(8.f, inner.right() - cx);
+    r.push_quad({cx, inner.y + 3.f, cw * 0.72f, 4.f},
+                pv.foreground.with_alpha(dark_pv ? 0.24f : 0.16f), 2.f);
+    r.push_quad({cx, inner.y + 11.f, cw * 0.92f, 3.5f},
+                pv.foreground.with_alpha(dark_pv ? 0.12f : 0.09f), 1.75f);
+    r.push_quad({cx, inner.y + 18.f, cw * 0.76f, 3.5f},
+                pv.foreground.with_alpha(dark_pv ? 0.12f : 0.09f), 1.75f);
+    r.push_quad({cx, inner.bottom() - 6.f, 18.f, 5.f},
+                Color::hex(preset.preview_accent), 2.5f);
+
+    Rect label_row = {card.x + 9.f, prev.bottom() + 6.f, card.w - 18.f, 22.f};
+    draw_radio(r, {label_row.x + 8.f, label_row.y + label_row.h * 0.5f}, selected);
+    const char* name = is_ja(state) ? preset.name_ja : preset.name_en;
+    r.push_clipped_text(name, {label_row.x + 22.f, label_row.y, label_row.w - 22.f, label_row.h},
+                        metrics::TEXT_UI_XS,
+                        selected ? th.foreground : th.text_secondary,
+                        selected ? FontStyle::UiSemiBold : FontStyle::UiMedium, true);
+
+    const std::string preset_id = preset.id;
+    const ThemeVariant variant = preset.variant;
+    add_hit(card, [preset_id, variant](AppState& st) {
+        st.cfg.color_theme = preset_id;
+        st.theme_variant = variant;
+        st.cfg.theme = variant == ThemeVariant::Dark ? "dark" : "light";
+        save_cfg(st);
+        if (st.window) st.window->request_redraw();
+    });
+}
+
 void render_appearance(IRenderer& r, Rect column, AppState& state, float& y) {
     auto& th = r.theme();
     const bool dark = th.variant == ThemeVariant::Dark;
@@ -1927,8 +1986,7 @@ void render_appearance(IRenderer& r, Rect column, AppState& state, float& y) {
             opt.system ? (state.window->system_is_dark() ? ThemeVariant::Dark : ThemeVariant::Light)
                        : opt.variant;
         const Theme pv = Theme::resolve(
-            Theme::offered_preset(state.cfg.color_theme, pv_variant),
-            pv_variant, "theme", parse_glass_style(state.cfg.glass_style));
+            state.cfg.color_theme, pv_variant, state.cfg.accent_color, parse_glass_style(state.cfg.glass_style));
 
         r.push_quad(card, th.card_bg, metrics::RADIUS_LG, selected ? 1.5f : 1.f,
                     selected ? th.accent : th.border);
@@ -1972,7 +2030,119 @@ void render_appearance(IRenderer& r, Rect column, AppState& state, float& y) {
     }
     y += card_h + kSectionGap;
 
-    // 2. Window glass intensity
+    // 2. Color theme gallery
+    draw_section_header(r, y, column, tr(state, "Color themes", "カラーテーマ"));
+    const auto& presets = Theme::presets();
+    const std::string_view active_preset = Theme::active_preset(state.cfg.color_theme, state.theme_variant);
+
+    // Dark palettes
+    r.push_text(tr(state, "Dark palettes", "ダークパレット"), {column.x + 2.f, y},
+                metrics::TEXT_UI_XS, th.text_tertiary, FontStyle::UiMedium);
+    y += 20.f;
+    {
+        std::vector<const ThemePresetInfo*> dark_presets;
+        for (const auto& p : presets) {
+            if (p.variant == ThemeVariant::Dark) dark_presets.push_back(&p);
+        }
+        const int cols = 3;
+        const float pgap = 10.f;
+        const float pw = (column.w - pgap * static_cast<float>(cols - 1)) / static_cast<float>(cols);
+        const float ph = 92.f;
+        for (size_t i = 0; i < dark_presets.size(); ++i) {
+            const int col = static_cast<int>(i) % cols;
+            const int row = static_cast<int>(i) / cols;
+            Rect rc{column.x + static_cast<float>(col) * (pw + pgap),
+                    y + static_cast<float>(row) * (ph + pgap), pw, ph};
+            draw_preset_card(r, rc, *dark_presets[i], active_preset == dark_presets[i]->id, state);
+        }
+        const int rows = static_cast<int>((dark_presets.size() + cols - 1) / cols);
+        y += static_cast<float>(rows) * ph + static_cast<float>(std::max(0, rows - 1)) * pgap + 14.f;
+    }
+
+    // Light palettes
+    r.push_text(tr(state, "Light palettes", "ライトパレット"), {column.x + 2.f, y},
+                metrics::TEXT_UI_XS, th.text_tertiary, FontStyle::UiMedium);
+    y += 20.f;
+    {
+        std::vector<const ThemePresetInfo*> light_presets;
+        for (const auto& p : presets) {
+            if (p.variant == ThemeVariant::Light) light_presets.push_back(&p);
+        }
+        const int cols = 4;
+        const float pgap = 10.f;
+        const float pw = (column.w - pgap * static_cast<float>(cols - 1)) / static_cast<float>(cols);
+        const float ph = 92.f;
+        for (size_t i = 0; i < light_presets.size(); ++i) {
+            const int col = static_cast<int>(i) % cols;
+            const int row = static_cast<int>(i) / cols;
+            Rect rc{column.x + static_cast<float>(col) * (pw + pgap),
+                    y + static_cast<float>(row) * (ph + pgap), pw, ph};
+            draw_preset_card(r, rc, *light_presets[i], active_preset == light_presets[i]->id, state);
+        }
+        const int rows = static_cast<int>((light_presets.size() + cols - 1) / cols);
+        y += static_cast<float>(rows) * ph + static_cast<float>(std::max(0, rows - 1)) * pgap + kSectionGap;
+    }
+
+    // 3. Accent Color Swatches (4x2 grid inside a glass card)
+    draw_section_header(r, y, column, tr(state, "Accent color", "アクセントカラー"));
+    {
+        const auto& swatches = Theme::accent_swatches();
+        const int cols = 4;
+        const int rows = static_cast<int>((swatches.size() + cols - 1) / cols);
+        const float pad = 12.f;
+        const float sw_h = 34.f;
+        const float sw_gap = 8.f;
+        const float box_h = pad * 2.f + static_cast<float>(rows) * sw_h +
+                            static_cast<float>(std::max(0, rows - 1)) * sw_gap;
+        Rect box{column.x, y, column.w, box_h};
+        r.push_quad(box, th.card_bg, metrics::RADIUS_LG, 1.f, th.border);
+
+        const ThemePresetInfo* cur_preset = Theme::find_preset(active_preset);
+        const float sw_w = (column.w - pad * 2.f - sw_gap * static_cast<float>(cols - 1)) /
+                           static_cast<float>(cols);
+        for (size_t i = 0; i < swatches.size(); ++i) {
+            const auto& sw = swatches[i];
+            const int col = static_cast<int>(i) % cols;
+            const int row = static_cast<int>(i) / cols;
+            Rect pill{box.x + pad + static_cast<float>(col) * (sw_w + sw_gap),
+                      box.y + pad + static_cast<float>(row) * (sw_h + sw_gap), sw_w, sw_h};
+            const bool sel = (state.cfg.accent_color == sw.id) ||
+                             (state.cfg.accent_color.empty() && std::string_view(sw.id) == "theme");
+            const bool hover = !sel && pill.contains(g_mouse);
+            const uint32_t dot_rgb =
+                std::string_view(sw.id) == "theme" && cur_preset
+                    ? cur_preset->preview_accent
+                    : (dark ? sw.dark_rgb : sw.light_rgb);
+            const Color dot = Color::hex(dot_rgb);
+            if (sel) {
+                r.push_quad(pill, Color::mix(dot, th.card_bg, dark ? 0.78f : 0.86f),
+                            metrics::RADIUS_SM, 1.25f, dot.with_alpha(0.75f));
+            } else {
+                r.push_quad(pill, hover ? th.list_hover : th.foreground.with_alpha(dark ? 0.03f : 0.02f),
+                            metrics::RADIUS_SM, 1.f, th.border_light);
+            }
+            const float dot_r = 5.5f;
+            const float dot_cx = pill.x + 14.f;
+            const float dot_cy = pill.y + pill.h * 0.5f;
+            r.push_quad({dot_cx - dot_r, dot_cy - dot_r, dot_r * 2.f, dot_r * 2.f},
+                        dot, dot_r, sel ? 1.5f : 0.f, Color::rgba(1.f, 1.f, 1.f, 0.45f));
+            const char* label = is_ja(state) ? sw.name_ja : sw.name_en;
+            r.push_clipped_text(label, {dot_cx + dot_r + 8.f, pill.y, pill.right() - (dot_cx + dot_r + 14.f), pill.h},
+                                metrics::TEXT_UI_XS,
+                                sel ? th.foreground : (hover ? th.text_secondary : th.text_tertiary),
+                                sel ? FontStyle::UiSemiBold : FontStyle::UiMedium, true);
+            const std::string sw_id = sw.id;
+            add_hit(pill, [sw_id](AppState& st) {
+                if (st.cfg.accent_color == sw_id) return;
+                st.cfg.accent_color = sw_id;
+                save_cfg(st);
+                if (st.window) st.window->request_redraw();
+            });
+        }
+        y = box.bottom() + kSectionGap;
+    }
+
+    // 4. Window glass intensity
     draw_section_header(r, y, column, tr(state, "Glass", "ガラス"));
     {
         Card c = card_begin(r, column, y, 1);
