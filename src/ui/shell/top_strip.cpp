@@ -1133,13 +1133,30 @@ void ShellView::render_frame(IRenderer& r, Size viewport, Rect& out_main_rect,
     // Outer shell backdrop: translucent graphite behind everything.
     r.push_quad({0.f, 0.f, viewport.w, viewport.h}, chrome.rail_shell_bg);
 
+    // Aurora: theme-coloured light behind the glass, and a breath of it over the chat.
+    const bool dark = tk.variant == ThemeVariant::Dark;
+    auto aurora = [&](Rect in, float strength) {
+        r.push_radial_glow({in.x - in.w * 0.25f, in.y - 420.f, in.w * 0.95f, 840.f},
+                           tk.ambient_primary.with_alpha(strength));
+        r.push_radial_glow({in.x + in.w * 0.35f, in.y - 380.f, in.w * 0.95f, 760.f},
+                           tk.ambient_secondary.with_alpha(strength * 0.8f));
+    };
+    if (st.cfg.ambient_glow) aurora({0.f, 0.f, viewport.w, viewport.h}, dark ? 0.34f : 0.30f);
+
     // The rail and sidebar sit straight on the window glass; only reading
     // surfaces get a plate.
     auto plate = [&](Rect rc) {
         r.push_surface(rc, chrome.chat_surface_bg, chrome.chat_surface_bg, Radii::all(shell::kPlateRadius), 0.5f,
                        tk.rail_inset_border, 0.08f, 6.f);
     };
-    if (!L.main.empty()) plate(L.main);
+    if (!L.main.empty()) {
+        plate(L.main);
+        if (st.cfg.ambient_glow) {
+            r.push_clip(L.main);
+            aurora(L.main, dark ? 0.07f : 0.06f);
+            r.pop_clip();
+        }
+    }
     if (!L.inspector.empty() && !L.inspector_overlay) plate(L.inspector);
 
     impl.render_top_strip(r);

@@ -16308,6 +16308,11 @@ TEST(settings_appearance_studio_interactions) {
     ASSERT_TRUE(click_text("Liquid Glass"));
     ASSERT_EQ(state.cfg.glass_style, std::string("liquid"));
 
+    render();
+    const bool glow_before = state.cfg.ambient_glow;
+    ASSERT_TRUE(click_text("Ambient aurora glow"));
+    ASSERT_EQ(state.cfg.ambient_glow, !glow_before);
+
     reset_settings_ui_state();
 }
 

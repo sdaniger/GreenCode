@@ -2142,10 +2142,10 @@ void render_appearance(IRenderer& r, Rect column, AppState& state, float& y) {
         y = box.bottom() + kSectionGap;
     }
 
-    // 4. Window glass intensity
-    draw_section_header(r, y, column, tr(state, "Glass", "ガラス"));
+    // 4. Window glass intensity and aurora
+    draw_section_header(r, y, column, tr(state, "Glass & atmosphere", "ガラス質感・雰囲気"));
     {
-        Card c = card_begin(r, column, y, 1);
+        Card c = card_begin(r, column, y, 2);
         Rect glass_row = card_row(c);
         draw_row_text(r, glass_row, tr(state, "Window glass", "ウィンドウの透明感"),
                       tr(state, "Adjust translucency and macOS blur",
@@ -2196,6 +2196,17 @@ void render_appearance(IRenderer& r, Rect column, AppState& state, float& y) {
                 if (st.window) st.window->request_redraw();
             });
         }
+
+        Rect glow_row = card_row(c, [](AppState& st) {
+            st.cfg.ambient_glow = !st.cfg.ambient_glow;
+            save_cfg(st);
+            if (st.window) st.window->request_redraw();
+        });
+        draw_row_text(r, glow_row, tr(state, "Ambient aurora glow", "アンビエントオーロラ光"),
+                      tr(state, "Soft theme-coloured light behind the glass",
+                         "ガラスの裏からテーマ色の淡い光を当てます"),
+                      0.f, 64.f);
+        draw_toggle(r, glow_row.right() - kCardPadX, glow_row.y + glow_row.h * 0.5f, state.cfg.ambient_glow);
 
         y = c.bottom() + kSectionGap;
     }
