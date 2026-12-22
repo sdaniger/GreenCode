@@ -143,17 +143,22 @@ struct SourceControl::Impl {
     bool on_base() const { return status.branch == base_branch; }
 
     // The request that started the thread says what the change is for: its first sentence.
+    // Once that has its pull request, the latest request describes the next commit.
     std::string generate_message() const {
         const auto rt = state.runtimes.find(state.active_session_id);
         if (rt != state.runtimes.end() && rt->second) {
-            for (const auto& turn : rt->second->turns) {
-                if (turn.kind != TranscriptTurn::Kind::User) continue;
-                std::string text = turn.text.substr(0, turn.text.find('\n'));
+            const auto& turns = rt->second->turns;
+            const auto asked = [](const TranscriptTurn& t) { return t.kind == TranscriptTurn::Kind::User; };
+            const auto last = std::find_if(turns.rbegin(), turns.rend(), asked);
+            const TranscriptTurn* turn = last == turns.rend() ? nullptr
+                                         : pr                 ? &*last
+                                                              : &*std::find_if(turns.begin(), turns.end(), asked);
+            if (turn) {
+                std::string text = turn->text.substr(0, turn->text.find('\n'));
                 for (const char* stop : {"。", ". "}) text = text.substr(0, text.find(stop));
                 if (!text.empty() && text.back() == '.') text.pop_back();
                 // Too long for a subject line, a command, or a quoted diff: name the files instead.
-                if (text.empty() || text.size() > 200 || text[0] == '`' || text[0] == '/') break;
-                return text;
+                if (!text.empty() && text.size() <= 200 && text[0] != '`' && text[0] != '/') return text;
             }
         }
         return generate_commit_message(status);
@@ -176,8 +181,7 @@ struct SourceControl::Impl {
         j->cwd = cwd;
         const bool stage = staged_files().empty();
         const bool dirty = !status.files.empty();
-        const bool new_branch = op == Op::PullRequest && on_base();
-        std::thread([j, win = state.window, branch = status.branch, message = std::move(message), stage, dirty, new_branch] {
+        std::thread([j, win = state.window, branch = status.branch, message = std::move(message), stage, dirty, base = base_branch] {
             const auto& dir = j->cwd;
             std::string error, detail;
             std::optional<git::PullRequest> found;
@@ -199,7 +203,7 @@ struct SourceControl::Impl {
                 case Op::Push: step(git::push(dir)); break;
                 case Op::Sync: (void)(step(git::pull(dir)) && step(git::push(dir))); break;
                 case Op::PullRequest: {
-                    if (new_branch) {
+                    if (git::current_branch(dir) == base) {  // may have changed since the last refresh
                         std::string subject = message;
                         if (!dirty) {
                             if (auto last = git::log(dir, 1); last.ok && !last.value().empty()) subject = last.value()[0].subject;

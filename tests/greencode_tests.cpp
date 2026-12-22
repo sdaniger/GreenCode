@@ -15290,6 +15290,24 @@ TEST(source_control_commits_in_the_background_and_offers_the_next_step) {
     sc.render(renderer, bounds);
     ASSERT_TRUE(renderer.has_text_containing("Push failed"));
     ASSERT_TRUE(renderer.has_text_containing("missing.git"));
+
+    // The branch changed behind the pane: a pull request still never commits to the base.
+    git::run_command(repo, {"git", "checkout", "-q", "-b", "feature"});
+    sc.refresh();
+    git::run_command(repo, {"git", "checkout", "-q", "main"});
+    const auto press = [&](const char* label) {
+        renderer.clear_frame();
+        sc.render(renderer, bounds);
+        const auto box = renderer.box_of(label);
+        if (!box) return false;
+        click.pos = {box->x + 2.f, box->y + 4.f};
+        return sc.handle_event(click, bounds);
+    };
+    ASSERT_TRUE(press("Generate"));
+    ASSERT_TRUE(press("Commit and create PR"));
+    for (int i = 0; i < 500 && !sc.poll(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    ASSERT_NE(git::current_branch(repo), std::string("main"));
+    ASSERT_EQ(git::run_command(repo, {"git", "rev-list", "--count", "main"}).stdout_str, std::string("1\n"));
 }
 
 TEST(file_explorer_reports_unreadable_folder_instead_of_empty) {

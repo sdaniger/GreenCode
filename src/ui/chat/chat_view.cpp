@@ -173,14 +173,16 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             st.plus_menu_open = false;
             if (hit.payload == current_branch_chip_text(st)) return true;
             if (st.any_running()) {
-                st.push_toast("Branch not switched", "Wait for the running thread to finish first.", true);
+                st.push_toast(tr(st, "Branch not switched", "ブランチを切り替えられません"),
+                              tr(st, "Wait for the running thread to finish first.", "実行中のスレッドが終わってから切り替えてください。"), true);
                 return true;
             }
             if (auto res = git::checkout(st.active_cwd, hit.payload); !res) {
-                st.push_toast("Branch not switched", res.err, true);
+                st.push_toast(tr(st, "Branch not switched", "ブランチを切り替えられません"), res.err, true);
             } else {
                 branch_chip_refresh(st);
-                st.push_toast("Switched branch", hit.payload);
+                ++st.files_revision;  // Review and Source control re-read the tree
+                st.push_toast(tr(st, "Switched branch", "ブランチを切り替えました"), hit.payload);
             }
             return true;
         }
