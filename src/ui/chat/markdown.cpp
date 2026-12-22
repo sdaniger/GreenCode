@@ -181,6 +181,19 @@ size_t emphasis_close(std::string_view s, size_t i, std::string_view mark) {
     return std::string_view::npos;
 }
 
+// Emphasised text; `code` inside it, as in **`file.py`**, stays code.
+void push_emphasis(MdSpanKind kind, std::string_view s, std::vector<MdSpan>& out) {
+    while (!s.empty()) {
+        const size_t open = s.find('`');
+        const size_t close = open == std::string_view::npos ? open : s.find('`', open + 1);
+        if (close == std::string_view::npos) break;
+        if (open > 0) out.push_back(MdSpan{kind, std::string(s.substr(0, open)), {}});
+        out.push_back(MdSpan{MdSpanKind::InlineCode, std::string(s.substr(open + 1, close - open - 1)), {}});
+        s.remove_prefix(close + 1);
+    }
+    if (!s.empty()) out.push_back(MdSpan{kind, std::string(s), {}});
+}
+
 void parse_inline_into(std::string_view s, std::vector<MdSpan>& out) {
     std::string plain;
     auto flush_plain = [&]() {
@@ -216,7 +229,7 @@ void parse_inline_into(std::string_view s, std::vector<MdSpan>& out) {
                 size_t close = emphasis_close(s, i, s.substr(i, 2));
                 if (close != std::string_view::npos) {
                     flush_plain();
-                    out.push_back(MdSpan{MdSpanKind::Bold, std::string(s.substr(i + 2, close - i - 2)), {}});
+                    push_emphasis(MdSpanKind::Bold, s.substr(i + 2, close - i - 2), out);
                     i = close + 2;
                     continue;
                 }
@@ -225,7 +238,7 @@ void parse_inline_into(std::string_view s, std::vector<MdSpan>& out) {
             size_t close = emphasis_close(s, i, s.substr(i, 1));
             if (close != std::string_view::npos) {
                 flush_plain();
-                out.push_back(MdSpan{MdSpanKind::Italic, std::string(s.substr(i + 1, close - i - 1)), {}});
+                push_emphasis(MdSpanKind::Italic, s.substr(i + 1, close - i - 1), out);
                 i = close + 1;
                 continue;
             }

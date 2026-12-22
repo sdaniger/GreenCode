@@ -77,7 +77,7 @@ std::vector<shell::PaletteEntry> ShellView::Impl::build_palette_entries() const 
         for (const auto& meta : st.sessions) {
             if (count >= max_rows) break;
             if (q.empty() && (st.is_ephemeral_draft(meta.id) || meta.temporary || is_run_task(meta))) continue;
-            const std::string title = meta.title.empty() ? "New thread" : meta.title;
+            const std::string title = meta.title.empty() ? tr(st, "New thread", "新しいスレッド") : meta.title;
             if (!matches(title)) continue;
             seen.insert(meta.id);
             shell::PaletteEntry e;
@@ -112,7 +112,7 @@ std::vector<shell::PaletteEntry> ShellView::Impl::build_palette_entries() const 
                     shell::PaletteEntry e;
                     e.action = shell::PaletteAction::OpenThread;
                     e.id = hit.meta.id;
-                    e.label = hit.meta.title.empty() ? "New thread" : hit.meta.title;
+                    e.label = hit.meta.title.empty() ? tr(st, "New thread", "新しいスレッド") : hit.meta.title;
                     e.section = sec;
                     e.provider = shell::provider_of_thread(hit.meta);
                     e.hint = hit.snippet;

@@ -15189,6 +15189,16 @@ TEST(mixed_text_wraps_by_its_drawn_width) {
     ASSERT_EQ(ui::shell::relative_to("/tmp/apple/a.py", "/tmp/app"), std::string("/tmp/apple/a.py"));
 }
 
+TEST(code_inside_bold_text_stays_code) {
+    using ui::chat::MdSpanKind;
+    const auto spans = ui::chat::parse_markdown("**`a.py`**: x **see `b` now**")[0].spans;
+    ASSERT_EQ(spans.size(), size_t{5});
+    ASSERT_TRUE(spans[0].kind == MdSpanKind::InlineCode && spans[0].text == "a.py");
+    ASSERT_TRUE(spans[2].kind == MdSpanKind::Bold && spans[2].text == "see ");
+    ASSERT_TRUE(spans[3].kind == MdSpanKind::InlineCode && spans[3].text == "b");
+    ASSERT_TRUE(spans[4].kind == MdSpanKind::Bold && spans[4].text == " now");
+}
+
 TEST(new_branch_is_pushed_and_becomes_one_pull_request) {
     TestHomeGuard home("gc_pr");
     const fs::path repo = home.dir / "repo";

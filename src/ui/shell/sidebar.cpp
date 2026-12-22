@@ -372,7 +372,7 @@ void ShellView::Impl::render_sidebar_workspace(IRenderer& r, float x, float& y, 
         }
 
         // 13px ellipsized title.
-        const std::string title = meta.title.empty() ? "New thread" : meta.title;
+        const std::string title = meta.title.empty() ? tr(st, "New thread", "新しいスレッド") : meta.title;
         const float text_w = std::max(0.f, trailing - 4.f - text_x);
         if (text_w > 4.f) {
             const std::string shown =

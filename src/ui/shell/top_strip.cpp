@@ -80,7 +80,7 @@ std::vector<TabStripEntry> layout_thread_tabs(const AppState& st, IRenderer& r,
     float total = 0.f;
     for (size_t i = 0; i < n; ++i) {
         const TabItem& tab = st.tabs[i];
-        const std::string title = tab.title.empty() ? "New thread" : tab.title;
+        const std::string title = tab.title.empty() ? tr(st, "New thread", "新しいスレッド") : tab.title;
         const float title_w = r.measure_text(title, metrics::TEXT_UI_SM, FontStyle::Ui).w;
         // badge(14) + gap(6) + title + gap(6) + close(16) + padding(14)
         const float w = 14.f + 14.f + 6.f + title_w + 6.f + 16.f + 8.f;
@@ -167,7 +167,7 @@ std::vector<TabStripEntry> layout_thread_tabs(const AppState& st, IRenderer& r,
         TabStripEntry e;
         e.index = i;
         e.session_id = tab.session_id;
-        e.title = tab.title.empty() ? "New thread" : tab.title;
+        e.title = tab.title.empty() ? tr(st, "New thread", "新しいスレッド") : tab.title;
         e.active = is_active(i);
         float w = widths[i];
         if (dropped[i] || tx + w > limit + 0.5f) {

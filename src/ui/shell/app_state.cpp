@@ -361,11 +361,9 @@ void ensure_tab(AppState& st, const std::string& session_id) {
     TabItem tab;
     tab.session_id = session_id;
     if (const SessionMeta* m = find_session(st, session_id)) {
-        tab.title = m->title.empty() ? "New thread" : m->title;
+        tab.title = m->title;  // empty: the strip names it
         tab.provider_hint = shell::provider_of_thread(*m);
         tab.unread = m->unread;
-    } else {
-        tab.title = "New thread";
     }
     auto rit = st.runtimes.find(session_id);
     if (rit != st.runtimes.end() && rit->second) tab.running = rit->second->running;
@@ -2554,7 +2552,7 @@ std::string AppState::create_new_thread(const std::filesystem::path& cwd) {
 
     TabItem tab;
     tab.session_id = meta.id;
-    tab.title = meta.title.empty() ? "New thread" : meta.title;
+    tab.title = meta.title;
     tab.provider_hint = shell::provider_of_thread(meta);
     tabs.push_back(std::move(tab));
 
