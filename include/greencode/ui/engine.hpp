@@ -318,6 +318,7 @@ struct Theme {
 
     // Glass & ambient aurora tokens
     GlassStyle glass_style = GlassStyle::Frosted;
+    float popover_glass = 0.74f;  // tint strength of floating panes; the rest is blurred backdrop
     Color ambient_primary = Color::hex(0xf2612d);
     Color ambient_secondary = Color::hex(0x8b5cf6);
 
@@ -538,6 +539,11 @@ public:
     virtual void push_glass(Rect bounds, Color tint, float radius, Color border, float shadow_blur = 0.f) {
         push_quad(bounds, tint.with_alpha(1.f), radius, 1.f, border, shadow_blur);
     }
+    // Menus, cards and notices that float above the content.
+    void push_popover(Rect bounds, float radius, float shadow_blur, std::optional<Color> border = {}) {
+        const Theme& t = theme();
+        push_glass(bounds, t.popover_bg.with_alpha(t.popover_glass), radius, border.value_or(t.popover_border), shadow_blur);
+    }
     virtual void push_radial_glow(Rect bounds, Color center_color) {
         (void)bounds;
         (void)center_color;
@@ -627,6 +633,8 @@ public:
 
     virtual void request_redraw() = 0;
     virtual void set_animating(bool active) = 0;
+    // The system setting that asks apps to drop see-through surfaces.
+    virtual bool reduce_transparency() const { return false; }
     virtual void set_cursor(CursorStyle style) = 0;
     virtual void set_ime_rect(Rect r) = 0;
     virtual void discard_ime_marked_text() {}

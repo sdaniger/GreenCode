@@ -648,7 +648,7 @@ struct DiffViewer::Impl {
         const Rect bar{std::max(body.x + 6.f, body.right() - w - 14.f),
                        std::clamp(bottom + 5.f, body.y + 6.f, std::max(body.y + 6.f, body.bottom() - h - 8.f)),
                        w, h};
-        r.push_quad(bar, th.popover_bg, 8.f, 1.f, th.popover_border, 10.f);
+        r.push_popover(bar, 8.f, 10.f);
         r.push_clipped_text(where, {bar.x + 12.f, bar.y, where_w, h}, metrics::TEXT_UI_XS,
                             th.text_secondary, FontStyle::UiMedium, true);
         float x = bar.x + 12.f + where_w + 8.f;
@@ -1129,7 +1129,7 @@ void DiffViewer::render(IRenderer& r, Rect bounds) {
         const float pw = std::min(320.f, bounds.w - 16.f);
         const float ph = std::min(260.f, 10.f + static_cast<float>(impl.cards.size()) * 24.f);
         impl.hit_jumper_card = {impl.hit_summary.x, impl.hit_summary.bottom() + 4.f, pw, ph};
-        r.push_quad(impl.hit_jumper_card, th.popover_bg, 8.f, 1.f, th.popover_border, 14.f);
+        r.push_popover(impl.hit_jumper_card, 8.f, 14.f);
         float py = impl.hit_jumper_card.y + 5.f;
         for (const auto& c : impl.cards) {
             if (py + 24.f > impl.hit_jumper_card.bottom()) break;
@@ -1147,7 +1147,7 @@ void DiffViewer::render(IRenderer& r, Rect bounds) {
         const float ph = 10.f + 3.f * 26.f;
         impl.hit_scope_card = {std::max(bounds.x + 4.f, impl.hit_scope.right() - pw),
                                impl.hit_scope.bottom() + 4.f, pw, ph};
-        r.push_quad(impl.hit_scope_card, th.popover_bg, 8.f, 1.f, th.popover_border, 14.f);
+        r.push_popover(impl.hit_scope_card, 8.f, 14.f);
         const DiffScope scopes[] = {DiffScope::Uncommitted, DiffScope::Staged, DiffScope::LastCommit};
         float py = impl.hit_scope_card.y + 5.f;
         for (DiffScope sc : scopes) {

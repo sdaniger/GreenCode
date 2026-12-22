@@ -983,7 +983,7 @@ void render_task_status_menu(IRenderer& r, Rect bounds, const std::vector<TaskRo
                  std::clamp(ui.status_menu->anchor.y, min_y, max_y), menu_w, menu_h};
     ui.status_menu_rect = menu;
     r.push_clip(bounds);
-    r.push_quad(menu, th.popover_bg, metrics::RADIUS_LG, 1.f, th.popover_border, 12.f);
+    r.push_popover(menu, metrics::RADIUS_LG, 12.f);
     r.push_clipped_text("Move task", {menu.x + 12.f, menu.y + 6.f, menu.w - 24.f, 16.f},
                         metrics::TEXT_UI_2XS, th.text_tertiary, FontStyle::UiSemiBold, false);
 
@@ -2462,8 +2462,7 @@ void render_workflows(IRenderer& r, Rect bounds, AppState& state, std::vector<Bo
         if (pop_y + pop_h > content.bottom()) pop_y = std::max(content.y, studio.stage_menu_anchor.y - pop_h - 4.f);
         const Rect pop{pop_x, pop_y, pop_w, pop_h};
         studio.stage_menu_popup = pop;
-        r.push_surface(pop, th.popover_bg, th.popover_bg, Radii::all(10.f), 1.f,
-                       th.popover_border, dark ? 0.06f : 0.f, 12.f);
+        r.push_popover(pop, 10.f, 12.f);
         const std::string& cur_bid = studio.stage_backends[static_cast<size_t>(studio.open_stage_menu)];
         for (size_t hi = 0; hi < avail_harnesses.size(); ++hi) {
             const auto& bid = avail_harnesses[hi];

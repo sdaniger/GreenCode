@@ -15789,7 +15789,7 @@ TEST(glass_panes_split_batches_and_turn_opaque_when_solid) {
         r.set_theme_resolved(ui::Theme::resolve("greencode-dark", ui::ThemeVariant::Dark, "theme", style));
         r.begin_frame({400.f, 300.f});
         r.push_quad({0.f, 0.f, 50.f, 50.f}, tint);
-        r.push_glass({10.f, 10.f, 80.f, 40.f}, tint, 8.f, tint);
+        r.push_popover({10.f, 10.f, 80.f, 40.f}, 8.f, 12.f);
         r.push_quad({20.f, 20.f, 10.f, 10.f}, tint);
         return std::count_if(r.batches().begin(), r.batches().end(),
                              [](const auto& b) { return b.is_glass; });
@@ -15798,6 +15798,7 @@ TEST(glass_panes_split_batches_and_turn_opaque_when_solid) {
     ASSERT_EQ(draw(ui::GlassStyle::Frosted), 1);
     ASSERT_EQ(r.batches().size(), size_t{3});
     ASSERT_TRUE(r.batches()[1].is_glass);
+    ASSERT_TRUE(r.arena().quads[1].fill.a < 0.9f);
     ASSERT_EQ(draw(ui::GlassStyle::Solid), 0);
     ASSERT_TRUE(std::fabs(r.arena().quads[1].fill.a - 1.f) < 1e-5f);
 }

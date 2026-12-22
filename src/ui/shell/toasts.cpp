@@ -38,7 +38,7 @@ void ShellView::Impl::render_toasts(IRenderer& r) {
         const float appear = r.animate_value_from(appear_key, 1.f, 0.f, 26.f);
         const FadeSlide layer(r, appear, 16.f, 0.f);
 
-        r.push_quad(card, tk.popover_bg, metrics::RADIUS_LG, 1.f, tk.popover_border, 10.f);
+        r.push_popover(card, metrics::RADIUS_LG, 10.f);
         float text_x = card.x + 14.f;
         const std::optional<ThreadState> mark =
             toast.is_error ? std::optional(ThreadState::Failed) : toast.state;

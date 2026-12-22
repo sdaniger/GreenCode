@@ -1494,10 +1494,7 @@ void ShellView::Impl::render_usage_popover(IRenderer& r) {
     hits.usage_popover_settings = Rect{};
     hits.usage_popover_refresh = Rect{};
 
-    // Opaque: the renderer has no backdrop blur, so a translucent card lets the transcript bleed through.
-    const bool dark = tk.variant == ThemeVariant::Dark;
-    r.push_surface(card, tk.popover_bg, tk.popover_bg, Radii::all(12.f), 1.f,
-                   tk.popover_border, dark ? 0.06f : 0.f, 14.f);
+    r.push_popover(card, 12.f, 14.f);
 
     const float cx = card.x + pm.pad_x;
     const float cw = card.w - 2.f * pm.pad_x;

@@ -374,18 +374,18 @@ void apply_glass_style(Theme& t, GlassStyle glass) {
             break;
         case GlassStyle::Frosted:
             if (dark) {
-                t.rail_shell_bg.a = 0.62f;
-                t.rail_panel_bg.a = 0.74f;
-                t.chat_surface_bg.a = 0.965f;
+                t.rail_shell_bg.a = 0.44f;
+                t.rail_panel_bg.a = 0.60f;
+                t.chat_surface_bg.a = 0.88f;
                 t.composer_tray_bg.a = 0.96f;
                 t.composer_inner_bg.a = 0.99f;
                 t.popover_bg.a = 0.985f;
-                t.rail_inset_border = t.rail_inset_border.with_alpha(0.085f);
+                t.rail_inset_border = t.rail_inset_border.with_alpha(0.13f);
                 t.composer_tray_border = t.composer_tray_border.with_alpha(0.085f);
             } else {
-                t.rail_shell_bg.a = 0.68f;
-                t.rail_panel_bg.a = 0.78f;
-                t.chat_surface_bg.a = 0.975f;
+                t.rail_shell_bg.a = 0.46f;
+                t.rail_panel_bg.a = 0.62f;
+                t.chat_surface_bg.a = 0.90f;
                 t.composer_tray_bg.a = 0.96f;
                 t.composer_inner_bg.a = 0.995f;
                 t.popover_bg.a = 0.99f;
@@ -395,31 +395,38 @@ void apply_glass_style(Theme& t, GlassStyle glass) {
             break;
         case GlassStyle::Liquid:
             if (dark) {
-                t.rail_shell_bg.a = 0.42f;
-                t.rail_panel_bg.a = 0.54f;
-                t.chat_surface_bg.a = 0.86f;
+                t.rail_shell_bg.a = 0.26f;
+                t.rail_panel_bg.a = 0.42f;
+                t.chat_surface_bg.a = 0.76f;
                 t.composer_tray_bg.a = 0.88f;
                 t.composer_inner_bg.a = 0.93f;
                 t.popover_bg.a = 0.95f;
                 t.card_bg.a = 0.92f;
                 t.code_block_bg.a = 0.94f;
                 t.user_msg_bg.a = 0.92f;
-                t.rail_inset_border = t.rail_inset_border.with_alpha(0.11f);
+                t.rail_inset_border = t.rail_inset_border.with_alpha(0.16f);
                 t.composer_tray_border = t.composer_tray_border.with_alpha(0.105f);
+                t.popover_glass = 0.60f;
                 t.popover_border = t.popover_border.with_alpha(0.12f);
             } else {
-                t.rail_shell_bg.a = 0.46f;
-                t.rail_panel_bg.a = 0.58f;
-                t.chat_surface_bg.a = 0.88f;
+                t.rail_shell_bg.a = 0.28f;
+                t.rail_panel_bg.a = 0.44f;
+                t.chat_surface_bg.a = 0.80f;
                 t.composer_tray_bg.a = 0.90f;
                 t.composer_inner_bg.a = 0.95f;
                 t.popover_bg.a = 0.96f;
                 t.card_bg.a = 0.92f;
                 t.code_block_bg.a = 0.94f;
+                t.popover_glass = 0.64f;
                 t.rail_inset_border = t.rail_inset_border.with_alpha(0.10f);
                 t.composer_tray_border = t.composer_tray_border.with_alpha(0.09f);
             }
             break;
+    }
+    if (glass != GlassStyle::Solid) {  // selections let the glass through too
+        if (dark) t.list_active = t.foreground.with_alpha(0.12f);
+        t.text_tertiary = t.foreground.with_alpha(0.54f);  // the desktop's colours eat into faint text
+        t.tab_active_bg = dark ? t.foreground.with_alpha(0.13f) : t.tab_active_bg.with_alpha(0.80f);
     }
 }
 

@@ -149,7 +149,7 @@ void ShellView::Impl::render_shortcuts_modal(IRenderer& r) {
     const Rect card{card_x, card_y, card_w, card_h};
     H.shortcuts_card = card;
 
-    r.push_quad(card, tk.popover_bg, metrics::RADIUS_XL, 1.f, tk.popover_border, 16.f);
+    r.push_popover(card, metrics::RADIUS_XL, 16.f);
 
     // Title + subtitle.
     r.push_clipped_text("Keyboard Shortcuts", {card.x + 20.f, card.y + 14.f, card.w - 64.f, 22.f},

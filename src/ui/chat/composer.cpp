@@ -838,8 +838,7 @@ void render_question_card(IRenderer& r, ChatCtx& ctx, const PendingQuestion& pq)
     const Theme& tk = r.theme();
     const float appear = appear_progress(r, ctx.question_appear, kAppearQuestion, 32.f);
     const FadeSlide layer(r, appear, 0.f, 2.f);
-    r.push_surface(b, tk.popover_bg, tk.popover_bg, Radii::all(12.f), 1.f,
-                   tk.border_heavy, 0.f, 8.f);
+    r.push_popover(b, 12.f, 8.f, tk.border_heavy);
 
     const float x0 = b.x + kQuestionCardPad;
     const float inner_w = std::max(80.f, b.w - 2.f * kQuestionCardPad);
@@ -907,8 +906,7 @@ void render_permission_banner(IRenderer& r, ChatCtx& ctx, const PendingPermissio
     if (b.empty()) return;
     const float appear = appear_progress(r, ctx.permission_appear, kAppearPermission, 32.f);
     const FadeSlide layer(r, appear, 0.f, 2.f);
-    r.push_surface(b, tk.popover_bg, tk.popover_bg, Radii::all(12.f), 1.f,
-                   tk.border, 0.f, 3.f);
+    r.push_popover(b, 12.f, 3.f, tk.border);
 
     const float cy = b.y + b.h * 0.5f;
     const float size = metrics::TEXT_UI_SM;
@@ -1170,9 +1168,7 @@ void render_at_popup(IRenderer& r, ChatCtx& ctx) {
     const float h = static_cast<float>(rows) * row_h + 8.f;
     Rect pop{x, tray.y - kGap - h, w, h};
 
-    const bool dark = tk.variant == ThemeVariant::Dark;
-    r.push_surface(pop, tk.popover_bg, tk.popover_bg, Radii::all(12.f), 1.f,
-                   tk.popover_border, dark ? 0.06f : 0.f, 14.f);
+    r.push_popover(pop, 12.f, 14.f);
     r.push_clip(pop.inset(1.f));
     const float nat = nat_line_h(r, metrics::TEXT_UI_SM, FontStyle::Ui);
     for (size_t i = 0; i < rows; ++i) {
@@ -1221,9 +1217,7 @@ void render_slash_popup(IRenderer& r, ChatCtx& ctx) {
     }
     const float desc_col_offset = std::clamp(max_nw + 14.f, 92.f, 150.f);
 
-    const bool dark = tk.variant == ThemeVariant::Dark;
-    r.push_surface(pop, tk.popover_bg, tk.popover_bg, Radii::all(12.f), 1.f,
-                   tk.popover_border, dark ? 0.06f : 0.f, 14.f);
+    r.push_popover(pop, 12.f, 14.f);
     r.push_clip(pop.inset(1.f));
     const float nat = nat_line_h(r, metrics::TEXT_UI_SM, FontStyle::Ui);
     for (size_t vi = 0; vi < rows; ++vi) {
@@ -1279,9 +1273,7 @@ void render_plus_menu(IRenderer& r, ChatCtx& ctx, Rect bounds) {
         const Rect anchor = ctx.project_context_rect;
         const Rect pop{anchor.x, std::max(bounds.y + 8.f, anchor.y - 8.f - h), kPlusMenuW, h};
         ctx.plus_menu_rect = pop;
-        const bool dark = tk.variant == ThemeVariant::Dark;
-        r.push_surface(pop, tk.popover_bg, tk.popover_bg, Radii::all(12.f), 1.f,
-                       tk.popover_border, dark ? 0.06f : 0.f, 14.f);
+        r.push_popover(pop, 12.f, 14.f);
         const std::string current = current_branch_chip_text(ctx.state);
         float ry = pop.y + kPlusMenuPad;
         for (const std::string& name : branches) {
@@ -1321,9 +1313,7 @@ void render_plus_menu(IRenderer& r, ChatCtx& ctx, Rect bounds) {
         float y = std::max(bounds.y + 8.f, anchor.y - 8.f - h);
         Rect pop{x, y, menu_w, h};
         ctx.plus_menu_rect = pop;
-        const bool dark = tk.variant == ThemeVariant::Dark;
-        r.push_surface(pop, tk.popover_bg, tk.popover_bg, Radii::all(12.f), 1.f,
-                       tk.popover_border, dark ? 0.06f : 0.f, 14.f);
+        r.push_popover(pop, 12.f, 14.f);
         draw_text(r, tr(st, "Attach window", "ウィンドウを添付"), pop.x + 12.f, pop.y + 7.f,
                   metrics::TEXT_UI_XS, tk.text_tertiary, FontStyle::UiSemiBold);
         float ry = pop.y + kPlusMenuPad + 22.f;
@@ -1395,9 +1385,7 @@ void render_plus_menu(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     Rect pop{x, y, menu_w, h};
     ctx.plus_menu_rect = pop;
 
-    const bool dark = tk.variant == ThemeVariant::Dark;
-    r.push_surface(pop, tk.popover_bg, tk.popover_bg, Radii::all(12.f), 1.f,
-                   tk.popover_border, dark ? 0.06f : 0.f, 14.f);
+    r.push_popover(pop, 12.f, 14.f);
     float ry = pop.y + kPlusMenuPad;
     for (size_t i = 0; i < kItemCount; ++i, ry += row_h) {
         const auto& it = items[i];
@@ -2270,7 +2258,7 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
                                   : ct.composer_tray_border;
     // One pane of glass over the transcript; the text field has no box of its own.
     const float focus_t = r.animate_value(0xC04905E1ull, c.focused ? 1.f : 0.f, 16.f);
-    r.push_glass(tray, ct.composer_inner_bg.with_alpha(dark ? 0.74f : 0.70f), 15.f,
+    r.push_glass(tray, ct.composer_inner_bg.with_alpha(tk.popover_glass - (dark ? 0.10f : 0.12f)), 15.f,
                  Color::mix(tray_border, tk.foreground.with_alpha(dark ? 0.20f : 0.17f), focus_t),
                  16.f);
     ctx.add_hit(tray, HitKind::ComposerArea);  // clicks must not reach the transcript below
@@ -2561,8 +2549,7 @@ static void render_composer_tooltip(IRenderer& r, Rect anchor, Rect bounds, std:
     float y = anchor.y - 6.f - th;
     if (y < bounds.y + 8.f) y = anchor.bottom() + 6.f;
     const Rect tip{x, y, w, th};
-    r.push_surface(tip, tk.popover_bg, tk.popover_bg, Radii::all(7.f), 1.f,
-                   tk.popover_border, 0.f, 10.f);
+    r.push_popover(tip, 7.f, 10.f);
     draw_text(r, text, tip.x + pad_x,
               tip.y + (tip.h - nat_line_h(r, sz, FontStyle::Ui)) * 0.5f,
               sz, tk.foreground, FontStyle::Ui);

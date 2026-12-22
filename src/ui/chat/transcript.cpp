@@ -1344,14 +1344,16 @@ void render_transcript(IRenderer& r, ChatCtx& ctx, Rect area) {
     r.pop_clip();
 
     // Soft scroll edge fade (top & bottom) so scrolled transcript text tapers smoothly.
-    const Color fade_bg = r.theme().chat_surface_bg.with_alpha(1.f);
+    // It follows the plate's own shape and strength, or it would show as a band on glass.
+    const Color fade_bg = r.theme().chat_surface_bg;
+    const float plate_r = 11.f;
     if (ctx.scroll_y > 2.f) {
-        r.push_surface({area.x + 12.f, area.y, area.w - 24.f, 16.f}, fade_bg, fade_bg.with_alpha(0.f),
-                       Radii{}, 0.f, Color{}, 0.f, 0.f);
+        r.push_surface({area.x, area.y, area.w, 18.f}, fade_bg, fade_bg.with_alpha(0.f),
+                       Radii{plate_r, plate_r, 0.f, 0.f}, 0.f, Color{}, 0.f, 0.f);
     }
     if (ctx.scroll_y < max_scroll - 1.f) {
-        r.push_surface({view.x + 12.f, view.bottom() - 20.f, view.w - 24.f, 20.f}, fade_bg.with_alpha(0.f),
-                       fade_bg, Radii{}, 0.f, Color{}, 0.f, 0.f);
+        r.push_surface({view.x, view.bottom() - 20.f, view.w, 20.f}, fade_bg.with_alpha(0.f),
+                       fade_bg, Radii{0.f, 0.f, plate_r, plate_r}, 0.f, Color{}, 0.f, 0.f);
     }
 
     // Floating scroll-to-bottom pill: 36x36 circle, 12px above the outer tray.

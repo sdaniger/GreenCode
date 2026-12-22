@@ -1965,7 +1965,7 @@ void ShellView::Impl::render_thread_menu(IRenderer& r) {
     const Size vp = layout.viewport;
     if (card.right() > vp.w - 8.f) card.x = vp.w - 8.f - card.w;
     if (card.bottom() > vp.h - 8.f) card.y = std::max(8.f, vp.h - 8.f - card.h);
-    r.push_quad(card, tk.popover_bg, metrics::RADIUS_LG, 1.f, tk.popover_border, 12.f);
+    r.push_popover(card, metrics::RADIUS_LG, 12.f);
     H.thread_menu_card = card;
 
     float y = card.y + 4.f;
@@ -2278,7 +2278,7 @@ void ShellView::Impl::render_hub_confirm(IRenderer& r) {
     const float card_h = 176.f;
     const Rect card{(vp.w - card_w) * 0.5f, std::max(96.f, vp.h * 0.5f - card_h * 0.5f), card_w,
                     card_h};
-    r.push_quad(card, tk.popover_bg, metrics::RADIUS_XL, 1.f, tk.popover_border, 16.f);
+    r.push_popover(card, metrics::RADIUS_XL, 16.f);
     H.hub_confirm_card = card;
 
     r.push_clipped_text("Remove hub?", {card.x + 20.f, card.y + 16.f, card.w - 40.f, 20.f},

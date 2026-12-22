@@ -512,9 +512,7 @@ void ShellView::Impl::render_project_picker(IRenderer& r) {
     const Rect card{card_x, card_y, card_w, card_h};
     H.project_picker_card = card;
     ps.card_rect = card;
-    const bool dark = tk.variant == ThemeVariant::Dark;
-    r.push_surface(card, tk.popover_bg, tk.popover_bg, Radii::all(12.f), 1.f,
-                   tk.popover_border, dark ? 0.06f : 0.f, 14.f);
+    r.push_popover(card, 12.f, 14.f);
 
     const Rect input{card.x + 8.f, card.y + 8.f, card.w - 16.f, input_h};
     H.project_picker_input = input;
@@ -1138,7 +1136,8 @@ void ShellView::render_frame(IRenderer& r, Size viewport, Rect& out_main_rect,
     // The rail and sidebar sit straight on the window glass; only reading
     // surfaces get a plate.
     auto plate = [&](Rect rc) {
-        r.push_quad(rc, chrome.chat_surface_bg, shell::kPlateRadius, 0.5f, tk.rail_inset_border, 6.f);
+        r.push_surface(rc, chrome.chat_surface_bg, chrome.chat_surface_bg, Radii::all(shell::kPlateRadius), 0.5f,
+                       tk.rail_inset_border, 0.08f, 6.f);
     };
     if (!L.main.empty()) plate(L.main);
     if (!L.inspector.empty() && !L.inspector_overlay) plate(L.inspector);
@@ -1282,9 +1281,7 @@ void ShellView::Impl::render_dock_switcher(IRenderer& r) {
 
     const float appear = appear_progress(r, dock_switcher_appear, 0x0A11CE16ull, 32.f);
     const FadeSlide layer(r, appear, 0.f, 2.f);
-    const bool dark = tk.variant == ThemeVariant::Dark;
-    r.push_surface(card, tk.popover_bg, tk.popover_bg, Radii::all(10.f), 1.f,
-                   tk.popover_border, dark ? 0.06f : 0.f, 12.f);
+    r.push_popover(card, 10.f, 12.f);
     for (size_t i = 0; i < kCount; ++i) {
         const Rect row{card.x + kDockSwitcherPad,
                        card.y + kDockSwitcherPad + static_cast<float>(i) * kDockSwitcherRowH,
@@ -1402,9 +1399,7 @@ void ShellView::Impl::render_tooltip(IRenderer& r) {
     if (y < 8.f) y = 8.f;
 
     const Rect box{x, y, box_w, box_h};
-    const bool dark = tk.variant == ThemeVariant::Dark;
-    r.push_surface(box, tk.popover_bg, tk.popover_bg, Radii::all(8.f), 1.f,
-                   tk.popover_border, dark ? 0.06f : 0.f, 12.f);
+    r.push_popover(box, 8.f, 12.f);
     for (size_t i = 0; i < line_count; ++i) {
         const std::string_view seg(tooltip_text.data() + lines[i].start,
                                    lines[i].end - lines[i].start);
@@ -2152,7 +2147,7 @@ void ShellView::Impl::render_top_strip(IRenderer& r) {
             r.push_quad(chip, chrome.tab_active_bg, shell::kTabRadius,
                         0.5f, tk.rail_inset_border);
         } else {
-            const Color base_bg = Color::mix(tk.card_bg, tk.list_hover, cht);
+            const Color base_bg = Color::mix(tk.list_hover, chrome.tab_active_bg, cht);
             r.push_quad(chip, base_bg, shell::kTabRadius,
                         0.5f, tk.rail_inset_border);
         }

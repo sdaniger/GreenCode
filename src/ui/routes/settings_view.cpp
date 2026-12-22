@@ -407,7 +407,7 @@ void render_dropdown(IRenderer& r, Rect content, Rect column, AppState& state) {
     g_pop_rect = pop;
 
     r.push_clip(content);
-    r.push_quad(pop, th.popover_bg, metrics::RADIUS_MD, 1.f, th.popover_border, 12.f);
+    r.push_popover(pop, metrics::RADIUS_MD, 12.f);
     Rect list = {pop.x + pad, pop.y + pad, pop.w - 2.f * pad, list_h};
     r.push_clip(list);
     g_pop_scroll = std::clamp(g_pop_scroll, 0.f, std::max(0.f, list_total - list_h));

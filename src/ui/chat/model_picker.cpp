@@ -525,9 +525,7 @@ void render_model_picker(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     Rect pop{x, bottom - pop_h, kPickerW, pop_h};
     ctx.model_picker_rect = pop;
 
-    const bool dark = tk.variant == ThemeVariant::Dark;
-    r.push_surface(pop, tk.popover_bg, tk.popover_bg, Radii::all(14.f), 1.f,
-                   tk.popover_border, dark ? 0.06f : 0.f, 16.f);
+    r.push_popover(pop, 14.f, 16.f);
     float y = pop.y;
 
     // --- Tabs (Favorites star first, providers, trailing '+' add button) ---
@@ -979,9 +977,7 @@ void render_mode_menu(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     Rect pop{x, bottom - h, w, h};
     ctx.mode_menu_rect = pop;
 
-    const bool dark = tk.variant == ThemeVariant::Dark;
-    r.push_surface(pop, tk.popover_bg, tk.popover_bg, Radii::all(12.f), 1.f,
-                   tk.popover_border, dark ? 0.06f : 0.f, 16.f);
+    r.push_popover(pop, 12.f, 16.f);
     float ry = pop.y + kPad;
     for (size_t i = 0; i < 3; ++i) {
         Rect row{pop.x + 6.f, ry, w - 12.f, card_h - 4.f};

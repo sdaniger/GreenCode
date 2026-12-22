@@ -343,28 +343,51 @@ fragment float4 blur_fragment(
     return sum / weight;
 }
 
-fragment float4 glass_fragment(
+// `cover` replaces what lies beneath instead of mixing with it, so sharp text
+// never shows through where the window itself is translucent.
+struct GlassOut {
+    float4 color [[color(0), index(0)]];
+    float4 cover [[color(0), index(1)]];
+};
+
+fragment GlassOut glass_fragment(
     QuadOut in [[stage_in]],
     constant Uniforms& uniforms [[buffer(1)]],
     texture2d<float> backdrop [[texture(0)]],
+    texture2d<float> near_backdrop [[texture(1)]],
     sampler linear_sampler [[sampler(0)]]) {
     if (outside_clip(in.point, in.clip)) discard_fragment();
     const float aa = max(0.0001, max(fwidth(in.point.x), fwidth(in.point.y)));
     const float2 p = in.point - in.center;
     const float distance = rounded_box_distance(p, in.half_size, in.radii);
     const float mask = 1.0 - smoothstep(-aa, aa, distance);
-    float4 base = backdrop.sample(linear_sampler, in.position.xy / uniforms.viewport_scale.xy);
-    float4 result = over(premultiplied(in.fill, 1.0), base) * mask;
+    // The rim bends in light from just outside the pane, like the edge of a lens.
+    const float2 slope = float2(dfdx(distance), dfdy(distance));
+    const float2 normal = slope / max(length(slope), 0.0001);
+    const float rim = pow(1.0 - smoothstep(0.0, 13.0, -distance), 2.0);
+    const float2 bent = in.position.xy + normal * rim * 12.0 * uniforms.viewport_scale.z;
+    const float2 uv = bent / uniforms.viewport_scale.xy;
+    float4 base = mix(backdrop.sample(linear_sampler, uv), near_backdrop.sample(linear_sampler, uv), rim * 0.6);
+    const float luma = dot(base.rgb, float3(0.2126, 0.7152, 0.0722));
+    base.rgb = clamp(mix(float3(luma), base.rgb, 1.4), 0.0, base.a);
+    float4 result = over(premultiplied(in.fill, 1.0 - rim * 0.35), base) * mask;
+    // Lit from the upper left, with a fainter glint on the far side.
+    const float facing = dot(normal, float2(-0.5, -0.866));
+    const float lit = pow(max(facing, 0.0), 2.0) + 0.35 * pow(max(-facing, 0.0), 3.0);
+    result = over(float4(rim * lit * 0.07 * mask), result);
     const float inner = 1.0 - smoothstep(-aa, aa, distance + in.border_width);
-    const float v = clamp((in.point.y - in.rect_bounds.y) / in.rect_bounds.w, 0.0, 1.0);
-    result = over(premultiplied(in.border, mask * (1.0 - inner) * mix(1.7, 0.9, v)), result);
+    result = over(premultiplied(in.border, mask * (1.0 - inner)), result);
+    result = over(float4(mask * (1.0 - inner) * lit * 0.26), result);
+    float cover = mask;
     if (in.shadow_blur > 0.0) {
         const float d = max(rounded_box_distance(
             p - float2(0.0, in.shadow_blur * 0.3), in.half_size, in.radii), 0.0);
-        const float shade = exp(-pow(d / max(in.shadow_blur * 0.6, 1.0), 1.5)) * 0.13;
+        const float shade = exp(-pow(d / max(in.shadow_blur * 0.6, 1.0), 1.5)) *
+            (in.fill.r > 0.5 ? 0.07 : 0.13);  // a light pane needs less to lift off
         result += float4(0.0, 0.0, 0.0, shade) * (1.0 - mask);
+        cover += shade * (1.0 - mask);
     }
-    return result * in.ring_progress;
+    return {result * in.ring_progress, float4(cover * in.ring_progress)};
 }
 )MSL";
 
@@ -380,7 +403,8 @@ id<MTLRenderPipelineState> make_pipeline(
     id<MTLLibrary> library,
     NSString* vertex_name,
     NSString* fragment_name,
-    bool blend = true) {
+    bool blend = true,
+    bool cover = false) {
     id<MTLFunction> vertex = [library newFunctionWithName:vertex_name];
     id<MTLFunction> fragment = [library newFunctionWithName:fragment_name];
     if (!vertex || !fragment) return nil;
@@ -396,6 +420,11 @@ id<MTLRenderPipelineState> make_pipeline(
     descriptor.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
     descriptor.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
     descriptor.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+
+    if (cover) {
+        descriptor.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSource1Alpha;
+        descriptor.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSource1Alpha;
+    }
 
     NSError* error = nil;
     id<MTLRenderPipelineState> pipeline =
@@ -419,7 +448,7 @@ public:
         }
         quad_pipeline_ = make_pipeline(device_, library, @"quad_vertex", @"quad_fragment");
         glyph_pipeline_ = make_pipeline(device_, library, @"glyph_vertex", @"glyph_fragment");
-        glass_pipeline_ = make_pipeline(device_, library, @"quad_vertex", @"glass_fragment");
+        glass_pipeline_ = make_pipeline(device_, library, @"quad_vertex", @"glass_fragment", true, true);
         blur_pipeline_ = make_pipeline(device_, library, @"blur_vertex", @"blur_fragment", false);
 
         MTLSamplerDescriptor* sampler_descriptor = [MTLSamplerDescriptor new];
@@ -543,11 +572,8 @@ public:
             update_atlas(atlas);
 
             id<MTLCommandBuffer> command_buffer = [command_queue_ commandBuffer];
-            // Captures have no desktop behind them; a fixed tone stands in for it.
-            const MTLClearColor clear = !capture_ ? MTLClearColorMake(0.0, 0.0, 0.0, 0.0)
-                                        : is_dark ? MTLClearColorMake(0.20, 0.23, 0.28, 1.0)
-                                                  : MTLClearColorMake(0.80, 0.85, 0.91, 1.0);
-            encode_scene(command_buffer, target, clear, batches, index);
+            if (capture_) draw_stand_in_desktop(command_buffer, target, is_dark);
+            encode_scene(command_buffer, target, batches, index);
             dispatch_semaphore_t sem = frame_sem_;
             [command_buffer addCompletedHandler:^(id<MTLCommandBuffer>) {
                 dispatch_semaphore_signal(sem);
@@ -599,14 +625,13 @@ public:
 private:
     void encode_scene(id<MTLCommandBuffer> command_buffer,
                       id<MTLTexture> target,
-                      MTLClearColor clear,
                       const std::vector<DrawBatch>& batches,
                       uint32_t index) {
         MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = target;
-        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].loadAction = capture_ ? MTLLoadActionLoad : MTLLoadActionClear;
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-        pass.colorAttachments[0].clearColor = clear;
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
         id<MTLRenderCommandEncoder> encoder =
             [command_buffer renderCommandEncoderWithDescriptor:pass];
         pass.colorAttachments[0].loadAction = MTLLoadActionLoad;  // resumes after a blur
@@ -624,6 +649,7 @@ private:
                 [encoder setVertexBuffer:uniform_buffers_[index] offset:0 atIndex:1];
                 [encoder setFragmentBuffer:uniform_buffers_[index] offset:0 atIndex:1];
                 [encoder setFragmentTexture:blur_textures_[1] atIndex:0];
+                [encoder setFragmentTexture:blur_textures_[0] atIndex:1];
                 [encoder setFragmentSamplerState:sampler_ atIndex:0];
                 bound = Bound::None;
             } else if (!batch.is_glyph) {
@@ -651,6 +677,21 @@ private:
                        baseInstance:batch.start];
         }
         [encoder endEncoding];
+    }
+
+    // Captures have no desktop behind them; a few soft colours stand in for a
+    // wallpaper seen through the window material.
+    void draw_stand_in_desktop(id<MTLCommandBuffer> command_buffer, id<MTLTexture> target, bool dark) {
+        static const uint8_t kDark[] = {118, 78, 48, 255, 96, 52, 74, 255, 60, 52, 112, 255,
+                                        84, 88, 40, 255, 72, 60, 60, 255, 52, 74, 124, 255};
+        static const uint8_t kLight[] = {250, 218, 186, 255, 244, 206, 222, 255, 206, 206, 250, 255,
+                                         226, 236, 196, 255, 232, 226, 226, 255, 200, 222, 252, 255};
+        MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:3 height:2 mipmapped:NO];
+        desc.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> desktop = [device_ newTextureWithDescriptor:desc];
+        [desktop replaceRegion:MTLRegionMake2D(0, 0, 3, 2) mipmapLevel:0 withBytes:dark ? kDark : kLight bytesPerRow:12];
+        blur_pass(command_buffer, desktop, target, 0.f, 0.f);
     }
 
     // Leaves a wide blur of `source` in blur_textures_[1]. Working at 1/8 size
@@ -764,6 +805,9 @@ public:
         std::function<void()> on_tick) override;
     void request_redraw() override;
     void set_animating(bool active) override;
+    bool reduce_transparency() const override {
+        return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency;
+    }
     void set_cursor(CursorStyle style) override;
     void set_ime_rect(Rect r) override;
     void discard_ime_marked_text() override;

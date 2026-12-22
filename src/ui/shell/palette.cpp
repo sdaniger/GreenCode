@@ -539,9 +539,7 @@ void ShellView::Impl::render_palette(IRenderer& r) {
     const Rect card{card_x, card_y, card_w, card_h};
     H.palette_card = card;
 
-    const bool dark = tk.variant == ThemeVariant::Dark;
-    r.push_surface(card, tk.popover_bg, tk.popover_bg, Radii::all(metrics::RADIUS_XL), 1.f,
-                   tk.popover_border, dark ? 0.06f : 0.f, 18.f);
+    r.push_popover(card, metrics::RADIUS_XL, 18.f);
 
     // Codex / Spotlight-style borderless search header with a 1px hairline divider.
     const Rect input{card.x + 10.f, card.y + 10.f, card.w - 20.f, input_h};

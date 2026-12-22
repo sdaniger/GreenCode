@@ -343,8 +343,7 @@ void render_selection_menu(IRenderer& r, ChatCtx& ctx, Rect area) {
     y = clampf(y, area.y + 4.f, std::max(area.y + 4.f, area.bottom() - h - 4.f));
     const Rect menu{x, y, w, h};
     ctx.sel_menu_rect = menu;
-    r.push_surface(menu, tk.popover_bg, tk.popover_bg, Radii::all(10.f), 1.f,
-                   tk.popover_border, 0.f, 10.f);
+    r.push_popover(menu, 10.f, 10.f);
     const Rect copy_btn{x + pad, y + pad, copy_w, btn_h};
     const Rect quote_btn{copy_btn.right() + gap, y + pad, quote_w, btn_h};
     const float cht = r.animate_value(0x5E100001ull, copy_btn.contains(ctx.mouse) ? 1.f : 0.f, 22.f);
