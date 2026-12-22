@@ -759,7 +759,8 @@ TEST(poll_error_and_file_error_surface) {
     CHECK(pump_until(*state, [&] { return pr_watch_desktop_status(*state).events_consumed == 1; }));
     CHECK(toast_contains(*state, "PR watch file error"));
     CHECK(toast_contains(*state, "PR watch poll error"));
-    CHECK(toast_contains(*state, "consecutive_poll_errors"));
+    // The stopped watch is reported by its own notice, which may arrive a pump later.
+    CHECK(pump_until(*state, [&] { return toast_contains(*state, "consecutive_poll_errors"); }));
     CHECK(toast_contains(*state, "synthetic gh outage"));
     CHECK_EQ(marker_message_count(store, thread.id), size_t{0});
     CHECK_EQ(marker_queue_count(store, thread.id), size_t{0});
