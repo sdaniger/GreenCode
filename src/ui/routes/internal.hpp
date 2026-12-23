@@ -45,8 +45,15 @@ struct BoardHit {
         OrchOpenStageMenu,       // payload = "0" | "1" | "2"
         OrchPickStageHarness,    // payload = "<stage_idx>:<backend_id>"
         OrchClearGoal,
-        OrchFilterRuns,          // payload = "all" | "active" | "failed"
+        OrchFilterRuns,          // payload = "all" | "active" | "completed" | "failed"
         OrchOpenProviderSettings,
+        OrchOpenTargetPicker,    // payload = slot key ("stage:0".."stage:2", "fanout:0".., "synth", "lead", "add_fanout")
+        OrchPickTarget,          // payload = "<slot_key>\n<model_spec>"
+        OrchRemoveFanoutSlot,    // payload = index string ("0", "1", ...)
+        OrchSyncFromChat,        // sync studio targets from chat default & subagent role models
+        OrchLoadRunIntoStudio,   // payload = run id
+        OrchToggleWorkflowFiles, // expand/collapse empty workflow files footer
+        OrchOpenStageDiff,       // payload = "<run_id>:<task_id>"
         OpenThread,              // orchestration step chip (payload = session id)
         OpenFile,           // skill / rule row (payload = file path)
         OpenUrl,            // pull request row (payload = url)

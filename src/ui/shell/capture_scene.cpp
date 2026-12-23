@@ -2,8 +2,10 @@
 // main() calls it only while GREENCODE_DUMP_FRAME is set, and it refuses to
 // touch anything unless GREENCODE_HOME points at a throwaway directory.
 #include <cstdlib>
+#include <fstream>
 #include <stdexcept>
 
+#include "greencode/core/orchestrator.hpp"
 #include "internal.hpp"
 
 namespace greencode::ui {
@@ -50,6 +52,130 @@ void load_capture_scene(AppState& st, std::string_view scene) {
     scene_thread(st, "scene-deps", "Update dependencies", "codex", "gpt-6.1", 1500);
     scene_thread(st, "scene-linux", "Fix the Linux build", "claude", "claude-opus-5-6", 2900);
     st.reload_sessions();
+    if (scene == "orchestration") {
+        auto add_backend = [&](const char* name, ExternalProtocol proto,
+                               std::initializer_list<const char*> models) {
+            BackendCfg b;
+            b.name = name;
+            b.available = true;
+            b.enabled = true;
+            b.protocol = proto;
+            st.cfg.backends.push_back(b);
+            auto& dm = st.cfg.discovered_backend_models[name];
+            for (const char* m : models) dm.emplace_back(m);
+        };
+        st.cfg.backends.clear();
+        add_backend("claude", ExternalProtocol::CliStream,
+                    {"claude-opus-5-6", "claude-sonnet-5-5", "claude-haiku-5-5"});
+        add_backend("codex", ExternalProtocol::CliStream, {"gpt-5.4", "gpt-5.4-mini"});
+        add_backend("antigravity", ExternalProtocol::Acp, {"gemini-4-neon"});
+        add_backend("vibe", ExternalProtocol::Acp, {"devstral-2"});
+        st.cfg.new_thread_model = "claude/claude-opus-5-6";
+        st.cfg.subagent_models["task"] = "claude/claude-haiku-5-5";
+        st.cfg.subagent_models["reviewer"] = "codex/gpt-5.4";
+
+        const uint64_t now = unix_time_ms();
+        auto write_demo_run = [&](const OrchestrationRun& run) {
+            std::error_code ec;
+            auto dir = Orchestrator::runs_dir();
+            std::filesystem::create_directories(dir, ec);
+            std::ofstream out(dir / (run.run_id + ".json"), std::ios::trunc);
+            out << run.to_json().dump(2);
+        };
+        {
+            OrchestrationRun r1;
+            r1.run_id = "orch-demo1";
+            r1.name = "Planner → Worker → Reviewer";
+            r1.goal = "Fix session restore atomic rename and add regression tests";
+            r1.repo_cwd = st.active_cwd;
+            r1.status = TaskStatus::Completed;
+            r1.created_at = now - 8 * 60000ull;
+            r1.finished_at = now - 6 * 60000ull;
+            TaskRunState t1;
+            t1.id = "plan"; t1.title = "Architecture & Plan"; t1.role = "planner";
+            t1.backend = "claude"; t1.model = "claude-opus-5-6";
+            t1.status = TaskStatus::Completed; t1.cwd = st.active_cwd;
+            t1.started_at = r1.created_at; t1.finished_at = t1.started_at + 18000ull;
+            t1.output = "1. Write session JSON to .tmp\n2. Flush and rename atomically";
+            TaskRunState t2;
+            t2.id = "implement"; t2.title = "Implement Changes"; t2.role = "worker";
+            t2.backend = "claude"; t2.model = "claude-haiku-5-5";
+            t2.status = TaskStatus::Completed; t2.cwd = st.active_cwd / ".worktrees/orch-demo1";
+            t2.branch = "gc/orch-demo1/implement";
+            t2.started_at = t1.finished_at; t2.finished_at = t2.started_at + 42000ull;
+            t2.output = "Updated save() to use temp file + rename and added 3 regression tests.";
+            TaskRunState t3;
+            t3.id = "review"; t3.title = "Code Review & Verification"; t3.role = "reviewer";
+            t3.backend = "codex"; t3.model = "gpt-5.4";
+            t3.status = TaskStatus::Completed; t3.cwd = t2.cwd; t3.branch = t2.branch;
+            t3.started_at = t2.finished_at; t3.finished_at = t3.started_at + 15000ull;
+            t3.output = "Reviewed diff inside worker worktree. All tests pass; no regressions found.";
+            r1.tasks = {t1, t2, t3};
+            write_demo_run(r1);
+        }
+        {
+            OrchestrationRun r2;
+            r2.run_id = "orch-demo2";
+            r2.name = "Planner → Worker → Reviewer";
+            r2.goal = "Migrate workflow scheduler to SQLite";
+            r2.repo_cwd = st.active_cwd;
+            r2.status = TaskStatus::Failed;
+            r2.created_at = now - 3 * 3600000ull;
+            r2.finished_at = r2.created_at + 4000ull;
+            TaskRunState t1;
+            t1.id = "plan"; t1.title = "Architecture & Plan"; t1.role = "planner";
+            t1.backend = "native"; t1.model = "mistral/mistral-5-0-flash";
+            t1.status = TaskStatus::Failed; t1.cwd = st.active_cwd;
+            t1.started_at = r2.created_at; t1.finished_at = r2.finished_at;
+            t1.error = "Mistral API key not configured (set MISTRAL_API_KEY or configure auth)";
+            TaskRunState t2;
+            t2.id = "implement"; t2.title = "Implement Changes"; t2.role = "worker";
+            t2.backend = "claude"; t2.model = "claude-haiku-5-5";
+            t2.status = TaskStatus::Skipped; t2.cwd = st.active_cwd;
+            TaskRunState t3;
+            t3.id = "review"; t3.title = "Code Review & Verification"; t3.role = "reviewer";
+            t3.backend = "codex"; t3.model = "gpt-5.4";
+            t3.status = TaskStatus::Skipped; t3.cwd = st.active_cwd;
+            r2.tasks = {t1, t2, t3};
+            write_demo_run(r2);
+        }
+        {
+            OrchestrationRun r3;
+            r3.run_id = "fanout-demo3";
+            r3.name = "Multi-Agent Fan-Out";
+            r3.goal = "Compare Metal blur shader approaches";
+            r3.repo_cwd = st.active_cwd;
+            r3.status = TaskStatus::Completed;
+            r3.created_at = now - 26 * 3600000ull;
+            r3.finished_at = r3.created_at + 64000ull;
+            TaskRunState c1;
+            c1.id = "agent_1"; c1.title = "Claude 1"; c1.role = "candidate";
+            c1.backend = "claude"; c1.model = "claude-opus-5-6";
+            c1.status = TaskStatus::Completed; c1.cwd = st.active_cwd;
+            c1.started_at = r3.created_at; c1.finished_at = r3.created_at + 31000ull;
+            TaskRunState c2;
+            c2.id = "agent_2"; c2.title = "Codex 2"; c2.role = "candidate";
+            c2.backend = "codex"; c2.model = "gpt-5.4";
+            c2.status = TaskStatus::Completed; c2.cwd = st.active_cwd;
+            c2.started_at = r3.created_at; c2.finished_at = r3.created_at + 28000ull;
+            TaskRunState c3;
+            c3.id = "agent_3"; c3.title = "Antigravity 3"; c3.role = "candidate";
+            c3.backend = "antigravity"; c3.model = "gemini-4-neon";
+            c3.status = TaskStatus::Completed; c3.cwd = st.active_cwd;
+            c3.started_at = r3.created_at; c3.finished_at = r3.created_at + 22000ull;
+            TaskRunState syn;
+            syn.id = "synthesize"; syn.title = "Compare & Synthesize"; syn.role = "synthesizer";
+            syn.backend = "claude"; syn.model = "claude-opus-5-6";
+            syn.status = TaskStatus::Completed; syn.cwd = st.active_cwd;
+            syn.started_at = r3.created_at + 32000ull; syn.finished_at = r3.finished_at;
+            r3.tasks = {c1, c2, c3, syn};
+            write_demo_run(r3);
+        }
+        st.orchestrator.reset();
+        (void)st.ensure_orchestrator();
+        st.route = RouteKind::Workflows;
+        return;
+    }
     if (scene == "new") return;
 
     for (const char* id : {"scene-run", "scene-review", "scene-main"}) st.open_thread(id);

@@ -65,6 +65,7 @@ const char* task_section_status_value(TaskSection section) {
 namespace {
 
 constexpr float kHeaderHeight = 52.f;
+constexpr float kOrchHeaderHeight = 64.f;
 constexpr float kCardGap = 12.f;
 constexpr float kCardPadding = 16.f;
 
@@ -1523,18 +1524,32 @@ struct OrchestrationStudioState {
     std::string goal_text;
     std::string goal_marked;
     bool goal_focused = false;
+    bool goal_selected_all = false;
+    bool goal_error_hint = false;
+    std::string active_recipe_id;
     bool use_worktrees = true;
     bool include_synthesizer = true;
     bool initialized = false;
-    std::array<std::string, 3> stage_backends = {"native", "native", "native"};
-    std::set<std::string> fanout_backends;
+    std::array<std::string, 3> stage_specs;
+    std::vector<std::string> fanout_specs;
+    std::string synth_spec;
+    std::string lead_spec;
+    std::set<std::string> subagent_helpers;
+    // Unified searchable target picker popover state
+    std::string open_picker_slot;  // "" = closed, else "stage:0".."stage:2" | "fanout:N" | "add_fanout" | "synth" | "lead"
+    Rect picker_anchor{};
+    Rect picker_popup{};
+    std::string picker_query;
+    std::string picker_marked;
+    float picker_scroll = 0.f;
+    int picker_active = 0;
+    std::vector<std::string> picker_filtered;
     std::string selected_stage_key;  // "<run_id>:<task_id>"
-    bool goal_error_hint = false;
-    Rect goal_input_rect;
-    int open_stage_menu = -1;        // -1 = closed, 0/1/2 = open pipeline stage popover
-    Rect stage_menu_anchor{};
-    Rect stage_menu_popup{};
-    std::string runs_filter = "all"; // "all" | "active" | "failed"
+    std::string runs_filter = "all"; // "all" | "active" | "completed" | "failed"
+    std::vector<std::filesystem::path> pinned_workflow_files;
+    bool workflow_files_expanded = false;
+    std::set<std::string> cleaned_worktree_runs;
+    Rect goal_input_rect{};
     Point mouse{};
 };
 
@@ -1544,41 +1559,113 @@ struct HarnessReadiness {
     std::string short_reason_ja;
 };
 
-static HarnessReadiness harness_readiness(const Config& cfg, std::string_view backend_id) {
-    if (backend_id.empty() || backend_id == "native") {
-        const std::string spec = cfg.thread_model();
-        const std::string prov = ProviderRegistry::split_model_spec(spec).first;
-        if (prov == "ollama" || prov == "lmstudio") {
-            return {true, "Local", "ローカル"};
+struct ResolvedOrchTarget {
+    std::string backend;  // "native" or external backend id
+    std::string model;    // model id ("" = external harness default)
+    std::string effort;   // optional effort override
+};
+
+struct OrchAuthCache {
+    std::mutex mu;
+    std::map<std::string, std::pair<uint64_t, AuthStatus>> entries;
+
+    AuthStatus status(const std::string& provider, const Config& cfg) {
+        const uint64_t now = unix_time_ms();
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            auto it = entries.find(provider);
+            if (it != entries.end() && now - it->second.first < 5000) {
+                return it->second.second;
+            }
         }
-        if (prov.empty()) {
-            return {false, "No model set", "モデル未設定"};
+        AuthStatus st = AuthStore::status(provider, cfg);
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            entries[provider] = {now, st};
         }
-        const AuthStatus st = AuthStore::status(prov, cfg);
-        if (st.signed_in) {
-            return {true, "Ready", "利用可"};
-        }
-        return {false, "No API key (" + prov + ")", "APIキー未設定 (" + prov + ")"};
+        return st;
     }
-    for (const auto& b : cfg.backends) {
-        if (b.name == backend_id) {
-            if (!b.enabled) return {false, "Disabled", "無効"};
-            if (!b.available) return {false, "CLI missing", "CLI未検出"};
-            return {true, "Ready", "利用可"};
-        }
-    }
-    return {false, "Unavailable", "利用不可"};
+};
+
+static OrchAuthCache& orch_auth_cache() {
+    static OrchAuthCache c;
+    return c;
 }
 
-static std::vector<std::string> available_orch_harnesses(const Config& cfg) {
-    std::vector<std::string> out = {"native"};
-    for (const auto& b : cfg.backends) {
-        if (b.available && b.enabled && !b.name.empty() && b.name != "native") {
-            if (std::find(out.begin(), out.end(), b.name) == out.end()) {
-                out.push_back(b.name);
+static std::string orch_ascii_lower(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
+static std::pair<std::string, std::string> strip_orch_effort(std::string_view spec) {
+    if (const size_t colon = spec.rfind(':'); colon != std::string_view::npos) {
+        const std::string_view tail = spec.substr(colon + 1);
+        for (const char* level : kEffortLevels) {
+            if (tail == level) {
+                return {std::string(spec.substr(0, colon)), std::string(tail)};
             }
         }
     }
+    return {std::string(spec), {}};
+}
+
+static ResolvedOrchTarget resolve_orch_target(const Config& cfg, std::string_view spec, int depth = 0) {
+    auto [base, effort] = strip_orch_effort(spec);
+    if (base.empty()) {
+        if (depth == 0 && !cfg.thread_model().empty()) {
+            auto r = resolve_orch_target(cfg, cfg.thread_model(), depth + 1);
+            if (!effort.empty()) r.effort = effort;
+            return r;
+        }
+        return {"native", cfg.model, effort};
+    }
+    if (auto bs = cfg.backend_spec(base)) {
+        return {bs->first, bs->second, effort};
+    }
+    return {"native", base, effort};
+}
+
+static std::string orch_humanize_model(std::string_view spec) {
+    auto [base, _] = strip_orch_effort(spec);
+    std::string_view name = base;
+    const size_t slash = name.rfind('/');
+    if (slash != std::string_view::npos) name = name.substr(slash + 1);
+    std::string out;
+    size_t i = 0;
+    bool prev_digit = false;
+    while (i < name.size()) {
+        size_t j = i;
+        while (j < name.size() && name[j] != '-' && name[j] != '_' && name[j] != '.') ++j;
+        const std::string_view tok = name.substr(i, j - i);
+        const bool digit = !tok.empty() &&
+                           std::all_of(tok.begin(), tok.end(), [](char c) {
+                               return std::isdigit(static_cast<unsigned char>(c));
+                           });
+        if (!out.empty()) out += (digit && prev_digit) ? '.' : ' ';
+        if (digit) {
+            out.append(tok);
+        } else {
+            std::string w(tok);
+            const std::string low = orch_ascii_lower(w);
+            if (low == "gpt" || low == "llm" || low == "ai" || low == "api" || low == "ui") {
+                for (char& c : w) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            } else if (!w.empty()) {
+                w[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(w[0])));
+            }
+            out += w;
+        }
+        prev_digit = digit;
+        i = (j < name.size()) ? j + 1 : j;
+    }
+    return out.empty() ? std::string(base) : out;
+}
+
+static std::string orch_effort_label(std::string_view effort) {
+    if (effort.empty()) return {};
+    std::string out(effort);
+    out[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(out[0])));
+    if (out == "Xhigh") return "XHigh";
     return out;
 }
 
@@ -1590,10 +1677,240 @@ static std::string harness_label_short(std::string_view backend) {
 static Color harness_badge_color(std::string_view backend, const Theme& th) {
     if (backend == "claude" || backend == "anthropic") return th.claude_accent;
     if (backend == "codex" || backend == "openai") return Color::hex(0x10a37f);
-    if (backend == "gemini" || backend == "google") return th.blue;
+    if (backend == "antigravity" || backend == "gemini" || backend == "google") return th.blue;
     if (backend == "vibe" || backend == "mistral") return Color::hex(0xf2612d);
+    if (backend == "opencode") return th.purple;
     if (backend == "native" || backend == "greencode") return th.success;
     return th.text_secondary;
+}
+
+static std::string orch_target_brand(const Config& cfg, std::string_view spec) {
+    const auto rt = resolve_orch_target(cfg, spec);
+    if (rt.backend != "native" && !rt.backend.empty()) return rt.backend;
+    const std::string prov = ProviderRegistry::split_model_spec(rt.model).first;
+    return prov.empty() ? std::string("native") : prov;
+}
+
+static std::string orch_target_title(const Config& cfg, std::string_view spec, bool ja) {
+    const auto rt = resolve_orch_target(cfg, spec);
+    if (!rt.model.empty()) return orch_humanize_model(rt.model);
+    if (!rt.backend.empty() && rt.backend != "native") {
+        return Config::harness_display_name(rt.backend) + (ja ? "（既定）" : " (Default)");
+    }
+    return ja ? "ネイティブ既定" : "Native Default";
+}
+
+static std::string orch_target_subtitle(const Config& cfg, std::string_view spec) {
+    const auto rt = resolve_orch_target(cfg, spec);
+    std::string sub;
+    if (!rt.backend.empty() && rt.backend != "native") {
+        sub = Config::harness_display_name(rt.backend);
+    } else {
+        const std::string prov = ProviderRegistry::split_model_spec(rt.model).first;
+        if (const ApiProviderDef* p = find_api_provider(prov)) {
+            sub = std::string(p->label);
+        } else if (!prov.empty()) {
+            sub = prov;
+            sub[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(sub[0])));
+        } else {
+            sub = "Native API";
+        }
+    }
+    if (!rt.effort.empty()) sub += " · " + orch_effort_label(rt.effort);
+    return sub;
+}
+
+static bool is_local_provider(std::string_view prov) {
+    return prov == "ollama" || prov == "lmstudio" || prov == "llamacpp" ||
+           prov == "vllm" || prov == "localai";
+}
+
+static HarnessReadiness orch_target_readiness(const Config& cfg, std::string_view spec) {
+    const auto rt = resolve_orch_target(cfg, spec);
+    if (!rt.backend.empty() && rt.backend != "native") {
+        for (const auto& b : cfg.backends) {
+            if (b.name == rt.backend) {
+                if (!b.enabled) return {false, "Disabled", "無効"};
+                if (!b.available) return {false, "CLI missing", "CLI未検出"};
+                return {true, "Ready", "利用可"};
+            }
+        }
+        return {false, "Unavailable", "利用不可"};
+    }
+    const std::string prov = ProviderRegistry::split_model_spec(rt.model).first;
+    if (is_local_provider(prov)) return {true, "Local", "ローカル"};
+    if (prov.empty()) return {false, "No model set", "モデル未設定"};
+    const AuthStatus st = orch_auth_cache().status(prov, cfg);
+    if (st.signed_in) return {true, "Ready", "利用可"};
+    return {false, "No API key (" + prov + ")", "APIキー未設定 (" + prov + ")"};
+}
+
+static std::vector<std::string> available_orch_harnesses(const Config& cfg) {
+    std::vector<std::string> out;
+    for (const auto& b : cfg.backends) {
+        if (b.available && b.enabled && !b.name.empty() && b.name != "native") {
+            if (std::find(out.begin(), out.end(), b.name) == out.end()) {
+                out.push_back(b.name);
+            }
+        }
+    }
+    if (out.empty()) out.push_back("native");
+    return out;
+}
+
+static std::vector<std::string> orch_pickable_targets(const Config& cfg) {
+    std::vector<std::string> out;
+    auto push_unique = [&](const std::string& s) {
+        if (s.empty()) return;
+        if (std::find(out.begin(), out.end(), s) == out.end()) out.push_back(s);
+    };
+    // 1. User's active main model and configured chat role models first.
+    push_unique(cfg.thread_model());
+    for (const auto& [role, spec] : cfg.subagent_models) {
+        (void)role;
+        push_unique(spec);
+    }
+    // 2. Installed & enabled external harnesses (bare harness defaults).
+    for (const auto& b : cfg.backends) {
+        if (b.available && b.enabled && !b.name.empty() && b.name != "native") {
+            push_unique(b.name);
+        }
+    }
+    // 3. All harness/discovered/API models from Config.
+    for (const auto& m : cfg.models_for_harness("all")) {
+        push_unique(m);
+    }
+    std::stable_partition(out.begin(), out.end(), [&](const std::string& s) {
+        return orch_target_readiness(cfg, s).ready;
+    });
+    return out;
+}
+
+static std::string orch_task_target_label(const TaskRunState& t, bool ja) {
+    if (!t.model.empty()) return orch_humanize_model(t.model);
+    if (!t.backend.empty() && t.backend != "native") return Config::harness_display_name(t.backend);
+    return ja ? "ネイティブ" : "Native";
+}
+
+static std::string orch_task_brand(const TaskRunState& t) {
+    if (!t.backend.empty() && t.backend != "native") return t.backend;
+    const size_t slash = t.model.find('/');
+    if (slash != std::string::npos) return t.model.substr(0, slash);
+    return "native";
+}
+
+static const char* orch_status_label(TaskStatus s, bool ja) {
+    switch (s) {
+        case TaskStatus::Pending: return ja ? "待機中" : "Pending";
+        case TaskStatus::Running: return ja ? "実行中" : "Running";
+        case TaskStatus::Completed: return ja ? "完了" : "Completed";
+        case TaskStatus::Failed: return ja ? "失敗" : "Failed";
+        case TaskStatus::Cancelled: return ja ? "キャンセル" : "Cancelled";
+        case TaskStatus::Skipped: return ja ? "スキップ" : "Skipped";
+    }
+    return ja ? "待機中" : "Pending";
+}
+
+static std::string format_run_relative_time_loc(uint64_t then_ms, uint64_t now_ms, bool ja) {
+    if (then_ms == 0 || now_ms <= then_ms) return {};
+    const uint64_t sec = (now_ms - then_ms) / 1000;
+    if (sec < 60) return ja ? "たった今" : "just now";
+    const uint64_t min = sec / 60;
+    if (min < 60) return std::to_string(min) + (ja ? "分前" : "m ago");
+    const uint64_t hr = min / 60;
+    if (hr < 24) return std::to_string(hr) + (ja ? "時間前" : "h ago");
+    const uint64_t days = hr / 24;
+    if (days < 30) return std::to_string(days) + (ja ? "日前" : "d ago");
+    return std::to_string(days / 30) + (ja ? "か月前" : "mo ago");
+}
+
+static std::string orch_stage_short_title(const TaskRunState& t, bool ja) {
+    if (t.role == "planner") return ja ? "設計" : "Plan";
+    if (t.role == "worker") return ja ? "実装" : "Implement";
+    if (t.role == "reviewer") return ja ? "レビュー" : "Review";
+    if (t.role == "synthesizer") return ja ? "比較・統合" : "Synthesize";
+    return t.title.empty() ? t.id : t.title;
+}
+
+static std::string orch_run_spec_from_task(const TaskRunState& t) {
+    if (!t.backend.empty() && t.backend != "native") {
+        return t.model.empty() ? t.backend : (t.backend + "/" + t.model);
+    }
+    return t.model;
+}
+
+static bool error_mentions_auth(std::string_view err) {
+    const std::string low = orch_ascii_lower(err);
+    return low.find("api key") != std::string::npos ||
+           low.find("configure auth") != std::string::npos ||
+           low.find("not configured") != std::string::npos ||
+           low.find("auth") != std::string::npos;
+}
+
+static std::vector<std::string> wrap_text_to_width(IRenderer& r, std::string_view text,
+                                                   float max_w, float font_size,
+                                                   FontStyle style, size_t max_lines) {
+    std::vector<std::string> out;
+    if (max_lines == 0) return out;
+    const float limit = std::max(24.f, max_w);
+    size_t pos = 0;
+    while (pos <= text.size() && out.size() < max_lines) {
+        size_t nl = text.find('\n', pos);
+        const bool has_nl = (nl != std::string_view::npos);
+        if (!has_nl) nl = text.size();
+        std::string_view para = text.substr(pos, nl - pos);
+        if (para.empty()) {
+            out.emplace_back();
+        } else {
+            size_t off = 0;
+            while (off < para.size() && out.size() < max_lines) {
+                if (r.measure_text(para.substr(off), font_size, style).w <= limit) {
+                    out.emplace_back(para.substr(off));
+                    break;
+                }
+                // Binary search the longest UTF-8-aligned prefix that fits.
+                size_t lo = off + 1;
+                size_t hi = para.size();
+                size_t best = off;
+                while (lo <= hi) {
+                    size_t mid = lo + (hi - lo) / 2;
+                    while (mid < para.size() && (static_cast<unsigned char>(para[mid]) & 0xC0) == 0x80) ++mid;
+                    if (mid == off) break;
+                    if (r.measure_text(para.substr(off, mid - off), font_size, style).w <= limit) {
+                        best = mid;
+                        if (mid >= para.size()) break;
+                        lo = mid + 1;
+                    } else {
+                        if (mid <= off + 1) break;
+                        size_t prev = mid - 1;
+                        while (prev > off && (static_cast<unsigned char>(para[prev]) & 0xC0) == 0x80) --prev;
+                        hi = prev;
+                    }
+                }
+                if (best <= off) {
+                    size_t step = off + 1;
+                    while (step < para.size() && (static_cast<unsigned char>(para[step]) & 0xC0) == 0x80) ++step;
+                    best = step;
+                } else if (best < para.size()) {
+                    // Prefer breaking at a space inside the trailing half for readability.
+                    const size_t min_sp = off + (best - off) / 2;
+                    for (size_t sp = best; sp > min_sp; --sp) {
+                        if (para[sp - 1] == ' ') {
+                            best = sp;
+                            break;
+                        }
+                    }
+                }
+                std::string line(para.substr(off, best - off));
+                while (!line.empty() && line.back() == ' ' && best < para.size()) line.pop_back();
+                out.push_back(std::move(line));
+                off = best;
+            }
+        }
+        if (!has_nl) break;
+        pos = nl + 1;
+    }
+    return out;
 }
 
 static std::string trim_studio_str(std::string_view s) {
@@ -1604,30 +1921,69 @@ static std::string trim_studio_str(std::string_view s) {
     return std::string(s.substr(a, b - a));
 }
 
+static void sync_studio_from_config(OrchestrationStudioState& st, const Config& cfg, bool reset_fanout) {
+    const auto pickable = orch_pickable_targets(cfg);
+    auto first_ready = [&](const std::set<std::string>& exclude) -> std::string {
+        for (const auto& s : pickable) {
+            if (exclude.count(s) == 0 && orch_target_readiness(cfg, s).ready) return s;
+        }
+        for (const auto& s : pickable) {
+            if (orch_target_readiness(cfg, s).ready) return s;
+        }
+        return !cfg.thread_model().empty() ? cfg.thread_model() : cfg.model;
+    };
+
+    const std::string main_spec = cfg.thread_model();
+    const std::string plan_spec =
+        (!main_spec.empty() && orch_target_readiness(cfg, main_spec).ready) ? main_spec : first_ready({});
+
+    auto role_spec = [&](const char* role) -> std::string {
+        const SubagentChoice ch = cfg.effective_subagent(role);
+        if (!ch.model.empty()) {
+            std::string combined = ch.model + (ch.effort.empty() ? "" : ":" + ch.effort);
+            if (orch_target_readiness(cfg, combined).ready) return combined;
+        }
+        return plan_spec;
+    };
+
+    st.stage_specs = {plan_spec, role_spec("task"), role_spec("reviewer")};
+    st.lead_spec = plan_spec;
+    st.synth_spec = plan_spec;
+
+    if (reset_fanout || st.fanout_specs.size() < 2) {
+        st.fanout_specs.clear();
+        std::set<std::string> used_brands;
+        auto try_add = [&](const std::string& spec) {
+            if (spec.empty() || st.fanout_specs.size() >= 3) return;
+            if (!orch_target_readiness(cfg, spec).ready) return;
+            const std::string br = orch_target_brand(cfg, spec);
+            if (used_brands.count(br) != 0) return;
+            used_brands.insert(br);
+            st.fanout_specs.push_back(spec);
+        };
+        try_add(plan_spec);
+        for (const auto& s : pickable) try_add(s);
+        while (st.fanout_specs.size() < 2) {
+            const std::string fallback = first_ready(std::set<std::string>(st.fanout_specs.begin(), st.fanout_specs.end()));
+            st.fanout_specs.push_back(fallback);
+        }
+    }
+
+    if (reset_fanout || st.subagent_helpers.empty()) {
+        st.subagent_helpers.clear();
+        for (const auto& b : cfg.backends) {
+            if (b.available && b.enabled && !b.name.empty() && b.name != "native" &&
+                st.subagent_helpers.size() < 4) {
+                st.subagent_helpers.insert(b.name);
+            }
+        }
+    }
+}
+
 static void init_studio_defaults(OrchestrationStudioState& st, const Config& cfg) {
     if (st.initialized) return;
     st.initialized = true;
-    const auto avail = available_orch_harnesses(cfg);
-    // Prefer harnesses that are ready out-of-the-box so runs don't fail on missing keys.
-    std::vector<std::string> ordered;
-    for (const auto& h : avail) {
-        if (harness_readiness(cfg, h).ready) ordered.push_back(h);
-    }
-    for (const auto& h : avail) {
-        if (std::find(ordered.begin(), ordered.end(), h) == ordered.end()) ordered.push_back(h);
-    }
-    if (ordered.empty()) ordered.push_back("native");
-
-    for (size_t i = 0; i < ordered.size() && i < 3; ++i) {
-        st.fanout_backends.insert(ordered[i]);
-    }
-    if (ordered.size() >= 3) {
-        st.stage_backends = {ordered[0], ordered[1], ordered[2]};
-    } else if (ordered.size() == 2) {
-        st.stage_backends = {ordered[0], ordered[1], ordered[0]};
-    } else {
-        st.stage_backends = {ordered[0], ordered[0], ordered[0]};
-    }
+    sync_studio_from_config(st, cfg, true);
 }
 
 struct StudioRecipe {
@@ -1663,32 +2019,23 @@ static std::string format_task_duration_short(const TaskRunState& t) {
     return std::to_string(sec / 60) + "m " + std::to_string(sec % 60) + "s";
 }
 
-static std::vector<std::string_view> wrap_plain_lines_simple(std::string_view text, size_t max_chars,
-                                                             size_t max_lines) {
-    std::vector<std::string_view> out;
-    size_t pos = 0;
-    while (pos < text.size() && out.size() < max_lines) {
-        size_t nl = text.find('\n', pos);
-        if (nl == std::string_view::npos) nl = text.size();
-        std::string_view line = text.substr(pos, nl - pos);
-        if (line.empty()) {
-            out.push_back(line);
-        } else {
-            size_t off = 0;
-            while (off < line.size() && out.size() < max_lines) {
-                size_t len = std::min(max_chars, line.size() - off);
-                if (off + len < line.size()) {
-                    while (len > 0 && (static_cast<unsigned char>(line[off + len]) & 0xC0) == 0x80) --len;
-                    if (len == 0) len = std::min(max_chars, line.size() - off);
-                }
-                out.push_back(line.substr(off, len));
-                off += len;
-            }
+static void apply_target_to_slot(OrchestrationStudioState& st, const std::string& slot,
+                                 const std::string& spec) {
+    if (slot.rfind("stage:", 0) == 0) {
+        const int idx = std::atoi(slot.substr(6).c_str());
+        if (idx >= 0 && idx < 3) st.stage_specs[static_cast<size_t>(idx)] = spec;
+    } else if (slot == "add_fanout") {
+        if (st.fanout_specs.size() < 4) st.fanout_specs.push_back(spec);
+    } else if (slot.rfind("fanout:", 0) == 0) {
+        const int idx = std::atoi(slot.substr(7).c_str());
+        if (idx >= 0 && idx < static_cast<int>(st.fanout_specs.size())) {
+            st.fanout_specs[static_cast<size_t>(idx)] = spec;
         }
-        if (nl >= text.size()) break;
-        pos = nl + 1;
+    } else if (slot == "synth") {
+        st.synth_spec = spec;
+    } else if (slot == "lead") {
+        st.lead_spec = spec;
     }
-    return out;
 }
 
 static void launch_from_studio(AppState& state, OrchestrationStudioState& studio) {
@@ -1702,47 +2049,64 @@ static void launch_from_studio(AppState& state, OrchestrationStudioState& studio
     const IsolationMode iso = studio.use_worktrees ? IsolationMode::PerTaskWorktree
                                                    : IsolationMode::SharedCwd;
     if (studio.mode == "pipeline") {
-        auto target_of = [&](const std::string& b) -> std::pair<std::string, std::string> {
-            return (b.empty() || b == "native")
-                       ? std::make_pair(std::string("native"), state.cfg.thread_model())
-                       : std::make_pair(b, std::string{});
+        const std::array<ResolvedOrchTarget, 3> ts = {
+            resolve_orch_target(state.cfg, studio.stage_specs[0]),
+            resolve_orch_target(state.cfg, studio.stage_specs[1]),
+            resolve_orch_target(state.cfg, studio.stage_specs[2]),
         };
         auto plan = OrchestrationPlan::make_pipeline_with_backends(
             state.active_cwd, goal,
-            target_of(studio.stage_backends[0]),
-            target_of(studio.stage_backends[1]),
-            target_of(studio.stage_backends[2]),
+            {ts[0].backend, ts[0].model},
+            {ts[1].backend, ts[1].model},
+            {ts[2].backend, ts[2].model},
             iso);
+        for (size_t i = 0; i < 3 && i < plan.tasks.size(); ++i) {
+            plan.tasks[i].effort = ts[i].effort;
+        }
         (void)state.launch_orchestration_plan(plan);
     } else if (studio.mode == "fanout") {
         std::vector<std::pair<std::string, std::string>> pairs;
-        for (const auto& b : studio.fanout_backends) {
-            if (b == "native") pairs.push_back({"native", state.cfg.thread_model()});
-            else pairs.push_back({b, ""});
+        std::vector<std::string> efforts;
+        for (const auto& sp : studio.fanout_specs) {
+            const auto rt = resolve_orch_target(state.cfg, sp);
+            pairs.emplace_back(rt.backend, rt.model);
+            efforts.push_back(rt.effort);
         }
         if (pairs.empty()) {
-            pairs.push_back({"native", state.cfg.thread_model()});
-            pairs.push_back({"native", state.cfg.subagent_model.value_or(state.cfg.thread_model())});
-        } else if (pairs.size() == 1) {
-            if (pairs[0].first == "native") {
-                pairs.push_back({"native", state.cfg.subagent_model.value_or(state.cfg.thread_model())});
-            } else {
-                pairs.push_back({"native", state.cfg.thread_model()});
-            }
+            const auto rt = resolve_orch_target(state.cfg, studio.stage_specs[0]);
+            pairs.emplace_back(rt.backend, rt.model);
+            efforts.push_back(rt.effort);
         }
+        if (pairs.size() == 1) {
+            const auto rt = resolve_orch_target(state.cfg, studio.stage_specs[1]);
+            pairs.emplace_back(rt.backend, rt.model);
+            efforts.push_back(rt.effort);
+        }
+        const auto synth_rt = resolve_orch_target(state.cfg, studio.synth_spec);
         auto plan = OrchestrationPlan::make_fanout(
-            state.active_cwd, goal, std::move(pairs), iso, studio.include_synthesizer);
+            state.active_cwd, goal, std::move(pairs), iso,
+            studio.include_synthesizer, {synth_rt.backend, synth_rt.model});
+        for (size_t i = 0; i < efforts.size() && i < plan.tasks.size(); ++i) {
+            plan.tasks[i].effort = efforts[i];
+        }
+        if (studio.include_synthesizer && !plan.tasks.empty() && plan.tasks.back().role == "synthesizer") {
+            plan.tasks.back().effort = synth_rt.effort;
+        }
         (void)state.launch_orchestration_plan(plan);
     } else {
-        // Subagent Chat: open a fresh coordinator thread that invokes sibling harnesses natively.
+        // Subagent Chat: open a fresh coordinator thread on the chosen lead model/agent.
         std::string harness_list;
-        for (const auto& b : studio.fanout_backends) {
+        for (const auto& b : studio.subagent_helpers) {
             if (!harness_list.empty()) harness_list += ", ";
             harness_list += b;
         }
         if (harness_list.empty()) harness_list = "native";
+        const auto [lead_base, lead_effort] = strip_orch_effort(studio.lead_spec);
         const std::string sid = state.create_new_thread(state.active_cwd);
         if (!sid.empty()) {
+            if (!lead_base.empty()) state.set_active_model(lead_base);
+            if (!lead_effort.empty()) state.set_active_effort(lead_effort);
+            state.cfg.orchestration = true;
             const std::string prompt =
                 "Coordinate this task using native cross-harness subagents (`spawn_subagent` / "
                 "`spawn_subagents`) across these harnesses: " + harness_list + ".\n" +
@@ -1755,7 +2119,82 @@ static void launch_from_studio(AppState& state, OrchestrationStudioState& studio
     }
     studio.goal_text.clear();
     studio.goal_marked.clear();
+    studio.goal_selected_all = false;
     studio.goal_focused = false;
+    studio.active_recipe_id.clear();
+}
+
+static bool has_live_worktree(const OrchestrationRun& run,
+                              const std::set<std::string>& cleaned_runs) {
+    if (cleaned_runs.count(run.run_id) != 0) return false;
+    std::error_code ec;
+    for (const auto& t : run.tasks) {
+        if (!t.branch.empty() && !t.cwd.empty() && t.cwd != run.repo_cwd &&
+            std::filesystem::exists(t.cwd, ec)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static std::string current_target_for_slot(const OrchestrationStudioState& st,
+                                           const std::string& slot) {
+    if (slot.rfind("stage:", 0) == 0) {
+        const int idx = std::atoi(slot.substr(6).c_str());
+        if (idx >= 0 && idx < 3) return st.stage_specs[static_cast<size_t>(idx)];
+    } else if (slot.rfind("fanout:", 0) == 0) {
+        const int idx = std::atoi(slot.substr(7).c_str());
+        if (idx >= 0 && idx < static_cast<int>(st.fanout_specs.size())) {
+            return st.fanout_specs[static_cast<size_t>(idx)];
+        }
+    } else if (slot == "synth") {
+        return st.synth_spec;
+    } else if (slot == "lead") {
+        return st.lead_spec;
+    }
+    return {};
+}
+
+static void render_target_card(IRenderer& r, Rect rc, const Config& cfg,
+                               std::string_view caption, std::string_view spec,
+                               const std::string& slot, OrchestrationStudioState& studio,
+                               std::vector<BoardHit>& hits, bool ja, bool removable,
+                               std::string_view remove_payload) {
+    auto& th = r.theme();
+    const bool open = (studio.open_picker_slot == slot);
+    const bool hov = rc.contains(studio.mouse);
+    const auto rd = orch_target_readiness(cfg, spec);
+    if (open) studio.picker_anchor = rc;
+    r.push_quad(rc, open ? th.list_active : (hov ? th.list_hover : th.btn_secondary_bg),
+                9.f, open ? 1.5f : 1.f,
+                open ? th.border_focus : (rd.ready ? th.border : th.warning.with_alpha(0.6f)));
+    const float pad_x = 10.f;
+    float cap_right = rc.right() - 10.f;
+    if (removable) {
+        const Rect xbtn{rc.right() - 22.f, rc.y + 4.f, 18.f, 18.f};
+        if (xbtn.contains(studio.mouse)) r.push_quad(xbtn, th.list_hover, 4.f);
+        r.draw_icon(IconId::Close, xbtn.inset(4.f), th.text_tertiary);
+        hits.push_back({BoardHit::Kind::OrchRemoveFanoutSlot, xbtn, std::string(remove_payload)});
+        cap_right = xbtn.x - 4.f;
+    }
+    // Top row: role caption + readiness dot
+    r.push_quad({cap_right - 6.f, rc.y + 9.f, 6.f, 6.f}, rd.ready ? th.success : th.warning, 3.f);
+    r.push_clipped_text(caption, {rc.x + pad_x, rc.y + 5.f, std::max(10.f, cap_right - 12.f - (rc.x + pad_x)), 14.f},
+                        metrics::TEXT_UI_2XS, th.text_tertiary, FontStyle::UiMedium, true);
+    // Middle row: brand badge + humanized model name
+    const std::string brand = orch_target_brand(cfg, spec);
+    const std::string title = orch_target_title(cfg, spec, ja);
+    r.draw_provider_badge(brand, {rc.x + pad_x, rc.y + 22.f, 14.f, 14.f},
+                          harness_badge_color(brand, th));
+    r.push_clipped_text(title, {rc.x + pad_x + 19.f, rc.y + 20.f, std::max(10.f, rc.w - pad_x - 38.f), 17.f},
+                        metrics::TEXT_UI_XS, th.foreground, FontStyle::UiSemiBold, true);
+    // Bottom row: harness / provider subtitle + chevron
+    const std::string sub = orch_target_subtitle(cfg, spec);
+    r.push_clipped_text(sub, {rc.x + pad_x + 19.f, rc.y + 37.f, std::max(10.f, rc.w - pad_x - 42.f), 13.f},
+                        metrics::TEXT_UI_2XS, th.text_tertiary, FontStyle::Ui, true);
+    r.draw_icon(IconId::ChevronDown, {rc.right() - 18.f, rc.y + (rc.h - 10.f) * 0.5f + 4.f, 10.f, 10.f},
+                th.text_tertiary);
+    hits.push_back({BoardHit::Kind::OrchOpenTargetPicker, rc, slot});
 }
 
 void render_workflows(IRenderer& r, Rect bounds, AppState& state, std::vector<BoardHit>& hits,
@@ -1763,110 +2202,175 @@ void render_workflows(IRenderer& r, Rect bounds, AppState& state, std::vector<Bo
     auto& th = r.theme();
     const bool ja = is_ja(state);
     const bool dark = th.variant == ThemeVariant::Dark;
+    const bool glass_on = th.glass_style != GlassStyle::Solid;
     init_studio_defaults(studio, state.cfg);
     const auto avail_harnesses = available_orch_harnesses(state.cfg);
 
-    draw_page_header(
-        r, bounds,
-        tr(state, "Orchestration & Workflows", "オーケストレーション & ワークフロー"),
-        tr(state, "Assign harnesses, describe a goal, and track every agent step",
-           "担当ハーネスを選び、ゴールを入力して各ステップの進捗と結果を管理"),
-        th);
+    // Centered column matching the redesigned workspace aesthetic.
+    const float col_w = std::max(260.f, std::min(bounds.w - 48.f, 940.f));
+    const float col_x = bounds.x + (bounds.w - col_w) * 0.5f;
 
-    // Top-right header utility buttons (moved out of Launch Studio footer for clarity).
+    // Async git snapshot for workspace badge & worktree hint (never blocks UI thread).
+    AsyncGitCache::Entry git_entry{};
+    bool has_git_info = false;
+    if (!state.active_cwd.empty()) {
+        git_entry = git_cache().snapshot_or_fetch(state.active_cwd, false, state.window);
+        has_git_info = git_entry.has_status;
+    }
+    const bool is_git_repo = !has_git_info || git_entry.status.is_repo;
+
+    // ── Header ─────────────────────────────────────────────────────────────
+    const float hy_top = bounds.y;
+    const char* title_str = tr(state, "Orchestration & Workflows", "オーケストレーション & ワークフロー");
+
+    // Right utility buttons (Worktree Thread + Workflow File) — laid out first so title clips cleanly.
+    float hdr_right = col_x + col_w;
     {
-        float hx = bounds.right() - 24.f;
-        const float hy = bounds.y + 13.f;
-        const float hh = 26.f;
-        const char* wf_lbl = tr(state, "Workflow File...", "ファイルを開く...");
-        const float wfw = r.measure_text(wf_lbl, metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 28.f;
-        const Rect wfb{hx - wfw, hy, wfw, hh};
-        r.push_quad(wfb, wfb.contains(studio.mouse) ? th.list_hover : th.btn_secondary_bg, 6.f, 1.f, th.border);
-        r.draw_icon(IconId::FolderOpen, {wfb.x + 8.f, wfb.y + 7.f, 12.f, 12.f}, th.text_secondary);
-        r.push_clipped_text(wf_lbl, {wfb.x + 24.f, wfb.y, wfb.w - 28.f, wfb.h},
+        const float by = hy_top + 16.f;
+        const float bh = 28.f;
+        const char* wf_lbl = col_w < 540.f ? tr(state, "File", "読込")
+                                           : tr(state, "Workflow File", "ワークフロー読込");
+        const float wfw = r.measure_text(wf_lbl, metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 36.f;
+        const Rect wfb{hdr_right - wfw, by, wfw, bh};
+        r.push_quad(wfb, wfb.contains(studio.mouse) ? th.list_hover : th.btn_secondary_bg, 7.f, 1.f, th.border);
+        r.draw_icon(IconId::FolderOpen, {wfb.x + 10.f, wfb.y + 8.f, 12.f, 12.f}, th.text_secondary);
+        r.push_clipped_text(wf_lbl, {wfb.x + 26.f, wfb.y, std::max(10.f, wfb.w - 34.f), wfb.h},
                             metrics::TEXT_UI_XS, th.foreground, FontStyle::UiMedium, true);
         hits.push_back({BoardHit::Kind::PickWorkflowFile, wfb, ""});
-        hx = wfb.x - 8.f;
+        hdr_right = wfb.x - 8.f;
 
-        const char* wt_lbl = tr(state, "+ Worktree Thread", "+ Worktree スレッド");
-        const float wtw = r.measure_text(wt_lbl, metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 28.f;
-        if (wtw < bounds.w * 0.35f) {
-            const Rect wtb{hx - wtw, hy, wtw, hh};
-            r.push_quad(wtb, wtb.contains(studio.mouse) ? th.list_hover : th.btn_secondary_bg, 6.f, 1.f, th.border);
-            r.draw_icon(IconId::GitBranch, {wtb.x + 8.f, wtb.y + 7.f, 12.f, 12.f}, th.text_secondary);
-            r.push_clipped_text(wt_lbl, {wtb.x + 24.f, wtb.y, wtb.w - 28.f, wtb.h},
+        const char* wt_lbl = col_w < 540.f ? tr(state, "Worktree", "Worktree")
+                                           : tr(state, "+ Worktree", "+ Worktree");
+        const float wtw = r.measure_text(wt_lbl, metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 36.f;
+        if (col_w >= 410.f && wtw < col_w * 0.36f) {
+            const Rect wtb{hdr_right - wtw, by, wtw, bh};
+            r.push_quad(wtb, wtb.contains(studio.mouse) ? th.list_hover : th.btn_secondary_bg, 7.f, 1.f, th.border);
+            r.draw_icon(IconId::GitBranch, {wtb.x + 10.f, wtb.y + 8.f, 12.f, 12.f}, th.text_secondary);
+            r.push_clipped_text(wt_lbl, {wtb.x + 26.f, wtb.y, std::max(10.f, wtb.w - 34.f), wtb.h},
                                 metrics::TEXT_UI_XS, th.foreground, FontStyle::UiMedium, true);
             hits.push_back({BoardHit::Kind::NewWorktreeThread, wtb, ""});
+            hdr_right = wtb.x - 10.f;
+        }
+    }
+    r.push_clipped_text(title_str, {col_x, hy_top + 11.f, std::max(40.f, hdr_right - col_x), 24.f},
+                        metrics::TEXT_UI_XL, th.foreground, FontStyle::UiBold, true);
+
+    // Subtitle row: active workspace pill + short caption
+    {
+        float sx = col_x;
+        const float sub_y = hy_top + 39.f;
+        if (!state.active_cwd.empty()) {
+            std::string ws = state.active_cwd.filename().string();
+            if (ws.empty()) ws = state.active_cwd.string();
+            if (has_git_info && git_entry.status.is_repo && !git_entry.status.branch.empty()) {
+                ws += " · " + git_entry.status.branch;
+            }
+            const float ws_w = std::min(col_w * 0.62f,
+                                        r.measure_text(ws, metrics::TEXT_UI_2XS, FontStyle::UiMedium).w + 28.f);
+            const Rect wsp{sx, sub_y - 1.f, ws_w, 18.f};
+            r.push_quad(wsp, th.foreground.with_alpha(dark ? 0.07f : 0.055f), 9.f, 1.f, th.border);
+            r.draw_icon(has_git_info && git_entry.status.is_repo ? IconId::GitBranch : IconId::Folder,
+                        {wsp.x + 6.f, wsp.y + 4.f, 10.f, 10.f}, th.text_tertiary);
+            r.push_clipped_text(ws, {wsp.x + 19.f, wsp.y, std::max(10.f, wsp.w - 25.f), wsp.h},
+                                metrics::TEXT_UI_2XS, th.text_secondary, FontStyle::UiMedium, true);
+            sx = wsp.right() + 10.f;
+        }
+        const char* sub_desc = tr(state, "Plan, compare, or delegate tasks across agents",
+                                  "複数エージェントで設計・並列比較・委譲を実行");
+        const float avail_desc = (col_x + col_w) - sx;
+        if (avail_desc > 140.f) {
+            r.push_clipped_text(routes_ellipsize(r, sub_desc, avail_desc, metrics::TEXT_UI_XS, FontStyle::Ui),
+                                {sx, sub_y, avail_desc, 16.f},
+                                metrics::TEXT_UI_XS, th.text_tertiary, FontStyle::Ui, true);
         }
     }
 
-    Rect content = {bounds.x + 24.f, bounds.y + kHeaderHeight,
-                    bounds.w - 48.f, bounds.h - kHeaderHeight - 24.f};
+    Rect content = {col_x, bounds.y + kOrchHeaderHeight, col_w,
+                    std::max(0.f, bounds.h - kOrchHeaderHeight - 16.f)};
     r.push_clip(content);
     float y = content.y - scroll;
 
-    // ── Guided 3-Step Launch Studio Card ───────────────────────────────────
+    // ── Hero Launch Studio Card ────────────────────────────────────────────
     const float studio_pad = 16.f;
-    const float inner_w = std::max(240.f, content.w - 2.f * studio_pad);
+    const float inner_w = std::max(220.f, content.w - 2.f * studio_pad);
     const float step_lbl_h = 16.f;
-    const float mode_card_h = 56.f;
+    const bool narrow_modes = inner_w < 500.f;
+    const float mode_card_h = narrow_modes ? 42.f : 56.f;
+    const float mode_block_h = narrow_modes ? (3.f * mode_card_h + 2.f * 6.f) : mode_card_h;
     const float recipe_row_h = 24.f;
-    const float input_h = 44.f;
-    const float foot_h = 32.f;
+    const float input_h = 76.f;
+    const bool narrow_footer = inner_w < 460.f;
+    const float foot_h = narrow_footer ? 76.f : 34.f;
     const bool show_err_hint = studio.goal_error_hint && trim_studio_str(studio.goal_text).empty();
+    const bool narrow_stages = inner_w < 580.f;
 
-    // Check readiness of currently selected harnesses.
+    // Check readiness of currently selected targets.
     std::string not_ready_summary;
+    auto check_ready = [&](const std::string& spec) {
+        const auto rd = orch_target_readiness(state.cfg, spec);
+        if (!rd.ready) {
+            if (!not_ready_summary.empty()) not_ready_summary += ", ";
+            not_ready_summary += orch_target_title(state.cfg, spec, ja) + " (" +
+                                 (ja ? rd.short_reason_ja : rd.short_reason_en) + ")";
+        }
+    };
     if (studio.mode == "pipeline") {
-        for (size_t i = 0; i < 3; ++i) {
-            const auto rd = harness_readiness(state.cfg, studio.stage_backends[i]);
-            if (!rd.ready) {
-                if (!not_ready_summary.empty()) not_ready_summary += ", ";
-                not_ready_summary += harness_label_short(studio.stage_backends[i]) + " (" +
-                                     (ja ? rd.short_reason_ja : rd.short_reason_en) + ")";
-            }
-        }
+        for (size_t i = 0; i < 3; ++i) check_ready(studio.stage_specs[i]);
+    } else if (studio.mode == "fanout") {
+        for (const auto& sp : studio.fanout_specs) check_ready(sp);
+        if (studio.include_synthesizer) check_ready(studio.synth_spec);
     } else {
-        for (const auto& bid : studio.fanout_backends) {
-            const auto rd = harness_readiness(state.cfg, bid);
-            if (!rd.ready) {
-                if (!not_ready_summary.empty()) not_ready_summary += ", ";
-                not_ready_summary += harness_label_short(bid) + " (" +
-                                     (ja ? rd.short_reason_ja : rd.short_reason_en) + ")";
-            }
-        }
+        check_ready(studio.lead_spec);
     }
 
-    // Pre-compute Step 3 height so wrapped fan-out pills fit cleanly.
-    float step3_h = 40.f;
-    if (studio.mode != "pipeline") {
+    // Check whether the selected lead agent in Subagent Chat can orchestrate.
+    const auto lead_rt = resolve_orch_target(state.cfg, studio.lead_spec);
+    const bool lead_can_orch = (studio.mode != "subagent") || state.cfg.can_orchestrate(lead_rt.backend);
+
+    // Pre-compute Step 3 height so layout stays exact.
+    float step3_h = 54.f;
+    if (studio.mode == "pipeline") {
+        step3_h = narrow_stages ? (3.f * 54.f + 2.f * 8.f) : 54.f;
+    } else if (studio.mode == "fanout") {
+        const size_t n_cand = studio.fanout_specs.size();
+        const int cand_rows = static_cast<int>((n_cand + 1) / 2);
+        step3_h = static_cast<float>(cand_rows) * 54.f + static_cast<float>(std::max(0, cand_rows - 1)) * 8.f;
+        if (studio.include_synthesizer) step3_h += 10.f + 54.f;
+    } else {
+        const float helpers_avail_w = narrow_stages ? inner_w : std::max(180.f, inner_w - 230.f);
         float px = 0.f;
         int rows_n = 1;
         for (const auto& bid : avail_harnesses) {
-            const float pw = 46.f + r.measure_text(harness_label_short(bid), metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 18.f;
-            if (px > 0.f && px + pw > inner_w - 100.f) {
+            const float pw = 38.f + r.measure_text(harness_label_short(bid), metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 16.f;
+            if (px > 0.f && px + pw > helpers_avail_w) {
                 ++rows_n;
                 px = 0.f;
             }
             px += pw + 6.f;
         }
-        step3_h = static_cast<float>(rows_n) * 32.f + static_cast<float>(rows_n - 1) * 6.f;
+        const float helpers_h = static_cast<float>(rows_n) * 30.f + static_cast<float>(rows_n - 1) * 6.f + 18.f;
+        step3_h = narrow_stages ? (54.f + 10.f + helpers_h) : std::max(54.f, helpers_h);
     }
-    const float warn_h = not_ready_summary.empty() ? 0.f : 36.f;
+
+    const float warn_h = (!not_ready_summary.empty() || !lead_can_orch) ? 36.f : 0.f;
     const float studio_h = studio_pad +
-                           step_lbl_h + 6.f + mode_card_h + 14.f +
+                           step_lbl_h + 6.f + mode_block_h + 14.f +
                            step_lbl_h + 6.f + recipe_row_h + 8.f + input_h + (show_err_hint ? 18.f : 0.f) + 14.f +
                            step_lbl_h + 6.f + step3_h + (warn_h > 0.f ? 8.f + warn_h : 0.f) + 14.f +
-                           foot_h + studio_pad;
+                           1.f + 12.f + foot_h + studio_pad;
     const Rect studio_card{content.x, y, content.w, studio_h};
-    r.push_quad(studio_card, th.card_bg, 12.f, 1.f, th.border);
+    if (glass_on) {
+        r.push_glass(studio_card, th.card_bg.with_alpha(dark ? 0.68f : 0.84f), 14.f, th.border_heavy);
+    } else {
+        r.push_quad(studio_card, th.card_bg, 14.f, 1.f, th.border);
+    }
 
     float sy = studio_card.y + studio_pad;
     const float sx0 = studio_card.x + studio_pad;
 
-    // Step 1: Choose Mode (3 equal-width selectable cards)
-    r.push_text(tr(state, "1. CHOOSE MODE", "1. モードを選択"), {sx0, sy},
-                metrics::TEXT_UI_2XS, th.text_tertiary, FontStyle::UiSemiBold);
+    // Step 1: Choose mode
+    r.push_text(tr(state, "1. Choose how agents work", "1. 進め方を選ぶ"), {sx0, sy},
+                metrics::TEXT_UI_XS, th.text_secondary, FontStyle::UiSemiBold);
     sy += step_lbl_h + 6.f;
 
     struct ModeCardSpec {
@@ -1879,39 +2383,47 @@ void render_workflows(IRenderer& r, Rect bounds, AppState& state, std::vector<Bo
     };
     static constexpr ModeCardSpec kModes[] = {
         {"pipeline", IconId::Workflows, "Pipeline", "パイプライン",
-         "Planner → Worker → Reviewer in order", "設計 → 実装 → レビューの順に実行"},
-        {"fanout", IconId::Sparkles, "Parallel Fan-Out", "並列比較",
-         "Run multiple harnesses & synthesize", "複数ハーネスを並列実行して比較・統合"},
-        {"subagent", IconId::MessageSquare, "Subagent Chat", "サブエージェントチャット",
-         "Delegate inline via Subagent cards", "チャット内で Subagent カードで委譲"},
+         "Plan → Implement → Review in order", "設計 → 実装 → レビューを順番に実行"},
+        {"fanout", IconId::Sparkles, "Compare in Parallel", "並列で比較",
+         "Run 2+ agents side by side & synthesize", "複数エージェントを同時実行して比較・統合"},
+        {"subagent", IconId::MessageSquare, "Subagent Chat", "チャットで委譲",
+         "Lead agent delegates live inside chat", "メインがチャット内でサブエージェントへ委譲"},
     };
     const float mode_gap = 10.f;
     const float mode_w = (inner_w - 2.f * mode_gap) / 3.f;
     for (size_t i = 0; i < 3; ++i) {
         const auto& m = kModes[i];
         const bool active = (studio.mode == m.id);
-        const Rect mc{sx0 + static_cast<float>(i) * (mode_w + mode_gap), sy, mode_w, mode_card_h};
+        const Rect mc = narrow_modes
+            ? Rect{sx0, sy + static_cast<float>(i) * (mode_card_h + 6.f), inner_w, mode_card_h}
+            : Rect{sx0 + static_cast<float>(i) * (mode_w + mode_gap), sy, mode_w, mode_card_h};
         const bool hov = mc.contains(studio.mouse);
         r.push_quad(mc,
-                    active ? th.accent.with_alpha(dark ? 0.11f : 0.08f)
+                    active ? th.accent.with_alpha(dark ? 0.14f : 0.09f)
                            : (hov ? th.list_hover : th.btn_secondary_bg),
-                    9.f, active ? 1.5f : 1.f,
-                    active ? th.accent.with_alpha(0.75f) : (hov ? th.border_heavy : th.border));
-        r.draw_icon(m.icon, {mc.x + 11.f, mc.y + 11.f, 14.f, 14.f},
+                    10.f, active ? 1.5f : 1.f,
+                    active ? th.accent.with_alpha(0.85f) : (hov ? th.border_heavy : th.border));
+        r.draw_icon(m.icon, {mc.x + 11.f, mc.y + (narrow_modes ? 14.f : 11.f), 14.f, 14.f},
                     active ? th.accent : th.text_secondary);
+        if (active) {
+            const Rect chk{mc.right() - 22.f, mc.y + (narrow_modes ? 14.f : 9.f), 14.f, 14.f};
+            r.push_quad(chk, th.accent, 7.f);
+            r.draw_icon(IconId::Check, chk.inset(3.f), th.on_accent());
+        }
         r.push_clipped_text(ja ? m.title_ja : m.title_en,
-                            {mc.x + 31.f, mc.y + 9.f, mc.w - 42.f, 18.f},
+                            {mc.x + 31.f, mc.y + (narrow_modes ? 5.f : 8.f), mc.w - (active ? 58.f : 40.f), 17.f},
                             metrics::TEXT_UI_XS, th.foreground, FontStyle::UiSemiBold, true);
         r.push_clipped_text(ja ? m.desc_ja : m.desc_en,
-                            {mc.x + 11.f, mc.y + 30.f, mc.w - 22.f, 16.f},
+                            {mc.x + (narrow_modes ? 31.f : 11.f), mc.y + (narrow_modes ? 22.f : 30.f),
+                             mc.w - (narrow_modes ? 58.f : 22.f), 16.f},
                             metrics::TEXT_UI_2XS, th.text_tertiary, FontStyle::Ui, true);
         hits.push_back({BoardHit::Kind::OrchModeSelect, mc, m.id});
     }
-    sy += mode_card_h + 14.f;
+    sy += mode_block_h + 14.f;
 
-    // Step 2: Goal input + starter recipe chips
-    r.push_text(tr(state, "2. WHAT SHOULD THE AGENTS DO?", "2. タスク内容を入力"), {sx0, sy},
-                metrics::TEXT_UI_2XS, th.text_tertiary, FontStyle::UiSemiBold);
+    // Step 2: Goal description + starter chips + multi-line textarea
+    r.push_text(tr(state, "2. Describe the task", "2. タスク内容"), {sx0, sy},
+                metrics::TEXT_UI_XS, th.text_secondary, FontStyle::UiSemiBold);
     sy += step_lbl_h + 6.f;
 
     float rx = sx0;
@@ -1921,9 +2433,15 @@ void render_workflows(IRenderer& r, Rect bounds, AppState& state, std::vector<Bo
         if (rx + rw > studio_card.right() - studio_pad) break;
         const Rect rc{rx, sy, rw, recipe_row_h};
         const bool hov = rc.contains(studio.mouse);
-        r.push_quad(rc, hov ? th.list_hover : th.editor_bg, 12.f, 1.f, hov ? th.border_heavy : th.border);
+        const bool rec_active = (studio.active_recipe_id == rec.id);
+        r.push_quad(rc,
+                    rec_active ? th.accent.with_alpha(dark ? 0.16f : 0.11f)
+                               : (hov ? th.list_hover : th.editor_bg),
+                    12.f, 1.f,
+                    rec_active ? th.accent.with_alpha(0.65f) : (hov ? th.border_heavy : th.border));
         routes_centered_text(r, rc, rlbl, metrics::TEXT_UI_2XS,
-                             hov ? th.foreground : th.text_secondary, FontStyle::UiMedium);
+                             rec_active ? th.foreground : (hov ? th.foreground : th.text_secondary),
+                             FontStyle::UiMedium);
         hits.push_back({BoardHit::Kind::OrchApplyRecipe, rc, rec.id});
         rx += rw + 6.f;
     }
@@ -1931,220 +2449,317 @@ void render_workflows(IRenderer& r, Rect bounds, AppState& state, std::vector<Bo
 
     const Rect input_rc{sx0, sy, inner_w, input_h};
     studio.goal_input_rect = input_rc;
-    r.push_quad(input_rc, th.editor_bg, 9.f, studio.goal_focused ? 1.5f : 1.f,
+    r.push_quad(input_rc, th.editor_bg, 10.f, studio.goal_focused ? 1.5f : 1.f,
                 studio.goal_focused ? th.border_focus : (show_err_hint ? th.warning : th.border));
     const std::string disp_goal = studio.goal_text + studio.goal_marked;
     const bool show_clear = !studio.goal_text.empty();
     const float clear_reserve = show_clear ? 28.f : 0.f;
-    const Rect text_rc{input_rc.x + 12.f, input_rc.y, input_rc.w - 24.f - clear_reserve, input_rc.h};
+    const Rect text_rc{input_rc.x + 12.f, input_rc.y + 9.f,
+                       std::max(20.f, input_rc.w - 24.f - clear_reserve), input_h - 18.f};
+    const float line_h = 17.f;
     if (disp_goal.empty()) {
-        r.push_clipped_text(
-            tr(state, "Describe the task or click a starter chip above (⌘↵ to run)...",
-               "タスクを入力するか、上のテンプレートを選択 (⌘↵ で実行)..."),
-            text_rc, metrics::TEXT_UI_SM, th.text_tertiary, FontStyle::Ui, true);
+        const char* ph = studio.mode == "pipeline"
+            ? tr(state, "What should the team plan, build, and review? (⌘↵ to run, Enter for newline)",
+                 "設計・実装・レビューしたい内容を入力 (⌘↵ で実行 / Enter で改行)")
+            : (studio.mode == "fanout"
+                   ? tr(state, "What should the agents tackle in parallel and compare? (⌘↵ to run)",
+                        "並列で比較したい課題や調査内容を入力 (⌘↵ で実行 / Enter で改行)")
+                   : tr(state, "What should the lead agent coordinate inside chat? (⌘↵ to start)",
+                        "メインエージェントに委譲・統合させたい依頼を入力 (⌘↵ で開始 / Enter で改行)"));
+        const auto ph_lines = wrap_text_to_width(r, ph, text_rc.w, metrics::TEXT_UI_SM, FontStyle::Ui, 3);
+        for (size_t li = 0; li < ph_lines.size(); ++li) {
+            r.push_clipped_text(ph_lines[li],
+                                {text_rc.x, text_rc.y + static_cast<float>(li) * line_h, text_rc.w, line_h},
+                                metrics::TEXT_UI_SM, th.text_tertiary, FontStyle::Ui, true);
+        }
+        if (studio.goal_focused) {
+            r.push_quad({text_rc.x, text_rc.y + 1.f, 1.5f, 16.f}, th.foreground.mul_alpha(0.95f));
+            if (state.window) state.window->set_ime_rect({text_rc.x, text_rc.y, 2.f, 18.f});
+        }
     } else {
-        r.push_clipped_text(disp_goal, text_rc, metrics::TEXT_UI_SM, th.foreground,
-                            FontStyle::Ui, true);
-        if (!studio.goal_marked.empty()) {
-            const float bw = r.measure_text(studio.goal_text, metrics::TEXT_UI_SM, FontStyle::Ui).w;
-            const float mw = r.measure_text(studio.goal_marked, metrics::TEXT_UI_SM, FontStyle::Ui).w;
-            r.push_line({text_rc.x + bw, input_rc.bottom() - 9.f},
-                        {std::min(text_rc.right(), text_rc.x + bw + mw), input_rc.bottom() - 9.f},
-                        1.5f, th.accent);
+        auto lines = wrap_text_to_width(r, disp_goal, text_rc.w, metrics::TEXT_UI_SM, FontStyle::Ui, 4);
+        if (studio.goal_selected_all && studio.goal_focused) {
+            for (size_t li = 0; li < lines.size(); ++li) {
+                const float lw = r.measure_text(lines[li], metrics::TEXT_UI_SM, FontStyle::Ui).w;
+                r.push_quad({text_rc.x, text_rc.y + static_cast<float>(li) * line_h,
+                             std::min(text_rc.w, std::max(8.f, lw + 2.f)), line_h},
+                            th.accent.with_alpha(0.24f), 3.f);
+            }
+        }
+        for (size_t li = 0; li < lines.size(); ++li) {
+            r.push_clipped_text(lines[li],
+                                {text_rc.x, text_rc.y + static_cast<float>(li) * line_h, text_rc.w, line_h},
+                                metrics::TEXT_UI_SM, th.foreground, FontStyle::Ui, true);
+        }
+        if (!studio.goal_marked.empty() && !lines.empty()) {
+            const float full_w = r.measure_text(lines.back(), metrics::TEXT_UI_SM, FontStyle::Ui).w;
+            const float mk_w = r.measure_text(studio.goal_marked, metrics::TEXT_UI_SM, FontStyle::Ui).w;
+            const float uy = text_rc.y + static_cast<float>(lines.size()) * line_h - 1.f;
+            const float ux1 = std::min(text_rc.right(), text_rc.x + full_w);
+            const float ux0 = std::max(text_rc.x, ux1 - mk_w);
+            r.push_line({ux0, uy}, {ux1, uy}, 1.5f, th.accent);
+        }
+        if (studio.goal_focused && !lines.empty()) {
+            const size_t last = lines.size() - 1;
+            const float tw = r.measure_text(lines[last], metrics::TEXT_UI_SM, FontStyle::Ui).w;
+            const float cx = std::min(text_rc.right() - 2.f, text_rc.x + tw);
+            const float cy_caret = text_rc.y + static_cast<float>(last) * line_h + 1.f;
+            r.push_quad({cx, cy_caret, 1.5f, 15.f}, th.foreground.mul_alpha(0.95f));
+            if (state.window) state.window->set_ime_rect({cx, cy_caret, 2.f, 16.f});
         }
     }
     if (show_clear) {
-        const Rect clr{input_rc.right() - 28.f, input_rc.y + 11.f, 22.f, 22.f};
-        if (clr.contains(studio.mouse)) r.push_quad(clr, th.list_hover, 6.f);
-        r.draw_icon(IconId::Close, clr.inset(6.f), th.text_tertiary);
+        const Rect clr{input_rc.right() - 27.f, input_rc.y + 7.f, 20.f, 20.f};
+        if (clr.contains(studio.mouse)) r.push_quad(clr, th.list_hover, 5.f);
+        r.draw_icon(IconId::Close, clr.inset(5.f), th.text_tertiary);
         hits.push_back({BoardHit::Kind::OrchClearGoal, clr, ""});
-    }
-    if (studio.goal_focused) {
-        const float tw = r.measure_text(disp_goal, metrics::TEXT_UI_SM, FontStyle::Ui).w;
-        const float cx = std::min(text_rc.right() - 2.f, text_rc.x + tw);
-        r.push_quad({cx, input_rc.y + 12.f, 1.5f, input_rc.h - 24.f}, th.foreground.mul_alpha(0.95f));
-        if (state.window) state.window->set_ime_rect({cx, input_rc.y + 10.f, 2.f, input_rc.h - 20.f});
     }
     hits.push_back({BoardHit::Kind::OrchGoalInput, input_rc, ""});
     sy += input_h;
     if (show_err_hint) {
-        r.push_text(tr(state, "Enter a goal above before launching.",
-                       "先に実行するゴールを入力してください。"),
+        r.push_text(tr(state, "Enter a task description above before launching.",
+                       "先にタスク内容を入力してください。"),
                     {sx0 + 2.f, sy + 3.f}, metrics::TEXT_UI_2XS, th.warning, FontStyle::UiMedium);
         sy += 18.f;
     }
     sy += 14.f;
 
-    // Step 3: Assign Harnesses (with live readiness dots & real dropdown popover)
-    r.push_text(tr(state, "3. ASSIGN HARNESSES", "3. 担当エージェントを選択"), {sx0, sy},
-                metrics::TEXT_UI_2XS, th.text_tertiary, FontStyle::UiSemiBold);
-    if (studio.mode != "pipeline") {
-        const std::string sel_cnt = ja
-            ? std::to_string(studio.fanout_backends.size()) + " 件選択中"
-            : std::to_string(studio.fanout_backends.size()) + " selected";
-        const float scw = r.measure_text(sel_cnt, metrics::TEXT_UI_2XS, FontStyle::UiMedium).w;
-        r.push_text(sel_cnt, {studio_card.right() - studio_pad - scw, sy},
-                    metrics::TEXT_UI_2XS, th.text_secondary, FontStyle::UiMedium);
+    // Step 3: Assign agents & models
+    r.push_text(tr(state, "3. Assign agents & models", "3. 担当エージェント・モデル"), {sx0, sy},
+                metrics::TEXT_UI_XS, th.text_secondary, FontStyle::UiSemiBold);
+    if (studio.mode == "pipeline" || studio.mode == "subagent") {
+        const char* sync_lbl = tr(state, "Sync from Chat", "チャット設定を反映");
+        const float sw = r.measure_text(sync_lbl, metrics::TEXT_UI_2XS, FontStyle::UiMedium).w + 26.f;
+        const Rect sb{studio_card.right() - studio_pad - sw, sy - 3.f, sw, 21.f};
+        r.push_quad(sb, sb.contains(studio.mouse) ? th.list_hover : th.btn_secondary_bg, 6.f, 1.f, th.border);
+        r.draw_icon(IconId::Refresh, {sb.x + 7.f, sb.y + 5.f, 10.f, 10.f}, th.text_secondary);
+        r.push_clipped_text(sync_lbl, {sb.x + 20.f, sb.y, sb.w - 24.f, sb.h},
+                            metrics::TEXT_UI_2XS, th.text_secondary, FontStyle::UiMedium, true);
+        hits.push_back({BoardHit::Kind::OrchSyncFromChat, sb, ""});
+    } else if (studio.fanout_specs.size() < 4) {
+        const char* add_lbl = tr(state, "+ Add Agent", "+ エージェント追加");
+        const float aw = r.measure_text(add_lbl, metrics::TEXT_UI_2XS, FontStyle::UiMedium).w + 16.f;
+        const Rect ab{studio_card.right() - studio_pad - aw, sy - 3.f, aw, 21.f};
+        if (studio.open_picker_slot == "add_fanout") studio.picker_anchor = ab;
+        r.push_quad(ab, ab.contains(studio.mouse) ? th.list_hover : th.btn_secondary_bg, 6.f, 1.f, th.border);
+        routes_centered_text(r, ab, add_lbl, metrics::TEXT_UI_2XS, th.foreground, FontStyle::UiMedium);
+        hits.push_back({BoardHit::Kind::OrchOpenTargetPicker, ab, "add_fanout"});
     }
     sy += step_lbl_h + 6.f;
 
     if (studio.mode == "pipeline") {
         const char* stage_names[3] = {
-            tr(state, "1. Planner", "1. 設計"),
-            tr(state, "2. Worker", "2. 実装"),
-            tr(state, "3. Reviewer", "3. レビュー"),
+            tr(state, "1 · Plan", "1 · 設計"),
+            tr(state, "2 · Implement", "2 · 実装"),
+            tr(state, "3 · Review", "3 · レビュー"),
         };
-        const float arrow_w = 20.f;
-        const float pill_w = (inner_w - 2.f * arrow_w) / 3.f;
-        float sx = sx0;
-        for (size_t i = 0; i < 3; ++i) {
-            if (i > 0) {
-                routes_centered_text(r, {sx, sy, arrow_w, 40.f}, "→",
-                                     metrics::TEXT_UI_SM, th.text_tertiary, FontStyle::Ui);
-                sx += arrow_w;
+        if (narrow_stages) {
+            for (size_t i = 0; i < 3; ++i) {
+                const Rect pr{sx0, sy + static_cast<float>(i) * 62.f, inner_w, 54.f};
+                render_target_card(r, pr, state.cfg, stage_names[i], studio.stage_specs[i],
+                                   "stage:" + std::to_string(i), studio, hits, ja, false, "");
             }
-            const std::string& bid = studio.stage_backends[i];
-            const auto rd = harness_readiness(state.cfg, bid);
-            const bool open = (studio.open_stage_menu == static_cast<int>(i));
-            const Rect pr{sx, sy, pill_w, 40.f};
-            if (open) studio.stage_menu_anchor = pr;
-            const bool hov = pr.contains(studio.mouse);
-            r.push_quad(pr, open ? th.list_active : (hov ? th.list_hover : th.btn_secondary_bg),
-                        8.f, 1.f, open ? th.border_focus : (rd.ready ? th.border : th.warning.with_alpha(0.55f)));
-            r.draw_provider_badge(bid, {pr.x + 10.f, pr.y + 13.f, 14.f, 14.f},
-                                  harness_badge_color(bid, th));
-            r.push_clipped_text(stage_names[i], {pr.x + 30.f, pr.y + 4.f, pr.w - 64.f, 14.f},
-                                metrics::TEXT_UI_2XS, th.text_tertiary, FontStyle::Ui, true);
-            r.push_clipped_text(harness_label_short(bid), {pr.x + 30.f, pr.y + 19.f, pr.w - 64.f, 16.f},
-                                metrics::TEXT_UI_XS, th.foreground, FontStyle::UiSemiBold, true);
-            r.push_quad({pr.right() - 28.f, pr.y + 17.f, 6.f, 6.f},
-                        rd.ready ? th.success : th.warning, 3.f);
-            r.draw_icon(IconId::ChevronDown, {pr.right() - 17.f, pr.y + 15.f, 10.f, 10.f},
-                        th.text_tertiary);
-            hits.push_back({BoardHit::Kind::OrchOpenStageMenu, pr, std::to_string(i)});
-            sx += pill_w;
+        } else {
+            const float arrow_w = 22.f;
+            const float card_w = (inner_w - 2.f * arrow_w) / 3.f;
+            float sx = sx0;
+            for (size_t i = 0; i < 3; ++i) {
+                if (i > 0) {
+                    routes_centered_text(r, {sx, sy, arrow_w, 54.f}, "→",
+                                         metrics::TEXT_UI_SM, th.text_tertiary, FontStyle::Ui);
+                    sx += arrow_w;
+                }
+                const Rect pr{sx, sy, card_w, 54.f};
+                render_target_card(r, pr, state.cfg, stage_names[i], studio.stage_specs[i],
+                                   "stage:" + std::to_string(i), studio, hits, ja, false, "");
+                sx += card_w;
+            }
         }
-        sy += 40.f;
+        sy += step3_h;
+    } else if (studio.mode == "fanout") {
+        const float col_gap = 10.f;
+        const float card_w = (inner_w - col_gap) * 0.5f;
+        const size_t n = studio.fanout_specs.size();
+        const bool can_remove = (n > 2);
+        for (size_t i = 0; i < n; ++i) {
+            const size_t row_i = i / 2;
+            const size_t col_i = i % 2;
+            const float cx = sx0 + static_cast<float>(col_i) * (card_w + col_gap);
+            const float cy = sy + static_cast<float>(row_i) * 62.f;
+            const std::string cap = (ja ? "エージェント " : "Agent ") + std::to_string(i + 1);
+            render_target_card(r, {cx, cy, card_w, 54.f}, state.cfg, cap, studio.fanout_specs[i],
+                               "fanout:" + std::to_string(i), studio, hits, ja,
+                               can_remove, std::to_string(i));
+        }
+        const int cand_rows = static_cast<int>((n + 1) / 2);
+        sy += static_cast<float>(cand_rows) * 54.f + static_cast<float>(std::max(0, cand_rows - 1)) * 8.f;
+        if (studio.include_synthesizer) {
+            sy += 10.f;
+            routes_centered_text(r, {sx0, sy, 22.f, 54.f}, "→",
+                                 metrics::TEXT_UI_SM, th.text_tertiary, FontStyle::Ui);
+            const char* syn_cap = tr(state, "Synthesizer · Compare & recommend", "比較・統合担当");
+            render_target_card(r, {sx0 + 24.f, sy, std::max(140.f, inner_w - 24.f), 54.f},
+                               state.cfg, syn_cap, studio.synth_spec, "synth",
+                               studio, hits, ja, false, "");
+            sy += 54.f;
+        }
     } else {
-        float px = sx0;
-        float py = sy;
+        // Subagent Chat: Lead agent card -> toggleable helper harness pills
+        const float lead_w = narrow_stages ? inner_w : 200.f;
+        render_target_card(r, {sx0, sy, lead_w, 54.f}, state.cfg,
+                           tr(state, "Lead agent", "メイン担当"), studio.lead_spec, "lead",
+                           studio, hits, ja, false, "");
+        float hx = narrow_stages ? sx0 : (sx0 + lead_w + 28.f);
+        float hy = narrow_stages ? (sy + 64.f) : sy;
+        if (!narrow_stages) {
+            routes_centered_text(r, {sx0 + lead_w + 2.f, sy, 24.f, 54.f}, "→",
+                                 metrics::TEXT_UI_SM, th.text_tertiary, FontStyle::Ui);
+        }
+        r.push_text(tr(state, "Helper agents the lead can delegate to:", "委譲先として使えるエージェント:"),
+                    {hx, hy}, metrics::TEXT_UI_2XS, th.text_tertiary, FontStyle::UiMedium);
+        hy += 18.f;
+        float px = hx;
         const float max_x = studio_card.right() - studio_pad;
         for (const auto& bid : avail_harnesses) {
-            const bool on = studio.fanout_backends.count(bid) != 0;
-            const auto rd = harness_readiness(state.cfg, bid);
+            const bool on = studio.subagent_helpers.count(bid) != 0;
             const std::string hname = harness_label_short(bid);
-            const float pw = 46.f + r.measure_text(hname, metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 18.f;
-            if (px > sx0 && px + pw > max_x) {
-                px = sx0;
-                py += 38.f;
+            const float pw = 38.f + r.measure_text(hname, metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 16.f;
+            if (px > hx && px + pw > max_x) {
+                px = hx;
+                hy += 36.f;
             }
-            const Rect pr{px, py, std::min(pw, inner_w), 32.f};
-            r.push_quad(pr, on ? th.foreground.with_alpha(dark ? 0.11f : 0.08f) : th.btn_secondary_bg,
-                        16.f, 1.f,
-                        on ? (rd.ready ? th.border_heavy : th.warning.with_alpha(0.65f)) : th.border);
-            r.draw_provider_badge(bid, {pr.x + 10.f, pr.y + 9.f, 14.f, 14.f},
+            const Rect pr{px, hy, std::min(pw, max_x - px), 30.f};
+            r.push_quad(pr, on ? th.foreground.with_alpha(dark ? 0.12f : 0.08f) : th.btn_secondary_bg,
+                        15.f, 1.f, on ? th.border_heavy : th.border);
+            r.draw_provider_badge(bid, {pr.x + 10.f, pr.y + 8.f, 13.f, 13.f},
                                   harness_badge_color(bid, th));
-            r.push_clipped_text(hname, {pr.x + 29.f, pr.y, std::max(10.f, pr.w - 52.f), pr.h},
+            r.push_clipped_text(hname, {pr.x + 28.f, pr.y, std::max(10.f, pr.w - 46.f), pr.h},
                                 metrics::TEXT_UI_XS, on ? th.foreground : th.text_tertiary,
                                 FontStyle::UiMedium, true);
-            r.push_quad({pr.right() - 22.f, pr.y + 13.f, 6.f, 6.f},
-                        rd.ready ? th.success : th.warning, 3.f);
-            if (on) {
-                r.draw_icon(IconId::Check, {pr.right() - 14.f, pr.y + 11.f, 10.f, 10.f}, th.foreground);
-            }
+            if (on) r.draw_icon(IconId::Check, {pr.right() - 16.f, pr.y + 10.f, 10.f, 10.f}, th.foreground);
             hits.push_back({BoardHit::Kind::OrchToggleFanoutHarness, pr, bid});
             px += pr.w + 6.f;
         }
-        sy = py + 32.f;
+        sy += step3_h;
     }
 
     if (warn_h > 0.f) {
         sy += 8.f;
         const Rect wb{sx0, sy, inner_w, warn_h};
-        r.push_quad(wb, th.warning.with_alpha(0.08f), 8.f, 1.f, th.warning.with_alpha(0.35f));
-        const char* set_lbl = tr(state, "Open Settings →", "設定を開く →");
+        r.push_quad(wb, th.warning.with_alpha(0.09f), 8.f, 1.f, th.warning.with_alpha(0.38f));
+        const char* set_lbl = tr(state, "Open Providers →", "プロバイダ設定 →");
         const float sw = r.measure_text(set_lbl, metrics::TEXT_UI_2XS, FontStyle::UiMedium).w + 16.f;
         const Rect sb{wb.right() - sw - 8.f, wb.y + 7.f, sw, 22.f};
-        r.push_quad(sb, th.btn_secondary_bg, 6.f, 1.f, th.warning.with_alpha(0.45f));
-        routes_centered_text(r, sb, set_lbl, metrics::TEXT_UI_2XS, th.warning, FontStyle::UiMedium);
-        hits.push_back({BoardHit::Kind::OrchOpenProviderSettings, sb, ""});
-        const std::string wmsg = (ja ? "未設定のハーネス: " : "Needs setup: ") + not_ready_summary;
-        r.push_clipped_text(wmsg, {wb.x + 10.f, wb.y, std::max(20.f, sb.x - wb.x - 16.f), wb.h},
+        if (!not_ready_summary.empty()) {
+            r.push_quad(sb, th.btn_secondary_bg, 6.f, 1.f, th.warning.with_alpha(0.45f));
+            routes_centered_text(r, sb, set_lbl, metrics::TEXT_UI_2XS, th.warning, FontStyle::UiMedium);
+            hits.push_back({BoardHit::Kind::OrchOpenProviderSettings, sb, ""});
+        }
+        const std::string wmsg = !not_ready_summary.empty()
+            ? ((ja ? "未設定の担当: " : "Needs setup: ") + not_ready_summary)
+            : std::string(tr(state,
+                             "Selected lead agent cannot spawn subagents. Pick Claude, Codex, Antigravity, or Native.",
+                             "選択中のメイン担当はサブエージェントを起動できません。Claude・Codex・Antigravity・Native 等を選んでください。"));
+        const float msg_w = !not_ready_summary.empty() ? std::max(20.f, sb.x - wb.x - 16.f) : (wb.w - 20.f);
+        r.push_clipped_text(wmsg, {wb.x + 10.f, wb.y, msg_w, wb.h},
                             metrics::TEXT_UI_2XS, th.warning, FontStyle::UiMedium, true);
         sy += warn_h;
     }
+
+    // Divider before footer
     sy += 14.f;
+    r.push_quad({sx0, sy, inner_w, 1.f}, th.surface_divider);
+    sy += 13.f;
 
-    // Footer: clean options left, primary CTA + ⌘↵ right.
-    float fx = sx0;
-    {
-        const char* wt_lbl = tr(state, "Isolated Git Worktrees", "独立 Git Worktree");
-        const float wtw = 24.f + r.measure_text(wt_lbl, metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 6.f;
-        const Rect wtr{fx, sy + 3.f, wtw, 26.f};
-        const Rect cb{wtr.x + 2.f, wtr.y + 7.f, 12.f, 12.f};
-        r.push_quad(cb, studio.use_worktrees ? th.accent : Color{}, 3.f, 1.f,
-                    studio.use_worktrees ? th.accent : th.text_tertiary);
-        if (studio.use_worktrees) r.draw_icon(IconId::Check, cb.inset(1.5f), Color::hex(0xffffff));
-        r.push_clipped_text(wt_lbl, {cb.right() + 6.f, wtr.y, wtr.right() - cb.right() - 6.f, wtr.h},
-                            metrics::TEXT_UI_XS, th.foreground, FontStyle::UiMedium, true);
-        hits.push_back({BoardHit::Kind::OrchToggleWorktrees, wtr, ""});
-        fx = wtr.right() + 6.f;
-    }
-    if (studio.mode == "fanout") {
-        const char* syn_lbl = tr(state, "Synthesize results", "結果を統合");
-        const float sw = 24.f + r.measure_text(syn_lbl, metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 6.f;
-        const Rect sr{fx + 8.f, sy + 3.f, sw, 26.f};
-        const Rect cb{sr.x + 2.f, sr.y + 7.f, 12.f, 12.f};
-        r.push_quad(cb, studio.include_synthesizer ? th.accent : Color{}, 3.f, 1.f,
-                    studio.include_synthesizer ? th.accent : th.text_tertiary);
-        if (studio.include_synthesizer) r.draw_icon(IconId::Check, cb.inset(1.5f), Color::hex(0xffffff));
-        r.push_clipped_text(syn_lbl, {cb.right() + 6.f, sr.y, sr.right() - cb.right() - 6.f, sr.h},
-                            metrics::TEXT_UI_XS, th.foreground, FontStyle::UiMedium, true);
-        hits.push_back({BoardHit::Kind::OrchToggleSynthesize, sr, ""});
-    } else if (inner_w > 560.f) {
-        r.push_text(tr(state, "(separate branch per agent)", "（エージェントごとに別ブランチ）"),
-                    {fx, sy + 9.f}, metrics::TEXT_UI_2XS, th.text_tertiary);
-    }
-
+    // Footer options (left) + CTA (right; stacks cleanly on narrow widths)
     const char* cta_lbl = studio.mode == "pipeline"
         ? tr(state, "Run Pipeline  ⌘↵", "パイプライン実行  ⌘↵")
         : (studio.mode == "fanout"
-               ? tr(state, "Run Fan-Out  ⌘↵", "並列比較を実行  ⌘↵")
+               ? tr(state, "Compare in Parallel  ⌘↵", "並列比較を実行  ⌘↵")
                : tr(state, "Start Subagent Chat  ⌘↵", "チャットで開始  ⌘↵"));
-    const float cta_w = std::max(152.f, r.measure_text(cta_lbl, metrics::TEXT_UI_XS, FontStyle::UiSemiBold).w + 30.f);
-    const Rect cta_rc{studio_card.right() - studio_pad - cta_w, sy, cta_w, foot_h};
-    r.push_quad(cta_rc, th.btn_primary_bg, 8.f);
+    const float cta_w = narrow_footer
+        ? inner_w
+        : std::max(158.f, r.measure_text(cta_lbl, metrics::TEXT_UI_XS, FontStyle::UiSemiBold).w + 28.f);
+    const Rect cta_rc = narrow_footer
+        ? Rect{sx0, sy + 42.f, inner_w, 34.f}
+        : Rect{studio_card.right() - studio_pad - cta_w, sy, cta_w, foot_h};
+    r.push_quad(cta_rc, cta_rc.contains(studio.mouse) ? Color::mix(th.btn_primary_bg, th.btn_primary_fg, 0.12f) : th.btn_primary_bg, 8.f);
     routes_centered_text(r, cta_rc, cta_lbl, metrics::TEXT_UI_XS, th.btn_primary_fg, FontStyle::UiSemiBold);
     hits.push_back({BoardHit::Kind::OrchLaunchStudio, cta_rc, ""});
 
-    y += studio_h + 20.f;
+    float fx = sx0;
+    const float opts_right = narrow_footer ? (sx0 + inner_w) : (cta_rc.x - 12.f);
+    {
+        const char* wt_lbl = studio.mode == "pipeline"
+            ? tr(state, "Separate git branch", "別ブランチで実行")
+            : (studio.mode == "fanout"
+                   ? tr(state, "Isolated branch per agent", "エージェントごとに別ブランチ")
+                   : tr(state, "Isolate helper edits", "編集をWorktreeに隔離"));
+        const float wtw = 22.f + r.measure_text(wt_lbl, metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 6.f;
+        const Rect wtr{fx, sy + 2.f, std::min(wtw, std::max(40.f, opts_right - fx)), 20.f};
+        const Rect cb{wtr.x + 1.f, wtr.y + 4.f, 12.f, 12.f};
+        const bool wt_on = studio.use_worktrees && is_git_repo;
+        r.push_quad(cb, wt_on ? th.accent : Color{}, 3.f, 1.f,
+                    wt_on ? th.accent : th.text_tertiary);
+        if (wt_on) r.draw_icon(IconId::Check, cb.inset(1.5f), th.on_accent());
+        r.push_clipped_text(wt_lbl, {cb.right() + 6.f, wtr.y, std::max(10.f, wtr.right() - cb.right() - 6.f), wtr.h},
+                            metrics::TEXT_UI_XS, is_git_repo ? th.foreground : th.text_tertiary,
+                            FontStyle::UiMedium, true);
+        if (is_git_repo) hits.push_back({BoardHit::Kind::OrchToggleWorktrees, wtr, ""});
+        const char* wt_sub = !is_git_repo
+            ? tr(state, "Not a git repository", "Gitリポジトリ外のため無効")
+            : (studio.mode == "pipeline"
+                   ? tr(state, "Worker edits & Reviewer checks one worktree", "実装とレビューが専用Worktreeを共有")
+                   : (studio.mode == "fanout"
+                          ? tr(state, "Prevents file conflicts between agents", "エージェント間のファイル競合を防止")
+                          : tr(state, "Passes worktree: true to mutating helpers", "変更するサブエージェントに worktree を指定")));
+        r.push_clipped_text(wt_sub, {cb.right() + 6.f, sy + 21.f, std::max(10.f, opts_right - (cb.right() + 6.f)), 14.f},
+                            metrics::TEXT_UI_2XS, th.text_tertiary, FontStyle::Ui, true);
+        fx = wtr.right() + 14.f;
+    }
+    if (studio.mode == "fanout" && fx + 120.f < opts_right) {
+        const char* syn_lbl = tr(state, "Synthesize results", "結果を比較・統合");
+        const float sw = 22.f + r.measure_text(syn_lbl, metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 6.f;
+        const Rect sr{fx, sy + 2.f, std::min(sw, opts_right - fx), 20.f};
+        const Rect cb{sr.x + 1.f, sr.y + 4.f, 12.f, 12.f};
+        r.push_quad(cb, studio.include_synthesizer ? th.accent : Color{}, 3.f, 1.f,
+                    studio.include_synthesizer ? th.accent : th.text_tertiary);
+        if (studio.include_synthesizer) r.draw_icon(IconId::Check, cb.inset(1.5f), th.on_accent());
+        r.push_clipped_text(syn_lbl, {cb.right() + 6.f, sr.y, std::max(10.f, sr.right() - cb.right() - 6.f), sr.h},
+                            metrics::TEXT_UI_XS, th.foreground, FontStyle::UiMedium, true);
+        hits.push_back({BoardHit::Kind::OrchToggleSynthesize, sr, ""});
+    }
 
-    // ── Active & Recent Orchestration Runs ─────────────────────────────────
+    y += studio_h + 22.f;
+
+    // ── Runs History Section ───────────────────────────────────────────────
     auto orch = state.ensure_orchestrator();
     auto all_runs = orch ? orch->list_runs() : std::vector<OrchestrationRun>{};
-    size_t running_n = 0, failed_n = 0, finished_n = 0;
+    size_t running_n = 0, completed_n = 0, failed_n = 0, finished_n = 0;
     for (const auto& run : all_runs) {
         if (run.status == TaskStatus::Running) ++running_n;
         else ++finished_n;
+        if (run.status == TaskStatus::Completed) ++completed_n;
         if (run.status == TaskStatus::Failed) ++failed_n;
     }
     std::vector<OrchestrationRun> runs;
     for (const auto& run : all_runs) {
         if (studio.runs_filter == "active" && run.status != TaskStatus::Running) continue;
+        if (studio.runs_filter == "completed" && run.status != TaskStatus::Completed) continue;
         if (studio.runs_filter == "failed" && run.status != TaskStatus::Failed) continue;
         runs.push_back(run);
     }
     {
-        const char* hdr = tr(state, "ORCHESTRATION RUNS", "オーケストレーション実行履歴");
-        r.push_text(hdr, {content.x, y + 3.f}, metrics::TEXT_UI_XS, th.text_tertiary, FontStyle::UiSemiBold);
-        float rx_left = content.x + r.measure_text(hdr, metrics::TEXT_UI_XS, FontStyle::UiSemiBold).w + 12.f;
+        const char* hdr = tr(state, "Runs", "実行履歴");
+        r.push_text(hdr, {content.x, y + 2.f}, metrics::TEXT_UI_SM, th.foreground, FontStyle::UiSemiBold);
+        float rx_left = content.x + r.measure_text(hdr, metrics::TEXT_UI_SM, FontStyle::UiSemiBold).w + 12.f;
 
         auto draw_filter = [&](const char* fid, const std::string& lbl) {
             const bool active = (studio.runs_filter == fid);
             const float fw = r.measure_text(lbl, metrics::TEXT_UI_2XS, FontStyle::UiMedium).w + 14.f;
-            const Rect fr{rx_left, y - 1.f, fw, 20.f};
+            const Rect fr{rx_left, y, fw, 21.f};
             r.push_quad(fr, active ? th.foreground.with_alpha(dark ? 0.14f : 0.10f) : Color{},
-                        10.f, active ? 0.f : 1.f, th.border.with_alpha(0.7f));
+                        10.5f, active ? 0.f : 1.f, th.border.with_alpha(0.75f));
             routes_centered_text(r, fr, lbl, metrics::TEXT_UI_2XS,
                                  active ? th.foreground : th.text_tertiary, FontStyle::UiMedium);
             hits.push_back({BoardHit::Kind::OrchFilterRuns, fr, fid});
@@ -2152,36 +2767,34 @@ void render_workflows(IRenderer& r, Rect bounds, AppState& state, std::vector<Bo
         };
         draw_filter("all", (ja ? "すべて " : "All ") + std::to_string(all_runs.size()));
         draw_filter("active", (ja ? "実行中 " : "Active ") + std::to_string(running_n));
+        draw_filter("completed", (ja ? "完了 " : "Done ") + std::to_string(completed_n));
         draw_filter("failed", (ja ? "失敗 " : "Failed ") + std::to_string(failed_n));
 
         float r_end = content.right();
         if (finished_n > 0) {
             const char* clr_lbl = tr(state, "Clear finished", "終了済みを削除");
             const float cw = r.measure_text(clr_lbl, metrics::TEXT_UI_2XS, FontStyle::UiMedium).w + 16.f;
-            const Rect clr_rc{r_end - cw, y - 2.f, cw, 22.f};
-            r.push_quad(clr_rc, th.btn_secondary_bg, 6.f, 1.f, th.border);
+            const Rect clr_rc{r_end - cw, y - 1.f, cw, 22.f};
+            r.push_quad(clr_rc, clr_rc.contains(studio.mouse) ? th.list_hover : th.btn_secondary_bg,
+                        6.f, 1.f, th.border);
             routes_centered_text(r, clr_rc, clr_lbl, metrics::TEXT_UI_2XS, th.text_secondary, FontStyle::UiMedium);
             hits.push_back({BoardHit::Kind::OrchClearFinished, clr_rc, ""});
-            r_end = clr_rc.x - 10.f;
-        }
-        const char* hint = tr(state, "Click a stage to inspect output & thread",
-                              "ステージをクリックで詳細・スレッドを表示");
-        const float hw = r.measure_text(hint, metrics::TEXT_UI_2XS, FontStyle::Ui).w;
-        if (rx_left + hw + 12.f < r_end) {
-            r.push_text(hint, {r_end - hw, y + 3.f}, metrics::TEXT_UI_2XS, th.text_tertiary);
         }
     }
     y += 28.f;
 
     if (runs.empty()) {
         Rect empty_card = {content.x, y, content.w, 54.f};
-        r.push_quad(empty_card, th.card_bg, metrics::RADIUS_MD, 1.f, th.border);
-        r.push_text(all_runs.empty()
-                        ? tr(state, "No orchestration runs yet. Pick a recipe or enter a goal above to launch.",
-                             "まだ実行履歴がありません。上のテンプレートかゴール入力から開始してください。")
-                        : tr(state, "No runs match the selected filter.",
-                             "このフィルタに一致する実行履歴はありません。"),
-                    {empty_card.x + 14.f, empty_card.y + 19.f}, metrics::TEXT_UI_SM, th.text_tertiary);
+        r.push_quad(empty_card, th.card_bg.with_alpha(glass_on ? (dark ? 0.6f : 0.78f) : 1.f),
+                    10.f, 1.f, th.border);
+        r.push_clipped_text(
+            all_runs.empty()
+                ? tr(state, "No runs yet. Choose a starter template or describe a task above to begin.",
+                     "まだ実行履歴がありません。上のテンプレートかタスク入力から開始してください。")
+                : tr(state, "No runs match the selected filter.",
+                     "このフィルタに一致する実行履歴はありません。"),
+            {empty_card.x + 14.f, empty_card.y, empty_card.w - 28.f, empty_card.h},
+            metrics::TEXT_UI_SM, th.text_tertiary, FontStyle::Ui, true);
         y += 66.f;
     } else {
         struct LaidChip {
@@ -2192,37 +2805,45 @@ void render_workflows(IRenderer& r, Rect bounds, AppState& state, std::vector<Bo
             Point sep_pos;
         };
         size_t shown = 0;
+        const uint64_t now_ms = unix_time_ms();
         for (const auto& run : runs) {
             if (shown >= 20) break;
             ++shown;
 
             const TaskRunState* selected_task = nullptr;
             const TaskRunState* first_failed = nullptr;
-            bool has_branch = false;
+            std::string first_branch;
             bool is_fanout = (run.name.find("Fan-Out") != std::string::npos);
+            size_t done_steps = 0;
             for (const auto& t : run.tasks) {
                 if (studio.selected_stage_key == run.run_id + ":" + t.id) selected_task = &t;
                 if (!first_failed && t.status == TaskStatus::Failed && !t.error.empty()) first_failed = &t;
-                if (!t.branch.empty()) has_branch = true;
+                if (first_branch.empty() && !t.branch.empty()) first_branch = t.branch;
                 if (t.role == "candidate") is_fanout = true;
+                if (t.status == TaskStatus::Completed) ++done_steps;
             }
             const bool show_fail_summary = (!selected_task && first_failed != nullptr);
+            const bool show_wt_cleanup = (run.status != TaskStatus::Running &&
+                                          has_live_worktree(run, studio.cleaned_worktree_runs));
 
-            // Pre-layout wrapped stage chips so NO chip clips off the right edge and NO dangling arrow appears.
+            // Pre-layout wrapped stage stepper chips.
             std::vector<LaidChip> chips;
-            const float chip_h = 28.f;
+            const float chip_h = 30.f;
             const float row_gap = 6.f;
-            const float avail_chip_w = std::max(120.f, content.w - 24.f);
+            const float avail_chip_w = std::max(120.f, content.w - 28.f);
             float cx = 0.f;
             float cy_rel = 0.f;
             for (size_t ti = 0; ti < run.tasks.size(); ++ti) {
                 const auto& t = run.tasks[ti];
-                const std::string dur = format_task_duration_short(t);
-                const std::string bname = harness_label_short(t.backend);
-                std::string chip_txt = t.title + " · " + bname;
+                const std::string dur = t.status == TaskStatus::Skipped
+                                            ? std::string(ja ? "スキップ" : "Skipped")
+                                            : format_task_duration_short(t);
+                const std::string stitle = orch_stage_short_title(t, ja);
+                const std::string target_lbl = orch_task_target_label(t, ja);
+                std::string chip_txt = stitle + " · " + target_lbl;
                 if (!dur.empty()) chip_txt += " · " + dur;
-                const float cw = std::min({250.f, avail_chip_w,
-                    r.measure_text(chip_txt, metrics::TEXT_UI_2XS, FontStyle::UiMedium).w + 46.f});
+                const float cw = std::min({290.f, avail_chip_w,
+                    r.measure_text(chip_txt, metrics::TEXT_UI_2XS, FontStyle::UiMedium).w + 48.f});
                 bool show_sep = (ti > 0);
                 const char* sep_str = (is_fanout && t.role != "synthesizer") ? "∥" : "→";
                 const float sep_w = show_sep ? 18.f : 0.f;
@@ -2243,97 +2864,144 @@ void render_workflows(IRenderer& r, Rect bounds, AppState& state, std::vector<Bo
             }
             const float stage_band_h = run.tasks.empty() ? 8.f : (cy_rel + chip_h + 10.f);
 
+            // Pre-wrap drawer error & output lines so drawer height fits exactly.
             float drawer_h = 0.f;
-            std::vector<std::string_view> out_lines;
+            std::vector<std::string> err_lines;
+            std::vector<std::string> out_lines;
+            float err_box_h = 0.f;
             if (selected_task) {
-                drawer_h = 50.f;
-                if (!selected_task->error.empty()) drawer_h += 38.f;
+                const float d_inner_w = std::max(100.f, content.w - 48.f);
+                drawer_h = 44.f;
+                if (!selected_task->branch.empty() || !selected_task->cwd.empty()) drawer_h += 18.f;
+                if (!selected_task->error.empty()) {
+                    const bool auth_err = error_mentions_auth(selected_task->error);
+                    err_lines = wrap_text_to_width(
+                        r, selected_task->error,
+                        auth_err ? std::max(80.f, d_inner_w - 150.f) : (d_inner_w - 16.f),
+                        metrics::TEXT_UI_XS, FontStyle::Mono, 4);
+                    err_box_h = std::max(30.f, static_cast<float>(err_lines.size()) * 16.f + 12.f);
+                    drawer_h += err_box_h + 8.f;
+                }
                 if (!selected_task->output.empty()) {
-                    out_lines = wrap_plain_lines_simple(selected_task->output, 96, 10);
-                    drawer_h += static_cast<float>(out_lines.size()) * 16.f + 12.f;
+                    out_lines = wrap_text_to_width(r, selected_task->output, d_inner_w,
+                                                   metrics::TEXT_UI_2XS, FontStyle::Mono, 12);
+                    drawer_h += static_cast<float>(out_lines.size()) * 15.f + 10.f;
                 }
                 drawer_h += 34.f;
             }
-            const bool has_goal = !run.goal.empty();
-            const float header_h = has_goal ? 50.f : 36.f;
-            const float fail_h = show_fail_summary ? 26.f : 0.f;
-            const float card_h = header_h + stage_band_h + fail_h + drawer_h + 6.f;
-            Rect card = {content.x, y, content.w, card_h};
-            r.push_quad(card, th.card_bg, 10.f, 1.f, th.border);
 
+            const float header_h = 46.f;
+            const float fail_h = show_fail_summary ? 26.f : 0.f;
+            const float card_h = header_h + stage_band_h + fail_h + drawer_h + 8.f;
+            Rect card = {content.x, y, content.w, card_h};
             Color sc = orch_status_color(run.status, th);
+            r.push_quad(card, th.card_bg.with_alpha(glass_on ? (dark ? 0.66f : 0.84f) : 1.f),
+                        11.f, 1.f, th.border);
+            // Subtle left status stripe.
+            r.push_quad({card.x + 1.f, card.y + 10.f, 3.f, std::max(12.f, card.h - 20.f)},
+                        sc.with_alpha(run.status == TaskStatus::Cancelled ? 0.45f : 0.85f), 1.5f);
+
+            // Row 1: status mark + bold task goal + right action buttons
             if (run.status == TaskStatus::Running) {
-                r.draw_icon(IconId::Spinner, {card.x + 12.f, card.y + 12.f, 13.f, 13.f},
+                r.draw_icon(IconId::Spinner, {card.x + 14.f, card.y + 12.f, 13.f, 13.f},
                             th.accent, r.animation_time() * 1.4f);
+            } else if (run.status == TaskStatus::Completed) {
+                r.draw_icon(IconId::Check, {card.x + 14.f, card.y + 12.f, 13.f, 13.f}, th.success);
             } else {
-                r.push_quad({card.x + 14.f, card.y + 15.f, 8.f, 8.f}, sc, 4.f);
+                r.push_quad({card.x + 16.f, card.y + 15.f, 8.f, 8.f}, sc, 4.f);
             }
 
             float ax = card.right() - 10.f;
             if (run.status != TaskStatus::Running) {
                 const Rect rm_btn{ax - 24.f, card.y + 8.f, 24.f, 24.f};
-                r.push_quad(rm_btn, th.btn_secondary_bg, 6.f, 1.f, th.border);
+                r.push_quad(rm_btn, rm_btn.contains(studio.mouse) ? th.list_hover : th.btn_secondary_bg,
+                            6.f, 1.f, th.border);
                 r.draw_icon(IconId::Close, rm_btn.inset(6.f), th.text_tertiary);
                 hits.push_back({BoardHit::Kind::OrchRemoveRun, rm_btn, run.run_id});
                 ax = rm_btn.x - 6.f;
 
-                if (has_branch) {
-                    const char* clean_lbl = tr(state, "Cleanup", "整理");
-                    const float clw = r.measure_text(clean_lbl, metrics::TEXT_UI_2XS, FontStyle::UiMedium).w + 16.f;
+                if (show_wt_cleanup) {
+                    const char* clean_lbl = tr(state, "Remove WT", "WT削除");
+                    const float clw = r.measure_text(clean_lbl, metrics::TEXT_UI_2XS, FontStyle::UiMedium).w + 14.f;
                     const Rect cl_btn{ax - clw, card.y + 8.f, clw, 24.f};
-                    r.push_quad(cl_btn, th.btn_secondary_bg, 6.f, 1.f, th.border);
+                    r.push_quad(cl_btn, cl_btn.contains(studio.mouse) ? th.list_hover : th.btn_secondary_bg,
+                                6.f, 1.f, th.border);
                     routes_centered_text(r, cl_btn, clean_lbl, metrics::TEXT_UI_2XS, th.text_secondary, FontStyle::UiMedium);
                     hits.push_back({BoardHit::Kind::OrchCleanupRun, cl_btn, run.run_id});
                     ax = cl_btn.x - 6.f;
                 }
 
                 const char* ret_lbl = tr(state, "Retry", "再実行");
-                const float rtw = r.measure_text(ret_lbl, metrics::TEXT_UI_2XS, FontStyle::UiMedium).w + 16.f;
+                const float rtw = r.measure_text(ret_lbl, metrics::TEXT_UI_2XS, FontStyle::UiMedium).w + 14.f;
                 const Rect rt_btn{ax - rtw, card.y + 8.f, rtw, 24.f};
-                r.push_quad(rt_btn, th.btn_secondary_bg, 6.f, 1.f, th.border);
+                r.push_quad(rt_btn, rt_btn.contains(studio.mouse) ? th.list_hover : th.btn_secondary_bg,
+                            6.f, 1.f, th.border);
                 routes_centered_text(r, rt_btn, ret_lbl, metrics::TEXT_UI_2XS, th.foreground, FontStyle::UiMedium);
                 hits.push_back({BoardHit::Kind::OrchRetryRun, rt_btn, run.run_id});
-                ax = rt_btn.x - 10.f;
+                ax = rt_btn.x - 6.f;
+
+                const char* load_lbl = tr(state, "Load", "再編集");
+                const float lw = r.measure_text(load_lbl, metrics::TEXT_UI_2XS, FontStyle::UiMedium).w + 14.f;
+                const Rect ld_btn{ax - lw, card.y + 8.f, lw, 24.f};
+                r.push_quad(ld_btn, ld_btn.contains(studio.mouse) ? th.list_hover : th.btn_secondary_bg,
+                            6.f, 1.f, th.border);
+                routes_centered_text(r, ld_btn, load_lbl, metrics::TEXT_UI_2XS, th.text_secondary, FontStyle::UiMedium);
+                hits.push_back({BoardHit::Kind::OrchLoadRunIntoStudio, ld_btn, run.run_id});
+                ax = ld_btn.x - 10.f;
             } else {
                 const char* stop_lbl = tr(state, "Stop", "停止");
                 const float stw = r.measure_text(stop_lbl, metrics::TEXT_UI_2XS, FontStyle::UiMedium).w + 18.f;
                 const Rect st_btn{ax - stw, card.y + 8.f, stw, 24.f};
-                r.push_quad(st_btn, th.destructive.with_alpha(0.14f), 6.f, 1.f, th.destructive.with_alpha(0.4f));
+                r.push_quad(st_btn, th.destructive.with_alpha(0.14f), 6.f, 1.f, th.destructive.with_alpha(0.42f));
                 routes_centered_text(r, st_btn, stop_lbl, metrics::TEXT_UI_2XS, th.destructive, FontStyle::UiMedium);
                 hits.push_back({BoardHit::Kind::OrchCancelRun, st_btn, run.run_id});
                 ax = st_btn.x - 10.f;
             }
 
-            const std::string status_str = task_status_to_str(run.status);
-            const float st_tw = r.measure_text(status_str, metrics::TEXT_UI_2XS, FontStyle::UiMedium).w;
-            r.push_text(status_str, {ax - st_tw, card.y + 13.f}, metrics::TEXT_UI_2XS, sc, FontStyle::UiMedium);
-            ax -= st_tw + 10.f;
-
-            const std::string rel = format_run_relative_time(run.created_at, unix_time_ms());
-            if (!rel.empty()) {
-                const float rw = r.measure_text(rel, metrics::TEXT_UI_2XS, FontStyle::Ui).w;
-                r.push_text(rel, {ax - rw, card.y + 13.f}, metrics::TEXT_UI_2XS, th.text_tertiary);
-                ax -= rw + 10.f;
-            }
-
-            const std::string short_id = short_run_id(run.run_id);
-            const float sid_w = r.measure_text(short_id, metrics::TEXT_UI_2XS, FontStyle::Mono).w;
-            if (ax - sid_w > card.x + 140.f) {
-                r.push_text(short_id, {ax - sid_w, card.y + 13.f}, metrics::TEXT_UI_2XS,
-                            th.text_tertiary.with_alpha(0.7f), FontStyle::Mono);
-                ax -= sid_w + 10.f;
-            }
-
-            r.push_clipped_text(run.name, {card.x + 30.f, card.y + 9.f, std::max(40.f, ax - (card.x + 30.f)), 18.f},
+            const std::string headline = run.goal.empty() ? run.name : run.goal;
+            r.push_clipped_text(headline, {card.x + 32.f, card.y + 9.f, std::max(40.f, ax - (card.x + 32.f)), 18.f},
                                 metrics::TEXT_UI_SM, th.foreground, FontStyle::UiSemiBold, true);
-            if (has_goal) {
-                r.push_clipped_text(run.goal, {card.x + 30.f, card.y + 28.f, card.w - 44.f, 16.f},
-                                    metrics::TEXT_UI_XS, th.text_secondary, FontStyle::Ui, true);
+
+            // Row 2: mode pill · status · relative time · branch pill
+            float mx = card.x + 32.f;
+            const float my = card.y + 28.f;
+            const char* mode_pill = is_fanout ? tr(state, "Parallel", "並列比較")
+                                              : tr(state, "Pipeline", "パイプライン");
+            const float mpw = r.measure_text(mode_pill, metrics::TEXT_UI_2XS, FontStyle::UiMedium).w + 12.f;
+            const Rect mpr{mx, my, mpw, 16.f};
+            r.push_quad(mpr, th.foreground.with_alpha(dark ? 0.08f : 0.06f), 8.f);
+            routes_centered_text(r, mpr, mode_pill, metrics::TEXT_UI_2XS, th.text_secondary, FontStyle::UiMedium);
+            mx = mpr.right() + 8.f;
+
+            std::string meta = orch_status_label(run.status, ja);
+            if (run.status == TaskStatus::Running && !run.tasks.empty()) {
+                meta += ja ? (" · ステップ " + std::to_string(std::min(done_steps + 1, run.tasks.size())) + "/" + std::to_string(run.tasks.size()))
+                           : (" · Step " + std::to_string(std::min(done_steps + 1, run.tasks.size())) + "/" + std::to_string(run.tasks.size()));
+            }
+            const float mtw = r.measure_text(meta, metrics::TEXT_UI_2XS, FontStyle::UiMedium).w;
+            r.push_text(meta, {mx, my + 2.f}, metrics::TEXT_UI_2XS, sc, FontStyle::UiMedium);
+            mx += mtw + 8.f;
+
+            const std::string rel = format_run_relative_time_loc(run.created_at, now_ms, ja);
+            if (!rel.empty()) {
+                const std::string rtxt = "· " + rel;
+                const float rw = r.measure_text(rtxt, metrics::TEXT_UI_2XS, FontStyle::Ui).w;
+                r.push_text(rtxt, {mx, my + 2.f}, metrics::TEXT_UI_2XS, th.text_tertiary);
+                mx += rw + 8.f;
+            }
+            if (!first_branch.empty() && mx + 80.f < card.right() - 16.f) {
+                const float bw = std::min(card.right() - 16.f - mx,
+                                          r.measure_text(first_branch, metrics::TEXT_UI_2XS, FontStyle::Mono).w + 26.f);
+                const Rect br{mx, my, bw, 16.f};
+                r.push_quad(br, th.foreground.with_alpha(dark ? 0.06f : 0.045f), 8.f, 1.f, th.border);
+                r.draw_icon(IconId::GitBranch, {br.x + 5.f, br.y + 3.f, 10.f, 10.f}, th.text_tertiary);
+                r.push_clipped_text(first_branch, {br.x + 17.f, br.y, std::max(10.f, br.w - 24.f), br.h},
+                                    metrics::TEXT_UI_2XS, th.text_tertiary, FontStyle::Mono, true);
             }
 
-            // Wrapped stage chips.
-            const float base_x = card.x + 12.f;
-            const float base_y = card.y + header_h + 2.f;
+            // Row 3: Wrapped clickable stage stepper chips
+            const float base_x = card.x + 14.f;
+            const float base_y = card.y + header_h + 4.f;
             for (const auto& lc : chips) {
                 const auto& t = run.tasks[lc.task_idx];
                 if (lc.show_sep) {
@@ -2341,258 +3009,367 @@ void render_workflows(IRenderer& r, Rect bounds, AppState& state, std::vector<Bo
                                          lc.sep, metrics::TEXT_UI_2XS, th.text_tertiary, FontStyle::Ui);
                 }
                 const Rect chip{base_x + lc.rect.x, base_y + lc.rect.y, lc.rect.w, lc.rect.h};
-                const std::string dur = format_task_duration_short(t);
-                const std::string bname = harness_label_short(t.backend);
-                std::string chip_txt = t.title + " · " + bname;
+                const std::string dur = t.status == TaskStatus::Skipped
+                                            ? std::string(ja ? "スキップ" : "Skipped")
+                                            : format_task_duration_short(t);
+                std::string chip_txt = orch_stage_short_title(t, ja) + " · " + orch_task_target_label(t, ja);
                 if (!dur.empty()) chip_txt += " · " + dur;
                 const Color tsc = orch_status_color(t.status, th);
                 const bool is_sel = (selected_task == &t);
-                r.push_quad(chip, is_sel ? th.list_active : th.btn_secondary_bg, 7.f, 1.f,
-                            is_sel ? th.border_focus : tsc.with_alpha(0.55f));
+                const bool chov = chip.contains(studio.mouse);
+                r.push_quad(chip, is_sel ? th.list_active : (chov ? th.list_hover : th.btn_secondary_bg),
+                            8.f, is_sel ? 1.5f : 1.f,
+                            is_sel ? th.border_focus : (chov ? th.border_heavy : tsc.with_alpha(0.45f)));
                 if (t.status == TaskStatus::Running) {
-                    r.draw_icon(IconId::Spinner, {chip.x + 7.f, chip.y + 8.f, 12.f, 12.f},
+                    r.draw_icon(IconId::Spinner, {chip.x + 7.f, chip.y + 9.f, 12.f, 12.f},
                                 th.accent, r.animation_time() * 1.4f);
+                } else if (t.status == TaskStatus::Completed) {
+                    r.draw_icon(IconId::Check, {chip.x + 7.f, chip.y + 9.f, 11.f, 11.f}, th.success);
                 } else {
-                    r.push_quad({chip.x + 9.f, chip.y + 11.f, 6.f, 6.f}, tsc, 3.f);
+                    r.push_quad({chip.x + 9.f, chip.y + 12.f, 6.f, 6.f}, tsc, 3.f);
                 }
-                r.draw_provider_badge(t.backend, {chip.x + 21.f, chip.y + 8.f, 12.f, 12.f},
-                                      harness_badge_color(t.backend, th));
-                r.push_clipped_text(chip_txt, {chip.x + 37.f, chip.y, std::max(10.f, chip.w - 43.f), chip.h},
-                                    metrics::TEXT_UI_2XS, th.foreground, FontStyle::UiMedium, true);
+                const std::string brand = orch_task_brand(t);
+                r.draw_provider_badge(brand, {chip.x + 22.f, chip.y + 9.f, 12.f, 12.f},
+                                      harness_badge_color(brand, th));
+                r.push_clipped_text(chip_txt, {chip.x + 38.f, chip.y, std::max(10.f, chip.w - 44.f), chip.h},
+                                    metrics::TEXT_UI_2XS,
+                                    t.status == TaskStatus::Skipped ? th.text_tertiary : th.foreground,
+                                    FontStyle::UiMedium, true);
                 hits.push_back({BoardHit::Kind::OrchSelectStage, chip, run.run_id + ":" + t.id});
             }
 
-            // Clickable failure preview bar when drawer is closed.
-            float dy = base_y + stage_band_h - 2.f;
+            // Failure preview bar when collapsed
+            float dy = base_y + stage_band_h;
             if (show_fail_summary) {
-                const Rect fbar{card.x + 12.f, dy, card.w - 24.f, 20.f};
-                if (fbar.contains(studio.mouse)) {
-                    r.push_quad(fbar, th.destructive.with_alpha(0.08f), 5.f);
-                }
-                const std::string fmsg = first_failed->title + ": " +
-                                         workflow_error_snippet(first_failed->error) +
-                                         (ja ? "  (クリックで詳細)" : "  (click to inspect)");
-                r.push_clipped_text(fmsg, {fbar.x + 6.f, fbar.y, fbar.w - 12.f, fbar.h},
+                const Rect fbar{card.x + 14.f, dy, card.w - 28.f, 20.f};
+                if (fbar.contains(studio.mouse)) r.push_quad(fbar, th.destructive.with_alpha(0.08f), 5.f);
+                const char* insp_lbl = tr(state, "Inspect ▾", "詳細 ▾");
+                const float iw = r.measure_text(insp_lbl, metrics::TEXT_UI_2XS, FontStyle::UiMedium).w + 8.f;
+                r.push_text(insp_lbl, {fbar.right() - iw, fbar.y + 3.f}, metrics::TEXT_UI_2XS,
+                            th.destructive, FontStyle::UiMedium);
+                const std::string fmsg = orch_stage_short_title(*first_failed, ja) + ": " +
+                                         workflow_error_snippet(first_failed->error);
+                r.push_clipped_text(fmsg, {fbar.x + 6.f, fbar.y, std::max(20.f, fbar.w - iw - 14.f), fbar.h},
                                     metrics::TEXT_UI_2XS, th.destructive, FontStyle::Ui, true);
                 hits.push_back({BoardHit::Kind::OrchSelectStage, fbar, run.run_id + ":" + first_failed->id});
                 dy += fail_h;
             }
 
-            // Inline Stage Inspector Drawer.
+            // Inline Stage Inspector Drawer
             if (selected_task) {
-                const Rect drawer{card.x + 10.f, dy, card.w - 20.f, drawer_h - 4.f};
-                r.push_quad(drawer, th.code_block_bg, 8.f, 1.f, th.border);
-                float iy = drawer.y + 8.f;
-                const std::string meta_line =
-                    selected_task->title + "  ·  " + harness_label_short(selected_task->backend) +
-                    (selected_task->model.empty() ? "" : " / " + selected_task->model) +
-                    "  ·  " + task_status_to_str(selected_task->status);
-                r.push_clipped_text(meta_line, {drawer.x + 12.f, iy, drawer.w - 24.f, 16.f},
+                const Rect drawer{card.x + 12.f, dy, card.w - 24.f, drawer_h - 4.f};
+                r.push_quad(drawer, th.code_block_bg, 9.f, 1.f, th.border);
+                float iy = drawer.y + 10.f;
+                const std::string dur_s = format_task_duration_short(*selected_task);
+                std::string meta_line = selected_task->title + "  ·  " +
+                                        orch_task_target_label(*selected_task, ja) +
+                                        "  ·  " + orch_status_label(selected_task->status, ja);
+                if (!dur_s.empty()) meta_line += "  ·  " + dur_s;
+                const std::string rid_short = short_run_id(run.run_id);
+                const float rid_w = r.measure_text(rid_short, metrics::TEXT_UI_2XS, FontStyle::Mono).w;
+                r.push_text(rid_short, {drawer.right() - 12.f - rid_w, iy + 1.f},
+                            metrics::TEXT_UI_2XS, th.text_tertiary.with_alpha(0.75f), FontStyle::Mono);
+                r.push_clipped_text(meta_line,
+                                    {drawer.x + 12.f, iy, std::max(40.f, drawer.w - rid_w - 36.f), 16.f},
                                     metrics::TEXT_UI_XS, th.foreground, FontStyle::UiSemiBold, true);
-                iy += 18.f;
-                const std::string loc_line = !selected_task->branch.empty()
-                    ? (std::string(tr(state, "Branch: ", "ブランチ: ")) + selected_task->branch)
-                    : selected_task->cwd.string();
-                if (!loc_line.empty()) {
-                    r.push_clipped_text(loc_line, {drawer.x + 12.f, iy, drawer.w - 24.f, 14.f},
-                                        metrics::TEXT_UI_2XS, th.text_tertiary, FontStyle::Mono, true);
-                }
                 iy += 20.f;
+                if (!selected_task->branch.empty() || !selected_task->cwd.empty()) {
+                    const std::string loc_line = !selected_task->branch.empty()
+                        ? (std::string(tr(state, "Branch: ", "ブランチ: ")) + selected_task->branch)
+                        : selected_task->cwd.string();
+                    float loc_right = drawer.right() - 12.f;
+                    if (!selected_task->branch.empty()) {
+                        const char* cp_br = tr(state, "Copy branch", "ブランチ名コピー");
+                        const float cpw = r.measure_text(cp_br, metrics::TEXT_UI_2XS, FontStyle::UiMedium).w + 12.f;
+                        const Rect cpb{loc_right - cpw, iy - 1.f, cpw, 16.f};
+                        r.push_quad(cpb, cpb.contains(studio.mouse) ? th.list_hover : th.btn_secondary_bg,
+                                    4.f, 1.f, th.border);
+                        routes_centered_text(r, cpb, cp_br, metrics::TEXT_UI_2XS, th.text_secondary, FontStyle::UiMedium);
+                        hits.push_back({BoardHit::Kind::CopyText, cpb, selected_task->branch});
+                        loc_right = cpb.x - 8.f;
+                    }
+                    r.push_clipped_text(loc_line, {drawer.x + 12.f, iy, std::max(20.f, loc_right - (drawer.x + 12.f)), 14.f},
+                                        metrics::TEXT_UI_2XS, th.text_tertiary, FontStyle::Mono, true);
+                    iy += 18.f;
+                }
                 if (!selected_task->error.empty()) {
-                    const Rect err_rc{drawer.x + 12.f, iy, drawer.w - 24.f, 30.f};
+                    const bool auth_err = error_mentions_auth(selected_task->error);
+                    const Rect err_rc{drawer.x + 12.f, iy, drawer.w - 24.f, err_box_h};
                     r.push_quad(err_rc, th.destructive.with_alpha(0.09f), 6.f, 1.f,
                                 th.destructive.with_alpha(0.35f));
-                    r.push_clipped_text(selected_task->error, err_rc.inset(8.f, 0.f),
-                                        metrics::TEXT_UI_XS, th.destructive, FontStyle::Mono, true);
-                    iy += 38.f;
+                    float err_text_w = err_rc.w - 16.f;
+                    if (auth_err) {
+                        const char* fix_lbl = tr(state, "Open Providers →", "プロバイダ設定 →");
+                        const float fw = r.measure_text(fix_lbl, metrics::TEXT_UI_2XS, FontStyle::UiMedium).w + 14.f;
+                        const Rect fb{err_rc.right() - fw - 8.f, err_rc.y + (err_rc.h - 20.f) * 0.5f, fw, 20.f};
+                        r.push_quad(fb, th.btn_secondary_bg, 5.f, 1.f, th.destructive.with_alpha(0.45f));
+                        routes_centered_text(r, fb, fix_lbl, metrics::TEXT_UI_2XS, th.destructive, FontStyle::UiMedium);
+                        hits.push_back({BoardHit::Kind::OrchOpenProviderSettings, fb, ""});
+                        err_text_w = std::max(40.f, fb.x - err_rc.x - 16.f);
+                    }
+                    float ey = err_rc.y + 6.f;
+                    for (const auto& el : err_lines) {
+                        r.push_clipped_text(el, {err_rc.x + 8.f, ey, err_text_w, 15.f},
+                                            metrics::TEXT_UI_XS, th.destructive, FontStyle::Mono, true);
+                        ey += 16.f;
+                    }
+                    iy += err_box_h + 8.f;
                 }
                 if (!out_lines.empty()) {
                     for (const auto& ol : out_lines) {
-                        r.push_clipped_text(std::string(ol),
-                                            {drawer.x + 12.f, iy, drawer.w - 24.f, 15.f},
+                        r.push_clipped_text(ol, {drawer.x + 12.f, iy, drawer.w - 24.f, 14.f},
                                             metrics::TEXT_UI_2XS, th.text_secondary, FontStyle::Mono, true);
-                        iy += 16.f;
+                        iy += 15.f;
                     }
-                    iy += 10.f;
                 }
                 float bx = drawer.x + 12.f;
                 if (!selected_task->session_id.empty()) {
                     const char* olbl = tr(state, "Open Thread ↗", "スレッドを開く ↗");
                     const float ow = r.measure_text(olbl, metrics::TEXT_UI_2XS, FontStyle::UiMedium).w + 18.f;
-                    const Rect ob{bx, drawer.bottom() - 30.f, ow, 22.f};
+                    const Rect ob{bx, drawer.bottom() - 28.f, ow, 22.f};
                     r.push_quad(ob, th.btn_primary_bg, 6.f);
                     routes_centered_text(r, ob, olbl, metrics::TEXT_UI_2XS, th.btn_primary_fg, FontStyle::UiMedium);
                     hits.push_back({BoardHit::Kind::OpenThread, ob, selected_task->session_id});
                     bx = ob.right() + 6.f;
                 }
+                if (!selected_task->branch.empty()) {
+                    const char* dlbl = tr(state, "Review Diff", "差分を見る");
+                    const float dw = r.measure_text(dlbl, metrics::TEXT_UI_2XS, FontStyle::UiMedium).w + 18.f;
+                    const Rect db{bx, drawer.bottom() - 28.f, dw, 22.f};
+                    r.push_quad(db, th.btn_secondary_bg, 6.f, 1.f, th.border);
+                    routes_centered_text(r, db, dlbl, metrics::TEXT_UI_2XS, th.foreground, FontStyle::UiMedium);
+                    hits.push_back({BoardHit::Kind::OrchOpenStageDiff, db, run.run_id + ":" + selected_task->id});
+                    bx = db.right() + 6.f;
+                }
                 const std::string& copy_src = !selected_task->output.empty() ? selected_task->output : selected_task->error;
                 if (!copy_src.empty()) {
                     const char* clbl = tr(state, "Copy Output", "出力をコピー");
                     const float cw = r.measure_text(clbl, metrics::TEXT_UI_2XS, FontStyle::UiMedium).w + 18.f;
-                    const Rect cb{bx, drawer.bottom() - 30.f, cw, 22.f};
+                    const Rect cb{bx, drawer.bottom() - 28.f, cw, 22.f};
                     r.push_quad(cb, th.btn_secondary_bg, 6.f, 1.f, th.border);
                     routes_centered_text(r, cb, clbl, metrics::TEXT_UI_2XS, th.foreground, FontStyle::UiMedium);
                     hits.push_back({BoardHit::Kind::CopyText, cb, copy_src});
-                    bx = cb.right() + 6.f;
-                }
-                if (!selected_task->branch.empty()) {
-                    const char* dlbl = tr(state, "Open Diff", "差分を見る");
-                    const float dw = r.measure_text(dlbl, metrics::TEXT_UI_2XS, FontStyle::UiMedium).w + 18.f;
-                    const Rect db{bx, drawer.bottom() - 30.f, dw, 22.f};
-                    r.push_quad(db, th.btn_secondary_bg, 6.f, 1.f, th.border);
-                    routes_centered_text(r, db, dlbl, metrics::TEXT_UI_2XS, th.foreground, FontStyle::UiMedium);
-                    hits.push_back({BoardHit::Kind::OpenDiff, db, ""});
                 }
             }
             y += card_h + 10.f;
         }
     }
 
-    // Floating Stage Harness Dropdown Popover (drawn last so it sits above all cards).
-    studio.stage_menu_popup = {};
-    if (studio.mode == "pipeline" && studio.open_stage_menu >= 0 && studio.open_stage_menu < 3 &&
-        !studio.stage_menu_anchor.empty()) {
-        const float row_h = 34.f;
-        const float pad = 5.f;
-        const float pop_w = std::max(228.f, studio.stage_menu_anchor.w);
-        const float pop_h = pad * 2.f + static_cast<float>(avail_harnesses.size()) * row_h;
-        float pop_x = std::min(studio.stage_menu_anchor.x, content.right() - pop_w);
-        if (pop_x < content.x) pop_x = content.x;
-        float pop_y = studio.stage_menu_anchor.bottom() + 4.f;
-        if (pop_y + pop_h > content.bottom()) pop_y = std::max(content.y, studio.stage_menu_anchor.y - pop_h - 4.f);
-        const Rect pop{pop_x, pop_y, pop_w, pop_h};
-        studio.stage_menu_popup = pop;
-        r.push_popover(pop, 10.f, 12.f);
-        const std::string& cur_bid = studio.stage_backends[static_cast<size_t>(studio.open_stage_menu)];
-        for (size_t hi = 0; hi < avail_harnesses.size(); ++hi) {
-            const auto& bid = avail_harnesses[hi];
-            const auto rd = harness_readiness(state.cfg, bid);
-            const Rect row{pop.x + pad, pop.y + pad + static_cast<float>(hi) * row_h,
-                           pop.w - pad * 2.f, row_h};
-            const bool active = (bid == cur_bid);
-            const bool hov = row.contains(studio.mouse);
-            if (active) r.push_quad(row, th.list_active, 6.f);
-            else if (hov) r.push_quad(row, th.list_hover, 6.f);
-            r.draw_provider_badge(bid, {row.x + 8.f, row.y + 10.f, 14.f, 14.f},
-                                  harness_badge_color(bid, th));
-            r.push_clipped_text(harness_label_short(bid), {row.x + 28.f, row.y, 100.f, row.h},
-                                metrics::TEXT_UI_XS, th.foreground,
-                                active ? FontStyle::UiSemiBold : FontStyle::UiMedium, true);
-            const std::string& rtxt = ja ? rd.short_reason_ja : rd.short_reason_en;
-            const float rtw = r.measure_text(rtxt, metrics::TEXT_UI_2XS, FontStyle::UiMedium).w;
-            r.push_text(rtxt, {row.right() - 22.f - rtw, row.y + 11.f},
-                        metrics::TEXT_UI_2XS, rd.ready ? th.success : th.warning, FontStyle::UiMedium);
-            r.push_quad({row.right() - 14.f, row.y + 14.f, 6.f, 6.f},
-                        rd.ready ? th.success : th.warning, 3.f);
-            hits.push_back({BoardHit::Kind::OrchPickStageHarness, row,
-                            std::to_string(studio.open_stage_menu) + ":" + bid});
-        }
-    }
-
-    // Workspace Workflow Files
-    y += 8.f;
-    r.push_text(tr(state, "WORKSPACE WORKFLOW FILES", "ワークスペースのワークフローファイル"),
-                {content.x, y}, metrics::TEXT_UI_XS, th.text_tertiary, FontStyle::UiSemiBold);
-    y += 22.f;
+    // ── Workspace Workflow Files & History ─────────────────────────────────
+    std::vector<std::filesystem::path> wf_paths = studio.pinned_workflow_files;
     if (!state.active_cwd.empty()) {
         std::error_code ec;
-        bool any_wf = false;
         for (auto it = std::filesystem::directory_iterator(state.active_cwd, ec);
              !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
-            auto ext = it->path().extension().string();
+            const std::string ext = it->path().extension().string();
             if (ext == ".yaml" || ext == ".yml" || ext == ".json" || ext == ".toml") {
-                auto wf = load_workflow_file(it->path());
-                if (wf.ok) {
-                    any_wf = true;
-                    Rect row = {content.x, y, content.w, 46.f};
-                    r.push_quad(row, th.card_bg, metrics::RADIUS_MD, 1.f, th.border);
-                    r.draw_icon(IconId::Workflows, {row.x + 12.f, row.y + 13.f, 20.f, 20.f}, th.accent);
-                    // Name clipped so it never runs under the Run button.
-                    r.push_clipped_text(wf.value().name,
-                                        {row.x + 40.f, row.y + 7.f, row.w - 40.f - 96.f, 18.f},
-                                        metrics::TEXT_UI_SM, th.foreground, FontStyle::UiMedium, false);
-                    const size_t n_steps = wf.value().steps.size();
-                    std::string steps =
-                        std::to_string(n_steps) + (n_steps == 1 ? " step" : " steps");
-                    r.push_text(steps, {row.x + 40.f, row.y + 25.f},
-                                metrics::TEXT_UI_XS, th.text_tertiary);
-
-                    // Run button: executes the workflow on a detached worker
-                    // thread (execute_workflow_persisted can call providers,
-                    // so never on the UI thread). Greyed and inert while a
-                    // run for this file is in flight.
-                    const std::string file_key = it->path().string();
-                    Rect run_btn = {row.x + row.w - 84.f, row.y + 11.f, 72.f, 24.f};
-                    if (workflow_run_in_flight(state, file_key)) {
-                        r.push_quad(run_btn, th.btn_secondary_bg.with_alpha(0.45f),
-                                    metrics::RADIUS_SM, 1.f, th.border.with_alpha(0.5f));
-                        routes_centered_text(r, run_btn, "Running…", metrics::TEXT_UI_XS,
-                                             th.text_tertiary, FontStyle::UiMedium);
-                    } else {
-                        r.push_quad(run_btn, th.btn_secondary_bg, metrics::RADIUS_SM, 1.f,
-                                    th.border);
-                        routes_centered_text(r, run_btn, "Run", metrics::TEXT_UI_XS,
-                                             th.foreground, FontStyle::UiMedium);
-                        hits.push_back({BoardHit::Kind::RunWorkflowFile, run_btn, file_key});
-                    }
-                    y += 54.f;
+                if (std::find(wf_paths.begin(), wf_paths.end(), it->path()) == wf_paths.end()) {
+                    wf_paths.push_back(it->path());
                 }
             }
         }
-        if (!any_wf) {
-            r.push_text("Place YAML/JSON/TOML workflow files in the project root to see them here.",
-                        {content.x, y}, metrics::TEXT_UI_SM, th.text_tertiary);
-            y += 24.f;
-        }
     }
-
-    // Workflow run history (wfrun-* records), newest first. Read-only.
-    y += 6.f;
-    r.push_text("WORKFLOW RUNS", {content.x, y}, metrics::TEXT_UI_XS, th.text_tertiary,
-                FontStyle::UiSemiBold);
-    y += 22.f;
+    std::vector<std::pair<std::filesystem::path, WorkflowDef>> valid_wfs;
+    for (const auto& p : wf_paths) {
+        auto wf = load_workflow_file(p);
+        if (wf.ok) valid_wfs.emplace_back(p, std::move(wf.value()));
+    }
     const auto wf_runs = workflow_runs_snapshot(state);
-    if (wf_runs.empty()) {
-        r.push_text("No workflow runs yet — press Run on a workflow file above.",
-                    {content.x, y}, metrics::TEXT_UI_SM, th.text_tertiary);
+    y += 10.f;
+    if (valid_wfs.empty() && wf_runs.empty() && !studio.workflow_files_expanded) {
+        const Rect bar{content.x, y, content.w, 34.f};
+        r.push_quad(bar, bar.contains(studio.mouse) ? th.list_hover : Color{}, 8.f, 1.f, th.border);
+        r.draw_icon(IconId::FolderOpen, {bar.x + 12.f, bar.y + 11.f, 12.f, 12.f}, th.text_tertiary);
+        const char* quiet = tr(state, "Workflow files (YAML/JSON/TOML) — none found in this workspace",
+                               "ワークフローファイル（YAML/JSON/TOML）— このワークスペースにはありません");
+        r.push_clipped_text(quiet, {bar.x + 30.f, bar.y, bar.w - 60.f, bar.h},
+                            metrics::TEXT_UI_XS, th.text_tertiary, FontStyle::Ui, true);
+        r.draw_icon(IconId::ChevronRightSm, {bar.right() - 22.f, bar.y + 11.f, 12.f, 12.f}, th.text_tertiary);
+        hits.push_back({BoardHit::Kind::OrchToggleWorkflowFiles, bar, ""});
+        y += 42.f;
     } else {
-        constexpr size_t kMaxRunRows = 8;
-        size_t shown = 0;
-        for (const auto& rec : wf_runs) {
-            if (shown >= kMaxRunRows) break;
-            ++shown;
-            const bool show_error = !rec.error.empty();
-            const float row_h = show_error ? 54.f : 40.f;
-            Rect row = {content.x, y, content.w, row_h};
-            r.push_quad(row, th.card_bg, metrics::RADIUS_SM, 1.f, th.border);
-
-            Color sc = workflow_run_status_color(rec.status, th);
-            r.push_quad({row.x + 10.f, row.y + 16.f, 8.f, 8.f}, sc, 4.f);
-            std::string head = short_run_id(rec.run_id) + "  " + rec.workflow_name;
-            r.push_clipped_text(head, {row.x + 26.f, row.y + 5.f, row.w - 26.f - 16.f, 16.f},
-                                metrics::TEXT_UI_XS, th.foreground, FontStyle::UiMedium, false);
-            std::string meta = workflow_run_status_to_str(rec.status);
-            meta += " · " + (rec.trigger.empty() ? "manual" : rec.trigger);
-            const std::string rel = format_run_relative_time(rec.created_at, unix_time_ms());
-            if (!rel.empty()) meta += " · " + rel;
-            r.push_clipped_text(meta, {row.x + 26.f, row.y + 21.f, row.w - 26.f - 16.f, 14.f},
-                                metrics::TEXT_UI_2XS, sc, FontStyle::Ui, false);
-            if (show_error) {
-                r.push_clipped_text(workflow_error_snippet(rec.error),
-                                    {row.x + 26.f, row.y + 36.f, row.w - 26.f - 16.f, 14.f},
-                                    metrics::TEXT_UI_2XS, th.destructive, FontStyle::Ui, false);
-                hits.push_back({BoardHit::Kind::CopyText, row, rec.error});
-            }
-            y += row_h + 4.f;
+        const Rect hdr_rc{content.x, y, content.w, 20.f};
+        r.push_text(tr(state, "Workflow Files", "ワークフローファイル"),
+                    {content.x, y + 2.f}, metrics::TEXT_UI_SM, th.foreground, FontStyle::UiSemiBold);
+        if (valid_wfs.empty() && wf_runs.empty()) {
+            r.draw_icon(IconId::ChevronDown, {hdr_rc.right() - 16.f, y + 4.f, 12.f, 12.f}, th.text_tertiary);
+            hits.push_back({BoardHit::Kind::OrchToggleWorkflowFiles, hdr_rc, ""});
         }
-        if (shown < wf_runs.size()) {
-            r.push_text("...", {content.x, y}, metrics::TEXT_UI_XS, th.text_tertiary);
+        y += 24.f;
+        if (valid_wfs.empty()) {
+            r.push_clipped_text(
+                tr(state, "Place YAML/JSON/TOML workflow files in the project root or use Workflow File above.",
+                   "プロジェクト直下に YAML/JSON/TOML を置くか、右上の「ワークフロー読込」から開いてください。"),
+                {content.x, y, content.w, 18.f}, metrics::TEXT_UI_XS, th.text_tertiary, FontStyle::Ui, true);
+            y += 24.f;
+        } else {
+            for (const auto& [path, wf] : valid_wfs) {
+                Rect row = {content.x, y, content.w, 46.f};
+                r.push_quad(row, th.card_bg.with_alpha(glass_on ? (dark ? 0.66f : 0.84f) : 1.f),
+                            10.f, 1.f, th.border);
+                r.draw_icon(IconId::Workflows, {row.x + 12.f, row.y + 13.f, 20.f, 20.f}, th.accent);
+                r.push_clipped_text(wf.name,
+                                    {row.x + 40.f, row.y + 7.f, row.w - 40.f - 96.f, 18.f},
+                                    metrics::TEXT_UI_SM, th.foreground, FontStyle::UiMedium, false);
+                const size_t n_steps = wf.steps.size();
+                const std::string steps = ja ? (std::to_string(n_steps) + " ステップ")
+                                             : (std::to_string(n_steps) + (n_steps == 1 ? " step" : " steps"));
+                r.push_text(steps, {row.x + 40.f, row.y + 25.f}, metrics::TEXT_UI_XS, th.text_tertiary);
+
+                const std::string file_key = path.string();
+                Rect run_btn = {row.x + row.w - 84.f, row.y + 11.f, 72.f, 24.f};
+                if (workflow_run_in_flight(state, file_key)) {
+                    r.push_quad(run_btn, th.btn_secondary_bg.with_alpha(0.45f), 6.f, 1.f, th.border.with_alpha(0.5f));
+                    routes_centered_text(r, run_btn, tr(state, "Running…", "実行中…"),
+                                         metrics::TEXT_UI_XS, th.text_tertiary, FontStyle::UiMedium);
+                } else {
+                    r.push_quad(run_btn, run_btn.contains(studio.mouse) ? th.list_hover : th.btn_secondary_bg,
+                                6.f, 1.f, th.border);
+                    routes_centered_text(r, run_btn, tr(state, "Run", "実行"),
+                                         metrics::TEXT_UI_XS, th.foreground, FontStyle::UiMedium);
+                    hits.push_back({BoardHit::Kind::RunWorkflowFile, run_btn, file_key});
+                }
+                y += 54.f;
+            }
+        }
+        if (!wf_runs.empty()) {
+            y += 8.f;
+            r.push_text(tr(state, "Workflow Runs", "ワークフロー実行履歴"),
+                        {content.x, y}, metrics::TEXT_UI_XS, th.text_secondary, FontStyle::UiSemiBold);
             y += 20.f;
+            constexpr size_t kMaxRunRows = 8;
+            size_t shown = 0;
+            const uint64_t wf_now = unix_time_ms();
+            for (const auto& rec : wf_runs) {
+                if (shown >= kMaxRunRows) break;
+                ++shown;
+                const bool show_error = !rec.error.empty();
+                const float row_h = show_error ? 54.f : 40.f;
+                Rect row = {content.x, y, content.w, row_h};
+                r.push_quad(row, th.card_bg.with_alpha(glass_on ? (dark ? 0.66f : 0.84f) : 1.f),
+                            8.f, 1.f, th.border);
+                Color sc = workflow_run_status_color(rec.status, th);
+                r.push_quad({row.x + 10.f, row.y + 16.f, 8.f, 8.f}, sc, 4.f);
+                const std::string head = short_run_id(rec.run_id) + "  " + rec.workflow_name;
+                r.push_clipped_text(head, {row.x + 26.f, row.y + 5.f, row.w - 42.f, 16.f},
+                                    metrics::TEXT_UI_XS, th.foreground, FontStyle::UiMedium, false);
+                std::string meta = workflow_run_status_to_str(rec.status);
+                meta += " · " + (rec.trigger.empty() ? "manual" : rec.trigger);
+                const std::string rel = format_run_relative_time_loc(rec.created_at, wf_now, ja);
+                if (!rel.empty()) meta += " · " + rel;
+                r.push_clipped_text(meta, {row.x + 26.f, row.y + 21.f, row.w - 42.f, 14.f},
+                                    metrics::TEXT_UI_2XS, sc, FontStyle::Ui, false);
+                if (show_error) {
+                    r.push_clipped_text(workflow_error_snippet(rec.error),
+                                        {row.x + 26.f, row.y + 36.f, row.w - 42.f, 14.f},
+                                        metrics::TEXT_UI_2XS, th.destructive, FontStyle::Ui, false);
+                    hits.push_back({BoardHit::Kind::CopyText, row, rec.error});
+                }
+                y += row_h + 4.f;
+            }
         }
     }
-    content_h = y + scroll - content.y;
 
+    content_h = y + scroll - content.y;
     r.pop_clip();
+
+    // ── Floating Searchable Model/Agent Picker Popover (drawn unclipped) ───
+    studio.picker_popup = {};
+    studio.picker_filtered.clear();
+    if (!studio.open_picker_slot.empty() && !studio.picker_anchor.empty()) {
+        const auto all_opts = orch_pickable_targets(state.cfg);
+        const std::string q = orch_ascii_lower(studio.picker_query + studio.picker_marked);
+        for (const auto& sp : all_opts) {
+            if (q.empty()) {
+                studio.picker_filtered.push_back(sp);
+                continue;
+            }
+            const std::string hay = orch_ascii_lower(
+                sp + " " + orch_target_title(state.cfg, sp, ja) + " " + orch_target_subtitle(state.cfg, sp));
+            if (hay.find(q) != std::string::npos) studio.picker_filtered.push_back(sp);
+        }
+        if (studio.picker_filtered.empty()) studio.picker_active = 0;
+        else studio.picker_active = std::clamp(studio.picker_active, 0,
+                                               static_cast<int>(studio.picker_filtered.size()) - 1);
+
+        const float pad = 6.f;
+        const float search_h = 34.f;
+        const float row_h = 36.f;
+        const float pop_w = std::min(std::max(300.f, studio.picker_anchor.w), bounds.w - 24.f);
+        const float list_total = std::max(row_h, static_cast<float>(studio.picker_filtered.size()) * row_h);
+        const float list_h = std::min(list_total, std::min(300.f, bounds.h - 80.f));
+        const float pop_h = pad + search_h + 1.f + pad + list_h + pad;
+        float pop_x = std::min(studio.picker_anchor.x, bounds.right() - pop_w - 12.f);
+        if (pop_x < bounds.x + 12.f) pop_x = bounds.x + 12.f;
+        float pop_y = studio.picker_anchor.bottom() + 4.f;
+        if (pop_y + pop_h > bounds.bottom() - 12.f) {
+            pop_y = std::max(bounds.y + 12.f, studio.picker_anchor.y - pop_h - 4.f);
+        }
+        const Rect pop{pop_x, pop_y, pop_w, pop_h};
+        studio.picker_popup = pop;
+        r.push_popover(pop, 12.f, 16.f);
+
+        // Search input row
+        const Rect srow{pop.x + pad, pop.y + pad, pop.w - 2.f * pad, search_h};
+        r.draw_icon(IconId::Search, {srow.x + 8.f, srow.y + 10.f, 13.f, 13.f}, th.text_tertiary);
+        const std::string qdisp = studio.picker_query + studio.picker_marked;
+        const Rect qbox{srow.x + 27.f, srow.y, srow.w - 35.f, srow.h};
+        r.push_clipped_text(
+            qdisp.empty()
+                ? std::string(tr(state, "Type to search models or agents...", "モデル・エージェントを検索..."))
+                : qdisp,
+            qbox, metrics::TEXT_UI_SM, qdisp.empty() ? th.text_tertiary : th.foreground,
+            FontStyle::Ui, true);
+        const float qw = r.measure_text(qdisp, metrics::TEXT_UI_SM, FontStyle::Ui).w;
+        const float qcx = std::min(qbox.right() - 2.f, qbox.x + qw);
+        r.push_quad({qcx, srow.y + 9.f, 1.5f, 16.f}, th.accent);
+        r.push_quad({pop.x, srow.bottom(), pop.w, 1.f}, th.surface_divider);
+
+        // Scrollable options list
+        const Rect list_rc{pop.x + pad, srow.bottom() + 1.f + pad, pop.w - 2.f * pad, list_h};
+        studio.picker_scroll = std::clamp(studio.picker_scroll, 0.f, std::max(0.f, list_total - list_h));
+        r.push_clip(list_rc);
+        if (studio.picker_filtered.empty()) {
+            r.push_clipped_text(tr(state, "No matching models or agents", "該当するモデル・エージェントがありません"),
+                                list_rc.inset(8.f, 0.f), metrics::TEXT_UI_XS, th.text_tertiary,
+                                FontStyle::Ui, true);
+        } else {
+            const std::string current = current_target_for_slot(studio, studio.open_picker_slot);
+            for (size_t i = 0; i < studio.picker_filtered.size(); ++i) {
+                const float ry = list_rc.y + static_cast<float>(i) * row_h - studio.picker_scroll;
+                const Rect row{list_rc.x, ry, list_rc.w, row_h};
+                if (row.bottom() < list_rc.y || row.y > list_rc.bottom()) continue;
+                const std::string& sp = studio.picker_filtered[i];
+                const bool sel = (!current.empty() && sp == current);
+                const bool active = (static_cast<int>(i) == studio.picker_active);
+                const bool hov = row.contains(studio.mouse);
+                if (sel) r.push_quad(row, th.list_active, 7.f);
+                else if (active || hov) r.push_quad(row, th.list_hover, 7.f);
+
+                const auto rd = orch_target_readiness(state.cfg, sp);
+                const std::string brand = orch_target_brand(state.cfg, sp);
+                r.draw_provider_badge(brand, {row.x + 8.f, row.y + 11.f, 14.f, 14.f},
+                                      harness_badge_color(brand, th));
+                const std::string& rtxt = ja ? rd.short_reason_ja : rd.short_reason_en;
+                const float rtw = r.measure_text(rtxt, metrics::TEXT_UI_2XS, FontStyle::UiMedium).w;
+                const float right_reserve = rtw + (sel ? 38.f : 22.f);
+                r.push_clipped_text(orch_target_title(state.cfg, sp, ja),
+                                    {row.x + 28.f, row.y + 4.f, std::max(20.f, row.w - 34.f - right_reserve), 16.f},
+                                    metrics::TEXT_UI_XS, th.foreground,
+                                    sel ? FontStyle::UiSemiBold : FontStyle::UiMedium, true);
+                r.push_clipped_text(orch_target_subtitle(state.cfg, sp),
+                                    {row.x + 28.f, row.y + 20.f, std::max(20.f, row.w - 34.f - right_reserve), 13.f},
+                                    metrics::TEXT_UI_2XS, th.text_tertiary, FontStyle::Ui, true);
+                r.push_text(rtxt, {row.right() - (sel ? 32.f : 16.f) - rtw, row.y + 12.f},
+                            metrics::TEXT_UI_2XS, rd.ready ? th.success : th.warning, FontStyle::UiMedium);
+                r.push_quad({row.right() - (sel ? 26.f : 10.f), row.y + 15.f, 6.f, 6.f},
+                            rd.ready ? th.success : th.warning, 3.f);
+                if (sel) r.draw_icon(IconId::Check, {row.right() - 16.f, row.y + 12.f, 12.f, 12.f}, th.accent);
+                hits.push_back({BoardHit::Kind::OrchPickTarget, row, studio.open_picker_slot + "\n" + sp});
+            }
+        }
+        r.pop_clip();
+    }
 }
 
 // ---- Pull Requests -------------------------------------------------------
@@ -2875,8 +3652,10 @@ void RoutesView::render(IRenderer& r, Rect bounds) {
         impl_->board_content_h = 0.f;
     }
     // The content can shrink (runs cleaned up, another project selected).
+    const float view_hdr_h = (state.route == RouteKind::Workflows) ? kOrchHeaderHeight : kHeaderHeight;
+    const float view_bot_pad = (state.route == RouteKind::Workflows) ? 16.f : 24.f;
     impl_->board_scroll = std::clamp(impl_->board_scroll, 0.f,
-                                     std::max(0.f, impl_->board_content_h - (bounds.h - kHeaderHeight - 24.f)));
+                                     std::max(0.f, impl_->board_content_h - (bounds.h - view_hdr_h - view_bot_pad)));
 
     switch (state.route) {
         case RouteKind::Inbox:
@@ -2982,15 +3761,111 @@ bool RoutesView::handle_event(const InputEvent& ev, Rect bounds) {
         case RouteKind::PullRequests:
         case RouteKind::Plugins:
         case RouteKind::Workflows: {
-            if (state.route == RouteKind::Workflows && impl_->orch.goal_focused) {
+            if (state.route == RouteKind::Workflows && !impl_->orch.open_picker_slot.empty()) {
                 auto& st_ui = impl_->orch;
                 if (ev.type == InputEvent::Type::TextInput) {
-                    st_ui.goal_text += ev.text;
-                    st_ui.goal_marked.clear();
-                    st_ui.goal_error_hint = false;
+                    st_ui.picker_query += ev.text;
+                    st_ui.picker_marked.clear();
+                    st_ui.picker_active = 0;
+                    st_ui.picker_scroll = 0.f;
                     return true;
                 }
                 if (ev.type == InputEvent::Type::ImeMarkedText) {
+                    st_ui.picker_marked = ev.text;
+                    st_ui.picker_active = 0;
+                    st_ui.picker_scroll = 0.f;
+                    return true;
+                }
+                if (ev.type == InputEvent::Type::ImeUnmark) {
+                    st_ui.picker_marked.clear();
+                    return true;
+                }
+                if (ev.type == InputEvent::Type::Scroll && st_ui.picker_popup.contains(ev.pos)) {
+                    const float list_total = std::max(36.f, static_cast<float>(st_ui.picker_filtered.size()) * 36.f);
+                    const float list_h = std::max(36.f, st_ui.picker_popup.h - 59.f);
+                    st_ui.picker_scroll = std::clamp(st_ui.picker_scroll - ev.delta.y, 0.f,
+                                                     std::max(0.f, list_total - list_h));
+                    return true;
+                }
+                if (ev.type == InputEvent::Type::KeyDown) {
+                    if (ev.key == KeyCode::Escape) {
+                        st_ui.open_picker_slot.clear();
+                        st_ui.picker_query.clear();
+                        st_ui.picker_marked.clear();
+                        return true;
+                    }
+                    if (ev.key == KeyCode::Backspace && !st_ui.picker_query.empty() && st_ui.picker_marked.empty()) {
+                        size_t pos = st_ui.picker_query.size() - 1;
+                        while (pos > 0 && (static_cast<unsigned char>(st_ui.picker_query[pos]) & 0xC0) == 0x80) --pos;
+                        st_ui.picker_query.resize(pos);
+                        st_ui.picker_active = 0;
+                        st_ui.picker_scroll = 0.f;
+                        return true;
+                    }
+                    if (ev.key == KeyCode::Down && !st_ui.picker_filtered.empty()) {
+                        st_ui.picker_active = std::min(static_cast<int>(st_ui.picker_filtered.size()) - 1,
+                                                       st_ui.picker_active + 1);
+                        const float row_bot = static_cast<float>(st_ui.picker_active + 1) * 36.f;
+                        const float list_h = std::max(36.f, st_ui.picker_popup.h - 59.f);
+                        if (row_bot - st_ui.picker_scroll > list_h) st_ui.picker_scroll = row_bot - list_h;
+                        return true;
+                    }
+                    if (ev.key == KeyCode::Up && !st_ui.picker_filtered.empty()) {
+                        st_ui.picker_active = std::max(0, st_ui.picker_active - 1);
+                        const float row_top = static_cast<float>(st_ui.picker_active) * 36.f;
+                        if (row_top < st_ui.picker_scroll) st_ui.picker_scroll = row_top;
+                        return true;
+                    }
+                    if (ev.key == KeyCode::Enter && st_ui.picker_marked.empty() && !st_ui.picker_filtered.empty()) {
+                        const int idx = std::clamp(st_ui.picker_active, 0,
+                                                   static_cast<int>(st_ui.picker_filtered.size()) - 1);
+                        apply_target_to_slot(st_ui, st_ui.open_picker_slot, st_ui.picker_filtered[static_cast<size_t>(idx)]);
+                        st_ui.open_picker_slot.clear();
+                        st_ui.picker_query.clear();
+                        st_ui.picker_marked.clear();
+                        return true;
+                    }
+                    return true;
+                }
+                if (ev.type == InputEvent::Type::MouseDown && ev.button == 0) {
+                    for (auto it = impl_->board_hits.rbegin(); it != impl_->board_hits.rend(); ++it) {
+                        if (it->kind == BoardHit::Kind::OrchPickTarget && it->rect.contains(ev.pos)) {
+                            const size_t nl = it->payload.find('\n');
+                            if (nl != std::string::npos) {
+                                apply_target_to_slot(st_ui, it->payload.substr(0, nl),
+                                                     it->payload.substr(nl + 1));
+                            }
+                            st_ui.open_picker_slot.clear();
+                            st_ui.picker_query.clear();
+                            st_ui.picker_marked.clear();
+                            return true;
+                        }
+                    }
+                    if (st_ui.picker_popup.contains(ev.pos)) return true;
+                    st_ui.open_picker_slot.clear();
+                    st_ui.picker_query.clear();
+                    st_ui.picker_marked.clear();
+                    return true;
+                }
+            }
+            if (state.route == RouteKind::Workflows && impl_->orch.goal_focused) {
+                auto& st_ui = impl_->orch;
+                if (ev.type == InputEvent::Type::TextInput) {
+                    if (st_ui.goal_selected_all) {
+                        st_ui.goal_text.clear();
+                        st_ui.goal_selected_all = false;
+                    }
+                    st_ui.goal_text += ev.text;
+                    st_ui.goal_marked.clear();
+                    st_ui.goal_error_hint = false;
+                    st_ui.active_recipe_id.clear();
+                    return true;
+                }
+                if (ev.type == InputEvent::Type::ImeMarkedText) {
+                    if (st_ui.goal_selected_all) {
+                        st_ui.goal_text.clear();
+                        st_ui.goal_selected_all = false;
+                    }
                     st_ui.goal_marked = ev.text;
                     st_ui.goal_error_hint = false;
                     return true;
@@ -3002,61 +3877,79 @@ bool RoutesView::handle_event(const InputEvent& ev, Rect bounds) {
                 if (ev.type == InputEvent::Type::KeyDown) {
                     if (ev.key == KeyCode::Escape) {
                         st_ui.goal_focused = false;
+                        st_ui.goal_selected_all = false;
                         st_ui.goal_marked.clear();
                         if (state.window) state.window->discard_ime_marked_text();
                         return true;
                     }
-                    if (ev.key == KeyCode::Backspace && !st_ui.goal_text.empty() && st_ui.goal_marked.empty()) {
-                        size_t pos = st_ui.goal_text.size() - 1;
-                        while (pos > 0 && (static_cast<unsigned char>(st_ui.goal_text[pos]) & 0xC0) == 0x80) --pos;
-                        st_ui.goal_text.resize(pos);
+                    if (ev.key == KeyCode::Backspace && st_ui.goal_marked.empty()) {
+                        if (st_ui.goal_selected_all) {
+                            st_ui.goal_text.clear();
+                            st_ui.goal_selected_all = false;
+                            st_ui.active_recipe_id.clear();
+                        } else if (!st_ui.goal_text.empty()) {
+                            size_t pos = st_ui.goal_text.size() - 1;
+                            while (pos > 0 && (static_cast<unsigned char>(st_ui.goal_text[pos]) & 0xC0) == 0x80) --pos;
+                            st_ui.goal_text.resize(pos);
+                            st_ui.active_recipe_id.clear();
+                        }
                         return true;
                     }
-                    if (ev.key == KeyCode::Enter && (ev.mods.cmd || ev.mods.ctrl) && st_ui.goal_marked.empty()) {
-                        launch_from_studio(state, st_ui);
-                        return true;
-                    }
-                    if (ev.key == KeyCode::Char && ev.mods.cmd && (ev.codepoint == 'v' || ev.codepoint == 'V')) {
-                        if (state.window) {
-                            st_ui.goal_text += state.window->clipboard_get();
+                    if (ev.key == KeyCode::Enter && st_ui.goal_marked.empty()) {
+                        if (ev.mods.cmd || ev.mods.ctrl) {
+                            launch_from_studio(state, st_ui);
+                        } else {
+                            if (st_ui.goal_selected_all) {
+                                st_ui.goal_text.clear();
+                                st_ui.goal_selected_all = false;
+                            }
+                            st_ui.goal_text += '\n';
                             st_ui.goal_error_hint = false;
                         }
                         return true;
                     }
-                    return true;
-                }
-            }
-            if (state.route == RouteKind::Workflows && impl_->orch.open_stage_menu >= 0) {
-                if (ev.type == InputEvent::Type::KeyDown && ev.key == KeyCode::Escape) {
-                    impl_->orch.open_stage_menu = -1;
-                    return true;
-                }
-                if (ev.type == InputEvent::Type::MouseDown && ev.button == 0) {
-                    for (auto it = impl_->board_hits.rbegin(); it != impl_->board_hits.rend(); ++it) {
-                        if (it->kind == BoardHit::Kind::OrchPickStageHarness && it->rect.contains(ev.pos)) {
-                            const size_t colon = it->payload.find(':');
-                            if (colon != std::string::npos) {
-                                const int idx = std::atoi(it->payload.substr(0, colon).c_str());
-                                if (idx >= 0 && idx < 3) {
-                                    impl_->orch.stage_backends[static_cast<size_t>(idx)] = it->payload.substr(colon + 1);
+                    if (ev.key == KeyCode::Char && ev.mods.cmd) {
+                        if (ev.codepoint == 'a' || ev.codepoint == 'A') {
+                            st_ui.goal_selected_all = !st_ui.goal_text.empty();
+                            return true;
+                        }
+                        if (ev.codepoint == 'v' || ev.codepoint == 'V') {
+                            if (state.window) {
+                                if (st_ui.goal_selected_all) {
+                                    st_ui.goal_text.clear();
+                                    st_ui.goal_selected_all = false;
                                 }
+                                st_ui.goal_text += state.window->clipboard_get();
+                                st_ui.goal_error_hint = false;
+                                st_ui.active_recipe_id.clear();
                             }
-                            impl_->orch.open_stage_menu = -1;
+                            return true;
+                        }
+                        if ((ev.codepoint == 'c' || ev.codepoint == 'C') && st_ui.goal_selected_all) {
+                            if (state.window) state.window->clipboard_set(st_ui.goal_text);
                             return true;
                         }
                     }
-                    impl_->orch.open_stage_menu = -1;
                     return true;
                 }
             }
-            const Rect content = {bounds.x + 24.f, bounds.y + kHeaderHeight,
-                                  bounds.w - 48.f, bounds.h - kHeaderHeight - 24.f};
+            const float hdr_h = (state.route == RouteKind::Workflows) ? kOrchHeaderHeight : kHeaderHeight;
+            const float bot_pad = (state.route == RouteKind::Workflows) ? 16.f : 24.f;
+            const float col_w = (state.route == RouteKind::Workflows)
+                                    ? std::max(260.f, std::min(bounds.w - 48.f, 940.f))
+                                    : (bounds.w - 48.f);
+            const float col_x = (state.route == RouteKind::Workflows)
+                                    ? (bounds.x + (bounds.w - col_w) * 0.5f)
+                                    : (bounds.x + 24.f);
+            const Rect content = {col_x, bounds.y + hdr_h, col_w,
+                                  std::max(0.f, bounds.h - hdr_h - bot_pad)};
             const bool in_header_btns = (state.route == RouteKind::Workflows &&
                                          ev.type == InputEvent::Type::MouseDown &&
                                          ev.button == 0 && bounds.contains(ev.pos) && !content.contains(ev.pos));
             if (!content.contains(ev.pos) && !in_header_btns) {
                 if (state.route == RouteKind::Workflows && ev.type == InputEvent::Type::MouseDown) {
                     impl_->orch.goal_focused = false;
+                    impl_->orch.goal_selected_all = false;
                     impl_->orch.goal_marked.clear();
                 }
                 return false;  // scrolled-out rows are not clickable
@@ -3071,6 +3964,7 @@ bool RoutesView::handle_event(const InputEvent& ev, Rect bounds) {
                 const bool on_input = impl_->orch.goal_input_rect.contains(ev.pos);
                 if (!on_input) {
                     impl_->orch.goal_focused = false;
+                    impl_->orch.goal_selected_all = false;
                     impl_->orch.goal_marked.clear();
                     if (state.window) state.window->discard_ime_marked_text();
                 }
@@ -3083,42 +3977,82 @@ bool RoutesView::handle_event(const InputEvent& ev, Rect bounds) {
                 switch (it->kind) {
                     case BoardHit::Kind::OrchGoalInput:
                         impl_->orch.goal_focused = true;
+                        impl_->orch.goal_selected_all = false;
                         impl_->orch.goal_error_hint = false;
                         return true;
                     case BoardHit::Kind::OrchClearGoal:
                         impl_->orch.goal_text.clear();
                         impl_->orch.goal_marked.clear();
+                        impl_->orch.goal_selected_all = false;
                         impl_->orch.goal_error_hint = false;
+                        impl_->orch.active_recipe_id.clear();
                         impl_->orch.goal_focused = true;
                         return true;
                     case BoardHit::Kind::OrchApplyRecipe:
                         for (const auto& rec : kStudioRecipes) {
                             if (it->payload == rec.id) {
                                 impl_->orch.mode = rec.mode;
+                                impl_->orch.active_recipe_id = rec.id;
                                 impl_->orch.goal_text = is_ja(state) ? rec.goal_ja : rec.goal_en;
                                 impl_->orch.goal_marked.clear();
+                                impl_->orch.goal_selected_all = false;
                                 impl_->orch.goal_error_hint = false;
                                 impl_->orch.goal_focused = true;
-                                impl_->orch.open_stage_menu = -1;
+                                impl_->orch.open_picker_slot.clear();
                                 break;
                             }
                         }
                         return true;
-                    case BoardHit::Kind::OrchOpenStageMenu: {
-                        const int idx = std::atoi(it->payload.c_str());
-                        if (impl_->orch.open_stage_menu == idx) impl_->orch.open_stage_menu = -1;
-                        else impl_->orch.open_stage_menu = idx;
+                    case BoardHit::Kind::OrchOpenTargetPicker:
+                        if (impl_->orch.open_picker_slot == it->payload) {
+                            impl_->orch.open_picker_slot.clear();
+                        } else {
+                            impl_->orch.open_picker_slot = it->payload;
+                            impl_->orch.picker_query.clear();
+                            impl_->orch.picker_marked.clear();
+                            impl_->orch.picker_scroll = 0.f;
+                            impl_->orch.picker_active = 0;
+                        }
+                        return true;
+                    case BoardHit::Kind::OrchPickTarget: {
+                        const size_t nl = it->payload.find('\n');
+                        if (nl != std::string::npos) {
+                            apply_target_to_slot(impl_->orch, it->payload.substr(0, nl),
+                                                 it->payload.substr(nl + 1));
+                        }
+                        impl_->orch.open_picker_slot.clear();
+                        impl_->orch.picker_query.clear();
+                        impl_->orch.picker_marked.clear();
                         return true;
                     }
+                    case BoardHit::Kind::OrchRemoveFanoutSlot: {
+                        const int idx = std::atoi(it->payload.c_str());
+                        if (impl_->orch.fanout_specs.size() > 2 && idx >= 0 &&
+                            idx < static_cast<int>(impl_->orch.fanout_specs.size())) {
+                            impl_->orch.fanout_specs.erase(impl_->orch.fanout_specs.begin() + idx);
+                        }
+                        return true;
+                    }
+                    case BoardHit::Kind::OrchSyncFromChat:
+                        sync_studio_from_config(impl_->orch, state.cfg, false);
+                        state.push_toast(tr(state, "Synced from Chat", "チャット設定を反映しました"),
+                                         orch_target_title(state.cfg, impl_->orch.stage_specs[0], is_ja(state)));
+                        return true;
+                    case BoardHit::Kind::OrchOpenStageMenu:
+                        impl_->orch.open_picker_slot = "stage:" + it->payload;
+                        impl_->orch.picker_query.clear();
+                        impl_->orch.picker_scroll = 0.f;
+                        impl_->orch.picker_active = 0;
+                        return true;
                     case BoardHit::Kind::OrchPickStageHarness: {
                         const size_t colon = it->payload.find(':');
                         if (colon != std::string::npos) {
                             const int idx = std::atoi(it->payload.substr(0, colon).c_str());
                             if (idx >= 0 && idx < 3) {
-                                impl_->orch.stage_backends[static_cast<size_t>(idx)] = it->payload.substr(colon + 1);
+                                impl_->orch.stage_specs[static_cast<size_t>(idx)] = it->payload.substr(colon + 1);
                             }
                         }
-                        impl_->orch.open_stage_menu = -1;
+                        impl_->orch.open_picker_slot.clear();
                         return true;
                     }
                     case BoardHit::Kind::OrchFilterRuns:
@@ -3130,7 +4064,7 @@ bool RoutesView::handle_event(const InputEvent& ev, Rect bounds) {
                         return true;
                     case BoardHit::Kind::OrchModeSelect:
                         impl_->orch.mode = it->payload;
-                        impl_->orch.open_stage_menu = -1;
+                        impl_->orch.open_picker_slot.clear();
                         impl_->orch.goal_error_hint = false;
                         return true;
                     case BoardHit::Kind::OrchCycleStageHarness: {
@@ -3139,22 +4073,22 @@ bool RoutesView::handle_event(const InputEvent& ev, Rect bounds) {
                             const auto avail = available_orch_harnesses(state.cfg);
                             if (!avail.empty()) {
                                 auto fit = std::find(avail.begin(), avail.end(),
-                                                     impl_->orch.stage_backends[static_cast<size_t>(idx)]);
+                                                     impl_->orch.stage_specs[static_cast<size_t>(idx)]);
                                 const size_t next = (fit == avail.end())
                                                         ? 0
                                                         : static_cast<size_t>((fit - avail.begin() + 1) % avail.size());
-                                impl_->orch.stage_backends[static_cast<size_t>(idx)] = avail[next];
+                                impl_->orch.stage_specs[static_cast<size_t>(idx)] = avail[next];
                             }
                         }
                         return true;
                     }
                     case BoardHit::Kind::OrchToggleFanoutHarness:
-                        if (impl_->orch.fanout_backends.count(it->payload) != 0) {
-                            if (impl_->orch.fanout_backends.size() > 1) {
-                                impl_->orch.fanout_backends.erase(it->payload);
+                        if (impl_->orch.subagent_helpers.count(it->payload) != 0) {
+                            if (impl_->orch.subagent_helpers.size() > 1) {
+                                impl_->orch.subagent_helpers.erase(it->payload);
                             }
                         } else {
-                            impl_->orch.fanout_backends.insert(it->payload);
+                            impl_->orch.subagent_helpers.insert(it->payload);
                         }
                         return true;
                     case BoardHit::Kind::OrchToggleSynthesize:
@@ -3162,6 +4096,9 @@ bool RoutesView::handle_event(const InputEvent& ev, Rect bounds) {
                         return true;
                     case BoardHit::Kind::OrchToggleWorktrees:
                         impl_->orch.use_worktrees = !impl_->orch.use_worktrees;
+                        return true;
+                    case BoardHit::Kind::OrchToggleWorkflowFiles:
+                        impl_->orch.workflow_files_expanded = !impl_->orch.workflow_files_expanded;
                         return true;
                     case BoardHit::Kind::OrchLaunchStudio:
                         launch_from_studio(state, impl_->orch);
@@ -3173,6 +4110,73 @@ bool RoutesView::handle_event(const InputEvent& ev, Rect bounds) {
                             impl_->orch.selected_stage_key = it->payload;
                         }
                         return true;
+                    case BoardHit::Kind::OrchOpenStageDiff: {
+                        const size_t colon = it->payload.find(':');
+                        auto orch = state.ensure_orchestrator();
+                        if (colon != std::string::npos && orch) {
+                            const std::string rid = it->payload.substr(0, colon);
+                            const std::string tid = it->payload.substr(colon + 1);
+                            if (auto run = orch->get_run(rid)) {
+                                for (const auto& t : run->tasks) {
+                                    if (t.id != tid) continue;
+                                    std::error_code ec;
+                                    if (!t.session_id.empty()) {
+                                        state.open_thread(t.session_id);
+                                        state.open_review();
+                                    } else if (!t.cwd.empty() && std::filesystem::exists(t.cwd, ec)) {
+                                        state.active_cwd = t.cwd;
+                                        state.open_review();
+                                    } else {
+                                        state.open_review();
+                                    }
+                                    return true;
+                                }
+                            }
+                        }
+                        state.open_review();
+                        return true;
+                    }
+                    case BoardHit::Kind::OrchLoadRunIntoStudio: {
+                        auto orch = state.ensure_orchestrator();
+                        if (orch) {
+                            if (auto prev = orch->get_run(it->payload)) {
+                                impl_->orch.goal_text = prev->goal;
+                                impl_->orch.goal_marked.clear();
+                                impl_->orch.goal_selected_all = false;
+                                impl_->orch.goal_error_hint = false;
+                                impl_->orch.active_recipe_id.clear();
+                                bool is_fanout = (prev->name.find("Fan-Out") != std::string::npos);
+                                for (const auto& t : prev->tasks) {
+                                    if (t.role == "candidate") is_fanout = true;
+                                }
+                                if (is_fanout) {
+                                    impl_->orch.mode = "fanout";
+                                    std::vector<std::string> specs;
+                                    bool has_synth = false;
+                                    for (const auto& t : prev->tasks) {
+                                        if (t.role == "synthesizer") {
+                                            has_synth = true;
+                                            impl_->orch.synth_spec = orch_run_spec_from_task(t);
+                                        } else {
+                                            specs.push_back(orch_run_spec_from_task(t));
+                                        }
+                                    }
+                                    if (!specs.empty()) impl_->orch.fanout_specs = std::move(specs);
+                                    impl_->orch.include_synthesizer = has_synth;
+                                } else {
+                                    impl_->orch.mode = "pipeline";
+                                    for (size_t i = 0; i < prev->tasks.size() && i < 3; ++i) {
+                                        impl_->orch.stage_specs[i] = orch_run_spec_from_task(prev->tasks[i]);
+                                    }
+                                }
+                                impl_->board_scroll = 0.f;
+                                impl_->orch.goal_focused = true;
+                                state.push_toast(tr(state, "Loaded run into Studio", "設定をフォームに読み込みました"),
+                                                 prev->goal.substr(0, 80));
+                            }
+                        }
+                        return true;
+                    }
                     case BoardHit::Kind::OrchRetryRun: {
                         auto orch = state.ensure_orchestrator();
                         if (orch) {
@@ -3186,13 +4190,23 @@ bool RoutesView::handle_event(const InputEvent& ev, Rect bounds) {
                                                      : IsolationMode::SharedCwd;
                                 if (prev->name.find("Fan-Out") != std::string::npos) {
                                     std::vector<std::pair<std::string, std::string>> pairs;
+                                    std::pair<std::string, std::string> synth_target;
+                                    bool has_synth = false;
                                     for (const auto& t : prev->tasks) {
-                                        if (t.role == "synthesizer") continue;
+                                        if (t.role == "synthesizer") {
+                                            has_synth = true;
+                                            synth_target = {t.backend.empty() ? "native" : t.backend, t.model};
+                                            continue;
+                                        }
                                         pairs.emplace_back(t.backend.empty() ? "native" : t.backend, t.model);
+                                    }
+                                    if (!has_synth) {
+                                        const auto srt = resolve_orch_target(state.cfg, impl_->orch.synth_spec);
+                                        synth_target = {srt.backend, srt.model};
                                     }
                                     plan = OrchestrationPlan::make_fanout(
                                         plan.repo_cwd, plan.goal, std::move(pairs), plan.isolation,
-                                        impl_->orch.include_synthesizer);
+                                        has_synth || impl_->orch.include_synthesizer, synth_target);
                                 } else {
                                     std::array<std::pair<std::string, std::string>, 3> targets = {
                                         std::make_pair(std::string("native"), state.cfg.thread_model()),
@@ -3246,9 +4260,16 @@ bool RoutesView::handle_event(const InputEvent& ev, Rect bounds) {
                             if (auto file = state.window->open_file_dialog()) {
                                 auto wf = load_workflow_file(*file);
                                 if (wf.ok) {
-                                    state.push_toast("Workflow loaded", wf.value().name);
+                                    if (std::find(impl_->orch.pinned_workflow_files.begin(),
+                                                  impl_->orch.pinned_workflow_files.end(),
+                                                  *file) == impl_->orch.pinned_workflow_files.end()) {
+                                        impl_->orch.pinned_workflow_files.push_back(*file);
+                                    }
+                                    impl_->orch.workflow_files_expanded = true;
+                                    state.push_toast(tr(state, "Workflow loaded", "ワークフローを読み込みました"),
+                                                     wf.value().name);
                                 } else {
-                                    state.push_toast("Invalid workflow", wf.err, true);
+                                    state.push_toast(tr(state, "Invalid workflow", "不正なワークフロー"), wf.err, true);
                                 }
                             }
                         }
@@ -3273,13 +4294,14 @@ bool RoutesView::handle_event(const InputEvent& ev, Rect bounds) {
                         return true;
                     case BoardHit::Kind::CopyText:
                         if (state.window) state.window->clipboard_set(it->payload);
-                        state.push_toast("Copied to clipboard", it->payload.substr(0, 200));
+                        state.push_toast(tr(state, "Copied to clipboard", "コピーしました"),
+                                         it->payload.substr(0, 200));
                         return true;
                     case BoardHit::Kind::OrchCancelRun: {
                         auto orch = state.ensure_orchestrator();
                         if (orch) {
                             orch->cancel_run(it->payload);
-                            state.push_toast("Orchestration cancelled", it->payload);
+                            state.push_toast(tr(state, "Orchestration cancelled", "実行を停止しました"), it->payload);
                         }
                         return true;
                     }
@@ -3287,8 +4309,12 @@ bool RoutesView::handle_event(const InputEvent& ev, Rect bounds) {
                         auto orch = state.ensure_orchestrator();
                         if (orch) {
                             auto res = orch->cleanup_run_worktrees(it->payload, true);
-                            if (res) state.push_toast("Worktrees cleaned up", it->payload);
-                            else state.push_toast("Cleanup notice", res.err, true);
+                            if (res) {
+                                impl_->orch.cleaned_worktree_runs.insert(it->payload);
+                                state.push_toast(tr(state, "Worktrees removed", "Worktree を削除しました"), it->payload);
+                            } else {
+                                state.push_toast(tr(state, "Cleanup notice", "削除時の通知"), res.err, true);
+                            }
                         }
                         return true;
                     }

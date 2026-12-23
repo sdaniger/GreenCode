@@ -16984,7 +16984,7 @@ TEST(cross_harness_subagent_cards_and_orchestration_studio) {
     mock.clear_frame();
     rv.render(mock, bounds);
     ASSERT_TRUE(mock.has_text_containing("Pipeline"));
-    ASSERT_TRUE(mock.has_text_containing("Parallel Fan-Out"));
+    ASSERT_TRUE(mock.has_text_containing("Compare in Parallel"));
     ASSERT_TRUE(mock.has_text_containing("Subagent Chat"));
     ASSERT_TRUE(mock.has_text_containing("Refactor router"));
     ASSERT_TRUE(mock.has_text_containing("auth expired"));
@@ -17105,20 +17105,41 @@ TEST(orchestration_studio_guided_ui_and_screen_tab) {
     cb.available = true;
     cb.enabled = true;
     cfg.backends.push_back(cb);
+    cfg.discovered_backend_models["codex"] = {"gpt-5.4"};
+    BackendCfg cl;
+    cl.name = "claude";
+    cl.available = true;
+    cl.enabled = true;
+    cfg.backends.push_back(cl);
+    cfg.discovered_backend_models["claude"] = {"claude-opus-5-6", "claude-haiku-5-5"};
+    cfg.new_thread_model = "claude/claude-opus-5-6";
 
     auto orch = std::make_shared<Orchestrator>(
         cfg, store, [](const OrchestrationTaskSpec& spec, const std::filesystem::path&,
                        const std::string&, const std::atomic<bool>&) {
+            if (spec.id == "plan") {
+                return Result<std::string>::failure(
+                    "Mistral API key not configured (set MISTRAL_API_KEY)");
+            }
             if (spec.role == "candidate") return Result<std::string>::success("candidate out");
             return Result<std::string>::success("done");
         });
     std::vector<std::pair<std::string, std::string>> fan_pairs = {
-        {"codex", ""}, {"claude", ""}, {"vibe", ""}, {"native", cfg.thread_model()},
+        {"codex", "gpt-5.4"}, {"claude", "claude-opus-5-6"},
     };
     auto fan = OrchestrationPlan::make_fanout(
-        home.dir, "Compare architecture options", fan_pairs, IsolationMode::SharedCwd, true);
+        home.dir, "Compare architecture options", fan_pairs, IsolationMode::SharedCwd, true,
+        {"claude", "claude-opus-5-6"});
     auto fan_res = orch->run_sync(fan);
     ASSERT_TRUE(fan_res.ok);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    auto fail_pipe = OrchestrationPlan::make_pipeline_with_backends(
+        home.dir, "Migrate scheduler storage",
+        {"native", "mistral/mistral-5-0-flash"}, {"claude", "claude-haiku-5-5"},
+        {"codex", "gpt-5.4"}, IsolationMode::SharedCwd);
+    auto fail_res = orch->run_sync(fail_pipe);
+    ASSERT_TRUE(fail_res.ok);
 
     ui::AppState st(cfg, store, nullptr);
     st.active_cwd = home.dir;
@@ -17127,23 +17148,81 @@ TEST(orchestration_studio_guided_ui_and_screen_tab) {
 
     MockUiRenderer mock;
     ui::RoutesView rv(st);
-    const ui::Rect bounds{0.f, 0.f, 920.f, 820.f};
+    const ui::Rect bounds{0.f, 0.f, 920.f, 980.f};
 
-    // EN guided studio + wrapped fan-out run card
+    auto click_at = [&](ui::Point p) {
+        ui::InputEvent ev;
+        ev.type = ui::InputEvent::Type::MouseDown;
+        ev.button = 0;
+        ev.pos = p;
+        return rv.handle_event(ev, bounds);
+    };
+
+    // EN redesigned studio + humanized model labels + workspace pill
     mock.clear_frame();
     rv.render(mock, bounds);
-    ASSERT_TRUE(mock.has_text_containing("1. CHOOSE MODE"));
-    ASSERT_TRUE(mock.has_text_containing("2. WHAT SHOULD THE AGENTS DO?"));
-    ASSERT_TRUE(mock.has_text_containing("3. ASSIGN HARNESSES"));
+    ASSERT_TRUE(mock.has_text_containing("1. Choose how agents work"));
+    ASSERT_TRUE(mock.has_text_containing("2. Describe the task"));
+    ASSERT_TRUE(mock.has_text_containing("3. Assign agents & models"));
+    ASSERT_TRUE(mock.has_text_containing("Compare in Parallel"));
+    ASSERT_TRUE(mock.has_text_containing("Subagent Chat"));
     ASSERT_TRUE(mock.has_text_containing("Fix a bug"));
     ASSERT_TRUE(mock.has_text_containing("Compare architecture options"));
+    ASSERT_TRUE(mock.has_text_containing("Claude Opus 5.6"));
+    ASSERT_TRUE(mock.has_text_containing("GPT 5.4"));
+    ASSERT_TRUE(mock.has_text_containing("Migrate scheduler storage"));
+    ASSERT_TRUE(mock.has_text_containing("Inspect"));
+
+    // Clicking a stage card opens the searchable target picker popover.
+    auto plan_box = mock.box_of("1 · Plan");
+    ASSERT_TRUE(plan_box.has_value());
+    ASSERT_TRUE(click_at({plan_box->x + 12.f, plan_box->y + 12.f}));
+    mock.clear_frame();
+    rv.render(mock, bounds);
+    ASSERT_TRUE(mock.has_text_containing("Type to search models or agents..."));
+
+    ui::InputEvent type_ev;
+    type_ev.type = ui::InputEvent::Type::TextInput;
+    type_ev.text = "gpt-5.4";
+    ASSERT_TRUE(rv.handle_event(type_ev, bounds));
+    mock.clear_frame();
+    rv.render(mock, bounds);
+    ASSERT_TRUE(mock.has_text_containing("GPT 5.4"));
+
+    ui::InputEvent enter_ev;
+    enter_ev.type = ui::InputEvent::Type::KeyDown;
+    enter_ev.key = ui::KeyCode::Enter;
+    ASSERT_TRUE(rv.handle_event(enter_ev, bounds));
+    mock.clear_frame();
+    rv.render(mock, bounds);
+    ASSERT_FALSE(mock.has_text_containing("Type to search models or agents..."));
+
+    // Clicking Load on the failed run loads its goal back into the studio textarea.
+    auto load_box = mock.box_of("Load");
+    ASSERT_TRUE(load_box.has_value());
+    ASSERT_TRUE(click_at({load_box->x + load_box->w * 0.5f, load_box->y + load_box->h * 0.5f}));
+    mock.clear_frame();
+    rv.render(mock, bounds);
+    ASSERT_TRUE(mock.has_text_containing("Migrate scheduler storage"));
+
+    // Clicking the failure preview bar opens the inline drawer with Open Providers ->.
+    auto insp_box = mock.box_of("Plan: Mistral API key not configured (set MISTRAL_API_KEY)");
+    ASSERT_TRUE(insp_box.has_value());
+    ASSERT_TRUE(click_at({insp_box->x + 16.f, insp_box->y + insp_box->h * 0.5f}));
+    mock.clear_frame();
+    rv.render(mock, bounds);
+    ASSERT_TRUE(mock.has_text_containing("Mistral API key not configured"));
+    ASSERT_TRUE(mock.has_text_containing("Open Providers →"));
 
     // JA localization
     st.cfg.ui_language = "ja";
     mock.clear_frame();
     rv.render(mock, bounds);
-    ASSERT_TRUE(mock.has_text_containing("1. モードを選択"));
+    ASSERT_TRUE(mock.has_text_containing("1. 進め方を選ぶ"));
+    ASSERT_TRUE(mock.has_text_containing("並列で比較"));
+    ASSERT_TRUE(mock.has_text_containing("チャットで委譲"));
     ASSERT_TRUE(mock.has_text_containing("バグ修正"));
+    ASSERT_TRUE(mock.has_text_containing("プロバイダ設定 →"));
 
     // RightTab::Screen renders cleanly in EN and JA
     ui::InspectorDock dock(st);
@@ -17160,6 +17239,71 @@ TEST(orchestration_studio_guided_ui_and_screen_tab) {
     ASSERT_TRUE(mock.has_text_containing("コンピュータ画面"));
 
     (void)orch->clear_finished_runs();
+}
+
+TEST(orchestrator_pipeline_worktree_sharing_and_model_normalization) {
+    TestHomeGuard home("gc_orch_wt_share");
+    const std::filesystem::path repo = home.dir / "repo";
+    std::filesystem::create_directories(repo);
+    auto run_git = [&](const std::vector<std::string>& args) {
+        auto r = git::run_command(repo, args, 15);
+        ASSERT_EQ(r.exit_code, 0);
+    };
+    run_git({"git", "init", "-b", "main"});
+    run_git({"git", "config", "user.email", "test@example.invalid"});
+    run_git({"git", "config", "user.name", "Test"});
+    write_file(repo / "README.md", "hello\n");
+    run_git({"git", "add", "."});
+    run_git({"git", "commit", "-m", "init"});
+    const auto repo_canon = std::filesystem::canonical(repo);
+
+    auto store = std::make_shared<SessionStore>(2);
+    Config cfg = Config::defaults();
+    std::mutex mu;
+    std::map<std::string, std::filesystem::path> seen_cwd;
+    std::map<std::string, std::string> seen_effort;
+
+    Orchestrator orch(
+        cfg, store, [&](const OrchestrationTaskSpec& spec, const std::filesystem::path& cwd,
+                        const std::string&, const std::atomic<bool>&) {
+            std::lock_guard<std::mutex> lk(mu);
+            seen_cwd[spec.id] = std::filesystem::canonical(cwd);
+            seen_effort[spec.id] = spec.effort;
+            return Result<std::string>::success("ok:" + spec.id);
+        });
+
+    auto pipe = OrchestrationPlan::make_pipeline_with_backends(
+        repo_canon, "Fix restore",
+        {"claude", "claude-opus-5-6"},
+        {"claude", "claude-haiku-5-5"},
+        {"codex", "gpt-5.4"},
+        IsolationMode::PerTaskWorktree);
+    pipe.tasks[1].effort = "medium";
+
+    auto res = orch.run_sync(pipe);
+    ASSERT_OK(res);
+    const auto& run = res.value();
+    ASSERT_EQ(run.status, TaskStatus::Completed);
+    ASSERT_EQ(run.tasks.size(), size_t{3});
+
+    // Plan stays in repo root (no useless worktree branch).
+    ASSERT_EQ(seen_cwd["plan"], repo_canon);
+    ASSERT_TRUE(run.tasks[0].branch.empty());
+
+    // Implement runs in an isolated worktree.
+    ASSERT_TRUE(seen_cwd["implement"] != repo_canon);
+    ASSERT_FALSE(run.tasks[1].branch.empty());
+    ASSERT_EQ(seen_effort["implement"], std::string("medium"));
+
+    // Review shares Implement's exact worktree & branch.
+    ASSERT_EQ(seen_cwd["review"], seen_cwd["implement"]);
+    ASSERT_EQ(run.tasks[2].branch, run.tasks[1].branch);
+
+    // Cleanup succeeds both first time and on repeat (deduplicated + missing-safe).
+    ASSERT_OK(orch.cleanup_run_worktrees(run.run_id, true));
+    ASSERT_OK(orch.cleanup_run_worktrees(run.run_id, true));
+    ASSERT_FALSE(std::filesystem::exists(seen_cwd["implement"]));
+    (void)orch.clear_finished_runs();
 }
 
 // ---------------------------------------------------------------------------
