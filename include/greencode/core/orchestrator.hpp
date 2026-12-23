@@ -49,6 +49,7 @@ struct OrchestrationTaskSpec {
     std::vector<std::string> depends_on;
     int max_retries = 0;
     int timeout_sec = 0;  // 0 = no timeout
+    std::string effort;   // optional reasoning effort override
 };
 
 struct OrchestrationPlan {

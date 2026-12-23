@@ -406,7 +406,14 @@ Result<std::string> Orchestrator::run_default_task(
     std::string backend = spec.backend.empty() ? "native" : spec.backend;
     // An agent without a model runs its own default; task_cfg.model names a native one.
     std::string model = spec.model.empty() && backend == "native" ? task_cfg.model : spec.model;
+    if (backend == "native" && !model.empty()) {
+        if (auto bs = task_cfg.backend_spec(model)) {
+            backend = bs->first;
+            model = bs->second;
+        }
+    }
     if (backend == "native") task_cfg.model = model;
+    if (!spec.effort.empty()) task_cfg.effort = spec.effort;
     task_cfg.mode = spec.mode;
 
     SessionMeta meta = SessionMeta::create_new(cwd, model, backend);
@@ -500,6 +507,7 @@ Result<OrchestrationRun> Orchestrator::run_sync(
     std::map<std::string, std::string> outputs;
     size_t active_workers = 0;
     std::vector<std::thread> worker_threads;
+    std::vector<std::filesystem::path> created_worktrees;
 
     auto is_cancelled = [&]() -> bool {
         return external_cancel && external_cancel->load(std::memory_order_acquire);
@@ -584,31 +592,68 @@ Result<OrchestrationRun> Orchestrator::run_sync(
             worker_threads.emplace_back([&, idx]() {
                 const auto& spec = plan.tasks[idx];
                 std::filesystem::path task_cwd = plan.repo_cwd;
-                std::string created_branch;
-                std::filesystem::path created_wt;
 
-                // Create isolated git worktree when requested and not read-only
-                if (use_worktrees && spec.mode != PermissionMode::ReadOnly) {
+                // Create isolated git worktree for mutating tasks; share a single upstream
+                // worktree with downstream read-only/plan tasks so reviewers inspect real edits.
+                const bool can_isolate_write =
+                    (spec.mode != PermissionMode::ReadOnly && spec.mode != PermissionMode::Plan);
+                if (use_worktrees && can_isolate_write) {
                     git::WorktreeCreateOptions wopts;
                     wopts.branch = "gc/" + run.run_id + "/" + spec.id;
                     wopts.base_ref = "HEAD";
                     auto wt = git::create_worktree_ex(plan.repo_cwd, wopts);
                     if (wt) {
                         task_cwd = wt.value().path;
-                        created_wt = wt.value().path;
-                        created_branch = wt.value().branch;
                         std::lock_guard<std::mutex> sl(sched_mu);
                         run.tasks[idx].cwd = task_cwd;
-                        run.tasks[idx].branch = created_branch;
+                        run.tasks[idx].branch = wt.value().branch;
+                        created_worktrees.push_back(task_cwd);
+                    }
+                } else if (use_worktrees && !can_isolate_write && !spec.depends_on.empty()) {
+                    std::set<std::pair<std::filesystem::path, std::string>> upstream_wts;
+                    {
+                        std::lock_guard<std::mutex> sl(sched_mu);
+                        for (const auto& dep_id : spec.depends_on) {
+                            const auto dit = id_to_idx.find(dep_id);
+                            if (dit == id_to_idx.end()) continue;
+                            const auto& dep = run.tasks[dit->second];
+                            if (!dep.branch.empty() && !dep.cwd.empty() && dep.cwd != plan.repo_cwd) {
+                                upstream_wts.emplace(dep.cwd, dep.branch);
+                            }
+                        }
+                        if (upstream_wts.size() == 1) {
+                            const auto& [wt_cwd, wt_branch] = *upstream_wts.begin();
+                            task_cwd = wt_cwd;
+                            run.tasks[idx].cwd = wt_cwd;
+                            run.tasks[idx].branch = wt_branch;
+                        }
                     }
                 }
 
                 std::map<std::string, std::string> outs_copy;
+                std::string candidate_ws_note;
                 {
                     std::lock_guard<std::mutex> sl(sched_mu);
                     outs_copy = outputs;
+                    if (spec.role == "synthesizer" && !spec.depends_on.empty()) {
+                        std::ostringstream ws;
+                        for (const auto& dep_id : spec.depends_on) {
+                            const auto dit = id_to_idx.find(dep_id);
+                            if (dit == id_to_idx.end()) continue;
+                            const auto& dep = run.tasks[dit->second];
+                            if (!dep.branch.empty() && !dep.cwd.empty() && dep.cwd != plan.repo_cwd) {
+                                ws << "- " << dep.title << ": branch `" << dep.branch
+                                   << "` at `" << dep.cwd.string() << "`\n";
+                            }
+                        }
+                        const std::string built = ws.str();
+                        if (!built.empty()) {
+                            candidate_ws_note = "\n\nCandidate workspaces:\n" + built;
+                        }
+                    }
                 }
                 std::string resolved_prompt = interpolate_prompt(spec.prompt, plan.goal, outs_copy);
+                if (!candidate_ws_note.empty()) resolved_prompt += candidate_ws_note;
 
                 std::atomic<bool> local_cancel{false};
                 const std::atomic<bool>& cflag = external_cancel ? *external_cancel : local_cancel;
@@ -638,10 +683,6 @@ Result<OrchestrationRun> Orchestrator::run_sync(
                     if (res.ok) break;
                 }
 
-                if (plan.auto_cleanup_worktrees && !created_wt.empty()) {
-                    (void)git::remove_worktree(plan.repo_cwd, created_wt, true);
-                }
-
                 {
                     std::lock_guard<std::mutex> sl(sched_mu);
                     auto& ts = run.tasks[idx];
@@ -669,6 +710,17 @@ Result<OrchestrationRun> Orchestrator::run_sync(
 
     for (auto& th : worker_threads) {
         if (th.joinable()) th.join();
+    }
+
+    if (plan.auto_cleanup_worktrees && !created_worktrees.empty()) {
+        std::set<std::filesystem::path> unique_wts(created_worktrees.begin(), created_worktrees.end());
+        for (const auto& wt_path : unique_wts) {
+            std::error_code ec;
+            if (std::filesystem::exists(wt_path, ec)) {
+                (void)git::remove_worktree(plan.repo_cwd, wt_path, true);
+            }
+        }
+        (void)git::prune_worktrees(plan.repo_cwd);
     }
 
     // Finalize overall run status
@@ -765,9 +817,13 @@ size_t Orchestrator::clear_finished_runs() {
 Result<void> Orchestrator::cleanup_run_worktrees(std::string_view run_id, bool force) {
     std::optional<OrchestrationRun> run = get_run(run_id);
     if (!run) return Result<void>::failure("Orchestration run not found");
+    std::set<std::filesystem::path> seen;
     std::string last_err;
     for (const auto& t : run->tasks) {
         if (!t.branch.empty() && !t.cwd.empty() && t.cwd != run->repo_cwd) {
+            if (!seen.insert(t.cwd).second) continue;
+            std::error_code ec;
+            if (!std::filesystem::exists(t.cwd, ec)) continue;
             auto r = git::remove_worktree(run->repo_cwd, t.cwd, force);
             if (!r) last_err = r.err;
         }
