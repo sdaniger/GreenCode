@@ -116,7 +116,9 @@ Json build_content_blocks(const Message& msg, bool is_last) {
     return content;
 }
 
-Json build_request_body(const CompletionRequest& req) {
+}  // namespace
+
+Json build_anthropic_request_body(const CompletionRequest& req) {
     Json body = Json::object();
     body["model"] = req.model;
     body["max_tokens"] = static_cast<int64_t>(req.max_tokens);
@@ -167,11 +169,18 @@ Json build_request_body(const CompletionRequest& req) {
 
     if (!req.tools.empty()) {
         Json tools = Json::array();
-        for (const auto& t : req.tools) {
+        for (size_t i = 0; i < req.tools.size(); ++i) {
+            const auto& t = req.tools[i];
             Json tj = Json::object();
             tj["name"] = t.name;
             tj["description"] = t.description;
             tj["input_schema"] = t.schema;
+            if (i + 1 == req.tools.size()) {
+                // Cache breakpoint on the final tool keeps tool schemas cached across system/turn edits.
+                Json cc = Json::object();
+                cc["type"] = "ephemeral";
+                tj["cache_control"] = std::move(cc);
+            }
             tools.push_back(std::move(tj));
         }
         body["tools"] = std::move(tools);
@@ -179,6 +188,8 @@ Json build_request_body(const CompletionRequest& req) {
 
     return body;
 }
+
+namespace {
 
 struct AnthropicStreamState {
     CompletionReply reply;
@@ -336,7 +347,7 @@ public:
         }
 
         const std::string url = anthropic_url(cfg_.base_url);
-        const Json body = build_request_body(req);
+        const Json body = build_anthropic_request_body(req);
         const std::string body_str = body.dump();
 
         std::map<std::string, std::string> headers = base_headers(cfg_);

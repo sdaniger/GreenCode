@@ -367,6 +367,7 @@ private:
     std::set<std::string> open_tools_;
     std::string plan_;
     std::string helper_socket_;
+    std::string sent_instructions_;
     std::string plan_id_;  // stable per turn so live updates and the final entry match
 
     std::mutex steer_mu_;
@@ -386,9 +387,14 @@ private:
         apply_effort(turn.effort, events);
 
         std::string text(turn.prompt);
-        // ACP has no system prompt.
-        if (!turn.instructions.empty())
+        // ACP has no system prompt; send <instructions> only when changed on this live session.
+        bool sending_instructions = false;
+        if (turn.instructions.empty()) {
+            sent_instructions_.clear();
+        } else if (turn.instructions != sent_instructions_) {
             text = "<instructions>\n" + std::string(turn.instructions) + "\n</instructions>\n\n" + text;
+            sending_instructions = true;
+        }
         if (fresh_ && !turn.history.empty())
             text = "Earlier conversation in this thread, for context:\n" + std::string(turn.history) +
                    "\n\nCurrent request:\n" + text;
@@ -404,6 +410,10 @@ private:
 
         while (true) {
             if (auto r = prompt_once(text, images, events, cancel_flag); !r || cancel_flag.load()) return r;
+            if (sending_instructions) {
+                sent_instructions_ = std::string(turn.instructions);
+                sending_instructions = false;
+            }
             images.clear();
             std::lock_guard<std::mutex> lk(steer_mu_);
             if (steer_queue_.empty()) return Result<void>::success();
@@ -490,6 +500,7 @@ private:
     // Reuses the live session; otherwise starts the agent and resumes `resume_id` or opens a new one.
     Result<void> ensure_session(const std::filesystem::path& cwd, std::string_view resume_id) {
         if (pid_ > 0 && !has_exited() && !session_id_.empty() && cwd == cwd_) return Result<void>::success();
+        sent_instructions_.clear();
         if (auto started = start(cwd); !started) return started;
 
         Json params = Json::object();
@@ -773,6 +784,7 @@ private:
         stdout_fd_ = stderr_fd_ = -1;
         session_id_.clear();
         cwd_.clear();
+        sent_instructions_.clear();
     }
 
     bool has_exited() {

@@ -35,6 +35,26 @@ TaskStatus task_status_from_str(std::string_view s) {
 }
 
 namespace {
+constexpr size_t kMaxInterpolatedStepBytes = 24 * 1024;
+
+std::string bound_step_output(std::string_view text, size_t max_bytes) {
+    if (text.size() <= max_bytes) return std::string(text);
+    const size_t raw_head = max_bytes * 65 / 100;
+    const size_t raw_tail = max_bytes > raw_head ? (max_bytes - raw_head) : 0;
+    size_t head_end = raw_head;
+    while (head_end > 0 && (static_cast<unsigned char>(text[head_end]) & 0xC0) == 0x80) --head_end;
+    size_t tail_start = text.size() > raw_tail ? (text.size() - raw_tail) : text.size();
+    while (tail_start < text.size() && (static_cast<unsigned char>(text[tail_start]) & 0xC0) == 0x80) ++tail_start;
+    if (tail_start <= head_end) return std::string(text.substr(0, head_end));
+    const size_t omitted = tail_start - head_end;
+    std::string out;
+    out.reserve(head_end + (text.size() - tail_start) + 96);
+    out.append(text.substr(0, head_end));
+    out += "\n\n... [" + std::to_string(omitted) + " bytes omitted from verbose output] ...\n\n";
+    out.append(text.substr(tail_start));
+    return out;
+}
+
 std::string make_orch_id(const char* prefix) {
     static std::atomic<uint64_t> seq{1};
     uint64_t n = seq.fetch_add(1, std::memory_order_relaxed);
@@ -634,7 +654,9 @@ Result<OrchestrationRun> Orchestrator::run_sync(
                 std::string candidate_ws_note;
                 {
                     std::lock_guard<std::mutex> sl(sched_mu);
-                    outs_copy = outputs;
+                    for (const auto& [step_id, val] : outputs) {
+                        outs_copy.emplace(step_id, bound_step_output(val, kMaxInterpolatedStepBytes));
+                    }
                     if (spec.role == "synthesizer" && !spec.depends_on.empty()) {
                         std::ostringstream ws;
                         for (const auto& dep_id : spec.depends_on) {

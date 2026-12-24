@@ -119,7 +119,7 @@ int cmd_config(const std::vector<std::string>& args) {
                 return 1;
             }
         }
-        static const std::set<std::string> kUnused = {"worktree.on_start", "worktree.on_exit", "old_read_previews",
+        static const std::set<std::string> kUnused = {"worktree.on_start", "worktree.on_exit",
                                                       "advisor_model", "favorite_models"};
         if (kUnused.count(args[1]) > 0 || args[1].starts_with("model_roles"))
             std::fprintf(stderr, "note: this version saves %s but does not use it\n", args[1].c_str());

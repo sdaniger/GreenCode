@@ -145,8 +145,9 @@ std::vector<fs::path> instruction_directories(const fs::path& cwd) {
 std::string build_system_prompt(const Config& cfg, const std::filesystem::path& cwd) {
     std::error_code cwd_ec;
     const fs::path absolute_cwd = cwd.empty() ? fs::current_path(cwd_ec) : cwd;
+    const bool is_subagent = cfg.raw_extra.get_int("_delegate_depth", 0) > 0;
     std::string prompt = cfg.system_prompt ? *cfg.system_prompt : base_prompt(absolute_cwd);
-    if (!cfg.system_prompt) {
+    if (!cfg.system_prompt && !is_subagent) {
         std::string harnesses = "native";
         for (const auto& b : cfg.backends) {
             if (b.available && b.enabled && !b.name.empty() && b.name != "native") {
@@ -179,7 +180,7 @@ std::string build_system_prompt(const Config& cfg, const std::filesystem::path& 
         }
     }
 
-    if (cfg.skills_enabled) {
+    if (cfg.skills_enabled && !is_subagent) {
         try {
             const auto skills = discover_skills(absolute_cwd);
             size_t count = 0;

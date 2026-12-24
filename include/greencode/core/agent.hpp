@@ -21,6 +21,16 @@ namespace greencode {
 // Hierarchical context builder (AGENTS.md, CLAUDE.md, skills, rules, git status hint).
 std::string build_system_prompt(const Config& cfg, const std::filesystem::path& cwd);
 
+// Cache-safe append-only read deduplication: if `raw_output` (>= 1 KB) matches verbatim
+// an earlier non-error `read` ToolResult for the exact same normalized (path, offset, limit),
+// returns a short pointer string instead of repeating the full bytes. Never mutates `history`.
+std::string deduplicate_unchanged_read_output(
+    const std::vector<Message>& history,
+    const std::filesystem::path& cwd,
+    const Json& read_input,
+    const std::string& raw_output,
+    const Message* current_round_results = nullptr);
+
 // A slash command handled natively by the agent core (no model call).
 struct SlashCommandInfo {
     std::string name;         // command name without the leading '/'

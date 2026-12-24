@@ -11,6 +11,8 @@
 #include <map>
 #include <sstream>
 #include <thread>
+#include <tuple>
+#include <unordered_map>
 
 namespace greencode {
 namespace {
@@ -519,6 +521,24 @@ void forward_subagent_control_event(EventQueue* parent, Event event, const std::
     }
 }
 
+std::string bound_utf8_head_tail(std::string_view text, size_t max_bytes) {
+    if (text.size() <= max_bytes) return std::string(text);
+    const size_t raw_head = max_bytes * 65 / 100;
+    const size_t raw_tail = max_bytes > raw_head ? (max_bytes - raw_head) : 0;
+    size_t head_end = raw_head;
+    while (head_end > 0 && (static_cast<unsigned char>(text[head_end]) & 0xC0) == 0x80) --head_end;
+    size_t tail_start = text.size() > raw_tail ? (text.size() - raw_tail) : text.size();
+    while (tail_start < text.size() && (static_cast<unsigned char>(text[tail_start]) & 0xC0) == 0x80) ++tail_start;
+    if (tail_start <= head_end) return std::string(text.substr(0, head_end));
+    const size_t omitted = tail_start - head_end;
+    std::string out;
+    out.reserve(head_end + (text.size() - tail_start) + 96);
+    out.append(text.substr(0, head_end));
+    out += "\n\n... [" + std::to_string(omitted) + " bytes omitted from verbose output] ...\n\n";
+    out.append(text.substr(tail_start));
+    return out;
+}
+
 ToolOutput run_subagent_call(const std::shared_ptr<DelegateState>& state, const Json& input,
                              const std::string& parent_call_id) {
     const std::string prompt = tools_internal::first_string(input, {"prompt", "task", "text"});
@@ -539,6 +559,10 @@ ToolOutput run_subagent_call(const std::shared_ptr<DelegateState>& state, const 
         target = Json::object();
         target["model"] = choice.model;
         if (!choice.effort.empty()) child_cfg.effort = choice.effort;
+    }
+    if (kind != nullptr) {
+        // Built-in coding roles never need the macOS computer-use tool schema or prompt.
+        child_cfg.computer_use = false;
     }
     std::string backend;
     std::string model;
@@ -655,6 +679,7 @@ ToolOutput run_subagent_call(const std::shared_ptr<DelegateState>& state, const 
         }
         answer = "Subagent completed without a textual response";
     }
+    answer = bound_utf8_head_tail(answer, 16 * 1024);
     emit_subagent_update(had_error ? "error" : "completed", "", step_count);
     std::string header = "[subagent harness=" + sanitize_subagent_tag(backend) +
                          " role=" + sanitize_subagent_tag(role) +
@@ -791,11 +816,72 @@ std::unique_ptr<ITool> make_spawn_subagents_tool(const std::shared_ptr<DelegateS
         });
 }
 
-std::unique_ptr<ITool> make_delegate_tool(const std::shared_ptr<DelegateState>& state) {
-    return make_spawn_subagent_tool(state, "delegate_task");
-}
-
 }  // namespace
+
+std::string deduplicate_unchanged_read_output(
+    const std::vector<Message>& history,
+    const std::filesystem::path& cwd,
+    const Json& read_input,
+    const std::string& raw_output,
+    const Message* current_round_results) {
+    constexpr size_t kMinDedupBytes = 1024;
+    if (raw_output.size() < kMinDedupBytes) return raw_output;
+
+    const std::string raw_path = tools_internal::first_string(read_input, {"path", "file_path", "file"});
+    if (raw_path.empty()) return raw_output;
+
+    auto normalize_key = [&](const Json& inp, const std::string& rp) {
+        std::filesystem::path p(rp);
+        if (!p.is_absolute() && !cwd.empty()) p = cwd / p;
+        return std::make_tuple(p.lexically_normal().generic_string(),
+                               inp.get_int("offset", 1),
+                               inp.get_int("limit", 250));
+    };
+    const auto target_key = normalize_key(read_input, raw_path);
+
+    std::unordered_map<std::string, std::tuple<std::string, int64_t, int64_t>> read_uses;
+    for (const auto& msg : history) {
+        for (const auto& blk : msg.content) {
+            if (blk.kind != Block::Kind::ToolUse || blk.name != "read" || blk.id.empty()) continue;
+            const std::string p = tools_internal::first_string(blk.input, {"path", "file_path", "file"});
+            if (p.empty()) continue;
+            read_uses.emplace(blk.id, normalize_key(blk.input, p));
+        }
+    }
+
+    auto matches_message = [&](const Message& msg) -> bool {
+        for (const auto& blk : msg.content) {
+            if (blk.kind != Block::Kind::ToolResult || blk.is_error || blk.tool_use_id.empty()) continue;
+            const auto it = read_uses.find(blk.tool_use_id);
+            if (it == read_uses.end() || it->second != target_key) continue;
+            if (blk.text == raw_output) return true;
+        }
+        return false;
+    };
+
+    bool found = false;
+    for (const auto& msg : history) {
+        if (matches_message(msg)) {
+            found = true;
+            break;
+        }
+    }
+    if (!found && current_round_results != nullptr) {
+        found = matches_message(*current_round_results);
+    }
+    if (!found) return raw_output;
+
+    int64_t line_cnt = 0;
+    for (char c : raw_output) {
+        if (c == '\n') ++line_cnt;
+    }
+    if (!raw_output.empty() && raw_output.back() != '\n') ++line_cnt;
+    const int64_t offset = std::get<1>(target_key);
+    const int64_t end_line = offset + std::max<int64_t>(1, line_cnt) - 1;
+    return "[unchanged since earlier read in this conversation — " + raw_path +
+           " lines " + std::to_string(offset) + ".." + std::to_string(end_line) +
+           " (" + std::to_string(raw_output.size()) + " bytes) is already shown verbatim above]";
+}
 
 bool is_synthetic_summary_anchor(std::string_view text) noexcept {
     constexpr std::string_view marker = "[Conversation summary]";
@@ -3159,7 +3245,6 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
             delegate_state->cancel = &cancel_flag_;
             registry->register_tool(make_spawn_subagent_tool(delegate_state, "spawn_subagent"));
             registry->register_tool(make_spawn_subagents_tool(delegate_state));
-            registry->register_tool(make_delegate_tool(delegate_state));
         }
         const std::vector<ToolDef> tool_definitions = registry->definitions(cfg);
         ToolContext tool_context{meta.cwd, &cfg, permissions.get(), &events_, meta.id, &cancel_flag_, {}};
@@ -3425,6 +3510,10 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
                     ToolContext call_ctx = tool_context;
                     call_ctx.tool_call_id = call.id;
                     ToolOutput output = registry->invoke(call.name, call.input, call_ctx);
+                    if (cfg.old_read_previews && call.name == "read" && !output.is_error) {
+                        output.content = deduplicate_unchanged_read_output(
+                            history, meta.cwd, call.input, output.content, &tool_results);
+                    }
                     Event finished;
                     finished.kind = Event::Kind::ToolEnd;
                     finished.id = call.id;

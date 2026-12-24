@@ -36,6 +36,9 @@ bool anthropic_adaptive_thinking(std::string_view model);
 // Returns 0 when effort is empty/unknown or max_tokens leaves no room.
 uint32_t anthropic_thinking_budget(std::string_view effort, uint32_t max_tokens);
 
+// Builds the Anthropic /v1/messages JSON request body (including prompt cache breakpoints).
+Json build_anthropic_request_body(const CompletionRequest& req);
+
 // Anthropic base URL without a trailing "/v1" (configs store it either way).
 std::string anthropic_root(const std::string& base);
 
