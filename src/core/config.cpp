@@ -1539,6 +1539,129 @@ void Config::set_subagent(const std::string& role, const SubagentChoice& choice)
     else subagent_models[role] = choice.model + (choice.effort.empty() ? "" : ":" + choice.effort);
 }
 
+TokenSavingPresetSummary Config::apply_token_saving_preset(
+    const std::function<bool(std::string_view provider)>& is_provider_ready) {
+    auto lower = [](std::string_view s) {
+        std::string out(s);
+        for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return out;
+    };
+    auto is_local_prov = [](std::string_view prov) {
+        return prov == "ollama" || prov == "lmstudio" || prov == "llamacpp" ||
+               prov == "vllm" || prov == "localai";
+    };
+    auto is_ready = [&](std::string_view spec) -> bool {
+        if (spec.empty()) return false;
+        if (auto bs = backend_spec(spec)) {
+            for (const auto& b : backends) {
+                if (b.name == bs->first) return b.available && b.enabled;
+            }
+            return false;
+        }
+        const size_t slash = spec.find('/');
+        if (slash == std::string_view::npos) return false;
+        const std::string_view prov = spec.substr(0, slash);
+        if (is_local_prov(prov)) return true;
+        return is_provider_ready && is_provider_ready(prov);
+    };
+    auto is_heavy = [&](std::string_view spec) -> bool {
+        const std::string lo = lower(spec);
+        for (const char* kw : {"opus", "gpt-6", "o3", "large", "pro", "max", "orchestrator"}) {
+            if (lo.find(kw) != std::string::npos) return true;
+        }
+        return false;
+    };
+
+    // Never touch the main model (`model` / `new_thread_model`), context_files, or rules_enabled.
+    orchestration = true;
+    old_read_previews = true;
+    compaction_enabled = true;
+    compaction_method = "snap";
+    if (compact_at == 0 || compact_at > 100000) compact_at = 100000;
+    if (!effort.has_value() || *effort == "high" || *effort == "xhigh" || *effort == "max") {
+        effort = "medium";
+    }
+
+    std::vector<std::string> ready;
+    for (const auto& spec : models_for_harness("all")) {
+        if (is_ready(spec)) ready.push_back(spec);
+    }
+
+    std::string main_prefix;
+    if (const size_t slash = thread_model().find('/'); slash != std::string::npos) {
+        main_prefix = thread_model().substr(0, slash + 1);
+    }
+
+    auto pick_best = [&](std::initializer_list<const char*> keywords) -> std::string {
+        if (!main_prefix.empty()) {
+            for (const char* kw : keywords) {
+                for (const auto& cand : ready) {
+                    if (cand.starts_with(main_prefix) && lower(cand).find(kw) != std::string::npos) {
+                        return cand;
+                    }
+                }
+            }
+        }
+        for (const char* kw : keywords) {
+            for (const auto& cand : ready) {
+                if (lower(cand).find(kw) != std::string::npos) return cand;
+            }
+        }
+        for (const auto& cand : ready) {
+            if (!is_heavy(cand)) return cand;
+        }
+        return {};
+    };
+
+    auto format_spec = [](const SubagentChoice& c) -> std::string {
+        if (c.model.empty()) return {};
+        return c.effort.empty() ? c.model : (c.model + ":" + c.effort);
+    };
+
+    static constexpr std::initializer_list<const char*> kBalancedCoder = {
+        "sonnet", "haiku", "mini", "flash", "luna", "neon", "devstral"};
+    static constexpr std::initializer_list<const char*> kLightFast = {
+        "haiku", "mini", "flash", "luna", "carbon", "neon", "small", "lite"};
+
+    // Keep an existing ready non-heavy implementation model (just cap high/xhigh/max effort to medium).
+    SubagentChoice task_choice = subagent_choice("task");
+    if (!task_choice.model.empty() && is_ready(task_choice.model) && !is_heavy(task_choice.model)) {
+        if (task_choice.effort.empty() || task_choice.effort == "high" ||
+            task_choice.effort == "xhigh" || task_choice.effort == "max") {
+            task_choice.effort = "medium";
+        }
+    } else {
+        std::string picked = pick_best(kBalancedCoder);
+        if (!picked.empty()) task_choice = {picked, "medium"};
+    }
+    if (!task_choice.model.empty()) set_subagent("task", task_choice);
+
+    const std::string fast = pick_best(kLightFast);
+    const std::string review_model = !fast.empty() ? fast : pick_best(kBalancedCoder);
+    SubagentChoice sonic_choice = fast.empty() ? subagent_choice("sonic") : SubagentChoice{fast, "low"};
+    SubagentChoice scout_choice = fast.empty() ? subagent_choice("scout") : SubagentChoice{fast, "low"};
+    SubagentChoice reviewer_choice =
+        review_model.empty() ? subagent_choice("reviewer") : SubagentChoice{review_model, "low"};
+
+    if (!fast.empty()) {
+        set_subagent("sonic", sonic_choice);
+        set_subagent("scout", scout_choice);
+    }
+    if (!review_model.empty()) {
+        set_subagent("reviewer", reviewer_choice);
+    }
+
+    TokenSavingPresetSummary summary;
+    summary.task_spec = format_spec(subagent_choice("task"));
+    summary.sonic_spec = format_spec(subagent_choice("sonic"));
+    summary.scout_spec = format_spec(subagent_choice("scout"));
+    summary.reviewer_spec = format_spec(subagent_choice("reviewer"));
+    summary.compact_at = compact_at;
+    summary.compaction_method = compaction_method;
+    summary.effort = effort.value_or("");
+    return summary;
+}
+
 HarnessSettings Config::effective_harness(std::string_view harness_id) const {
     std::string key = harness_id.empty() ? "native" : std::string(harness_id);
     HarnessSettings base = default_harness_settings(key);

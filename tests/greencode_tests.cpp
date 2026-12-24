@@ -17524,3 +17524,267 @@ TEST(settings_providers_tab_renders_en_and_ja) {
 
     reset_settings_ui_state();
 }
+
+// ---------------------------------------------------------------------------
+// Zero-backfire token savings & one-click token-saving preset tests
+// ---------------------------------------------------------------------------
+
+TEST(anthropic_request_body_adds_tool_cache_breakpoint) {
+    CompletionRequest req;
+    req.model = "claude-opus-5-6";
+    req.system = "You are helpful.";
+    req.messages.push_back(Message::user("hello"));
+    req.tools.push_back(ToolDef{"read", "read a file", Json::object()});
+    req.tools.push_back(ToolDef{"edit", "edit a file", Json::object()});
+
+    const Json body = provider::detail::build_anthropic_request_body(req);
+    ASSERT_TRUE(body["tools"].is_array());
+    const auto& tools_arr = body["tools"].as_array();
+    ASSERT_EQ(tools_arr.size(), size_t{2});
+    ASSERT_FALSE(tools_arr[0].contains("cache_control"));
+    ASSERT_TRUE(tools_arr[1].contains("cache_control"));
+    ASSERT_EQ(tools_arr[1]["cache_control"].get_str("type"), std::string("ephemeral"));
+    ASSERT_EQ(body["system"].as_array()[0]["cache_control"].get_str("type"), std::string("ephemeral"));
+
+    // Total cache_control markers must stay <= Anthropic's 4-breakpoint maximum.
+    std::function<int(const Json&)> count_cc = [&](const Json& j) -> int {
+        int n = 0;
+        if (j.is_object()) {
+            for (const auto& [k, v] : j.as_object()) {
+                if (k == "cache_control") ++n;
+                else n += count_cc(v);
+            }
+        } else if (j.is_array()) {
+            for (const auto& item : j.as_array()) n += count_cc(item);
+        }
+        return n;
+    };
+    ASSERT_TRUE(count_cc(body) <= 4);
+}
+
+TEST(acp_backend_deduplicates_identical_instructions_across_turns) {
+    TestHomeGuard home("gc_acp_dedup_instr");
+    const fs::path log = home.dir / "prompts.log";
+    const fs::path agent = home.dir / "fake-acp-instr.sh";
+    write_file(agent, R"(#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"initialize"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{}}}" ;;
+    *'"session/new"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"s-instr\"}}" ;;
+    *'"session/prompt"'*)
+      printf '%s\n' "$line" >> ")" + log.string() + R"("
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}" ;;
+  esac
+done
+)");
+    fs::permissions(agent, fs::perms::owner_all);
+    Config cfg = Config::defaults();
+    BackendCfg b;
+    b.name = "fake-instr";
+    b.protocol = ExternalProtocol::Acp;
+    b.available = b.enabled = true;
+    b.command = {agent.string()};
+    cfg.backends.push_back(b);
+
+    auto backend = ProviderRegistry::create_external_backend(cfg, "fake-instr");
+    ASSERT_OK(backend);
+
+    Result<void> st;
+    BackendTurn turn;
+    turn.cwd = home.dir;
+    turn.instructions = "Orchestration mode is on.";
+    turn.prompt = "first";
+    (void)run_acp_turn(*backend.value(), turn, st);
+    ASSERT_OK(st);
+
+    // Same instructions on the same live session must NOT be repeated.
+    turn.prompt = "second";
+    (void)run_acp_turn(*backend.value(), turn, st);
+    ASSERT_OK(st);
+
+    // Turning instructions off clears the remembered value; turning them back on re-sends them.
+    turn.instructions = "";
+    turn.prompt = "third";
+    (void)run_acp_turn(*backend.value(), turn, st);
+    ASSERT_OK(st);
+
+    turn.instructions = "Orchestration mode is on.";
+    turn.prompt = "fourth";
+    (void)run_acp_turn(*backend.value(), turn, st);
+    ASSERT_OK(st);
+
+    std::vector<std::string> lines;
+    std::istringstream iss(read_file(log));
+    std::string ln;
+    while (std::getline(iss, ln)) lines.push_back(ln);
+    ASSERT_EQ(lines.size(), size_t{4});
+    ASSERT_TRUE(lines[0].find("<instructions>") != std::string::npos);
+    ASSERT_TRUE(lines[1].find("<instructions>") == std::string::npos);
+    ASSERT_TRUE(lines[2].find("<instructions>") == std::string::npos);
+    ASSERT_TRUE(lines[3].find("<instructions>") != std::string::npos);
+}
+
+TEST(subagent_system_prompt_skips_delegation_and_skills_but_keeps_project_rules) {
+    TestHomeGuard home("gc_subagent_sys_prompt");
+    const fs::path project = home.dir / "proj";
+    fs::create_directories(project / ".greencode" / "rules");
+    fs::create_directories(project / ".agents" / "skills" / "demo");
+    write_file(project / "AGENTS.md", "Keep error handling strict.\n");
+    write_file(project / ".greencode" / "rules" / "style.md", "Use 4-space indentation.\n");
+    write_file(project / ".agents" / "skills" / "demo" / "SKILL.md",
+               "---\nname: demo\ndescription: Demo top-level skill\n---\nBody\n");
+
+    Config cfg = Config::defaults();
+    cfg.context_files = true;
+    cfg.rules_enabled = true;
+    cfg.skills_enabled = true;
+    cfg.raw_extra["_delegate_depth"] = int64_t{0};
+
+    const std::string parent_sys = build_system_prompt(cfg, project);
+    ASSERT_TRUE(parent_sys.find("Keep error handling strict.") != std::string::npos);
+    ASSERT_TRUE(parent_sys.find("Use 4-space indentation.") != std::string::npos);
+    ASSERT_TRUE(parent_sys.find("# Skill: demo") != std::string::npos);
+    ASSERT_TRUE(parent_sys.find("spawn_subagent") != std::string::npos);
+
+    cfg.raw_extra["_delegate_depth"] = int64_t{1};
+    const std::string child_sys = build_system_prompt(cfg, project);
+    ASSERT_TRUE(child_sys.find("Keep error handling strict.") != std::string::npos);
+    ASSERT_TRUE(child_sys.find("Use 4-space indentation.") != std::string::npos);
+    ASSERT_TRUE(child_sys.find("# Skill: demo") == std::string::npos);
+    ASSERT_TRUE(child_sys.find("spawn_subagent") == std::string::npos);
+}
+
+TEST(deduplicate_unchanged_read_preserves_history_and_detects_edits) {
+    TestHomeGuard home("gc_read_dedup");
+    const std::string big_text(2048, 'x');
+    Json input = Json::object();
+    input["path"] = "src/demo.cpp";
+    input["offset"] = int64_t{10};
+    input["limit"] = int64_t{100};
+
+    Message asst;
+    asst.role = Role::Assistant;
+    asst.content.push_back(Block::make_tool_use("r1", "read", input));
+    Message res_msg;
+    res_msg.role = Role::User;
+    res_msg.content.push_back(Block::make_tool_result("r1", big_text, false));
+    std::vector<Message> history = {asst, res_msg};
+
+    // Exact match -> compact pointer, history untouched.
+    const std::string dedup = deduplicate_unchanged_read_output(history, home.dir, input, big_text);
+    ASSERT_TRUE(dedup.find("[unchanged since earlier read") != std::string::npos);
+    ASSERT_TRUE(dedup.size() < 200u);
+    ASSERT_EQ(history[1].content[0].text.size(), size_t{2048});
+
+    // Modified file content -> returns fresh full bytes.
+    std::string modified = big_text;
+    modified[5] = 'y';
+    ASSERT_EQ(deduplicate_unchanged_read_output(history, home.dir, input, modified), modified);
+
+    // Small file (< 1 KB) -> always returns full bytes.
+    const std::string small_text(400, 'z');
+    Message small_asst;
+    small_asst.role = Role::Assistant;
+    small_asst.content.push_back(Block::make_tool_use("r2", "read", input));
+    Message small_res;
+    small_res.role = Role::User;
+    small_res.content.push_back(Block::make_tool_result("r2", small_text, false));
+    std::vector<Message> small_hist = {small_asst, small_res};
+    ASSERT_EQ(deduplicate_unchanged_read_output(small_hist, home.dir, input, small_text), small_text);
+
+    // After snap compaction truncates the earlier ToolResult -> returns fresh full bytes.
+    history[1].content[0].text = "truncated...";
+    ASSERT_EQ(deduplicate_unchanged_read_output(history, home.dir, input, big_text), big_text);
+}
+
+TEST(token_saving_preset_preserves_main_model_and_configures_roles) {
+    reset_settings_ui_state();
+    TestHomeGuard home("gc_token_saving_preset");
+    Config cfg = Config::defaults();
+    BackendCfg cl;
+    cl.name = "claude";
+    cl.available = true;
+    cl.enabled = true;
+    cfg.backends.push_back(cl);
+    cfg.discovered_backend_models["claude"] = {"claude-opus-5-6", "claude-haiku-5-5"};
+    BackendCfg ag;
+    ag.name = "antigravity";
+    ag.available = true;
+    ag.enabled = true;
+    cfg.backends.push_back(ag);
+    cfg.discovered_backend_models["antigravity"] = {"claude-sonnet-5-5"};
+
+    cfg.new_thread_model = "claude/claude-opus-5-6";
+    cfg.compact_at = 250000;
+    cfg.compaction_method = "summary";
+    cfg.effort = "high";
+    cfg.old_read_previews = false;
+    cfg.context_files = true;
+    cfg.rules_enabled = true;
+    cfg.subagent_models["task"] = "antigravity/claude-sonnet-5-5";
+
+    const TokenSavingPresetSummary sum = cfg.apply_token_saving_preset([](std::string_view) { return false; });
+    ASSERT_EQ(cfg.thread_model(), std::string("claude/claude-opus-5-6"));
+    ASSERT_TRUE(cfg.orchestration);
+    ASSERT_TRUE(cfg.old_read_previews);
+    ASSERT_EQ(cfg.compaction_method, std::string("snap"));
+    ASSERT_EQ(cfg.compact_at, uint64_t{100000});
+    ASSERT_EQ(cfg.effort.value_or(""), std::string("medium"));
+    ASSERT_TRUE(cfg.context_files);
+    ASSERT_TRUE(cfg.rules_enabled);
+    ASSERT_EQ(cfg.subagent_choice("task").model, std::string("antigravity/claude-sonnet-5-5"));
+    ASSERT_EQ(cfg.subagent_choice("task").effort, std::string("medium"));
+    ASSERT_EQ(cfg.subagent_choice("sonic").model, std::string("claude/claude-haiku-5-5"));
+    ASSERT_EQ(cfg.subagent_choice("sonic").effort, std::string("low"));
+    ASSERT_EQ(cfg.subagent_choice("scout").model, std::string("claude/claude-haiku-5-5"));
+    ASSERT_EQ(cfg.subagent_choice("scout").effort, std::string("low"));
+    ASSERT_EQ(cfg.subagent_choice("reviewer").model, std::string("claude/claude-haiku-5-5"));
+    ASSERT_EQ(cfg.subagent_choice("reviewer").effort, std::string("low"));
+    ASSERT_EQ(sum.compact_at, uint64_t{100000});
+
+    // Settings -> General UI renders the new controls in EN and JA, and clicking Apply preset works.
+    Config ui_cfg = Config::defaults();
+    ui_cfg.backends = cfg.backends;
+    ui_cfg.discovered_backend_models = cfg.discovered_backend_models;
+    ui_cfg.new_thread_model = "claude/claude-opus-5-6";
+    ui_cfg.compact_at = 250000;
+    ui_cfg.compaction_method = "summary";
+    ui_cfg.effort = "high";
+    ui_cfg.old_read_previews = false;
+
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(ui_cfg, store, nullptr);
+    state.settings_tab = ui::SettingsTab::General;
+    MockUiRenderer mock;
+    const ui::Rect bounds{0.f, 0.f, 1100.f, 1200.f};
+
+    mock.clear_frame();
+    ui::render_settings_page(mock, bounds, state);
+    ASSERT_TRUE(mock.has_text_containing("Token-saving preset"));
+    ASSERT_TRUE(mock.has_text_containing("Apply preset"));
+    ASSERT_TRUE(mock.has_text_containing("Compaction method"));
+    ASSERT_TRUE(mock.has_text_containing("Deduplicate unchanged reads"));
+
+    auto btn = mock.box_of("Apply preset");
+    ASSERT_TRUE(btn.has_value());
+    ui::InputEvent click;
+    click.type = ui::InputEvent::Type::MouseDown;
+    click.button = 0;
+    click.pos = {btn->x + btn->w * 0.5f, btn->y + btn->h * 0.5f};
+    ASSERT_TRUE(ui::handle_settings_event(click, bounds, state));
+    ASSERT_EQ(state.cfg.thread_model(), std::string("claude/claude-opus-5-6"));
+    ASSERT_EQ(state.cfg.compaction_method, std::string("snap"));
+    ASSERT_EQ(state.cfg.compact_at, uint64_t{100000});
+    ASSERT_TRUE(state.cfg.old_read_previews);
+
+    state.cfg.ui_language = "ja";
+    mock.clear_frame();
+    ui::render_settings_page(mock, bounds, state);
+    ASSERT_TRUE(mock.has_text_containing("トークン節約プリセット"));
+    ASSERT_TRUE(mock.has_text_containing("節約構成を適用"));
+    ASSERT_TRUE(mock.has_text_containing("圧縮方式"));
+    ASSERT_TRUE(mock.has_text_containing("変更のない再読み込みを省略"));
+
+    reset_settings_ui_state();
+}

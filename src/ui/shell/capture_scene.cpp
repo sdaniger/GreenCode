@@ -176,6 +176,30 @@ void load_capture_scene(AppState& st, std::string_view scene) {
         st.route = RouteKind::Workflows;
         return;
     }
+    if (scene == "settings-general") {
+        auto add_backend = [&](const char* name, ExternalProtocol proto,
+                               std::initializer_list<const char*> models) {
+            BackendCfg b;
+            b.name = name;
+            b.available = true;
+            b.enabled = true;
+            b.protocol = proto;
+            st.cfg.backends.push_back(b);
+            auto& dm = st.cfg.discovered_backend_models[name];
+            for (const char* m : models) dm.emplace_back(m);
+        };
+        st.cfg.backends.clear();
+        add_backend("claude", ExternalProtocol::CliStream,
+                    {"claude-opus-5-6", "claude-sonnet-5-5", "claude-haiku-5-5"});
+        add_backend("codex", ExternalProtocol::CliStream, {"gpt-5.4", "gpt-5.4-mini"});
+        add_backend("antigravity", ExternalProtocol::Acp, {"claude-sonnet-5-5", "gemini-4-neon"});
+        st.cfg.new_thread_model = "claude/claude-opus-5-6";
+        st.cfg.orchestration = true;
+        st.cfg.subagent_models["task"] = "antigravity/claude-sonnet-5-5";
+        st.route = RouteKind::Settings;
+        st.settings_tab = SettingsTab::General;
+        return;
+    }
     if (scene == "new") return;
 
     for (const char* id : {"scene-run", "scene-review", "scene-main"}) st.open_thread(id);

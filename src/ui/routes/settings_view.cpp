@@ -630,16 +630,64 @@ void draw_follow_up_segmented(IRenderer& r, Rect row, AppState& state, float rig
     }
 }
 
+void draw_compaction_method_segmented(IRenderer& r, Rect row, AppState& state, float right) {
+    auto& th = r.theme();
+    struct Option {
+        const char* value;
+        const char* label_en;
+        const char* label_ja;
+    };
+    static constexpr Option kOptions[] = {
+        {"summary", "Summary", "要約"},
+        {"snap", "Snap", "Snap"},
+    };
+    const float h = 26.f;
+    const float gap = 4.f;
+    float widths[2];
+    float total = gap;
+    for (int i = 0; i < 2; ++i) {
+        const char* lbl = tr(state, kOptions[i].label_en, kOptions[i].label_ja);
+        widths[i] = r.measure_text(lbl, metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 20.f;
+        total += widths[i];
+    }
+    float x = right - total;
+    const float cy = row.y + row.h * 0.5f;
+    for (int i = 0; i < 2; ++i) {
+        const char* lbl = tr(state, kOptions[i].label_en, kOptions[i].label_ja);
+        Rect seg = {x, cy - h * 0.5f, widths[i], h};
+        x += widths[i] + gap;
+        const std::string value = kOptions[i].value;
+        const bool sel = state.cfg.compaction_method == value;
+        const bool hover = seg.contains(g_mouse);
+        if (sel) {
+            r.push_quad(seg, Color::mix(th.accent, th.card_bg, 0.18f), metrics::RADIUS_SM, 1.f,
+                        th.accent.with_alpha(0.7f));
+        } else if (hover) {
+            r.push_quad(seg, th.list_hover, metrics::RADIUS_SM);
+        }
+        text_centered(r, lbl, seg, metrics::TEXT_UI_XS,
+                      sel ? th.foreground : (hover ? th.text_secondary : th.text_tertiary),
+                      FontStyle::UiMedium);
+        add_hit(seg, [value](AppState& st) {
+            if (st.cfg.compaction_method == value) return;
+            st.cfg.compaction_method = value;
+            save_cfg(st);
+        });
+    }
+}
+
 // ---------------------------------------------------------------------------
 // General tab
 // ---------------------------------------------------------------------------
+
+const AuthStatus& cached_status(const std::string& prov, const Config& cfg);
 
 void render_general(IRenderer& r, Rect column, AppState& state, float& y) {
     auto& cfg = state.cfg;
 
     draw_section_header(r, y, column, tr(state, "Model", "モデル"));
     {
-        Card c = card_begin(r, column, y, 3 + static_cast<int>(subagent_roles().size()));
+        Card c = card_begin(r, column, y, 4 + static_cast<int>(subagent_roles().size()));
         draw_dropdown_row(c, r, "model", tr(state, "Default model", "メインモデル"),
                           tr(state, "For new threads", "新しいスレッドで使います"), cfg.thread_model());
         for (const SubagentRole& role : subagent_roles()) {
@@ -658,6 +706,38 @@ void render_general(IRenderer& r, Rect column, AppState& state, float& y) {
                       tr(state, "The main model plans and reviews, subagents write the code",
                          "メインが計画と確認をし、サブエージェントが実装します"), 0.f, 60.f);
         draw_toggle(r, row.right() - kCardPadX, row.y + row.h * 0.5f, cfg.orchestration);
+        row = card_row(c);
+        const char* preset_btn = tr(state, "Apply preset", "節約構成を適用");
+        const float preset_btn_w =
+            std::max(64.f, r.measure_text(preset_btn, metrics::TEXT_UI_SM, FontStyle::UiMedium).w + 24.f);
+        draw_row_text(r, row, tr(state, "Token-saving preset", "トークン節約プリセット"),
+                      tr(state, "Light helper models, 100k snap compaction, keeps main model",
+                         "メイン維持・サブエージェント軽量化・100k snap圧縮を適用"),
+                      0.f, preset_btn_w + 20.f);
+        draw_button(r, row.right() - kCardPadX, row.y + row.h * 0.5f, preset_btn, BtnKind::Secondary,
+                    [](AppState& st) {
+                        const TokenSavingPresetSummary sum = st.cfg.apply_token_saving_preset(
+                            [&](std::string_view p) {
+                                return cached_status(std::string(p), st.cfg).signed_in;
+                            });
+                        save_cfg(st);
+                        int roles_set = 0;
+                        if (!sum.task_spec.empty()) ++roles_set;
+                        if (!sum.sonic_spec.empty()) ++roles_set;
+                        if (!sum.scout_spec.empty()) ++roles_set;
+                        if (!sum.reviewer_spec.empty()) ++roles_set;
+                        const std::string detail =
+                            is_ja(st)
+                                ? ("圧縮 " + std::to_string(sum.compact_at / 1000) + "k / " +
+                                   sum.compaction_method + " · 思考 " + sum.effort + " · 役割 " +
+                                   std::to_string(roles_set) + "件")
+                                : (std::to_string(sum.compact_at / 1000) + "k " +
+                                   sum.compaction_method + " · effort " + sum.effort + " · " +
+                                   std::to_string(roles_set) + " roles");
+                        st.push_toast(
+                            tr(st, "Token-saving preset applied", "トークン節約プリセットを適用しました"),
+                            detail);
+                    });
         draw_effort_row(r, c, state, tr(state, "Reasoning effort", "思考の深さ"));
         y = c.bottom();
     }
@@ -691,7 +771,7 @@ void render_general(IRenderer& r, Rect column, AppState& state, float& y) {
 
     draw_section_header(r, y, column, "Context and tools (API models)");
     {
-        Card c = card_begin(r, column, y, 5);
+        Card c = card_begin(r, column, y, 7);
         Rect row = card_row(c, [](AppState& st) {
             st.cfg.compaction_enabled = !st.cfg.compaction_enabled;
             save_cfg(st);
@@ -705,6 +785,27 @@ void render_general(IRenderer& r, Rect column, AppState& state, float& y) {
                       0.f, 160.f);
         draw_inline_field(r, row, "compact_at", std::to_string(cfg.compact_at), "Tokens",
                           row.right() - kCardPadX, 120.f, false);
+
+        row = card_row(c);
+        const float sum_w =
+            r.measure_text(tr(state, "Summary", "要約"), metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 20.f;
+        const float snap_w =
+            r.measure_text(tr(state, "Snap", "Snap"), metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 20.f;
+        draw_row_text(r, row, tr(state, "Compaction method", "圧縮方式"),
+                      tr(state, "Snap skips an extra model call when compacting",
+                         "Snap は圧縮時の追加モデル呼び出しを省きます"),
+                      0.f, sum_w + snap_w + 24.f);
+        draw_compaction_method_segmented(r, row, state, row.right() - kCardPadX);
+
+        row = card_row(c, [](AppState& st) {
+            st.cfg.old_read_previews = !st.cfg.old_read_previews;
+            save_cfg(st);
+        });
+        draw_row_text(r, row, tr(state, "Deduplicate unchanged reads", "変更のない再読み込みを省略"),
+                      tr(state, "Skip repeating identical file reads in context without breaking cache",
+                         "キャッシュを壊さず同一ファイルの重複読み込みを省略"),
+                      0.f, 80.f);
+        draw_toggle(r, row.right() - kCardPadX, row.y + row.h * 0.5f, cfg.old_read_previews);
 
         row = card_row(c, [](AppState& st) {
             st.cfg.context_files = !st.cfg.context_files;

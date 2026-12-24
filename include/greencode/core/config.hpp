@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -81,6 +82,16 @@ struct SubagentChoice {
     std::string effort;  // one of kEffortLevels, "" = default
 };
 
+struct TokenSavingPresetSummary {
+    std::string task_spec;
+    std::string sonic_spec;
+    std::string scout_spec;
+    std::string reviewer_spec;
+    uint64_t compact_at = 0;
+    std::string compaction_method;
+    std::string effort;
+};
+
 struct Config {
     std::string model = "anthropic/claude-sonnet-5-5";
     // Picked last, when it runs an agent ("codex/gpt-..."); `model` always stays a native one.
@@ -155,6 +166,9 @@ struct Config {
     // What the role runs on: its own choice, else the one for "task".
     SubagentChoice effective_subagent(std::string_view role) const;
     void set_subagent(const std::string& role, const SubagentChoice& choice);
+    // Applies a non-destructive token-saving preset (keeps main model, AGENTS.md, and rules).
+    TokenSavingPresetSummary apply_token_saving_preset(
+        const std::function<bool(std::string_view provider)>& is_provider_ready);
     // Whether GreenCode can hand `backend` the tool that starts subagents.
     bool can_orchestrate(std::string_view backend) const;
     void detect_installed_backends();
