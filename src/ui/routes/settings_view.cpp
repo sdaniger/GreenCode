@@ -27,10 +27,11 @@ namespace greencode::ui {
 namespace {
 
 constexpr float kTabBarHeight = 40.f;
+constexpr float kSettingsHeaderH = 68.f;
 constexpr float kRowHeight = 52.f;
-constexpr float kSectionGap = 26.f;
+constexpr float kSectionGap = 24.f;
 constexpr float kCardPadX = 16.f;
-constexpr float kContentMaxW = 720.f;
+constexpr float kContentMaxW = 780.f;
 constexpr float kPagePadTop = 20.f;
 constexpr float kDividerH = 1.f;
 constexpr int kTabCount = 5;
@@ -62,9 +63,11 @@ float g_content_h[kTabCount] = {};
 Point g_mouse{-1000.f, -1000.f};
 
 // Inline editors: "max_tokens" | "compact_at" | "max_tool_calls" |
-// "update_repo" | "key:<provider>".
+// "update_repo" | "key:<provider>" | "url:<provider>" | "prov_search" |
+// "model_search" | "cp:*" | "ch:*".
 std::string g_edit_key;
 std::string g_edit_buffer;
+std::string g_edit_marked;  // IME composition preedit
 bool g_edit_fresh = false;  // select-all-on-focus: first keystroke replaces
 Rect g_edit_rect;  // the field being edited
 
@@ -73,11 +76,15 @@ std::string g_dropdown;
 Rect g_dropdown_anchor{};
 Rect g_pop_rect{};
 float g_pop_scroll = 0.f;
-std::string g_pop_query;  // typed while a dropdown is open
+std::string g_pop_query;   // typed while a dropdown is open
+std::string g_pop_marked;  // IME composition preedit inside dropdown search
+int g_pop_active = -1;     // keyboard-highlighted option index
+std::vector<std::string> g_pop_options;
 
 std::map<std::string, AuthStatus> g_auth;  // cached: Keychain lookups are slow per frame
 
 enum class ProviderFilter { All, Connected, Harnesses, Cloud, Asia, Gateways, Local, Custom };
+enum class ModelFilter { All, Favorites, Connected };
 
 struct ProviderTestResult {
     bool testing = false;
@@ -93,6 +100,8 @@ struct ProviderTestSync {
 
 ProviderFilter g_prov_filter = ProviderFilter::All;
 std::string g_prov_search;
+ModelFilter g_model_filter = ModelFilter::All;
+std::string g_model_search;
 bool g_show_add_provider = false;
 std::string g_cp_id;
 std::string g_cp_url;
@@ -117,10 +126,125 @@ const char* settings_tab_label(SettingsTab tab, const AppState& st) {
     return "";
 }
 
+IconId settings_tab_icon(SettingsTab tab) {
+    switch (tab) {
+        case SettingsTab::General: return IconId::Settings;
+        case SettingsTab::Providers: return IconId::Plugins;
+        case SettingsTab::Models: return IconId::Sparkles;
+        case SettingsTab::Permissions: return IconId::Shield;
+        case SettingsTab::Appearance: return IconId::Sun;
+    }
+    return IconId::Settings;
+}
+
+const char* settings_tab_subtitle(SettingsTab tab, const AppState& st) {
+    switch (tab) {
+        case SettingsTab::General:
+            return tr(st, "Model defaults, orchestration, context, and limits",
+                      "既定モデル、オーケストレーション、コンテキスト、制限");
+        case SettingsTab::Providers:
+            return tr(st, "Connect CLI harnesses, API keys, and local runtimes",
+                      "CLI ハーネス、API キー、ローカル実行環境を接続");
+        case SettingsTab::Models:
+            return tr(st, "Browse available models, search, and pin favorites",
+                      "利用可能なモデルを検索・お気に入り登録して既定に設定");
+        case SettingsTab::Permissions:
+            return tr(st, "Control approvals, shell sandbox, and computer use",
+                      "確認モード、シェルサンドボックス、Computer Use を管理");
+        case SettingsTab::Appearance:
+            return tr(st, "Theme mode, color palettes, glass style, and language",
+                      "モード、配色、ガラス質感、表示言語を設定");
+    }
+    return "";
+}
+
+Color glass_card_bg(const Theme& th) {
+    const bool glass_on = th.glass_style != GlassStyle::Solid;
+    const bool dark = th.variant == ThemeVariant::Dark;
+    return th.card_bg.with_alpha(glass_on ? (dark ? 0.68f : 0.86f) : 1.f);
+}
+
+std::string settings_ascii_lower(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
+std::string settings_model_brand(std::string_view spec) {
+    if (spec.empty()) return "native";
+    const size_t slash = spec.find('/');
+    if (slash == std::string_view::npos) return std::string(spec);
+    return std::string(spec.substr(0, slash));
+}
+
+Color settings_brand_color(std::string_view brand, const Theme& th) {
+    if (brand == "claude" || brand == "anthropic") return th.claude_accent;
+    if (brand == "codex" || brand == "openai") return Color::hex(0x10a37f);
+    if (brand == "antigravity" || brand == "gemini" || brand == "google") return th.blue;
+    if (brand == "vibe" || brand == "mistral") return Color::hex(0xf2612d);
+    if (brand == "opencode") return th.purple;
+    if (brand == "native" || brand == "greencode") return th.success;
+    return th.text_secondary;
+}
+
+std::string settings_humanize_model(std::string_view spec) {
+    if (spec.empty()) return {};
+    std::string_view name = spec;
+    const size_t slash = name.rfind('/');
+    if (slash != std::string_view::npos) name = name.substr(slash + 1);
+    std::string out;
+    size_t i = 0;
+    bool prev_digit = false;
+    while (i < name.size()) {
+        size_t j = i;
+        while (j < name.size() && name[j] != '-' && name[j] != '_' && name[j] != '.') ++j;
+        const std::string_view tok = name.substr(i, j - i);
+        const bool digit = !tok.empty() &&
+                           std::all_of(tok.begin(), tok.end(), [](char c) {
+                               return std::isdigit(static_cast<unsigned char>(c));
+                           });
+        if (!out.empty()) out += (digit && prev_digit) ? '.' : ' ';
+        if (digit) {
+            out.append(tok);
+        } else {
+            std::string w(tok);
+            const std::string low = settings_ascii_lower(w);
+            if (low == "gpt" || low == "llm" || low == "ai" || low == "api" || low == "ui") {
+                for (char& c : w) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            } else if (!w.empty()) {
+                w[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(w[0])));
+            }
+            out += w;
+        }
+        prev_digit = digit;
+        i = (j < name.size()) ? j + 1 : j;
+    }
+    return out.empty() ? std::string(spec) : out;
+}
+
+std::string settings_model_source_label(std::string_view spec) {
+    const std::string brand = settings_model_brand(spec);
+    if (const HarnessDef* h = find_harness(brand)) return h->label;
+    if (const ApiProviderDef* p = find_api_provider(brand)) return p->label;
+    if (brand == "native" || brand.empty()) return "Native";
+    std::string out = brand;
+    out[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(out[0])));
+    return out;
+}
+
 void cancel_edit() {
     g_edit_key.clear();
     g_edit_buffer.clear();
+    g_edit_marked.clear();
     g_edit_fresh = false;
+}
+
+void close_dropdown() {
+    g_dropdown.clear();
+    g_pop_scroll = 0.f;
+    g_pop_marked.clear();
+    g_pop_active = -1;
+    g_pop_options.clear();
 }
 
 void save_cfg(AppState& st) { st.save_and_apply_config(); }
@@ -204,42 +328,74 @@ Rect draw_toggle(IRenderer& r, float right, float cy, bool on) {
 }
 
 // Radio dot centered at `c`.
-void draw_radio(IRenderer& r, Point c, bool selected) {
+void draw_radio(IRenderer& r, Point c, bool selected, Color accent_override = Color{}) {
     auto& th = r.theme();
+    const Color ac = accent_override.a > 0.f ? accent_override : th.accent;
     r.push_quad({c.x - 8.f, c.y - 8.f, 16.f, 16.f}, Color{}, 8.f, 1.5f,
-                selected ? th.accent : th.border_heavy);
-    if (selected) r.push_quad({c.x - 4.f, c.y - 4.f, 8.f, 8.f}, th.accent, 4.f);
+                selected ? ac : th.border_heavy);
+    if (selected) r.push_quad({c.x - 4.f, c.y - 4.f, 8.f, 8.f}, ac, 4.f);
 }
 
-void draw_section_header(IRenderer& r, float& y, Rect column, std::string_view title) {
+void draw_section_header(IRenderer& r, float& y, Rect column, std::string_view title,
+                         std::string_view subtitle = {}) {
     auto& th = r.theme();
-    std::string upper(title);
-    for (char& c : upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-    r.push_text(upper, {column.x + 2.f, y}, metrics::TEXT_UI_XS, th.text_tertiary,
+    r.push_text(title, {column.x + 2.f, y}, metrics::TEXT_UI_SM, th.foreground,
                 FontStyle::UiSemiBold);
-    y += 22.f;
+    if (subtitle.empty()) {
+        y += 24.f;
+    } else {
+        r.push_clipped_text(subtitle, {column.x + 2.f, y + 18.f, column.w - 4.f, 16.f},
+                            metrics::TEXT_UI_XS, th.text_tertiary, FontStyle::Ui, true);
+        y += 38.f;
+    }
 }
 
-// A section card: one rounded rect (RADIUS_LG, card_bg, 1px border) holding
-// `count` rows separated by 1px surface_divider lines.
+// A section card: one rounded rect (RADIUS_LG, translucent glass card_bg, 1px
+// border) holding `count` rows (uniform or variable height) separated by 1px
+// surface_divider lines.
 struct Card {
     IRenderer* r;
     Rect column;
     float top;
     float row_h;
+    std::vector<float> row_heights;
+    float cur_y = 0.f;
     int index = 0;
     int count = 0;
 
+    float height_of(int i) const {
+        if (i >= 0 && static_cast<size_t>(i) < row_heights.size()) {
+            return row_heights[static_cast<size_t>(i)];
+        }
+        return row_h;
+    }
+
     float bottom() const {
-        return top + count * row_h + (count > 1 ? (count - 1) * kDividerH : 0.f);
+        if (row_heights.empty()) {
+            return top + count * row_h + (count > 1 ? (count - 1) * kDividerH : 0.f);
+        }
+        float h = 0.f;
+        for (size_t i = 0; i < row_heights.size(); ++i) {
+            if (i > 0) h += kDividerH;
+            h += row_heights[i];
+        }
+        return top + h;
     }
 };
 
 Card card_begin(IRenderer& r, Rect column, float y, int count, float row_h = kRowHeight) {
     auto& th = r.theme();
-    Card c{&r, column, y, row_h, 0, count};
-    r.push_quad({column.x, y, column.w, c.bottom() - y}, th.card_bg, metrics::RADIUS_LG, 1.f,
-                th.border);
+    Card c{&r, column, y, row_h, {}, y, 0, count};
+    r.push_quad({column.x, y, column.w, c.bottom() - y}, glass_card_bg(th), metrics::RADIUS_LG,
+                1.f, th.border);
+    return c;
+}
+
+Card card_begin_rows(IRenderer& r, Rect column, float y, std::initializer_list<float> heights) {
+    auto& th = r.theme();
+    Card c{&r, column, y, kRowHeight, heights, y, 0, static_cast<int>(heights.size())};
+    r.push_quad({column.x, y, column.w, c.bottom() - y}, glass_card_bg(th), metrics::RADIUS_LG,
+                1.f, th.border);
     return c;
 }
 
@@ -249,8 +405,9 @@ Card card_begin(IRenderer& r, Rect column, float y, int count, float row_h = kRo
 Rect card_row(Card& c, std::function<void(AppState&)> action = nullptr) {
     IRenderer& r = *c.r;
     auto& th = r.theme();
-    const float y = c.top + c.index * (c.row_h + kDividerH);
-    Rect row = {c.column.x, y, c.column.w, c.row_h};
+    const float h = c.height_of(c.index);
+    const float y = c.cur_y;
+    Rect row = {c.column.x, y, c.column.w, h};
     if (c.index > 0) {
         r.push_quad({row.x + kCardPadX, y - kDividerH, row.w - 2.f * kCardPadX, kDividerH},
                     th.surface_divider);
@@ -266,6 +423,7 @@ Rect card_row(Card& c, std::function<void(AppState&)> action = nullptr) {
         r.push_quad_radii(inner, th.list_hover, radii);
     }
     if (action) add_hit(row, std::move(action));
+    c.cur_y += h + kDividerH;
     ++c.index;
     return row;
 }
@@ -288,65 +446,116 @@ void draw_row_text(IRenderer& r, Rect row, std::string_view title, std::string_v
     }
 }
 
-// Right-aligned current value + chevron-down for dropdown rows.
-void draw_value_chevron(IRenderer& r, Rect row, std::string_view value, float right) {
-    auto& th = r.theme();
-    const bool hover = row.contains(g_mouse);
-    const Size vs = r.measure_text(value, metrics::TEXT_UI_SM, FontStyle::Ui);
-    const float chev = 16.f;
-    const float vx = right - chev - 6.f - vs.w;
-    r.push_clipped_text(value, {vx, row.y, vs.w, row.h}, metrics::TEXT_UI_SM,
-                        hover ? th.foreground : th.text_secondary, FontStyle::Ui, true);
-    r.draw_icon(IconId::ChevronDown, {right - chev, row.y + (row.h - chev) * 0.5f, chev, chev},
-                hover ? th.foreground : th.text_tertiary);
-}
-
 // Inline text field (numeric / repo spec / API key). Click to focus; Enter
 // saves, Esc cancels. `seed` is the value loaded when focus begins.
 void draw_inline_field(IRenderer& r, Rect row, const std::string& key, const std::string& seed,
-                       std::string_view placeholder, float right, float width, bool mono) {
+                       std::string_view placeholder, float right, float width, bool mono,
+                       float cy_override = -1.f) {
     auto& th = r.theme();
     const bool editing = (g_edit_key == key);
     const float h = 28.f;
-    Rect field = {right - width, row.y + (row.h - h) * 0.5f, width, h};
+    const float cy = (cy_override >= 0.f) ? cy_override : (row.y + row.h * 0.5f);
+    Rect field = {right - width, cy - h * 0.5f, width, h};
     const bool hover = field.contains(g_mouse);
     if (editing) g_edit_rect = field;
-    r.push_quad(field, th.content_bg, metrics::RADIUS_SM, 1.f,
+    r.push_quad(field, th.content_bg.with_alpha(th.glass_style != GlassStyle::Solid ? 0.72f : 1.f),
+                metrics::RADIUS_SM, 1.f,
                 editing ? th.border_focus : (hover ? th.border_heavy : th.border));
 
-    std::string shown;
-    Color fg;
-    if (editing) {
-        if (!g_edit_buffer.empty()) {
-            shown = g_edit_buffer;
-            fg = th.foreground;
-        } else {
-            shown = std::string(placeholder);
-            fg = th.text_tertiary;
-        }
-    } else {
-        shown = seed.empty() ? std::string(placeholder) : seed;
-        fg = seed.empty() ? th.text_tertiary : (hover ? th.foreground : th.text_secondary);
-    }
     const FontStyle style = mono ? FontStyle::Mono : FontStyle::Ui;
     Rect text_box = field.inset(8.f, 0.f);
-    r.push_clipped_text(shown, text_box, metrics::TEXT_UI_SM, fg, style, true);
-    if (editing && !g_edit_buffer.empty()) {
-        // Caret after the text.
-        const Size ts = r.measure_text(g_edit_buffer, metrics::TEXT_UI_SM, style);
-        const float cx = std::min(text_box.x + ts.w + 1.f, text_box.right() - 2.f);
-        r.push_quad({cx, field.y + 6.f, 1.5f, h - 12.f}, th.accent);
+    if (editing) {
+        const std::string full = g_edit_buffer + g_edit_marked;
+        if (full.empty()) {
+            r.push_clipped_text(placeholder, text_box, metrics::TEXT_UI_SM, th.text_tertiary, style, true);
+        } else {
+            if (g_edit_fresh && g_edit_marked.empty()) {
+                const float sel_w = std::min(r.measure_text(g_edit_buffer, metrics::TEXT_UI_SM, style).w + 4.f,
+                                             text_box.w);
+                r.push_quad({text_box.x - 2.f, field.y + 5.f, sel_w, h - 10.f},
+                            th.accent.with_alpha(0.22f), 3.f);
+            }
+            r.push_clipped_text(full, text_box, metrics::TEXT_UI_SM, th.foreground, style, true);
+            const float buf_w = r.measure_text(g_edit_buffer, metrics::TEXT_UI_SM, style).w;
+            if (!g_edit_marked.empty()) {
+                const float mk_w = r.measure_text(g_edit_marked, metrics::TEXT_UI_SM, style).w;
+                const float ux = std::min(text_box.x + buf_w, text_box.right());
+                const float uw = std::min(mk_w, std::max(0.f, text_box.right() - ux));
+                if (uw > 0.f) r.push_quad({ux, field.bottom() - 5.f, uw, 1.5f}, th.accent);
+            }
+            const float full_w = r.measure_text(full, metrics::TEXT_UI_SM, style).w;
+            const float cx = std::min(text_box.x + full_w + 1.f, text_box.right() - 2.f);
+            r.push_quad({cx, field.y + 6.f, 1.5f, h - 12.f}, th.accent);
+        }
+    } else {
+        const std::string shown = seed.empty() ? std::string(placeholder) : seed;
+        const Color fg = seed.empty() ? th.text_tertiary : (hover ? th.foreground : th.text_secondary);
+        r.push_clipped_text(shown, text_box, metrics::TEXT_UI_SM, fg, style, true);
     }
     add_hit(field,
             [key, seed](AppState&) {
                 if (g_edit_key != key) {
                     g_edit_key = key;
                     g_edit_buffer = seed;
+                    g_edit_marked.clear();
                     g_edit_fresh = true;
-                    g_dropdown.clear();
+                    close_dropdown();
                 }
             },
             true);
+}
+
+void draw_search_input(IRenderer& r, Rect srow, const std::string& key,
+                       const std::string& query, std::string_view placeholder,
+                       const std::string& clear_label, std::function<void(AppState&)> on_clear) {
+    auto& th = r.theme();
+    const bool editing = (g_edit_key == key);
+    const bool clear_visible = !query.empty();
+    const float clear_w = clear_visible ? 62.f : 0.f;
+    r.push_quad(srow, glass_card_bg(th), metrics::RADIUS_MD, 1.f,
+                editing ? th.border_focus : th.border);
+    r.draw_icon(IconId::Search, {srow.x + 11.f, srow.y + (srow.h - 14.f) * 0.5f, 14.f, 14.f},
+                editing ? th.accent : th.text_tertiary);
+    Rect text_box{srow.x + 32.f, srow.y, std::max(0.f, srow.w - 42.f - clear_w), srow.h};
+    if (editing) g_edit_rect = srow;
+    const std::string shown_live = editing ? (g_edit_buffer + g_edit_marked) : query;
+    if (shown_live.empty()) {
+        r.push_clipped_text(placeholder, text_box, metrics::TEXT_UI_SM, th.text_tertiary,
+                            FontStyle::Ui, true);
+    } else {
+        r.push_clipped_text(shown_live, text_box, metrics::TEXT_UI_SM, th.foreground,
+                            FontStyle::Ui, true);
+        if (editing && !g_edit_marked.empty()) {
+            const float bw = r.measure_text(g_edit_buffer, metrics::TEXT_UI_SM, FontStyle::Ui).w;
+            const float mw = r.measure_text(g_edit_marked, metrics::TEXT_UI_SM, FontStyle::Ui).w;
+            const float ux = std::min(text_box.x + bw, text_box.right());
+            const float uw = std::min(mw, std::max(0.f, text_box.right() - ux));
+            if (uw > 0.f) r.push_quad({ux, srow.bottom() - 6.f, uw, 1.5f}, th.accent);
+        }
+    }
+    if (editing) {
+        const float cw = r.measure_text(shown_live, metrics::TEXT_UI_SM, FontStyle::Ui).w;
+        const float cx = std::min(text_box.x + cw + 1.f, text_box.right() - 2.f);
+        r.push_quad({cx, srow.y + 8.f, 1.5f, srow.h - 16.f}, th.accent);
+    }
+    add_hit(srow,
+            [key, query](AppState&) {
+                g_edit_key = key;
+                g_edit_buffer = query;
+                g_edit_marked.clear();
+                g_edit_fresh = false;
+                close_dropdown();
+            },
+            true);
+    if (clear_visible && on_clear) {
+        Rect clr{srow.right() - 56.f, srow.y + 5.f, 50.f, srow.h - 10.f};
+        const bool chover = clr.contains(g_mouse);
+        r.push_quad(clr, chover ? th.list_hover : th.card_bg.with_alpha(0.55f), metrics::RADIUS_SM,
+                    1.f, th.border);
+        text_centered(r, clear_label, clr, metrics::TEXT_UI_XS,
+                      chover ? th.foreground : th.text_secondary, FontStyle::UiMedium);
+        add_hit(clr, std::move(on_clear));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -376,11 +585,14 @@ void choose_model(AppState& st, const std::string& dd, const std::string& spec) 
 
 void toggle_dropdown(const std::string& id) {
     if (g_dropdown == id) {
-        g_dropdown.clear();
+        close_dropdown();
     } else {
         g_dropdown = id;
         g_pop_scroll = 0.f;
         g_pop_query.clear();
+        g_pop_marked.clear();
+        g_pop_active = 0;
+        g_pop_options.clear();
         cancel_edit();
     }
 }
@@ -399,21 +611,31 @@ void render_dropdown(IRenderer& r, Rect content, Rect column, AppState& state) {
         options.insert(options.begin(), "");
     }
     if (std::find(options.begin(), options.end(), current) == options.end()) options.push_back(current);
-    auto lower = [](std::string s) {
-        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        return s;
-    };
-    const std::string query = lower(g_pop_query);
-    if (!query.empty())
-        std::erase_if(options, [&](const std::string& o) { return lower(o).find(query) == std::string::npos; });
+    const std::string query = settings_ascii_lower(g_pop_query);
+    if (!query.empty()) {
+        std::erase_if(options, [&](const std::string& o) {
+            return settings_ascii_lower(o).find(query) == std::string::npos &&
+                   settings_ascii_lower(settings_humanize_model(o)).find(query) == std::string::npos &&
+                   settings_ascii_lower(settings_model_source_label(o)).find(query) == std::string::npos;
+        });
+    }
+    g_pop_options = options;
+    if (options.empty()) {
+        g_pop_active = -1;
+    } else if (g_pop_active < 0) {
+        g_pop_active = 0;
+    } else if (g_pop_active >= static_cast<int>(options.size())) {
+        g_pop_active = static_cast<int>(options.size()) - 1;
+    }
 
-    const float row_h = 28.f;
+    auto row_height_for = [](const std::string& o) { return o.empty() ? 32.f : 40.f; };
+    float list_total = 0.f;
+    for (const std::string& opt : options) list_total += row_height_for(opt);
     const float pad = 6.f;
-    const float w = std::min(360.f, column.w - 24.f);
-    const float list_total = static_cast<float>(options.size()) * row_h;
-    const float list_h = std::min(list_total, std::min(320.f, content.h - 24.f));
-    const float search_h = 30.f;
-    const float pop_h = search_h + std::max(list_h, row_h) + 2.f * pad;
+    const float w = std::min(380.f, std::max(240.f, column.w - 24.f));
+    const float list_h = std::min(std::max(list_total, 36.f), std::min(340.f, std::max(80.f, content.h - 60.f)));
+    const float search_h = 34.f;
+    const float pop_h = search_h + list_h + 2.f * pad;
 
     float px = column.right() - w;
     float py = g_dropdown_anchor.bottom() + 4.f;
@@ -425,48 +647,112 @@ void render_dropdown(IRenderer& r, Rect content, Rect column, AppState& state) {
     r.push_clip(content);
     r.push_popover(pop, metrics::RADIUS_MD, 12.f);
     const Rect search = {pop.x + pad, pop.y, pop.w - 2.f * pad, search_h};
-    r.push_clipped_text(g_pop_query.empty() ? std::string(tr(state, "Type to search", "入力して検索")) : g_pop_query,
-                        search.inset(8.f, 0.f), metrics::TEXT_UI_SM,
-                        g_pop_query.empty() ? th.text_tertiary : th.foreground, FontStyle::Ui, true);
+    r.draw_icon(IconId::Search, {search.x + 8.f, search.y + (search_h - 13.f) * 0.5f, 13.f, 13.f},
+                th.text_tertiary);
+    const Rect search_box = {search.x + 26.f, search.y, std::max(0.f, search.w - 34.f), search_h};
+    const std::string live_q = g_pop_query + g_pop_marked;
+    if (live_q.empty()) {
+        r.push_clipped_text(tr(state, "Type to search models...", "モデル名を検索..."),
+                            search_box, metrics::TEXT_UI_SM, th.text_tertiary, FontStyle::Ui, true);
+    } else {
+        r.push_clipped_text(live_q, search_box, metrics::TEXT_UI_SM, th.foreground, FontStyle::Ui, true);
+        if (!g_pop_marked.empty()) {
+            const float bw = r.measure_text(g_pop_query, metrics::TEXT_UI_SM, FontStyle::Ui).w;
+            const float mw = r.measure_text(g_pop_marked, metrics::TEXT_UI_SM, FontStyle::Ui).w;
+            const float ux = std::min(search_box.x + bw, search_box.right());
+            const float uw = std::min(mw, std::max(0.f, search_box.right() - ux));
+            if (uw > 0.f) r.push_quad({ux, search.bottom() - 6.f, uw, 1.5f}, th.accent);
+        }
+    }
+    const float q_w = r.measure_text(live_q, metrics::TEXT_UI_SM, FontStyle::Ui).w;
+    const float q_cx = std::min(search_box.x + q_w + 1.f, search_box.right() - 2.f);
+    r.push_quad({q_cx, search.y + 9.f, 1.5f, search_h - 18.f}, th.accent);
+
     r.push_quad({pop.x, search.bottom(), pop.w, 1.f}, th.surface_divider);
     Rect list = {pop.x + pad, search.bottom() + pad, pop.w - 2.f * pad, list_h};
     r.push_clip(list);
-    g_pop_scroll = std::clamp(g_pop_scroll, 0.f, std::max(0.f, list_total - list_h));
-    float oy = list.y - g_pop_scroll;
-    for (const std::string& opt : options) {
-        Rect orow = {list.x, oy, list.w, row_h};
-        oy += row_h;
-        if (orow.bottom() < list.y || orow.y > list.bottom()) continue;
-        const bool hover = orow.contains(g_mouse);
-        const bool sel = (opt == current);
-        if (hover) r.push_quad(orow, th.list_hover, metrics::RADIUS_SM);
-        r.push_clipped_text(opt.empty() ? unset : opt, orow.inset(8.f, 0.f), metrics::TEXT_UI_SM,
-                            sel ? th.accent : (hover ? th.foreground : th.text_secondary),
-                            sel ? FontStyle::UiMedium : FontStyle::Ui, true);
-        if (sel) {
-            r.draw_icon(IconId::Check, {orow.right() - 22.f, orow.y + 8.f, 12.f, 12.f},
-                        th.accent);
+    if (options.empty()) {
+        text_centered(r, tr(state, "No matching models", "一致するモデルがありません"),
+                      list, metrics::TEXT_UI_XS, th.text_tertiary, FontStyle::Ui);
+    } else {
+        g_pop_scroll = std::clamp(g_pop_scroll, 0.f, std::max(0.f, list_total - list_h));
+        float oy = list.y - g_pop_scroll;
+        for (int idx = 0; idx < static_cast<int>(options.size()); ++idx) {
+            const std::string& opt = options[static_cast<size_t>(idx)];
+            const float rh = row_height_for(opt);
+            Rect orow = {list.x, oy, list.w, rh};
+            oy += rh;
+            if (orow.bottom() < list.y || orow.y > list.bottom()) continue;
+            const bool hover = orow.contains(g_mouse);
+            const bool active_kb = (idx == g_pop_active);
+            const bool sel = (opt == current);
+            if (hover || active_kb) {
+                r.push_quad(orow, sel ? th.accent.with_alpha(0.12f) : th.list_hover,
+                            metrics::RADIUS_SM);
+            } else if (sel) {
+                r.push_quad(orow, th.accent.with_alpha(0.08f), metrics::RADIUS_SM);
+            }
+            const float right_pad = sel ? 26.f : 8.f;
+            if (opt.empty()) {
+                r.push_clipped_text(unset, {orow.x + 10.f, orow.y, orow.w - 10.f - right_pad, orow.h},
+                                    metrics::TEXT_UI_SM,
+                                    sel ? th.accent : (hover ? th.foreground : th.text_secondary),
+                                    sel ? FontStyle::UiSemiBold : FontStyle::Ui, true);
+            } else {
+                const std::string brand = settings_model_brand(opt);
+                r.draw_provider_badge(brand, {orow.x + 8.f, orow.y + (orow.h - 16.f) * 0.5f, 16.f, 16.f},
+                                      settings_brand_color(brand, th));
+                const float tx = orow.x + 32.f;
+                const float tw = std::max(0.f, orow.w - 32.f - right_pad);
+                r.push_clipped_text(settings_humanize_model(opt), {tx, orow.y + 4.f, tw, 17.f},
+                                    metrics::TEXT_UI_SM,
+                                    sel ? th.accent : th.foreground,
+                                    sel ? FontStyle::UiSemiBold : FontStyle::UiMedium, true);
+                r.push_clipped_text(opt, {tx, orow.y + 21.f, tw, 15.f},
+                                    metrics::TEXT_UI_2XS, th.text_tertiary, FontStyle::Mono, true);
+            }
+            if (sel) {
+                r.draw_icon(IconId::Check, {orow.right() - 20.f, orow.y + (orow.h - 12.f) * 0.5f, 12.f, 12.f},
+                            th.accent);
+            }
+            const std::string dd = g_dropdown;
+            add_hit(orow, [dd, opt](AppState& st) {
+                choose_model(st, dd, opt);
+                close_dropdown();
+            });
         }
-        const std::string dd = g_dropdown;
-        add_hit(orow, [dd, opt](AppState& st) {
-            choose_model(st, dd, opt);
-            g_dropdown.clear();
-            g_pop_scroll = 0.f;
-        });
     }
     r.pop_clip();
     r.pop_clip();
 }
 
-// Dropdown trigger row inside a card: value + chevron on the right, whole row
-// clickable. Records the anchor used to position the popover while open.
-void draw_dropdown_row(Card& c, IRenderer& r, const std::string& id, std::string_view title,
-                       std::string_view desc, const std::string& value) {
+void draw_model_dropdown_row(Card& c, IRenderer& r, const std::string& id, std::string_view title,
+                             std::string_view desc, const std::string& model_spec,
+                             const std::string& display_value) {
+    auto& th = r.theme();
     Rect row = card_row(c, [id](AppState&) { toggle_dropdown(id); });
-    // Reserve only what the value needs so the description isn't cut short.
-    const float value_w = r.measure_text(value, metrics::TEXT_UI_SM, FontStyle::Ui).w;
-    draw_row_text(r, row, title, desc, 0.f, std::min(value_w + 40.f, 260.f));
-    draw_value_chevron(r, row, value, row.right() - kCardPadX);
+    const bool hover = row.contains(g_mouse);
+    const float chev = 16.f;
+    const float right = row.right() - kCardPadX;
+    const bool has_badge = !model_spec.empty();
+    const float badge_sz = has_badge ? 16.f : 0.f;
+    const float badge_gap = has_badge ? 8.f : 0.f;
+    const float max_val_w = std::max(80.f, std::min(250.f, row.w * 0.44f));
+    const float val_w = std::min(r.measure_text(display_value, metrics::TEXT_UI_SM, FontStyle::UiMedium).w,
+                                 max_val_w);
+    const float total_right_w = chev + 6.f + val_w + badge_gap + badge_sz;
+    draw_row_text(r, row, title, desc, 0.f, total_right_w + 16.f);
+
+    const float vx = right - chev - 6.f - val_w;
+    if (has_badge) {
+        const std::string brand = settings_model_brand(model_spec);
+        r.draw_provider_badge(brand, {vx - badge_gap - badge_sz, row.y + (row.h - badge_sz) * 0.5f, badge_sz, badge_sz},
+                              settings_brand_color(brand, th));
+    }
+    r.push_clipped_text(display_value, {vx, row.y, val_w, row.h}, metrics::TEXT_UI_SM,
+                        hover ? th.foreground : th.text_secondary, FontStyle::UiMedium, true);
+    r.draw_icon(IconId::ChevronDown, {right - chev, row.y + (row.h - chev) * 0.5f, chev, chev},
+                hover ? th.foreground : th.text_tertiary);
     if (g_dropdown == id) g_dropdown_anchor = row;
 }
 
@@ -511,11 +797,18 @@ std::optional<std::string> default_inherited_effort(const Config& cfg,
     return Config::default_harness_settings(harness).effort;
 }
 
-// Builds the segment labels ("Default" plus every level); the "Default" segment shows the effort it
+// Builds the segment labels ("Default"/"既定" plus every level); the default segment shows the effort it
 // inherits so the control never contradicts the footer's effective value.
 void build_effort_labels(AppState& state, std::string out[kEffortSegments]) {
     const std::string harness = active_effort_harness(state);
-    out[0] = settings::default_effort_label(default_inherited_effort(state.cfg, harness));
+    const auto inherited = default_inherited_effort(state.cfg, harness);
+    if (is_ja(state)) {
+        out[0] = (inherited.has_value() && !inherited->empty())
+                     ? ("既定 (" + settings::effort_display_name(*inherited) + ")")
+                     : "既定";
+    } else {
+        out[0] = settings::default_effort_label(inherited);
+    }
     for (int i = 0; i < kEffortLevelCount; ++i) out[i + 1] = settings::effort_display_name(kEffortLevels[i]);
 }
 
@@ -529,7 +822,8 @@ float effort_segmented_width(IRenderer& r, const std::string labels[kEffortSegme
     return total;
 }
 
-void draw_effort_segmented(IRenderer& r, Rect row, AppState& state, float right) {
+void draw_effort_segmented(IRenderer& r, Rect row, AppState& state, float right,
+                           float cy_override = -1.f, bool left_align = false) {
     auto& th = r.theme();
     std::string labels[kEffortSegments];
     build_effort_labels(state, labels);
@@ -544,8 +838,8 @@ void draw_effort_segmented(IRenderer& r, Rect row, AppState& state, float right)
         total += widths[i];
     }
     total += gap * (kEffortSegments - 1);
-    float x = right - total;
-    const float cy = row.y + row.h * 0.5f;
+    float x = left_align ? (row.x + kCardPadX) : (right - total);
+    const float cy = (cy_override >= 0.f) ? cy_override : (row.y + row.h * 0.5f);
     for (int i = 0; i < kEffortSegments; ++i) {
         const std::string value = i == 0 ? "" : kEffortLevels[i - 1];
         Rect seg = {x, cy - h * 0.5f, widths[i], h};
@@ -553,8 +847,9 @@ void draw_effort_segmented(IRenderer& r, Rect row, AppState& state, float right)
         const bool sel = (current == value);
         const bool hover = seg.contains(g_mouse);
         if (sel) {
-            r.push_quad(seg, Color::mix(th.accent, th.card_bg, 0.18f), metrics::RADIUS_SM, 1.f,
-                        th.accent.with_alpha(0.7f));
+            const bool dark = th.variant == ThemeVariant::Dark;
+            r.push_quad(seg, th.accent.with_alpha(dark ? 0.20f : 0.14f), metrics::RADIUS_SM, 1.f,
+                        th.accent.with_alpha(0.65f));
         } else if (hover) {
             r.push_quad(seg, th.list_hover, metrics::RADIUS_SM);
         }
@@ -572,54 +867,85 @@ void draw_effort_segmented(IRenderer& r, Rect row, AppState& state, float right)
     }
 }
 
-// Draws the reasoning-effort row: title + description on the left, segmented
-// control on the right. The description column reserves exactly the width the
-// control needs (capped so the title keeps a readable minimum) so the wider
-// "Default (<effort>)" segment never overlaps the title.
+bool effort_row_wraps(IRenderer& r, Rect column, AppState& state) {
+    if (column.w < 580.f) return true;
+    std::string labels[kEffortSegments];
+    build_effort_labels(state, labels);
+    return effort_segmented_width(r, labels) + 210.f > column.w - 2.f * kCardPadX;
+}
+
+float effort_row_height(IRenderer& r, Rect column, AppState& state) {
+    return effort_row_wraps(r, column, state) ? 80.f : 54.f;
+}
+
+// Draws the reasoning-effort row: single line when wide, or controls stacked on
+// line 2 when narrow so labels never collide.
 void draw_effort_row(IRenderer& r, Card& c, AppState& state, std::string_view title) {
     Rect row = card_row(c);
     std::string labels[kEffortSegments];
     build_effort_labels(state, labels);
-    const float ctrl_w = effort_segmented_width(r, labels);
-    const float max_reserve = std::max(0.f, row.w - 2.f * kCardPadX - 120.f);
-    const float reserve = std::min(ctrl_w + 20.f, max_reserve);
-    draw_row_text(r, row, title, tr(state, "For API models and agents", "APIモデルとエージェントに共通"), 0.f, reserve);
-    draw_effort_segmented(r, row, state, row.right() - kCardPadX);
+    const bool wrapped = effort_row_wraps(r, c.column, state);
+    if (wrapped) {
+        draw_row_text(r, row, title, tr(state, "For API models and agents", "APIモデルとエージェントに共通"));
+        draw_effort_segmented(r, row, state, row.right() - kCardPadX, row.y + 60.f, true);
+    } else {
+        const float ctrl_w = effort_segmented_width(r, labels);
+        const float max_reserve = std::max(0.f, row.w - 2.f * kCardPadX - 140.f);
+        const float reserve = std::min(ctrl_w + 20.f, max_reserve);
+        draw_row_text(r, row, title, tr(state, "For API models and agents", "APIモデルとエージェントに共通"),
+                      0.f, reserve);
+        draw_effort_segmented(r, row, state, row.right() - kCardPadX);
+    }
 }
 
 // Follow-up segmented control: what a plain mid-turn submit does. Writing
 // through save_cfg() also marks the choice as explicit in config.toml.
-void draw_follow_up_segmented(IRenderer& r, Rect row, AppState& state, float right) {
+float follow_up_segmented_width(IRenderer& r, AppState& state) {
+    const float w0 = r.measure_text(tr(state, "Steer", "割り込み指示"), metrics::TEXT_UI_XS,
+                                    FontStyle::UiMedium).w + 20.f;
+    const float w1 = r.measure_text(tr(state, "Queue", "キューに追加"), metrics::TEXT_UI_XS,
+                                    FontStyle::UiMedium).w + 20.f;
+    return w0 + w1 + 4.f;
+}
+
+void draw_follow_up_segmented(IRenderer& r, Rect row, AppState& state, float right,
+                              float cy_override = -1.f, bool left_align = false) {
     auto& th = r.theme();
     struct Option {
         const char* value;
-        const char* label;
+        const char* label_en;
+        const char* label_ja;
     };
-    static constexpr Option kOptions[] = {{"steer", "Steer"}, {"queue", "Queue"}};
+    static constexpr Option kOptions[] = {
+        {"steer", "Steer", "割り込み指示"},
+        {"queue", "Queue", "キューに追加"},
+    };
     const float h = 26.f;
     const float gap = 4.f;
     float widths[2];
     float total = gap;
     for (int i = 0; i < 2; ++i) {
-        widths[i] = r.measure_text(kOptions[i].label, metrics::TEXT_UI_XS, FontStyle::UiMedium).w +
-                    20.f;
+        const char* lbl = tr(state, kOptions[i].label_en, kOptions[i].label_ja);
+        widths[i] = r.measure_text(lbl, metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 20.f;
         total += widths[i];
     }
-    float x = right - total;
-    const float cy = row.y + row.h * 0.5f;
+    float x = left_align ? (row.x + kCardPadX) : (right - total);
+    const float cy = (cy_override >= 0.f) ? cy_override : (row.y + row.h * 0.5f);
     for (int i = 0; i < 2; ++i) {
+        const char* lbl = tr(state, kOptions[i].label_en, kOptions[i].label_ja);
         Rect seg = {x, cy - h * 0.5f, widths[i], h};
         x += widths[i] + gap;
         const std::string value = kOptions[i].value;
         const bool sel = state.cfg.follow_up == value;
         const bool hover = seg.contains(g_mouse);
         if (sel) {
-            r.push_quad(seg, Color::mix(th.accent, th.card_bg, 0.18f), metrics::RADIUS_SM, 1.f,
-                        th.accent.with_alpha(0.7f));
+            const bool dark = th.variant == ThemeVariant::Dark;
+            r.push_quad(seg, th.accent.with_alpha(dark ? 0.20f : 0.14f), metrics::RADIUS_SM, 1.f,
+                        th.accent.with_alpha(0.65f));
         } else if (hover) {
             r.push_quad(seg, th.list_hover, metrics::RADIUS_SM);
         }
-        text_centered(r, kOptions[i].label, seg, metrics::TEXT_UI_XS,
+        text_centered(r, lbl, seg, metrics::TEXT_UI_XS,
                       sel ? th.foreground : (hover ? th.text_secondary : th.text_tertiary),
                       FontStyle::UiMedium);
         add_hit(seg, [value](AppState& st) {
@@ -630,7 +956,8 @@ void draw_follow_up_segmented(IRenderer& r, Rect row, AppState& state, float rig
     }
 }
 
-void draw_compaction_method_segmented(IRenderer& r, Rect row, AppState& state, float right) {
+void draw_compaction_method_segmented(IRenderer& r, Rect row, AppState& state, float right,
+                                      float cy_override = -1.f, bool left_align = false) {
     auto& th = r.theme();
     struct Option {
         const char* value;
@@ -650,8 +977,8 @@ void draw_compaction_method_segmented(IRenderer& r, Rect row, AppState& state, f
         widths[i] = r.measure_text(lbl, metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 20.f;
         total += widths[i];
     }
-    float x = right - total;
-    const float cy = row.y + row.h * 0.5f;
+    float x = left_align ? (row.x + kCardPadX) : (right - total);
+    const float cy = (cy_override >= 0.f) ? cy_override : (row.y + row.h * 0.5f);
     for (int i = 0; i < 2; ++i) {
         const char* lbl = tr(state, kOptions[i].label_en, kOptions[i].label_ja);
         Rect seg = {x, cy - h * 0.5f, widths[i], h};
@@ -660,8 +987,9 @@ void draw_compaction_method_segmented(IRenderer& r, Rect row, AppState& state, f
         const bool sel = state.cfg.compaction_method == value;
         const bool hover = seg.contains(g_mouse);
         if (sel) {
-            r.push_quad(seg, Color::mix(th.accent, th.card_bg, 0.18f), metrics::RADIUS_SM, 1.f,
-                        th.accent.with_alpha(0.7f));
+            const bool dark = th.variant == ThemeVariant::Dark;
+            r.push_quad(seg, th.accent.with_alpha(dark ? 0.20f : 0.14f), metrics::RADIUS_SM, 1.f,
+                        th.accent.with_alpha(0.65f));
         } else if (hover) {
             r.push_quad(seg, th.list_hover, metrics::RADIUS_SM);
         }
@@ -676,43 +1004,114 @@ void draw_compaction_method_segmented(IRenderer& r, Rect row, AppState& state, f
     }
 }
 
+void draw_pill_btn(IRenderer& r, Rect pill, std::string_view label, bool active,
+                   std::function<void(AppState&)> action);
+
 // ---------------------------------------------------------------------------
 // General tab
 // ---------------------------------------------------------------------------
 
 const AuthStatus& cached_status(const std::string& prov, const Config& cfg);
 
+const char* subagent_role_desc(std::string_view role_id, const AppState& st) {
+    if (role_id == "task") {
+        return tr(st, "Subagent model — writes code and tests",
+                  "コード実装とテスト実行を担当");
+    }
+    if (role_id == "sonic") {
+        return tr(st, "Subagent model — small mechanical edits",
+                  "判断が不要な小さな機械的修正");
+    }
+    if (role_id == "scout") {
+        return tr(st, "Subagent model — read-only code lookup",
+                  "変更を加えずコードベースを調査");
+    }
+    if (role_id == "reviewer") {
+        return tr(st, "Subagent model — read-only change check",
+                  "変更を加えず差分や不具合を確認");
+    }
+    return tr(st, "Subagent model", "サブエージェント");
+}
+
 void render_general(IRenderer& r, Rect column, AppState& state, float& y) {
     auto& cfg = state.cfg;
 
-    draw_section_header(r, y, column, tr(state, "Model", "モデル"));
+    // 1. Chat & model
+    draw_section_header(r, y, column,
+                        tr(state, "Chat & model", "チャットとモデル"),
+                        tr(state, "Default model, thinking depth, and mid-turn input",
+                           "既定モデル、思考の深さ、実行中の送信動作"));
     {
-        Card c = card_begin(r, column, y, 4 + static_cast<int>(subagent_roles().size()));
-        draw_dropdown_row(c, r, "model", tr(state, "Default model", "メインモデル"),
-                          tr(state, "For new threads", "新しいスレッドで使います"), cfg.thread_model());
-        for (const SubagentRole& role : subagent_roles()) {
-            const SubagentChoice choice = cfg.subagent_choice(role.id);
-            draw_dropdown_row(c, r, std::string(kSubagentDropdown) + role.id,
-                              tr(state, role.label, role.label_ja), tr(state, "Subagent model", "サブエージェント"),
-                              choice.model.empty() ? unset_subagent(state, role.id)
-                              : choice.effort.empty() ? choice.model
-                                                      : choice.model + " · " + choice.effort);
+        const float effort_h = effort_row_height(r, column, state);
+        const bool follow_wrap = (column.w < 540.f);
+        Card c = card_begin_rows(r, column, y, {54.f, effort_h, follow_wrap ? 78.f : 52.f});
+
+        const std::string def_spec = cfg.thread_model();
+        const std::string def_label = def_spec.empty()
+                                          ? std::string(tr(state, "Select model", "モデルを選択"))
+                                          : settings_humanize_model(def_spec);
+        draw_model_dropdown_row(c, r, "model", tr(state, "Default model", "メインモデル"),
+                                tr(state, "For new threads", "新しいスレッドで使用"),
+                                def_spec, def_label);
+
+        draw_effort_row(r, c, state, tr(state, "Reasoning effort", "思考の深さ"));
+
+        Rect row = card_row(c);
+        if (follow_wrap) {
+            draw_row_text(r, row, tr(state, "While a turn is running", "実行中の Enter 送信"),
+                          tr(state, "What Enter does when you send mid-turn",
+                             "ターン実行中に送信したときの動作"));
+            draw_follow_up_segmented(r, row, state, row.right() - kCardPadX, row.y + 59.f, true);
+        } else {
+            draw_row_text(r, row, tr(state, "While a turn is running", "実行中の Enter 送信"),
+                          tr(state, "What Enter does when you send mid-turn",
+                             "ターン実行中に送信したときの動作"),
+                          0.f, follow_up_segmented_width(r, state) + 20.f);
+            draw_follow_up_segmented(r, row, state, row.right() - kCardPadX);
         }
+        y = c.bottom();
+    }
+    y += kSectionGap;
+
+    // 2. Orchestration
+    draw_section_header(r, y, column,
+                        tr(state, "Orchestration", "オーケストレーション"),
+                        tr(state, "Split planning, implementation, research, and review across models",
+                           "計画・実装・調査・レビューをモデルごとに分担"));
+    {
+        const auto& roles = subagent_roles();
+        Card c = card_begin(r, column, y, 2 + static_cast<int>(roles.size()), 52.f);
         Rect row = card_row(c, [](AppState& st) {
             st.cfg.orchestration = !st.cfg.orchestration;
             save_cfg(st);
         });
         draw_row_text(r, row, tr(state, "Orchestration", "オーケストレーション"),
                       tr(state, "The main model plans and reviews, subagents write the code",
-                         "メインが計画と確認をし、サブエージェントが実装します"), 0.f, 60.f);
+                         "メインが計画と確認をし、サブエージェントが実装します"),
+                      0.f, 60.f);
         draw_toggle(r, row.right() - kCardPadX, row.y + row.h * 0.5f, cfg.orchestration);
+
+        for (const SubagentRole& role : roles) {
+            const SubagentChoice choice = cfg.subagent_choice(role.id);
+            const std::string val =
+                choice.model.empty()
+                    ? unset_subagent(state, role.id)
+                    : (choice.effort.empty()
+                           ? settings_humanize_model(choice.model)
+                           : (settings_humanize_model(choice.model) + " · " +
+                              settings::effort_display_name(choice.effort)));
+            draw_model_dropdown_row(c, r, std::string(kSubagentDropdown) + role.id,
+                                    tr(state, role.label, role.label_ja),
+                                    subagent_role_desc(role.id, state), choice.model, val);
+        }
+
         row = card_row(c);
         const char* preset_btn = tr(state, "Apply preset", "節約構成を適用");
         const float preset_btn_w =
             std::max(64.f, r.measure_text(preset_btn, metrics::TEXT_UI_SM, FontStyle::UiMedium).w + 24.f);
         draw_row_text(r, row, tr(state, "Token-saving preset", "トークン節約プリセット"),
                       tr(state, "Light helper models, 100k snap compaction, keeps main model",
-                         "メイン維持・サブエージェント軽量化・100k snap圧縮を適用"),
+                         "メイン維持・役割軽量化・100k snap 圧縮を適用"),
                       0.f, preset_btn_w + 20.f);
         draw_button(r, row.right() - kCardPadX, row.y + row.h * 0.5f, preset_btn, BtnKind::Secondary,
                     [](AppState& st) {
@@ -738,53 +1137,92 @@ void render_general(IRenderer& r, Rect column, AppState& state, float& y) {
                             tr(st, "Token-saving preset applied", "トークン節約プリセットを適用しました"),
                             detail);
                     });
-        draw_effort_row(r, c, state, tr(state, "Reasoning effort", "思考の深さ"));
         y = c.bottom();
     }
     y += kSectionGap;
 
-    draw_section_header(r, y, column, "Follow-up");
+    // 3. Context & performance
+    draw_section_header(r, y, column,
+                        tr(state, "Context & performance", "コンテキストとパフォーマンス"),
+                        tr(state, "Token usage, compaction, and workspace context (API models)",
+                           "トークン消費・圧縮・ワークスペース文脈（API モデル向け）"));
     {
-        Card c = card_begin(r, column, y, 1);
-        Rect row = card_row(c);
-        draw_row_text(r, row, "While a turn is running",
-                      "What Enter does when you send mid-turn", 0.f, 150.f);
-        draw_follow_up_segmented(r, row, state, row.right() - kCardPadX);
-        y = c.bottom();
-    }
-    y += kSectionGap;
+        const bool compact_wrap = (column.w < 580.f);
+        Card c = card_begin_rows(r, column, y, {52.f, compact_wrap ? 80.f : 54.f, 52.f, 52.f, 52.f, 52.f});
 
-    draw_section_header(r, y, column, "Generation (API models)");
-    {
-        Card c = card_begin(r, column, y, 2);
-        Rect row = card_row(c);
-        draw_row_text(r, row, "Max output tokens", "Per reply, 1024 - 200000", 0.f, 160.f);
-        draw_inline_field(r, row, "max_tokens", std::to_string(cfg.max_tokens), "Tokens",
-                          row.right() - kCardPadX, 120.f, false);
-        row = card_row(c);
-        draw_row_text(r, row, "Max tool calls per turn", "0 = unlimited", 0.f, 160.f);
-        draw_inline_field(r, row, "max_tool_calls", std::to_string(cfg.max_tool_calls),
-                          "Unlimited", row.right() - kCardPadX, 120.f, false);
-        y = c.bottom();
-    }
-    y += kSectionGap;
-
-    draw_section_header(r, y, column, "Context and tools (API models)");
-    {
-        Card c = card_begin(r, column, y, 7);
         Rect row = card_row(c, [](AppState& st) {
             st.cfg.compaction_enabled = !st.cfg.compaction_enabled;
             save_cfg(st);
         });
-        draw_row_text(r, row, "Auto compaction", "Summarize history near the context limit",
+        draw_row_text(r, row, tr(state, "Auto compaction", "自動圧縮"),
+                      tr(state, "Summarize history near the context limit",
+                         "上限に近づいたら会話履歴を圧縮"),
                       0.f, 80.f);
         draw_toggle(r, row.right() - kCardPadX, row.y + row.h * 0.5f, cfg.compaction_enabled);
 
         row = card_row(c);
-        draw_row_text(r, row, "Compact threshold", "Tokens before compaction, 10000 - 2000000",
-                      0.f, 160.f);
-        draw_inline_field(r, row, "compact_at", std::to_string(cfg.compact_at), "Tokens",
-                          row.right() - kCardPadX, 120.f, false);
+        struct PresetThreshold {
+            uint64_t val;
+            const char* label;
+        };
+        static constexpr PresetThreshold kPresets[] = {
+            {60000, "60k"},
+            {100000, "100k"},
+            {200000, "200k"},
+        };
+        const float field_w = 104.f;
+        const float pill_h = 26.f;
+        const float pill_gap = 4.f;
+        float pills_w = 0.f;
+        float pw[3] = {};
+        for (int i = 0; i < 3; ++i) {
+            pw[i] = r.measure_text(kPresets[i].label, metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 16.f;
+            pills_w += pw[i] + (i > 0 ? pill_gap : 0.f);
+        }
+        const float ctrl_total_w = pills_w + 8.f + field_w;
+        if (compact_wrap) {
+            draw_row_text(r, row, tr(state, "Compact threshold", "圧縮のしきい値"),
+                          tr(state, "Tokens before compaction, 10000 - 2000000",
+                             "圧縮を始めるトークン数（10000〜2000000）"));
+            const float cy2 = row.y + 60.f;
+            float px = row.x + kCardPadX;
+            for (int i = 0; i < 3; ++i) {
+                const uint64_t pv = kPresets[i].val;
+                draw_pill_btn(r, {px, cy2 - pill_h * 0.5f, pw[i], pill_h}, kPresets[i].label,
+                              cfg.compact_at == pv, [pv](AppState& st) {
+                                  if (st.cfg.compact_at == pv) return;
+                                  st.cfg.compact_at = pv;
+                                  cancel_edit();
+                                  save_cfg(st);
+                              });
+                px += pw[i] + pill_gap;
+            }
+            draw_inline_field(r, row, "compact_at", std::to_string(cfg.compact_at),
+                              tr(state, "Tokens", "トークン"),
+                              row.right() - kCardPadX, field_w, false, cy2);
+        } else {
+            draw_row_text(r, row, tr(state, "Compact threshold", "圧縮のしきい値"),
+                          tr(state, "Tokens before compaction, 10000 - 2000000",
+                             "圧縮を始めるトークン数（10000〜2000000）"),
+                          0.f, ctrl_total_w + 20.f);
+            const float field_right = row.right() - kCardPadX;
+            draw_inline_field(r, row, "compact_at", std::to_string(cfg.compact_at),
+                              tr(state, "Tokens", "トークン"),
+                              field_right, field_w, false);
+            float px = field_right - field_w - 8.f - pills_w;
+            const float cy = row.y + row.h * 0.5f;
+            for (int i = 0; i < 3; ++i) {
+                const uint64_t pv = kPresets[i].val;
+                draw_pill_btn(r, {px, cy - pill_h * 0.5f, pw[i], pill_h}, kPresets[i].label,
+                              cfg.compact_at == pv, [pv](AppState& st) {
+                                  if (st.cfg.compact_at == pv) return;
+                                  st.cfg.compact_at = pv;
+                                  cancel_edit();
+                                  save_cfg(st);
+                              });
+                px += pw[i] + pill_gap;
+            }
+        }
 
         row = card_row(c);
         const float sum_w =
@@ -811,7 +1249,9 @@ void render_general(IRenderer& r, Rect column, AppState& state, float& y) {
             st.cfg.context_files = !st.cfg.context_files;
             save_cfg(st);
         });
-        draw_row_text(r, row, "Load context files", "AGENTS.md / CLAUDE.md in the workspace",
+        draw_row_text(r, row, tr(state, "Load context files", "プロジェクト設定を読み込む"),
+                      tr(state, "AGENTS.md / CLAUDE.md in the workspace",
+                         "ワークスペース内の AGENTS.md / CLAUDE.md"),
                       0.f, 80.f);
         draw_toggle(r, row.right() - kCardPadX, row.y + row.h * 0.5f, cfg.context_files);
 
@@ -819,27 +1259,66 @@ void render_general(IRenderer& r, Rect column, AppState& state, float& y) {
             st.cfg.skills_enabled = !st.cfg.skills_enabled;
             save_cfg(st);
         });
-        draw_row_text(r, row, "Skills", "Enable agent skills", 0.f, 80.f);
+        draw_row_text(r, row, tr(state, "Skills", "スキル"),
+                      tr(state, "Enable agent skills", "エージェントスキルを有効化"),
+                      0.f, 80.f);
         draw_toggle(r, row.right() - kCardPadX, row.y + row.h * 0.5f, cfg.skills_enabled);
+        y = c.bottom();
+    }
+    y += kSectionGap;
+
+    // 4. Advanced
+    draw_section_header(r, y, column,
+                        tr(state, "Advanced", "詳細設定"),
+                        tr(state, "Generation limits, shell safety, and updates",
+                           "出力上限、シェル安全制限、アプリ更新"));
+    {
+        const bool repo_wrap = (column.w < 560.f);
+        Card c = card_begin_rows(r, column, y, {52.f, 52.f, 52.f, repo_wrap ? 78.f : 52.f});
+
+        Rect row = card_row(c);
+        draw_row_text(r, row, tr(state, "Max output tokens", "最大出力トークン"),
+                      tr(state, "Per reply, 1024 - 200000", "1回の応答あたり 1024〜200000"),
+                      0.f, 150.f);
+        draw_inline_field(r, row, "max_tokens", std::to_string(cfg.max_tokens),
+                          tr(state, "Tokens", "トークン"),
+                          row.right() - kCardPadX, 120.f, false);
+
+        row = card_row(c);
+        draw_row_text(r, row, tr(state, "Max tool calls per turn", "1ターンの最大ツール呼び出し"),
+                      tr(state, "0 = unlimited", "0 で無制限"),
+                      0.f, 150.f);
+        draw_inline_field(r, row, "max_tool_calls", std::to_string(cfg.max_tool_calls),
+                          tr(state, "Unlimited", "無制限"),
+                          row.right() - kCardPadX, 120.f, false);
 
         row = card_row(c, [](AppState& st) {
             st.cfg.sandbox = !st.cfg.sandbox;
             save_cfg(st);
         });
-        draw_row_text(r, row, "Shell sandbox", "Restrict bash to the workspace", 0.f, 80.f);
+        draw_row_text(r, row, tr(state, "Shell sandbox", "シェルサンドボックス"),
+                      tr(state, "Restrict bash to the workspace", "bash 実行をワークスペース内に制限"),
+                      0.f, 80.f);
         draw_toggle(r, row.right() - kCardPadX, row.y + row.h * 0.5f, cfg.sandbox);
-        y = c.bottom();
-    }
-    y += kSectionGap;
 
-    draw_section_header(r, y, column, "Updates");
-    {
-        Card c = card_begin(r, column, y, 1);
-        Rect row = card_row(c);
-        draw_row_text(r, row, "Update repository", "owner/repo - empty disables self-update",
-                      0.f, 260.f);
-        draw_inline_field(r, row, "update_repo", cfg.update_repo.value_or(""),
-                          "owner/repo (empty = disabled)", row.right() - kCardPadX, 220.f, true);
+        row = card_row(c);
+        if (repo_wrap) {
+            draw_row_text(r, row, tr(state, "Update repository", "更新リポジトリ"),
+                          tr(state, "owner/repo - empty disables self-update",
+                             "owner/repo（空欄で自動更新を無効化）"));
+            draw_inline_field(r, row, "update_repo", cfg.update_repo.value_or(""),
+                              tr(state, "owner/repo (empty = disabled)", "owner/repo（空欄で無効）"),
+                              row.x + kCardPadX + std::min(300.f, row.w - 2.f * kCardPadX),
+                              std::min(300.f, row.w - 2.f * kCardPadX), true, row.y + 58.f);
+        } else {
+            draw_row_text(r, row, tr(state, "Update repository", "更新リポジトリ"),
+                          tr(state, "owner/repo - empty disables self-update",
+                             "owner/repo（空欄で自動更新を無効化）"),
+                          0.f, 250.f);
+            draw_inline_field(r, row, "update_repo", cfg.update_repo.value_or(""),
+                              tr(state, "owner/repo (empty = disabled)", "owner/repo（空欄で無効）"),
+                              row.right() - kCardPadX, 220.f, true);
+        }
         y = c.bottom();
     }
 }
@@ -1034,7 +1513,7 @@ void draw_pill_btn(IRenderer& r, Rect pill, std::string_view label, bool active,
     auto& th = r.theme();
     const bool hover = !active && pill.contains(g_mouse);
     const Color bg = active ? th.accent.with_alpha(0.16f)
-                            : (hover ? th.list_hover : th.card_bg);
+                            : (hover ? th.list_hover : glass_card_bg(th));
     const Color border = active ? th.accent.with_alpha(0.55f) : th.border;
     const Color fg = active ? th.foreground : (hover ? th.text_secondary : th.text_tertiary);
     r.push_quad(pill, bg, metrics::RADIUS_SM, 1.f, border);
@@ -1319,13 +1798,22 @@ void render_providers(IRenderer& r, Rect column, AppState& state, float& y) {
         }
     }
 
-    // --- Header + action buttons ---
+    // --- Header + action buttons (wrap cleanly on narrow widths) ---
+    const char* title_str = tr(state, "Providers & harnesses", "プロバイダとハーネス");
+    const char* rescan_lbl = tr(state, "Rescan", "再スキャン");
+    const char* add_h_lbl = tr(state, "+ Harness", "+ ハーネス");
+    const char* add_p_lbl = tr(state, "+ Custom Provider", "+ カスタムプロバイダ");
+    auto btn_w = [&](const char* lbl) {
+        return std::max(64.f, r.measure_text(lbl, metrics::TEXT_UI_SM, FontStyle::UiMedium).w + 24.f);
+    };
+    const float btns_total_w = btn_w(rescan_lbl) + btn_w(add_h_lbl) + btn_w(add_p_lbl) + 12.f;
+    const float title_w = r.measure_text(title_str, metrics::TEXT_UI_SM, FontStyle::UiSemiBold).w;
+    const bool wrap_btns = (title_w + btns_total_w + 24.f > column.w);
+
     const float header_y = y;
-    draw_section_header(r, y, column, tr(state, "Providers & harnesses", "プロバイダとハーネス"));
-    {
-        float bx = column.right();
-        const float cy = header_y + 11.f;
-        Rect rescan = draw_button(r, bx, cy, tr(state, "Rescan", "再スキャン"), BtnKind::Secondary,
+    draw_section_header(r, y, column, title_str);
+    auto draw_header_btns = [&](float cy, float right_edge) {
+        Rect rescan = draw_button(r, right_edge, cy, rescan_lbl, BtnKind::Secondary,
                                   [](AppState& st) {
                                       st.cfg.detect_installed_backends();
                                       g_auth.clear();
@@ -1337,21 +1825,20 @@ void render_providers(IRenderer& r, Rect column, AppState& state, float& y) {
                                       st.push_toast(tr(st, "Providers & harnesses rescanned",
                                                        "プロバイダとハーネスを再スキャンしました"));
                                   });
-        Rect add_h = draw_button(r, rescan.x - 6.f, cy,
-                                 tr(state, "+ Harness", "+ ハーネス"), BtnKind::Secondary,
+        Rect add_h = draw_button(r, rescan.x - 6.f, cy, add_h_lbl, BtnKind::Secondary,
                                  [](AppState&) {
                                      g_show_add_harness = !g_show_add_harness;
                                      if (g_show_add_harness) g_show_add_provider = false;
                                      cancel_edit();
                                  });
-        draw_button(r, add_h.x - 6.f, cy,
-                    tr(state, "+ Custom Provider", "+ カスタムプロバイダ"), BtnKind::Primary,
+        draw_button(r, add_h.x - 6.f, cy, add_p_lbl, BtnKind::Primary,
                     [](AppState&) {
                         g_show_add_provider = !g_show_add_provider;
                         if (g_show_add_provider) g_show_add_harness = false;
                         cancel_edit();
                     });
-    }
+    };
+    if (!wrap_btns) draw_header_btns(header_y + 10.f, column.right());
     const std::string summary =
         is_ja(state)
             ? (std::to_string(h_defs.size() + custom_harnesses.size()) + " ハーネス（" +
@@ -1362,49 +1849,26 @@ void render_providers(IRenderer& r, Rect column, AppState& state, float& y) {
                std::to_string(count_installed) + " installed) · " +
                std::to_string(p_defs.size() + custom_providers.size()) + " API providers (" +
                std::to_string(count_connected) + " connected)");
-    r.push_text(summary, {column.x + 2.f, y + 4.f}, metrics::TEXT_UI_XS, th.text_tertiary);
-    y += 24.f;
+    r.push_text(summary, {column.x + 2.f, y - 2.f}, metrics::TEXT_UI_XS, th.text_tertiary);
+    y += 20.f;
+    if (wrap_btns) {
+        draw_header_btns(y + 14.f, column.x + btns_total_w);
+        y += 38.f;
+    }
 
     // --- Search bar ---
     {
         const float sh = 34.f;
-        const bool clear_visible = !g_prov_search.empty();
-        const float clear_w = clear_visible ? 62.f : 0.f;
-        Rect srow{column.x, y, column.w, sh};
-        r.push_quad(srow, th.card_bg, metrics::RADIUS_MD, 1.f,
-                    g_edit_key == "prov_search" ? th.border_focus : th.border);
-        r.draw_icon(IconId::Search, {srow.x + 11.f, srow.y + (sh - 14.f) * 0.5f, 14.f, 14.f},
-                    th.text_tertiary);
-        Rect text_box{srow.x + 32.f, srow.y, srow.w - 42.f - clear_w, sh};
-        if (g_edit_key == "prov_search") g_edit_rect = srow;
-        const std::string shown =
-            g_prov_search.empty()
-                ? tr(state, "Search harnesses, providers, env vars, or URLs...",
-                     "ハーネス・プロバイダ・環境変数・URL で検索...")
-                : g_prov_search;
-        r.push_clipped_text(shown, text_box, metrics::TEXT_UI_SM,
-                            g_prov_search.empty() ? th.text_tertiary : th.foreground,
-                            FontStyle::Ui, true);
-        if (g_edit_key == "prov_search" && !g_edit_buffer.empty()) {
-            const float cw = r.measure_text(g_edit_buffer, metrics::TEXT_UI_SM, FontStyle::Ui).w;
-            const float cx = std::min(text_box.x + cw + 1.f, text_box.right() - 2.f);
-            r.push_quad({cx, srow.y + 8.f, 1.5f, sh - 16.f}, th.accent);
-        }
-        add_hit(srow,
-                [](AppState&) {
-                    g_edit_key = "prov_search";
-                    g_edit_buffer = g_prov_search;
-                    g_edit_fresh = false;
-                    g_dropdown.clear();
-                },
-                true);
-        if (clear_visible) {
-            Rect clr{srow.right() - 56.f, srow.y + 5.f, 50.f, sh - 10.f};
-            draw_pill_btn(r, clr, tr(state, "Clear", "クリア"), false, [](AppState&) {
-                g_prov_search.clear();
-                if (g_edit_key == "prov_search") g_edit_buffer.clear();
-            });
-        }
+        draw_search_input(r, {column.x, y, column.w, sh}, "prov_search", g_prov_search,
+                          tr(state, "Search harnesses, providers, env vars, or URLs...",
+                             "ハーネス・プロバイダ・環境変数・URL で検索..."),
+                          tr(state, "Clear", "クリア"), [](AppState&) {
+                              g_prov_search.clear();
+                              if (g_edit_key == "prov_search") {
+                                  g_edit_buffer.clear();
+                                  g_edit_marked.clear();
+                              }
+                          });
         y += sh + 10.f;
     }
 
@@ -1478,13 +1942,35 @@ void render_providers(IRenderer& r, Rect column, AppState& state, float& y) {
         }
 
         if (!vis_defs.empty() || !vis_custom_h.empty()) {
+            auto harness_rank = [&](const HarnessDef& h) -> int {
+                const BackendCfg* b = nullptr;
+                for (const auto& bc : state.cfg.backends)
+                    if (bc.name == h.name) b = &bc;
+                const bool installed = b && b->available;
+                if (!installed) return 2;
+                if (std::string_view(h.name) == "claude" || std::string_view(h.name) == "codex") {
+                    const char* prov = (std::string_view(h.name) == "claude") ? "anthropic" : "openai";
+                    const auto& as = cached_status(prov, state.cfg);
+                    if (as.signed_in && (as.source == "claude-cli" || as.source == "codex-cli")) {
+                        return 0;
+                    }
+                }
+                return 1;
+            };
+            std::stable_sort(vis_defs.begin(), vis_defs.end(),
+                             [&](const HarnessDef* a, const HarnessDef* b) {
+                                 return harness_rank(*a) < harness_rank(*b);
+                             });
+            std::stable_sort(vis_custom_h.begin(), vis_custom_h.end(),
+                             [](const BackendCfg* a, const BackendCfg* b) {
+                                 return (a->available ? 0 : 1) < (b->available ? 0 : 1);
+                             });
+
             draw_section_header(r, y, column,
                                 tr(state, "Coding agents (CLI / ACP harnesses)",
-                                   "コーディングエージェント（CLI / ACP ハーネス）"));
-            r.push_text(tr(state, "Install the CLI, sign in via Terminal, then pick it in the composer",
-                           "CLI をインストールしてターミナルでサインインすると、コンポーザーから選択できます"),
-                        {column.x + 2.f, y - 4.f}, metrics::TEXT_UI_XS, th.text_tertiary);
-            y += 18.f;
+                                   "コーディングエージェント（CLI / ACP ハーネス）"),
+                                tr(state, "Install the CLI, sign in via Terminal, then pick it in the composer",
+                                   "CLI をインストールしてターミナルでサインインすると、コンポーザーから選択できます"));
 
             Card c = card_begin(r, column, y,
                                 static_cast<int>(vis_defs.size() + vis_custom_h.size()));
@@ -1508,31 +1994,37 @@ void render_providers(IRenderer& r, Rect column, AppState& state, float& y) {
                 const float cy = row.y + row.h * 0.5f;
                 const float right = row.right() - kCardPadX;
                 draw_provider_badge_slot(r, row, h.name);
-                draw_row_text(r, row, h.label, std::string("$ ") + h.login, 26.f, 260.f);
 
+                float bx = right;
                 if (signed_in) {
                     Rect badge = draw_badge(r, right, cy, tr(state, "signed in", "サインイン済"),
                                             th.success);
+                    bx = badge.x;
                     if (row.contains(g_mouse)) {
                         const std::string name = h.name, login = h.login;
-                        draw_button(r, badge.x - 8.f, cy, tr(state, "Re-auth", "再認証"),
-                                    BtnKind::Ghost,
-                                    [name, login](AppState&) { run_in_terminal(name, login); });
+                        Rect btn = draw_button(r, badge.x - 8.f, cy, tr(state, "Re-auth", "再認証"),
+                                               BtnKind::Ghost,
+                                               [name, login](AppState&) { run_in_terminal(name, login); });
+                        bx = btn.x;
                     }
                 } else if (installed) {
                     Rect badge = draw_badge(r, right, cy, tr(state, "installed", "導入済"),
                                             th.text_secondary);
                     const std::string name = h.name, login = h.login;
-                    draw_button(r, badge.x - 8.f, cy, tr(state, "Sign in", "サインイン"),
-                                BtnKind::Primary,
-                                [name, login](AppState&) { run_in_terminal(name, login); });
+                    Rect btn = draw_button(r, badge.x - 8.f, cy, tr(state, "Sign in", "サインイン"),
+                                           BtnKind::Primary,
+                                           [name, login](AppState&) { run_in_terminal(name, login); });
+                    bx = btn.x;
                 } else {
                     Rect badge = draw_badge(r, right, cy, tr(state, "not installed", "未導入"),
                                             th.text_tertiary);
                     const std::string url = h.docs_url;
-                    draw_button(r, badge.x - 8.f, cy, tr(state, "Install guide", "導入ガイド"),
-                                BtnKind::Secondary, [url](AppState& st) { st.open_link(url); });
+                    Rect btn = draw_button(r, badge.x - 8.f, cy, tr(state, "Install guide", "導入ガイド"),
+                                           BtnKind::Secondary, [url](AppState& st) { st.open_link(url); });
+                    bx = btn.x;
                 }
+                const float reserve = std::max(0.f, right - bx + 12.f);
+                draw_row_text(r, row, h.label, std::string("$ ") + h.login, 26.f, reserve);
             }
             for (const BackendCfg* bp : vis_custom_h) {
                 const BackendCfg& b = *bp;
@@ -1545,23 +2037,24 @@ void render_providers(IRenderer& r, Rect column, AppState& state, float& y) {
                 const float cy = row.y + row.h * 0.5f;
                 const float right = row.right() - kCardPadX;
                 draw_provider_badge_slot(r, row, b.name);
-                draw_row_text(r, row, b.name,
-                              std::string(proto_short_label(b.protocol)) + " · $ " + cmd_str,
-                              26.f, 220.f);
                 Rect badge = draw_badge(r, right, cy,
                                         b.available ? tr(state, "installed", "導入済")
                                                     : tr(state, "not found", "未検出"),
                                         b.available ? th.success : th.text_tertiary);
                 const std::string bname = b.name;
-                draw_button(r, badge.x - 8.f, cy, tr(state, "Delete", "削除"), BtnKind::Secondary,
-                            [bname](AppState& st) {
-                                std::erase_if(st.cfg.backends,
-                                              [&](const BackendCfg& x) { return x.name == bname; });
-                                save_cfg(st);
-                                ++st.providers_revision;
-                                st.push_toast(tr(st, "Harness removed", "ハーネスを削除しました"),
-                                              bname);
-                            });
+                Rect del = draw_button(r, badge.x - 8.f, cy, tr(state, "Delete", "削除"), BtnKind::Secondary,
+                                       [bname](AppState& st) {
+                                           std::erase_if(st.cfg.backends,
+                                                         [&](const BackendCfg& x) { return x.name == bname; });
+                                           save_cfg(st);
+                                           ++st.providers_revision;
+                                           st.push_toast(tr(st, "Harness removed", "ハーネスを削除しました"),
+                                                         bname);
+                                       });
+                const float reserve = std::max(0.f, right - del.x + 12.f);
+                draw_row_text(r, row, b.name,
+                              std::string(proto_short_label(b.protocol)) + " · $ " + cmd_str,
+                              26.f, reserve);
             }
             y = c.bottom() + kSectionGap;
         }
@@ -1650,7 +2143,6 @@ void render_providers(IRenderer& r, Rect column, AppState& state, float& y) {
         } else {
             sub = std::string("Env: ") + env_str;
         }
-        draw_row_text(r, row, label, sub, 26.f, std::min(430.f, row.w * 0.58f));
 
         std::string badge_text;
         Color badge_col = th.text_tertiary;
@@ -1671,6 +2163,7 @@ void render_providers(IRenderer& r, Rect column, AppState& state, float& y) {
 
         Rect badge = draw_badge(r, right, cy, badge_text, badge_col);
         float bx = badge.x - 8.f;
+        float leftmost_x = badge.x;
 
         if (!is_local) {
             Rect set_btn = draw_button(r, bx, cy,
@@ -1680,9 +2173,11 @@ void render_providers(IRenderer& r, Rect column, AppState& state, float& y) {
                                        [key_id](AppState&) {
                                            g_edit_key = key_id;
                                            g_edit_buffer.clear();
+                                           g_edit_marked.clear();
                                            g_edit_fresh = true;
-                                           g_dropdown.clear();
+                                           close_dropdown();
                                        });
+            leftmost_x = set_btn.x;
             bx = set_btn.x - 6.f;
         }
 
@@ -1690,14 +2185,17 @@ void render_providers(IRenderer& r, Rect column, AppState& state, float& y) {
                                    [url_id, cur_url](AppState&) {
                                        g_edit_key = url_id;
                                        g_edit_buffer = cur_url;
+                                       g_edit_marked.clear();
                                        g_edit_fresh = true;
-                                       g_dropdown.clear();
+                                       close_dropdown();
                                    });
+        leftmost_x = url_btn.x;
         bx = url_btn.x - 6.f;
 
         if (is_local || as.signed_in) {
             Rect test_btn = draw_button(r, bx, cy, tr(state, "Test", "テスト"), BtnKind::Secondary,
                                         [name](AppState& st) { start_provider_test(st, name); });
+            leftmost_x = test_btn.x;
             bx = test_btn.x - 6.f;
         }
 
@@ -1707,40 +2205,45 @@ void render_providers(IRenderer& r, Rect column, AppState& state, float& y) {
                                                  : tr(state, "Get key", "取得"),
                                         BtnKind::Secondary,
                                         [docs_url](AppState& st) { st.open_link(docs_url); });
+            leftmost_x = docs_btn.x;
             bx = docs_btn.x - 6.f;
         }
 
         if (is_custom) {
-            draw_button(r, bx, cy, tr(state, "Remove", "削除"), BtnKind::Ghost,
-                        [name](AppState& st) {
-                            (void)AuthStore::clear_secret(name);
-                            st.cfg.providers.erase(name);
-                            save_cfg(st);
-                            g_auth.erase(name);
-                            {
-                                std::lock_guard<std::mutex> lk(g_test_sync->mu);
-                                g_test_sync->results.erase(name);
-                            }
-                            ++st.providers_revision;
-                            st.push_toast(tr(st, "Provider removed", "プロバイダを削除しました"),
-                                          name);
-                        });
+            Rect rm_btn = draw_button(r, bx, cy, tr(state, "Remove", "削除"), BtnKind::Ghost,
+                                      [name](AppState& st) {
+                                          (void)AuthStore::clear_secret(name);
+                                          st.cfg.providers.erase(name);
+                                          save_cfg(st);
+                                          g_auth.erase(name);
+                                          {
+                                              std::lock_guard<std::mutex> lk(g_test_sync->mu);
+                                              g_test_sync->results.erase(name);
+                                          }
+                                          ++st.providers_revision;
+                                          st.push_toast(tr(st, "Provider removed", "プロバイダを削除しました"),
+                                                        name);
+                                      });
+            leftmost_x = rm_btn.x;
         } else if (as.signed_in && (as.source == "keychain" || as.source == "auth.json")) {
-            draw_button(r, bx, cy, tr(state, "Remove", "削除"), BtnKind::Ghost,
-                        [name](AppState& st) {
-                            auto res = AuthStore::clear_secret(name);
-                            if (!res.ok) {
-                                st.push_toast(tr(st, "Remove failed", "削除に失敗しました"),
-                                              res.err, true);
-                            }
-                            g_auth.erase(name);
-                            {
-                                std::lock_guard<std::mutex> lk(g_test_sync->mu);
-                                g_test_sync->results.erase(name);
-                            }
-                            ++st.providers_revision;
-                        });
+            Rect rm_btn = draw_button(r, bx, cy, tr(state, "Remove", "削除"), BtnKind::Ghost,
+                                      [name](AppState& st) {
+                                          auto res = AuthStore::clear_secret(name);
+                                          if (!res.ok) {
+                                              st.push_toast(tr(st, "Remove failed", "削除に失敗しました"),
+                                                            res.err, true);
+                                          }
+                                          g_auth.erase(name);
+                                          {
+                                              std::lock_guard<std::mutex> lk(g_test_sync->mu);
+                                              g_test_sync->results.erase(name);
+                                          }
+                                          ++st.providers_revision;
+                                      });
+            leftmost_x = rm_btn.x;
         }
+        const float reserve = std::max(0.f, right - leftmost_x + 12.f);
+        draw_row_text(r, row, label, sub, 26.f, reserve);
     };
 
     // --- Custom API providers ---
@@ -1804,6 +2307,15 @@ void render_providers(IRenderer& r, Rect column, AppState& state, float& y) {
         }
         if (vis.empty()) return;
 
+        if (cat != ProviderCategory::Local) {
+            std::stable_sort(vis.begin(), vis.end(),
+                             [&](const ApiProviderDef* a, const ApiProviderDef* b) {
+                                 const int ra = cached_status(a->name, state.cfg).signed_in ? 0 : 1;
+                                 const int rb = cached_status(b->name, state.cfg).signed_in ? 0 : 1;
+                                 return ra < rb;
+                             });
+        }
+
         draw_section_header(r, y, column, tr(state, title_en, title_ja));
         Card c = card_begin(r, column, y, static_cast<int>(vis.size()));
         for (const ApiProviderDef* pp : vis) {
@@ -1855,49 +2367,180 @@ void render_providers(IRenderer& r, Rect column, AppState& state, float& y) {
 // Models tab
 // ---------------------------------------------------------------------------
 
+bool is_model_connected(const Config& cfg, std::string_view spec) {
+    const std::string brand = settings_model_brand(spec);
+    for (const auto& b : cfg.backends) {
+        if (b.name == brand && b.available && b.enabled) return true;
+    }
+    if (const ApiProviderDef* p = find_api_provider(brand)) {
+        if (*p->env == '\0') return true;
+        if (cached_status(p->name, cfg).signed_in) return true;
+    }
+    if (auto it = cfg.providers.find(brand); it != cfg.providers.end()) {
+        if (it->second.base_url.find("://localhost") != std::string::npos ||
+            it->second.base_url.find("://127.0.0.1") != std::string::npos ||
+            it->second.base_url.find("://[::1]") != std::string::npos ||
+            cached_status(brand, cfg).signed_in) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_favorite_model(const Config& cfg, std::string_view spec) {
+    return std::find(cfg.favorite_models.begin(), cfg.favorite_models.end(), spec) !=
+           cfg.favorite_models.end();
+}
+
+void toggle_favorite_model(AppState& st, const std::string& spec) {
+    auto it = std::find(st.cfg.favorite_models.begin(), st.cfg.favorite_models.end(), spec);
+    if (it != st.cfg.favorite_models.end()) st.cfg.favorite_models.erase(it);
+    else st.cfg.favorite_models.push_back(spec);
+    save_cfg(st);
+}
+
 void render_models(IRenderer& r, Rect column, AppState& state, float& y) {
     auto& th = r.theme();
     auto& cfg = state.cfg;
 
-    draw_section_header(r, y, column, "Default model");
+    draw_section_header(r, y, column,
+                        tr(state, "Active defaults", "既定の設定"),
+                        tr(state, "Model and thinking depth used for new threads",
+                           "新しいスレッドで使うモデルと思考の深さ"));
     {
-        Card c = card_begin(r, column, y, 1);
-        draw_dropdown_row(c, r, "model", "Model", "Used for new threads", cfg.thread_model());
+        Card c = card_begin_rows(r, column, y, {54.f, effort_row_height(r, column, state)});
+        const std::string def_spec = cfg.thread_model();
+        const std::string def_label = def_spec.empty()
+                                          ? std::string(tr(state, "Select model", "モデルを選択"))
+                                          : settings_humanize_model(def_spec);
+        draw_model_dropdown_row(c, r, "model", tr(state, "Default model", "メインモデル"),
+                                tr(state, "Used for new threads", "新しいスレッドで使用"),
+                                def_spec, def_label);
+        draw_effort_row(r, c, state, tr(state, "Reasoning effort", "思考の深さ"));
         y = c.bottom();
     }
     y += kSectionGap;
 
-    draw_section_header(r, y, column, "Reasoning effort");
-    {
-        Card c = card_begin(r, column, y, 1);
-        draw_effort_row(r, c, state, "Effort");
-        y = c.bottom();
+    const std::vector<std::string> all_models = cfg.models_for_harness("all");
+    int count_fav = 0;
+    int count_conn = 0;
+    for (const std::string& m : all_models) {
+        if (is_favorite_model(cfg, m)) ++count_fav;
+        if (is_model_connected(cfg, m)) ++count_conn;
     }
-    y += kSectionGap;
 
-    draw_section_header(r, y, column, "Model catalog");
+    draw_section_header(r, y, column,
+                        tr(state, "Model catalog", "モデル一覧"),
+                        tr(state, "Click a model to set it as default, or pin favorites with the star",
+                           "行をクリックして既定モデルに設定、星でお気に入り登録"));
+
+    // Search bar
+    const float sh = 34.f;
+    draw_search_input(r, {column.x, y, column.w, sh}, "model_search", g_model_search,
+                      tr(state, "Search models, providers, or IDs...",
+                         "モデル名・プロバイダ・ID で検索..."),
+                      tr(state, "Clear", "クリア"), [](AppState&) {
+                          g_model_search.clear();
+                          if (g_edit_key == "model_search") {
+                              g_edit_buffer.clear();
+                              g_edit_marked.clear();
+                          }
+                      });
+    y += sh + 10.f;
+
+    // Filter pills
     {
-        const auto models = cfg.all_picker_models();
-        if (models.empty()) {
-            r.push_text("No models configured - add a provider or API key first.",
-                        {column.x + 2.f, y + 4.f}, metrics::TEXT_UI_XS, th.text_tertiary);
-            y += 24.f;
-            return;
+        struct MFilterDef {
+            ModelFilter f;
+            std::string label;
+        };
+        std::vector<MFilterDef> filters = {
+            {ModelFilter::All, tr(state, "All", "すべて") + std::string(" (") +
+                                   std::to_string(all_models.size()) + ")"},
+            {ModelFilter::Favorites, tr(state, "Favorites", "お気に入り") + std::string(" (") +
+                                         std::to_string(count_fav) + ")"},
+            {ModelFilter::Connected, tr(state, "Connected", "接続済") + std::string(" (") +
+                                         std::to_string(count_conn) + ")"},
+        };
+        float px = column.x;
+        const float ph = 25.f;
+        for (const auto& fd : filters) {
+            const float pw =
+                r.measure_text(fd.label, metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 18.f;
+            const ModelFilter mf = fd.f;
+            draw_pill_btn(r, {px, y, pw, ph}, fd.label, g_model_filter == mf,
+                          [mf](AppState&) { g_model_filter = mf; });
+            px += pw + 6.f;
         }
-        Card c = card_begin(r, column, y, static_cast<int>(models.size()), 36.f);
-        for (const std::string& m : models) {
-            Rect row = card_row(c, [m](AppState& st) { choose_model(st, "model", m); });
-            const bool active = (m == cfg.thread_model());
-            r.push_clipped_text(m, {row.x + kCardPadX, row.y, row.w - 2.f * kCardPadX - 90.f,
-                                    row.h},
-                                metrics::TEXT_UI_SM,
-                                active ? th.foreground : th.text_secondary,
-                                active ? FontStyle::MonoBold : FontStyle::Mono, true);
-            if (active) draw_badge(r, row.right() - kCardPadX, row.y + row.h * 0.5f, "default",
-                                   th.accent);
-        }
-        y = c.bottom();
+        y += ph + 12.f;
     }
+
+    const std::string q_lo = settings_ascii_lower(g_model_search);
+    std::vector<std::string> visible;
+    for (const std::string& m : all_models) {
+        if (g_model_filter == ModelFilter::Favorites && !is_favorite_model(cfg, m)) continue;
+        if (g_model_filter == ModelFilter::Connected && !is_model_connected(cfg, m)) continue;
+        if (!q_lo.empty() &&
+            !match_search(q_lo, {m, settings_humanize_model(m), settings_model_source_label(m)})) {
+            continue;
+        }
+        visible.push_back(m);
+    }
+
+    if (visible.empty()) {
+        Card c = card_begin(r, column, y, 1, 64.f);
+        Rect row = card_row(c);
+        const char* msg =
+            all_models.empty()
+                ? tr(state, "No models configured — add a provider or API key first.",
+                     "利用可能なモデルがありません。先にプロバイダまたは API キーを追加してください。")
+                : (g_model_filter == ModelFilter::Favorites && q_lo.empty()
+                       ? tr(state, "No favorite models yet — click a star to pin one.",
+                            "お気に入りモデルはまだありません。星をクリックして追加してください。")
+                       : tr(state, "No models match this filter.",
+                            "条件に一致するモデルがありません。"));
+        text_centered(r, msg, row.inset(kCardPadX, 0.f), metrics::TEXT_UI_SM,
+                      th.text_tertiary, FontStyle::Ui);
+        y = c.bottom();
+        return;
+    }
+
+    Card c = card_begin(r, column, y, static_cast<int>(visible.size()), 44.f);
+    for (const std::string& m : visible) {
+        Rect row = card_row(c, [m](AppState& st) { choose_model(st, "model", m); });
+        const bool active = (m == cfg.thread_model());
+        const bool fav = is_favorite_model(cfg, m);
+        const float cy = row.y + row.h * 0.5f;
+        const float right = row.right() - kCardPadX;
+
+        // Favorite star toggle (recorded after row hit so it captures clicks).
+        Rect star_hit = {right - 28.f, cy - 14.f, 28.f, 28.f};
+        const bool star_hover = star_hit.contains(g_mouse);
+        if (star_hover) r.push_quad(star_hit, th.list_hover, metrics::RADIUS_SM);
+        r.draw_icon(fav ? IconId::StarFilled : IconId::Star,
+                    {star_hit.x + 7.f, star_hit.y + 7.f, 14.f, 14.f},
+                    fav ? th.warning : (star_hover ? th.foreground : th.text_tertiary));
+        add_hit(star_hit, [m](AppState& st) { toggle_favorite_model(st, m); });
+
+        float left_of_controls = star_hit.x - 8.f;
+        if (active) {
+            Rect badge = draw_badge(r, left_of_controls, cy,
+                                    tr(state, "Default", "既定"), th.accent);
+            left_of_controls = badge.x - 8.f;
+        }
+
+        const std::string brand = settings_model_brand(m);
+        r.draw_provider_badge(brand, {row.x + kCardPadX, cy - 8.f, 16.f, 16.f},
+                              settings_brand_color(brand, th));
+        const float tx = row.x + kCardPadX + 26.f;
+        const float tw = std::max(0.f, left_of_controls - tx);
+        r.push_clipped_text(settings_humanize_model(m), {tx, row.y + 5.f, tw, 18.f},
+                            metrics::TEXT_UI_SM, active ? th.foreground : th.text_secondary,
+                            active ? FontStyle::UiSemiBold : FontStyle::UiMedium, true);
+        r.push_clipped_text(m, {tx, row.y + 23.f, tw, 16.f}, metrics::TEXT_UI_2XS,
+                            th.text_tertiary, FontStyle::Mono, true);
+    }
+    y = c.bottom();
 }
 
 // ---------------------------------------------------------------------------
@@ -1908,7 +2551,10 @@ void render_permissions(IRenderer& r, Rect column, AppState& state, float& y) {
     auto& th = r.theme();
     auto& cfg = state.cfg;
 
-    draw_section_header(r, y, column, tr(state, "Permission mode", "権限モード"));
+    draw_section_header(r, y, column,
+                        tr(state, "Permission mode", "権限モード"),
+                        tr(state, "Choose how much autonomy agents get before editing or running commands",
+                           "編集やコマンド実行前にどれだけ確認を求めるかを設定"));
     {
         struct ModeDef {
             PermissionMode mode;
@@ -1930,41 +2576,70 @@ void render_permissions(IRenderer& r, Rect column, AppState& state, float& y) {
             {PermissionMode::ReadOnly, "Read Only", "読み取り専用",
              "Block all write operations", "すべての書き込み操作をブロックします"},
         };
+        auto mode_color = [&](PermissionMode m) -> Color {
+            switch (m) {
+                case PermissionMode::Full: return th.full_access;
+                case PermissionMode::AutoApprove: return th.accent;
+                case PermissionMode::Plan: return th.purple;
+                case PermissionMode::Ask:
+                case PermissionMode::ReadOnly: return th.accent;
+            }
+            return th.accent;
+        };
         Card c = card_begin(r, column, y, 5);
-        for (const auto& mc : kModes) {
+        for (int mi = 0; mi < 5; ++mi) {
+            const auto& mc = kModes[mi];
             const PermissionMode mode = mc.mode;
+            const Color mc_col = mode_color(mode);
             Rect row = card_row(c, [mode](AppState& st) {
                 st.set_active_mode(mode);
                 save_cfg(st);
             });
             const bool selected = (cfg.mode == mode);
             if (selected) {
-                r.push_quad(row.inset(1.f), Color::mix(th.accent, th.card_bg, 0.07f),
-                            metrics::RADIUS_MD);
+                const bool dark = th.variant == ThemeVariant::Dark;
+                const bool first = (mi == 0);
+                const bool last = (mi == 4);
+                const Radii radii = first
+                                        ? Radii{metrics::RADIUS_LG - 1.f, metrics::RADIUS_LG - 1.f, 0.f, 0.f}
+                                    : last
+                                        ? Radii{0.f, 0.f, metrics::RADIUS_LG - 1.f, metrics::RADIUS_LG - 1.f}
+                                        : Radii::all(0.f);
+                r.push_quad_radii(row.inset(1.f), mc_col.with_alpha(dark ? 0.12f : 0.10f), radii);
             }
-            draw_radio(r, {row.x + kCardPadX + 8.f, row.y + row.h * 0.5f}, selected);
+            draw_radio(r, {row.x + kCardPadX + 8.f, row.y + row.h * 0.5f}, selected, mc_col);
+            const float title_dot_x = row.x + kCardPadX + 28.f;
+            r.push_quad({title_dot_x, row.y + 14.f, 6.f, 6.f}, mc_col, 3.f);
             draw_row_text(r, row, tr(state, mc.label_en, mc.label_ja),
-                          tr(state, mc.detail_en, mc.detail_ja), 28.f, 0.f);
+                          tr(state, mc.detail_en, mc.detail_ja), 40.f, 0.f);
         }
         y = c.bottom();
     }
     y += kSectionGap;
 
-    draw_section_header(r, y, column, "Sandbox");
+    draw_section_header(r, y, column,
+                        tr(state, "Sandbox", "サンドボックス"),
+                        tr(state, "Restrict command execution boundaries",
+                           "コマンド実行の範囲を制限"));
     {
         Card c = card_begin(r, column, y, 1);
         Rect row = card_row(c, [](AppState& st) {
             st.cfg.sandbox = !st.cfg.sandbox;
             save_cfg(st);
         });
-        draw_row_text(r, row, "Shell sandbox", "API models: restrict bash to the workspace (Codex always sandboxes)", 0.f,
-                      80.f);
+        draw_row_text(r, row, tr(state, "Shell sandbox", "シェルサンドボックス"),
+                      tr(state, "API models: restrict bash to the workspace (Codex always sandboxes)",
+                         "API モデル: bash 実行をワークスペース内に制限（Codex は常に有効）"),
+                      0.f, 64.f);
         draw_toggle(r, row.right() - kCardPadX, row.y + row.h * 0.5f, cfg.sandbox);
         y = c.bottom();
     }
     y += kSectionGap;
 
-    draw_section_header(r, y, column, "Computer use");
+    draw_section_header(r, y, column,
+                        tr(state, "Computer use", "Computer Use"),
+                        tr(state, "macOS permissions required for screen inspection and input",
+                           "画面キャプチャや操作に必要な macOS 権限"));
     {
         // TCC lookups are cheap but not free; refresh at most every 2 s.
         static computer::Permissions perms;
@@ -1979,22 +2654,27 @@ void render_permissions(IRenderer& r, Rect column, AppState& state, float& y) {
             st.cfg.computer_use = !st.cfg.computer_use;
             save_cfg(st);
         });
-        draw_row_text(r, row, "Let agents use the computer",
-                      "Screenshots, clicks and typing on an explicitly selected display (new threads)",
-                      0.f, 80.f);
+        draw_row_text(r, row, tr(state, "Let agents use the computer", "エージェントに画面操作を許可"),
+                      tr(state, "Screenshots, clicks and typing on an explicitly selected display (new threads)",
+                         "指定したディスプレイで撮影・クリック・入力を許可（新規スレッド）"),
+                      0.f, 64.f);
         draw_toggle(r, row.right() - kCardPadX, row.y + row.h * 0.5f, cfg.computer_use);
 
         struct PermRow {
-            const char* title;
-            const char* desc;
+            const char* title_en;
+            const char* title_ja;
+            const char* desc_en;
+            const char* desc_ja;
             const char* kind;
             bool granted;
         };
         const PermRow rows[] = {
-            {"Accessibility", "Needed to click, type and move windows", "accessibility",
-             perms.accessibility},
-            {"Screen Recording", "Needed to take screenshots", "screen_recording",
-             perms.screen_recording},
+            {"Accessibility", "アクセシビリティ",
+             "Needed to click, type and move windows", "クリック・入力・ウィンドウ移動に必要",
+             "accessibility", perms.accessibility},
+            {"Screen Recording", "画面収録",
+             "Needed to take screenshots", "スクリーンショット撮影に必要",
+             "screen_recording", perms.screen_recording},
         };
         for (const auto& pr : rows) {
             const std::string kind = pr.kind;
@@ -2002,11 +2682,16 @@ void render_permissions(IRenderer& r, Rect column, AppState& state, float& y) {
                 computer::open_privacy_settings(kind);
                 checked_ms = 0;  // re-check after the user returns
             });
-            draw_row_text(r, row, pr.title, pr.granted ? pr.desc : "Click to open System Settings",
-                          0.f, 110.f);
-            draw_badge(r, row.right() - kCardPadX, row.y + row.h * 0.5f,
-                       pr.granted ? "granted" : "not granted",
-                       pr.granted ? th.success : th.warning);
+            Rect badge = draw_badge(r, row.right() - kCardPadX, row.y + row.h * 0.5f,
+                                    pr.granted ? tr(state, "granted", "許可済")
+                                               : tr(state, "not granted", "未許可"),
+                                    pr.granted ? th.success : th.warning);
+            const float reserve = std::max(0.f, (row.right() - kCardPadX) - badge.x + 12.f);
+            draw_row_text(r, row, tr(state, pr.title_en, pr.title_ja),
+                          pr.granted ? tr(state, pr.desc_en, pr.desc_ja)
+                                     : tr(state, "Click to open System Settings",
+                                          "クリックしてシステム設定を開く"),
+                          0.f, reserve);
         }
         y = c.bottom();
     }
@@ -2033,7 +2718,8 @@ void draw_preset_card(IRenderer& r, Rect card, const ThemePresetInfo& preset, bo
     const Theme pv = Theme::resolve(preset.id, preset.variant, "theme", GlassStyle::Frosted);
     const bool dark_pv = preset.variant == ThemeVariant::Dark;
     const Color border = selected ? th.accent : (hover ? th.border_heavy : th.border);
-    r.push_quad(card, hover ? Color::mix(th.card_bg, th.foreground, 0.025f) : th.card_bg,
+    const Color card_fill = glass_card_bg(th);
+    r.push_quad(card, hover ? Color::mix(card_fill, th.foreground, 0.025f) : card_fill,
                 metrics::RADIUS_LG, selected ? 1.5f : 1.f, border);
 
     // Clean flat editorial miniature macOS window preview.
@@ -2123,7 +2809,7 @@ void render_appearance(IRenderer& r, Rect column, AppState& state, float& y) {
         const Theme pv = Theme::resolve(
             state.cfg.color_theme, pv_variant, state.cfg.accent_color, parse_glass_style(state.cfg.glass_style));
 
-        r.push_quad(card, th.card_bg, metrics::RADIUS_LG, selected ? 1.5f : 1.f,
+        r.push_quad(card, glass_card_bg(th), metrics::RADIUS_LG, selected ? 1.5f : 1.f,
                     selected ? th.accent : th.border);
 
         Rect prev = {card.x + 8.f, card.y + 8.f, card.w - 16.f, 40.f};
@@ -2179,7 +2865,7 @@ void render_appearance(IRenderer& r, Rect column, AppState& state, float& y) {
         for (const auto& p : presets) {
             if (p.variant == ThemeVariant::Dark) dark_presets.push_back(&p);
         }
-        const int cols = 3;
+        const int cols = (column.w < 540.f) ? 2 : 3;
         const float pgap = 10.f;
         const float pw = (column.w - pgap * static_cast<float>(cols - 1)) / static_cast<float>(cols);
         const float ph = 92.f;
@@ -2203,7 +2889,7 @@ void render_appearance(IRenderer& r, Rect column, AppState& state, float& y) {
         for (const auto& p : presets) {
             if (p.variant == ThemeVariant::Light) light_presets.push_back(&p);
         }
-        const int cols = 4;
+        const int cols = (column.w < 540.f) ? 2 : 4;
         const float pgap = 10.f;
         const float pw = (column.w - pgap * static_cast<float>(cols - 1)) / static_cast<float>(cols);
         const float ph = 92.f;
@@ -2222,7 +2908,7 @@ void render_appearance(IRenderer& r, Rect column, AppState& state, float& y) {
     draw_section_header(r, y, column, tr(state, "Accent color", "アクセントカラー"));
     {
         const auto& swatches = Theme::accent_swatches();
-        const int cols = 4;
+        const int cols = (column.w < 540.f) ? 2 : 4;
         const int rows = static_cast<int>((swatches.size() + cols - 1) / cols);
         const float pad = 12.f;
         const float sw_h = 34.f;
@@ -2230,7 +2916,7 @@ void render_appearance(IRenderer& r, Rect column, AppState& state, float& y) {
         const float box_h = pad * 2.f + static_cast<float>(rows) * sw_h +
                             static_cast<float>(std::max(0, rows - 1)) * sw_gap;
         Rect box{column.x, y, column.w, box_h};
-        r.push_quad(box, th.card_bg, metrics::RADIUS_LG, 1.f, th.border);
+        r.push_quad(box, glass_card_bg(th), metrics::RADIUS_LG, 1.f, th.border);
 
         const ThemePresetInfo* cur_preset = Theme::find_preset(active_preset);
         const float sw_w = (column.w - pad * 2.f - sw_gap * static_cast<float>(cols - 1)) /
@@ -2280,12 +2966,6 @@ void render_appearance(IRenderer& r, Rect column, AppState& state, float& y) {
     // 4. Window glass intensity and aurora
     draw_section_header(r, y, column, tr(state, "Glass & atmosphere", "ガラス質感・雰囲気"));
     {
-        Card c = card_begin(r, column, y, 2);
-        Rect glass_row = card_row(c);
-        draw_row_text(r, glass_row, tr(state, "Window glass", "ウィンドウの透明感"),
-                      tr(state, "Adjust translucency and macOS blur",
-                         "透明感と macOS ブラー強度を調整"),
-                      0.f, 270.f);
         struct GlassOpt {
             const char* id;
             const char* label_en;
@@ -2305,8 +2985,22 @@ void render_appearance(IRenderer& r, Rect column, AppState& state, float& y) {
             sw[i] = r.measure_text(lbl, metrics::TEXT_UI_XS, FontStyle::UiMedium).w + 20.f;
             total += sw[i];
         }
-        float sx = glass_row.right() - kCardPadX - total;
-        const float scy = glass_row.y + glass_row.h * 0.5f;
+        const bool glass_wrap = (column.w < 560.f) || (total + 200.f > column.w - 2.f * kCardPadX);
+        Card c = card_begin_rows(r, column, y, {glass_wrap ? 76.f : 54.f, 54.f});
+        Rect glass_row = card_row(c);
+        if (glass_wrap) {
+            draw_row_text(r, glass_row, tr(state, "Window glass", "ウィンドウの透明感"),
+                          tr(state, "Adjust translucency and macOS blur",
+                             "透明感と macOS ブラー強度を調整"));
+        } else {
+            draw_row_text(r, glass_row, tr(state, "Window glass", "ウィンドウの透明感"),
+                          tr(state, "Adjust translucency and macOS blur",
+                             "透明感と macOS ブラー強度を調整"),
+                          0.f, total + 20.f);
+        }
+        float sx = glass_wrap ? (glass_row.x + kCardPadX)
+                              : (glass_row.right() - kCardPadX - total);
+        const float scy = glass_wrap ? (glass_row.y + 57.f) : (glass_row.y + glass_row.h * 0.5f);
         const std::string cur_glass = glass_style_id(parse_glass_style(state.cfg.glass_style));
         for (int i = 0; i < 3; ++i) {
             Rect seg{sx, scy - sh * 0.5f, sw[i], sh};
@@ -2378,8 +3072,8 @@ void render_appearance(IRenderer& r, Rect column, AppState& state, float& y) {
             const bool sel = (cur_lang == kLangs[i].code);
             const bool hover = seg.contains(g_mouse);
             if (sel) {
-                r.push_quad(seg, Color::mix(th.accent, th.card_bg, 0.18f), metrics::RADIUS_SM, 1.f,
-                            th.accent.with_alpha(0.7f));
+                r.push_quad(seg, th.accent.with_alpha(dark ? 0.20f : 0.14f), metrics::RADIUS_SM, 1.f,
+                            th.accent.with_alpha(0.65f));
             } else if (hover) {
                 r.push_quad(seg, th.list_hover, metrics::RADIUS_SM);
             }
@@ -2414,44 +3108,67 @@ void render_settings_page(IRenderer& r, Rect bounds, AppState& state) {
         SettingsTab::Permissions, SettingsTab::Appearance,
     };
 
-    // Tab bar across the top (quiet transparent sheet separated by hairline).
-    Rect tab_bar = {bounds.x, bounds.y, bounds.w, kTabBarHeight};
-    r.push_quad(tab_bar, th.chat_surface_bg.with_alpha(0.f));
-    float tx = tab_bar.x + 16.f;
-    for (SettingsTab tab : kTabs) {
-        const char* label = settings_tab_label(tab, state);
-        const Size ls = r.measure_text(label, metrics::TEXT_UI_SM, FontStyle::UiMedium);
-        Rect tr = {tx, tab_bar.y + 4.f, ls.w + 20.f, kTabBarHeight - 8.f};
-        tx = tr.right() + 4.f;
-        const bool active = (state.settings_tab == tab);
-        const bool hover = !active && tr.contains(g_mouse);
-        if (active) r.push_quad(tr, th.card_bg, metrics::RADIUS_SM, 1.f, th.border);
-        else if (hover) r.push_quad(tr, th.list_hover, metrics::RADIUS_SM);
-        text_centered(r, label, tr, metrics::TEXT_UI_SM,
-                      active ? th.foreground
-                             : (hover ? th.text_secondary : th.text_tertiary),
-                      active ? FontStyle::UiSemiBold : FontStyle::Ui);
-        add_hit(tr, [tab](AppState& st) {
-            if (st.settings_tab == tab) return;
-            st.settings_tab = tab;
-            g_dropdown.clear();
-            cancel_edit();
-        });
+    const bool show_top_tabs = !state.sidebar_open;
+    float top_bar_h = 0.f;
+    if (show_top_tabs) {
+        // When the sidebar is collapsed, show the horizontal tab switcher.
+        Rect tab_bar = {bounds.x, bounds.y, bounds.w, kTabBarHeight};
+        r.push_quad(tab_bar, th.chat_surface_bg.with_alpha(0.f));
+        float tx = tab_bar.x + 16.f;
+        for (SettingsTab tab : kTabs) {
+            const char* label = settings_tab_label(tab, state);
+            const Size ls = r.measure_text(label, metrics::TEXT_UI_SM, FontStyle::UiMedium);
+            Rect tr = {tx, tab_bar.y + 4.f, ls.w + 20.f, kTabBarHeight - 8.f};
+            tx = tr.right() + 4.f;
+            const bool active = (state.settings_tab == tab);
+            const bool hover = !active && tr.contains(g_mouse);
+            if (active) r.push_quad(tr, glass_card_bg(th), metrics::RADIUS_SM, 1.f, th.border);
+            else if (hover) r.push_quad(tr, th.list_hover, metrics::RADIUS_SM);
+            text_centered(r, label, tr, metrics::TEXT_UI_SM,
+                          active ? th.foreground
+                                 : (hover ? th.text_secondary : th.text_tertiary),
+                          active ? FontStyle::UiSemiBold : FontStyle::Ui);
+            add_hit(tr, [tab](AppState& st) {
+                if (st.settings_tab == tab) return;
+                st.settings_tab = tab;
+                close_dropdown();
+                cancel_edit();
+            });
+        }
+        Rect sep = {bounds.x, tab_bar.bottom(), bounds.w, 1.f};
+        r.push_quad(sep, th.surface_divider);
+        top_bar_h = kTabBarHeight + 1.f;
     }
-    Rect sep = {bounds.x, tab_bar.bottom(), bounds.w, 1.f};
-    r.push_quad(sep, th.surface_divider);
 
-    Rect content = {bounds.x, sep.bottom(), bounds.w, bounds.bottom() - sep.bottom()};
+    Rect content = {bounds.x, bounds.y + top_bar_h, bounds.w, std::max(0.f, bounds.h - top_bar_h)};
     if (content.empty()) return;
 
     // Centered column, capped at a comfortable reading width.
-    const float col_w = std::min(content.w - 32.f, kContentMaxW);
+    const float col_w = std::max(120.f, std::min(content.w - 32.f, kContentMaxW));
     Rect column = {content.x + (content.w - col_w) * 0.5f, content.y, col_w, content.h};
 
     const int ti = static_cast<int>(state.settings_tab);
     r.push_clip(content);
     float y = column.y + kPagePadTop - g_scroll[ti];
     const float y0 = y;
+    if (!show_top_tabs) {
+        // Page header when navigation lives in the sidebar.
+        const Rect badge_rect{column.x, y + 6.f, 28.f, 28.f};
+        r.push_quad(badge_rect, th.accent.with_alpha(0.14f), metrics::RADIUS_SM, 1.f,
+                    th.accent.with_alpha(0.28f));
+        r.draw_icon(settings_tab_icon(state.settings_tab),
+                    {badge_rect.x + 6.f, badge_rect.y + 6.f, 16.f, 16.f}, th.accent);
+        const float tx = badge_rect.right() + 12.f;
+        const float tw = std::max(0.f, column.right() - tx);
+        r.push_clipped_text(settings_tab_label(state.settings_tab, state),
+                            {tx, y + 1.f, tw, 24.f}, metrics::TEXT_UI_XL, th.foreground,
+                            FontStyle::UiBold, true);
+        r.push_clipped_text(settings_tab_subtitle(state.settings_tab, state),
+                            {tx, y + 26.f, tw, 18.f}, metrics::TEXT_UI_XS, th.text_tertiary,
+                            FontStyle::Ui, true);
+        r.push_quad({column.x, y + kSettingsHeaderH - 12.f, column.w, 1.f}, th.surface_divider);
+        y += kSettingsHeaderH;
+    }
     switch (state.settings_tab) {
         case SettingsTab::General: render_general(r, column, state, y); break;
         case SettingsTab::Providers: render_providers(r, column, state, y); break;
@@ -2464,6 +3181,16 @@ void render_settings_page(IRenderer& r, Rect bounds, AppState& state) {
 
     const float max_scroll = std::max(0.f, g_content_h[ti] - content.h);
     if (g_scroll[ti] > max_scroll) g_scroll[ti] = max_scroll;
+    if (g_content_h[ti] > content.h) {
+        const float track_h = std::max(28.f, content.h - 12.f);
+        const float ratio = std::clamp(content.h / g_content_h[ti], 0.08f, 1.f);
+        const float thumb_h = std::max(28.f, track_h * ratio);
+        const float thumb_travel = std::max(0.f, track_h - thumb_h);
+        const float scroll_frac = (max_scroll > 0.f) ? (g_scroll[ti] / max_scroll) : 0.f;
+        const float thumb_y = content.y + 6.f + thumb_travel * scroll_frac;
+        r.push_quad({bounds.right() - 7.f, thumb_y, 4.f, thumb_h},
+                    th.foreground.with_alpha(0.22f), 2.f);
+    }
 
     // Dropdown popover draws last so it sits on top of the page.
     render_dropdown(r, content, column, state);
@@ -2477,6 +3204,7 @@ namespace {
 
 void sync_live_field_buffer() {
     if (g_edit_key == "prov_search") g_prov_search = g_edit_buffer;
+    else if (g_edit_key == "model_search") g_model_search = g_edit_buffer;
     else if (g_edit_key == "cp:id") g_cp_id = g_edit_buffer;
     else if (g_edit_key == "cp:url") g_cp_url = g_edit_buffer;
     else if (g_edit_key == "cp:key") g_cp_key = g_edit_buffer;
@@ -2486,7 +3214,8 @@ void sync_live_field_buffer() {
 }
 
 bool is_live_form_editor(std::string_view key) {
-    return key == "prov_search" || key.rfind("cp:", 0) == 0 || key.rfind("ch:", 0) == 0;
+    return key == "prov_search" || key == "model_search" || key.rfind("cp:", 0) == 0 ||
+           key.rfind("ch:", 0) == 0;
 }
 
 void append_input(std::string_view text) {
@@ -2494,7 +3223,11 @@ void append_input(std::string_view text) {
         g_edit_buffer.clear();
         g_edit_fresh = false;
     }
-    g_edit_buffer += settings::filter_input(g_edit_key, text);
+    if (g_edit_key == "model_search") {
+        g_edit_buffer += settings::filter_input("prov_search", text);
+    } else {
+        g_edit_buffer += settings::filter_input(g_edit_key, text);
+    }
     sync_live_field_buffer();
 }
 
@@ -2527,7 +3260,9 @@ void apply_edit(AppState& st) {
         }
     } else if (key == "update_repo") {
         if (!settings::valid_repo_spec(buf)) {
-            st.push_toast("Invalid repository", "Use the owner/repo format", true);
+            st.push_toast(tr(st, "Invalid repository", "無効なリポジトリです"),
+                          tr(st, "Use the owner/repo format", "owner/repo の形式で入力してください"),
+                          true);
             return;
         }
         cancel_edit();
@@ -2551,7 +3286,9 @@ void apply_edit(AppState& st) {
     // Invalid numeric input keeps the editor open so the user can fix it.
     if (g_edit_key == key &&
         (key == "max_tokens" || key == "compact_at" || key == "max_tool_calls")) {
-        st.push_toast("Enter a number", "Only digits are accepted here", true);
+        st.push_toast(tr(st, "Enter a number", "数値を入力してください"),
+                      tr(st, "Only digits are accepted here", "ここでは数字のみ入力できます"),
+                      true);
     }
 }
 
@@ -2569,9 +3306,9 @@ void leave_edit(AppState& st) {
 bool handle_settings_event(const InputEvent& ev, Rect bounds, AppState& state) {
     if (bounds.empty()) return false;
 
-    Rect tab_bar = {bounds.x, bounds.y, bounds.w, kTabBarHeight};
-    Rect sep = {bounds.x, tab_bar.bottom(), bounds.w, 1.f};
-    Rect content = {bounds.x, sep.bottom(), bounds.w, bounds.bottom() - sep.bottom()};
+    const float top_bar_h = state.sidebar_open ? 0.f : (kTabBarHeight + 1.f);
+    Rect tab_bar = {bounds.x, bounds.y, bounds.w, state.sidebar_open ? 0.f : kTabBarHeight};
+    Rect content = {bounds.x, bounds.y + top_bar_h, bounds.w, std::max(0.f, bounds.h - top_bar_h)};
     const int ti = static_cast<int>(state.settings_tab);
 
     switch (ev.type) {
@@ -2603,13 +3340,44 @@ bool handle_settings_event(const InputEvent& ev, Rect bounds, AppState& state) {
             return false;
         }
 
+        case InputEvent::Type::ImeMarkedText: {
+            if (!g_edit_key.empty()) {
+                if (g_edit_fresh) {
+                    g_edit_buffer.clear();
+                    g_edit_fresh = false;
+                }
+                g_edit_marked = ev.text;
+                return true;
+            }
+            if (!g_dropdown.empty()) {
+                g_pop_marked = ev.text;
+                return true;
+            }
+            return false;
+        }
+
+        case InputEvent::Type::ImeUnmark: {
+            if (!g_edit_key.empty()) {
+                g_edit_marked.clear();
+                return true;
+            }
+            if (!g_dropdown.empty()) {
+                g_pop_marked.clear();
+                return true;
+            }
+            return false;
+        }
+
         case InputEvent::Type::TextInput: {
             if (g_edit_key.empty() && !g_dropdown.empty()) {
+                g_pop_marked.clear();
                 g_pop_query += ev.text;
                 g_pop_scroll = 0.f;
+                g_pop_active = 0;
                 return true;
             }
             if (g_edit_key.empty()) return false;
+            g_edit_marked.clear();
             append_input(ev.text);
             return true;
         }
@@ -2619,8 +3387,11 @@ bool handle_settings_event(const InputEvent& ev, Rect bounds, AppState& state) {
                 if (ev.key == KeyCode::Escape) {
                     cancel_edit();
                 } else if (ev.key == KeyCode::Enter) {
-                    apply_edit(state);
+                    if (g_edit_marked.empty()) apply_edit(state);
                 } else if (ev.key == KeyCode::Backspace) {
+                    if (!g_edit_marked.empty()) {
+                        return true;
+                    }
                     // Select-all-on-focus: the first Backspace clears the field.
                     if (g_edit_fresh) {
                         g_edit_buffer.clear();
@@ -2631,21 +3402,59 @@ bool handle_settings_event(const InputEvent& ev, Rect bounds, AppState& state) {
                         g_edit_buffer.resize(sz);
                     }
                     sync_live_field_buffer();
+                } else if (ev.mods.cmd && ev.key == KeyCode::Char && ev.codepoint == 'a') {
+                    if (!g_edit_buffer.empty()) g_edit_fresh = true;
+                } else if (ev.mods.cmd && ev.key == KeyCode::Char && ev.codepoint == 'c' &&
+                           state.window) {
+                    state.window->clipboard_set(g_edit_buffer);
                 } else if (ev.mods.cmd && ev.key == KeyCode::Char && ev.codepoint == 'v' &&
                            state.window) {
                     append_input(state.window->clipboard_get());
                 }
                 return true;
             }
-            if (ev.key == KeyCode::Backspace && !g_dropdown.empty()) {
-                while (!g_pop_query.empty() && (static_cast<unsigned char>(g_pop_query.back()) & 0xC0) == 0x80)
-                    g_pop_query.pop_back();
-                if (!g_pop_query.empty()) g_pop_query.pop_back();
-                return true;
-            }
-            if (ev.key == KeyCode::Escape && !g_dropdown.empty()) {
-                g_dropdown.clear();
-                return true;
+            if (!g_dropdown.empty()) {
+                if (ev.key == KeyCode::Down && !g_pop_options.empty()) {
+                    const int max_idx = static_cast<int>(g_pop_options.size()) - 1;
+                    g_pop_active = std::min(max_idx, std::max(0, g_pop_active + 1));
+                    float oy = 0.f;
+                    for (int i = 0; i < g_pop_active; ++i) {
+                        oy += g_pop_options[static_cast<size_t>(i)].empty() ? 32.f : 40.f;
+                    }
+                    const float oh = g_pop_options[static_cast<size_t>(g_pop_active)].empty() ? 32.f : 40.f;
+                    const float view_h = std::max(40.f, g_pop_rect.h - 46.f);
+                    if (oy + oh > g_pop_scroll + view_h) g_pop_scroll = oy + oh - view_h;
+                    return true;
+                }
+                if (ev.key == KeyCode::Up && !g_pop_options.empty()) {
+                    g_pop_active = std::max(0, g_pop_active - 1);
+                    float oy = 0.f;
+                    for (int i = 0; i < g_pop_active; ++i) {
+                        oy += g_pop_options[static_cast<size_t>(i)].empty() ? 32.f : 40.f;
+                    }
+                    if (oy < g_pop_scroll) g_pop_scroll = oy;
+                    return true;
+                }
+                if (ev.key == KeyCode::Enter) {
+                    if (g_pop_marked.empty() && g_pop_active >= 0 &&
+                        static_cast<size_t>(g_pop_active) < g_pop_options.size()) {
+                        choose_model(state, g_dropdown, g_pop_options[static_cast<size_t>(g_pop_active)]);
+                        close_dropdown();
+                    }
+                    return true;
+                }
+                if (ev.key == KeyCode::Backspace) {
+                    if (!g_pop_marked.empty()) return true;
+                    while (!g_pop_query.empty() && (static_cast<unsigned char>(g_pop_query.back()) & 0xC0) == 0x80)
+                        g_pop_query.pop_back();
+                    if (!g_pop_query.empty()) g_pop_query.pop_back();
+                    g_pop_active = 0;
+                    return true;
+                }
+                if (ev.key == KeyCode::Escape) {
+                    close_dropdown();
+                    return true;
+                }
             }
             return false;
         }
@@ -2664,14 +3473,14 @@ bool handle_settings_event(const InputEvent& ev, Rect bounds, AppState& state) {
                 // opened/switched a dropdown keep it open).
                 if (!open_before.empty() && g_dropdown == open_before &&
                     !g_pop_rect.contains(ev.pos) && !g_dropdown_anchor.contains(ev.pos)) {
-                    g_dropdown.clear();
+                    close_dropdown();
                 }
                 return true;
             }
             // Empty-space click: dismiss transient UI (popover padding clicks
             // inside an open popover are absorbed instead).
             if (!g_dropdown.empty() && g_pop_rect.contains(ev.pos)) return true;
-            g_dropdown.clear();
+            close_dropdown();
             if (!g_edit_key.empty()) leave_edit(state);
             return content.contains(ev.pos) || tab_bar.contains(ev.pos);
         }

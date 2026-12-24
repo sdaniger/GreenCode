@@ -5234,10 +5234,16 @@ void reset_settings_ui_state() {
         ui::g_content_h[i] = 0.f;
     }
     ui::cancel_edit();
-    ui::g_dropdown.clear();
+    ui::close_dropdown();
+    ui::g_pop_query.clear();
     ui::g_dropdown_anchor = ui::Rect{};
     ui::g_pop_rect = ui::Rect{};
-    ui::g_pop_scroll = 0.f;
+    ui::g_prov_filter = ui::ProviderFilter::All;
+    ui::g_prov_search.clear();
+    ui::g_model_filter = ui::ModelFilter::All;
+    ui::g_model_search.clear();
+    ui::g_show_add_provider = false;
+    ui::g_show_add_harness = false;
     ui::g_auth.clear();
     ui::g_mouse = ui::Point{-1000.f, -1000.f};
 }
@@ -5406,7 +5412,7 @@ TEST(settings_interactions_dropdowns_toggles_fields) {
     ui::AppState state(Config::defaults(), store, nullptr);
     state.settings_tab = ui::SettingsTab::General;
     MockUiRenderer renderer;
-    const ui::Rect bounds{0.f, 0.f, 1100.f, 800.f};
+    const ui::Rect bounds{0.f, 0.f, 1100.f, 1500.f};
 
     auto render = [&]() {
         renderer.clear_frame();
@@ -5530,7 +5536,14 @@ TEST(settings_interactions_dropdowns_toggles_fields) {
     ASSERT_TRUE(click_text("Steer"));
     ASSERT_EQ(state.cfg.follow_up, std::string("steer"));
 
-    // --- Tab bar click switches tabs ---
+    // --- Sidebar-open page header suppresses duplicate horizontal top tab bar ---
+    state.sidebar_open = true;
+    render();
+    ASSERT_TRUE(renderer.has_text_containing("Model defaults, orchestration, context, and limits"));
+    ASSERT_FALSE(renderer.has_text_containing("Permissions"));
+
+    // --- Tab bar click switches tabs when the sidebar is collapsed ---
+    state.sidebar_open = false;
     render();
     ASSERT_TRUE(click_text("Permissions"));
     ASSERT_TRUE(state.settings_tab == ui::SettingsTab::Permissions);
@@ -17505,7 +17518,7 @@ TEST(settings_providers_tab_renders_en_and_ja) {
     // EN (default)
     mock.clear_frame();
     ui::render_settings_page(mock, bounds, state);
-    ASSERT_TRUE(mock.has_text_containing("PROVIDERS & HARNESSES"));
+    ASSERT_TRUE(mock.has_text_containing("Providers & harnesses"));
     ASSERT_TRUE(mock.has_text_containing("+ Custom Provider"));
     ASSERT_TRUE(mock.has_text_containing("Kiro"));
     ASSERT_TRUE(mock.has_text_containing("DeepSeek Harness (DSH)"));
@@ -17785,6 +17798,123 @@ TEST(token_saving_preset_preserves_main_model_and_configures_roles) {
     ASSERT_TRUE(mock.has_text_containing("節約構成を適用"));
     ASSERT_TRUE(mock.has_text_containing("圧縮方式"));
     ASSERT_TRUE(mock.has_text_containing("変更のない再読み込みを省略"));
+
+    reset_settings_ui_state();
+}
+
+TEST(settings_redesigned_models_catalog_quick_thresholds_and_ja) {
+    reset_settings_ui_state();
+    TestHomeGuard home("gc_settings_redesign");
+    Config cfg = Config::defaults();
+    BackendCfg cl;
+    cl.name = "claude";
+    cl.available = true;
+    cl.enabled = true;
+    cfg.backends.push_back(cl);
+    cfg.discovered_backend_models["claude"] = {"claude-opus-5-6", "claude-haiku-5-5"};
+    cfg.new_thread_model = "claude/claude-opus-5-6";
+    cfg.compact_at = 250000;
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(cfg, store, nullptr);
+    state.settings_tab = ui::SettingsTab::General;
+    MockUiRenderer mock;
+    ui::Rect bounds{0.f, 0.f, 1100.f, 1400.f};
+
+    auto render = [&]() {
+        mock.clear_frame();
+        ui::render_settings_page(mock, bounds, state);
+    };
+    auto click_text = [&](std::string_view label) -> bool {
+        const auto box = mock.box_of(label);
+        if (!box.has_value()) {
+            fail(__FILE__, __LINE__, "box_of(\"" + std::string(label) + "\") found no drawn text");
+            return false;
+        }
+        ui::InputEvent ev;
+        ev.type = ui::InputEvent::Type::MouseDown;
+        ev.button = 0;
+        ev.pos = {box->x + box->w * 0.5f, box->y + box->h * 0.5f};
+        return ui::handle_settings_event(ev, bounds, state);
+    };
+
+    // Quick threshold pills on General
+    render();
+    ASSERT_TRUE(click_text("60k"));
+    ASSERT_EQ(state.cfg.compact_at, uint64_t{60000});
+    render();
+    ASSERT_TRUE(click_text("100k"));
+    ASSERT_EQ(state.cfg.compact_at, uint64_t{100000});
+
+    // Narrow General render wraps cleanly and keeps controls present
+    bounds = {0.f, 0.f, 540.f, 1600.f};
+    render();
+    ASSERT_TRUE(mock.has_text_containing("Reasoning effort"));
+    ASSERT_TRUE(mock.has_text_containing("Compact threshold"));
+    ASSERT_TRUE(mock.has_text_containing("100k"));
+
+    // Full JA localization on General & Permissions
+    bounds = {0.f, 0.f, 1100.f, 1400.f};
+    state.cfg.ui_language = "ja";
+    render();
+    ASSERT_TRUE(mock.has_text_containing("チャットとモデル"));
+    ASSERT_TRUE(mock.has_text_containing("最大出力トークン"));
+    ASSERT_TRUE(mock.has_text_containing("シェルサンドボックス"));
+    ASSERT_FALSE(mock.has_text_containing("Follow-up"));
+    ASSERT_FALSE(mock.has_text_containing("Max output tokens"));
+    ASSERT_FALSE(mock.has_text_containing("Shell sandbox"));
+
+    state.settings_tab = ui::SettingsTab::Permissions;
+    render();
+    ASSERT_TRUE(mock.has_text_containing("権限モード"));
+    ASSERT_TRUE(mock.has_text_containing("シェルサンドボックス"));
+    ASSERT_TRUE(mock.has_text_containing("アクセシビリティ"));
+    ASSERT_TRUE(mock.has_text_containing("画面収録"));
+    ASSERT_FALSE(mock.has_text_containing("Shell sandbox"));
+    ASSERT_FALSE(mock.has_text_containing("Accessibility"));
+    ASSERT_FALSE(mock.has_text_containing("Screen Recording"));
+
+    // Models tab: search, favorite star toggle, Favorites filter, default switch
+    state.cfg.ui_language = "en";
+    state.settings_tab = ui::SettingsTab::Models;
+    render();
+    ASSERT_TRUE(mock.has_text_containing("Model catalog"));
+    ASSERT_TRUE(click_text("Search models, providers, or IDs..."));
+    {
+        ui::InputEvent ev;
+        ev.type = ui::InputEvent::Type::TextInput;
+        ev.text = "haiku";
+        ASSERT_TRUE(ui::handle_settings_event(ev, bounds, state));
+    }
+    ASSERT_EQ(ui::g_model_search, std::string("haiku"));
+    render();
+    ASSERT_TRUE(mock.has_text_containing("claude/claude-haiku-5-5"));
+    ASSERT_FALSE(mock.has_text_containing("claude/claude-opus-5-6"));
+
+    // Click star on right edge of claude/claude-haiku-5-5 row
+    const auto row_box = mock.box_of("claude/claude-haiku-5-5");
+    ASSERT_TRUE(row_box.has_value());
+    {
+        const float col_w = std::min(bounds.w - 32.f, 780.f);
+        const float col_right = bounds.x + (bounds.w + col_w) * 0.5f;
+        ui::InputEvent click;
+        click.type = ui::InputEvent::Type::MouseDown;
+        click.button = 0;
+        click.pos = {col_right - 16.f - 14.f, row_box->y};
+        ASSERT_TRUE(ui::handle_settings_event(click, bounds, state));
+    }
+    ASSERT_EQ(state.cfg.favorite_models.size(), size_t{1});
+    ASSERT_EQ(state.cfg.favorite_models[0], std::string("claude/claude-haiku-5-5"));
+
+    // Clicking the row body sets it as default model
+    ASSERT_TRUE(click_text("claude/claude-haiku-5-5"));
+    ASSERT_EQ(state.cfg.thread_model(), std::string("claude/claude-haiku-5-5"));
+
+    // Clearing search and filtering by Favorites keeps only the pinned model
+    ui::g_model_search.clear();
+    ui::g_model_filter = ui::ModelFilter::Favorites;
+    render();
+    ASSERT_TRUE(mock.has_text_containing("claude/claude-haiku-5-5"));
+    ASSERT_FALSE(mock.has_text_containing("claude/claude-opus-5-6"));
 
     reset_settings_ui_state();
 }

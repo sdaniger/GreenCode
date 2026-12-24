@@ -176,7 +176,9 @@ void load_capture_scene(AppState& st, std::string_view scene) {
         st.route = RouteKind::Workflows;
         return;
     }
-    if (scene == "settings-general") {
+    if (scene == "settings-general" || scene == "settings-providers" ||
+        scene == "settings-models" || scene == "settings-permissions" ||
+        scene == "settings-appearance") {
         auto add_backend = [&](const char* name, ExternalProtocol proto,
                                std::initializer_list<const char*> models) {
             BackendCfg b;
@@ -196,8 +198,13 @@ void load_capture_scene(AppState& st, std::string_view scene) {
         st.cfg.new_thread_model = "claude/claude-opus-5-6";
         st.cfg.orchestration = true;
         st.cfg.subagent_models["task"] = "antigravity/claude-sonnet-5-5";
+        st.cfg.favorite_models = {"claude/claude-opus-5-6", "codex/gpt-5.4"};
         st.route = RouteKind::Settings;
-        st.settings_tab = SettingsTab::General;
+        if (scene == "settings-providers") st.settings_tab = SettingsTab::Providers;
+        else if (scene == "settings-models") st.settings_tab = SettingsTab::Models;
+        else if (scene == "settings-permissions") st.settings_tab = SettingsTab::Permissions;
+        else if (scene == "settings-appearance") st.settings_tab = SettingsTab::Appearance;
+        else st.settings_tab = SettingsTab::General;
         return;
     }
     if (scene == "new") return;
