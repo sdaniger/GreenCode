@@ -36,10 +36,11 @@ release: configure-release ## build optimized release binaries (greencode, green
 
 app: release ## assemble build/GreenCode.app from release binaries (macOS)
 	rm -rf build/GreenCode.app
-	mkdir -p build/GreenCode.app/Contents/MacOS build/GreenCode.app/Contents/Resources/harness
+	mkdir -p build/GreenCode.app/Contents/MacOS build/GreenCode.app/Contents/Resources/harness build/GreenCode.app/Contents/Resources/fonts
 	cp build/release/greencode build/release/greencode-cli build/GreenCode.app/Contents/MacOS/
 	cp packaging/macos/AppIcon.icns build/GreenCode.app/Contents/Resources/
 	cp -R assets/harness/. build/GreenCode.app/Contents/Resources/harness/
+	cp -R assets/fonts/. build/GreenCode.app/Contents/Resources/fonts/
 	strip -x build/GreenCode.app/Contents/MacOS/greencode build/GreenCode.app/Contents/MacOS/greencode-cli
 	sed "s/@VERSION@/$(VERSION)/g" packaging/macos/Info.plist > build/GreenCode.app/Contents/Info.plist
 

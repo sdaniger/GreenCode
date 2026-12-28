@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -106,6 +107,12 @@ inline size_t utf8_prev(const std::string& s, size_t pos) noexcept {
     return p;
 }
 
+inline bool word_break_char(char ch) {
+    const unsigned char u = static_cast<unsigned char>(ch);
+    if (u < 0x80) return std::isspace(u) || std::ispunct(u);
+    return false;  // non-ASCII (e.g. CJK) stays inside the word
+}
+
 inline size_t utf8_count(std::string_view s) noexcept {
     size_t n = 0;
     for (unsigned char c : s) {
@@ -174,18 +181,20 @@ struct MdSpan {
 
 struct MdBlock {
     MdBlockKind kind = MdBlockKind::Paragraph;
-    int level = 0;    // Heading: 1..4; Bullet/Numbered: indent level (2 spaces each)
+    int level = 0;    // Heading: 1..6; Bullet/Numbered: indent level (2 spaces each)
     int number = 0;   // NumberedItem
     std::string lang;        // CodeBlock (lowercased)
-    std::string code;        // CodeBlock raw source
+    std::string code;        // CodeBlock raw source; Table: its own Markdown, for copying
     bool is_diff = false;    // CodeBlock with lang == "diff"
     bool fence_unclosed = false;  // live stream: closing fence has not arrived yet
     std::vector<MdSpan> spans;    // text-ish blocks (Paragraph/Heading/Bullet/Numbered/Quote)
+    bool table_head = false;      // cell of a table's header row
     std::optional<bool> task;     // Bullet/Numbered "- [ ]" / "- [x]": checked state
     std::vector<std::vector<MdBlock>> rows;  // Table: header row first, one Paragraph per cell
 };
 
-std::vector<MdBlock> parse_markdown(std::string_view text);
+// hard_breaks keeps single newlines, as typed in a sent message.
+std::vector<MdBlock> parse_markdown(std::string_view text, bool hard_breaks = false);
 
 struct MdParseCache {
     uint64_t hash = 0;
@@ -193,7 +202,8 @@ struct MdParseCache {
 };
 
 // Re-parses only when the source hash changed (incremental streaming friendly).
-const std::vector<MdBlock>& parse_markdown_cached(MdParseCache& cache, const std::string& text);
+const std::vector<MdBlock>& parse_markdown_cached(MdParseCache& cache, const std::string& text,
+                                                  bool hard_breaks = false);
 
 // ---------------------------------------------------------------------------
 // Block geometry: layout cache enabling line-level viewport culling
@@ -233,7 +243,8 @@ struct BlockGeom {
     float font_size = 0.f;
     // code blocks:
     float header_h = 0.f;
-    float pad = 0.f;
+    float content_w = 0.f;                   // widest line when not wrapped
+    bool soft_wrap = false;
     std::vector<LineGeom> code_lines;        // ranges into MdBlock::code
     std::vector<std::vector<SynSpan>> code_syn;  // per code line
     // tables: one geometry per cell, plus column x and row y (last = total)
@@ -244,7 +255,8 @@ struct BlockGeom {
 
 // Layouts one block for the given column width. Height/width measurement only;
 // no draw commands are emitted here.
-BlockGeom layout_block(IRenderer& r, const MdBlock& b, float col_w);
+// soft_wrap applies to code blocks.
+BlockGeom layout_block(IRenderer& r, const MdBlock& b, float col_w, bool soft_wrap = false);
 
 // Draws a block with line-level culling against `view` (screen coords).
 // `origin` is the screen position of the block's top-left corner.
@@ -262,6 +274,13 @@ enum class HitKind : uint8_t {
     ToggleWorkLog,     // a = turn index
     ToggleToolOutput,  // payload = WorkLogEntry.id
     CopyCode,          // payload = code text
+    CodeWrap,          // payload = code text; toggles soft wrap
+    ToggleUserMessage, // a = turn index; show more / show less
+    FindPrev,
+    FindNext,
+    FindClose,
+    FindField,
+    TrailJump,         // a = turn index of the user message
     OpenLink,          // payload = url
     ScrollToBottom,
     HeroChip,          // payload = suggestion text
@@ -537,14 +556,13 @@ struct TurnLayout {
     bool valid = false;
     float height = 0.f;
 
-    // user turn
-    std::string user_plain;
-    std::vector<LineGeom> user_lines;
-    float user_line_h = 0.f;
+    // user turn (its text uses text_cache and geoms below)
     float user_card_w = 0.f;
+    float user_card_h = 0.f;
+    float user_text_h = 0.f;    // visible text height: clamped while collapsed
+    bool user_overflows = false;
     float user_images_h = 0.f;  // attached-image chip row (0 when none)
 
-    // assistant turn
     MdParseCache text_cache;
     std::vector<BlockGeom> geoms;      // aligned with text_cache.blocks
     float worklog_y = 0.f;
@@ -575,23 +593,24 @@ struct TurnLayout {
 // Geometry shared by render_transcript (transcript.cpp) and hit-testing
 // (selection.cpp); kept here so the two never drift apart.
 constexpr float kColumnMax = 760.f;
-constexpr float kTurnGap = 26.f;
+constexpr float kTurnGap = 16.f;
 constexpr float kContentPadTop = 20.f;
 constexpr float kUserPadX = 14.f;
 constexpr float kUserPadY = 10.f;
+constexpr float kUserFooterH = 23.f;  // time and actions under a sent message
 constexpr float kLiveTailH = 24.f;
 constexpr float kErrorPad = 10.f;
 
 // Sections of a turn that can hold selected text, in visual order.
-enum class SelSection : uint8_t { User = 0, Block = 1, Error = 2 };
+enum class SelSection : uint8_t { Block = 0, Error = 1 };
 
 // A caret position in transcript content space. Lexicographic order matches
 // visual order, so a selection is a range intersection over these points.
 // Offsets are byte offsets into the section's plain text (BlockGeom::plain,
-// MdBlock::code, TurnLayout::user_plain, or the turn error).
+// MdBlock::code, or the turn error).
 struct SelPoint {
     size_t turn = 0;
-    SelSection section = SelSection::User;
+    SelSection section = SelSection::Block;
     size_t block = 0;  // block index within the turn (SelSection::Block only)
     size_t off = 0;
 };
@@ -610,8 +629,8 @@ inline bool operator==(const SelPoint& a, const SelPoint& b) {
 // Shared layout helpers (need the types above)
 // ---------------------------------------------------------------------------
 
-// Vertical gap inserted after a markdown block (defined in markdown.cpp).
-float block_gap_after(MdBlockKind kind);
+// Vertical gap between two neighbouring markdown blocks; compact inside a user bubble.
+float block_gap(const MdBlock& prev, const MdBlock& next, bool compact = false);
 
 // Wraps text into visual lines, splitting on explicit newlines first (never
 // passes '\n' to IRenderer::wrap_text). Ranges reference `text`.
@@ -667,6 +686,35 @@ struct VoiceTranscribeSync {
     std::string error;
 };
 
+struct FindMatch {
+    size_t turn = 0;
+    size_t block = 0;
+    size_t cell = 0;  // tables: row * columns + column + 1; 0 elsewhere
+    size_t start = 0;
+    size_t end = 0;
+};
+
+// Find in thread (Cmd+F).
+struct FindState {
+    bool open = false;
+    bool focused = false;
+    std::string query;
+    std::string marked;  // IME text not committed yet
+    std::vector<FindMatch> matches;  // in reading order
+    size_t active = 0;
+    uint64_t key = 0;    // query + content the matches were computed for
+    bool jump = false;   // bring the active match into view on the next frame
+    Rect rect;
+    AppearTransition appear;
+    const FindMatch* current() const { return active < matches.size() ? &matches[active] : nullptr; }
+};
+
+struct CodeView {
+    Rect rect;
+    uint64_t key = 0;  // hash of the code
+    float max_scroll = 0.f;
+};
+
 struct ChatCtx {
     explicit ChatCtx(AppState& s) : state(s) {}
     ~ChatCtx() { voice_sync->destroyed.store(true, std::memory_order_release); }
@@ -693,6 +741,19 @@ struct ChatCtx {
     float scroll_y = 0.f;      // pixels from content top
     bool stick_bottom = true;  // auto-scroll while streaming
     float content_h = 0.f;
+    // Smooth scroll from `from` to `to`; `to` < 0 follows the end of the thread.
+    struct { bool active = false; float from = 0.f, to = 0.f, t0 = 0.f; } glide;
+    std::vector<float> turn_tops;  // y of each turn inside the content
+    size_t last_user_turn = std::string::npos;
+    // The message just sent: space is kept below it so that it can sit at the top.
+    size_t anchor_turn = std::string::npos;
+    float select_scroll_t = -1.f;  // last frame of a drag selection that scrolls the thread
+
+    FindState find;
+    std::set<size_t> expanded_user;           // turn indexes shown in full
+    std::set<uint64_t> wrapped_code;          // hash of the code
+    std::map<uint64_t, float> code_scroll;    // hash of the code -> x
+    std::vector<CodeView> code_views;         // sideways-scrolling code on screen, rebuilt every frame
 
     // Transcript text selection (content space; stable across scroll and
     // append-only streaming). Cleared on click, session switch, or Escape.
@@ -707,6 +768,8 @@ struct ChatCtx {
     // attribute highlight quads to the right (turn, block); npos elsewhere.
     size_t sel_render_turn = std::string::npos;
     size_t sel_render_block = std::string::npos;
+    size_t render_cell = 0;         // table cell being drawn, numbered as in FindMatch
+    bool render_in_bubble = false;  // code sits on the bubble's own tint
     // Set by ChatView::render; event handlers hit-test text through it.
     IRenderer* renderer = nullptr;
 
@@ -822,8 +885,33 @@ bool quote_selection_into_composer(ChatCtx& ctx);
 // Floating Copy/Quote menu anchored to the selection's focus line.
 void render_selection_menu(IRenderer& r, ChatCtx& ctx, Rect area);
 
+// Selects the word (or the whole line) under `pos`.
+void transcript_select_word(ChatCtx& ctx, Point pos, bool whole_line);
+
+// find.cpp
+std::span<const FindMatch> find_matches_in(const ChatCtx& ctx, size_t turn, size_t block, size_t cell);
+void find_open(ChatCtx& ctx);
+void find_close(ChatCtx& ctx);
+void find_step(ChatCtx& ctx, int dir);
+bool find_handle_key(ChatCtx& ctx, const InputEvent& ev);
+void find_handle_text(ChatCtx& ctx, const InputEvent& ev);
+// Recomputes the matches when the query or the thread changed.
+void find_update(ChatCtx& ctx);
+void render_find_bar(IRenderer& r, ChatCtx& ctx, Rect area);
+
 // transcript.cpp
 void render_transcript(IRenderer& r, ChatCtx& ctx, Rect area);
+// Smooth scroll; a negative target goes to the end and keeps following it.
+void transcript_glide_to(ChatCtx& ctx, float target);
+
+// markdown.cpp
+// Lays out `blocks` downwards from y0 and returns where they end.
+float layout_blocks(IRenderer& r, const ChatCtx& ctx, const std::vector<MdBlock>& blocks, float col_w, float y0,
+                    std::vector<BlockGeom>& out, bool compact = false);
+// Width a block needs, so that a bubble can hug it.
+float block_drawn_width(IRenderer& r, const MdBlock& b, const BlockGeom& g);
+float code_scroll_x(const ChatCtx& ctx, const std::string& code, float max_scroll);
+float code_max_scroll(const BlockGeom& g);
 
 // markdown.cpp: byte offset within g.plain closest to x_rel (relative to the
 // line's text origin), mirroring render_text_block's per-span font choices.

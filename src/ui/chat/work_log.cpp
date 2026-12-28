@@ -317,13 +317,8 @@ float measure_work_log(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& t, floa
             switch (row.kind) {
                 case Row::Kind::Note: {
                     TurnLayout::Note& n = L.notes.emplace_back();
-                    for (const MdBlock& b : parse_markdown_cached(n.cache, e.summary)) {
-                        BlockGeom g = layout_block(r, b, col_w - (row.child ? kChildIndent : 0.f));
-                        g.y = n.h;
-                        n.h += g.h + block_gap_after(b.kind);
-                        n.geoms.push_back(std::move(g));
-                    }
-                    if (!n.cache.blocks.empty()) n.h -= block_gap_after(n.cache.blocks.back().kind);
+                    n.h = layout_blocks(r, ctx, parse_markdown_cached(n.cache, e.summary),
+                                        col_w - (row.child ? kChildIndent : 0.f), 0.f, n.geoms);
                     h += n.h;
                     break;
                 }

@@ -49,6 +49,7 @@ const std::vector<ShortcutSection>& shortcut_sections() {
           {"New Line", "Insert a line break in the composer", {"Shift", "Enter"}},
           {"Copy Selection", "Copy the selected transcript text (drag to select; Esc clears; a Copy/Quote menu also appears)", {"⌘", "C"}},
           {"Quote Selection", "Quote the selected text into the composer as a blockquote with a blank line for a comment (also ⌘L; typing while text is selected quotes it too)", {"⇧", "⌘", "C"}},
+          {"Find in Thread", "Search the messages of this thread (Enter / Shift+Enter or ⌘G / ⇧⌘G step through matches)", {"⌘", "F"}},
           {"Cancel / Dismiss", "Close active dialogs, menus, or overlays", {"Esc"}}}},
         {"Panels & Tools",
          {{"Toggle Inspector", "Show or hide the inspector dock", {"⌘", "J"}},

@@ -304,12 +304,15 @@ vertex GlyphOut glyph_vertex(
 fragment float4 glyph_fragment(
     GlyphOut in [[stage_in]],
     texture2d<float> atlas [[texture(0)]],
+    texture2d<float> color_atlas [[texture(1)]],
     sampler atlas_sampler [[sampler(0)]]) {
     if (outside_clip(in.point, in.clip)) discard_fragment();
+    if (in.uv.x >= 2.0) return color_atlas.sample(atlas_sampler, in.uv - float2(2.0, 0.0)) * in.color.a;
     float coverage = atlas.sample(atlas_sampler, in.uv).r;
-    // Gamma-space blending bloats light-on-dark glyphs; thin them like AppKit text does.
+    // Chromium lifts the soft edges of light text: 13% more ink than the bare
+    // coverage, measured on Synara's 13px labels.
     const float luma = dot(in.color.rgb, float3(0.2126, 0.7152, 0.0722));
-    coverage = pow(coverage, mix(1.0, 1.45, smoothstep(0.35, 0.85, luma)));
+    coverage = pow(coverage, mix(1.0, 0.6, smoothstep(0.35, 0.85, luma)));
     const float alpha = coverage * in.color.a;
     return float4(in.color.rgb * alpha, alpha);
 }
@@ -480,6 +483,7 @@ public:
         for (auto& texture : blur_textures_) texture = nil;
         sampler_ = nil;
         atlas_texture_ = nil;
+        color_texture_ = nil;
         for (int i = 0; i < 2; ++i) {
             uniform_buffers_[i] = nil;
             quad_buffers_[i] = nil;
@@ -666,6 +670,7 @@ private:
                     [encoder setVertexBuffer:glyph_buffers_[index] offset:0 atIndex:0];
                     [encoder setVertexBuffer:uniform_buffers_[index] offset:0 atIndex:1];
                     [encoder setFragmentTexture:atlas_texture_ atIndex:0];
+                    [encoder setFragmentTexture:color_texture_ ? color_texture_ : atlas_texture_ atIndex:1];
                     [encoder setFragmentSamplerState:sampler_ atIndex:0];
                     bound = Bound::Glyphs;
                 }
@@ -762,6 +767,24 @@ private:
                               bytesPerRow:atlas.width()];
             uploaded_version_ = atlas.version();
         }
+        if (color_version_ != atlas.color_version()) {
+            constexpr NSUInteger side = FontAtlas::COLOR_SIZE;
+            if (!color_texture_) {
+                MTLTextureDescriptor* d =
+                    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                       width:side
+                                                                      height:side
+                                                                   mipmapped:NO];
+                d.usage = MTLTextureUsageShaderRead;
+                d.storageMode = MTLStorageModeShared;
+                color_texture_ = [device_ newTextureWithDescriptor:d];
+            }
+            [color_texture_ replaceRegion:MTLRegionMake2D(0, 0, side, side)
+                              mipmapLevel:0
+                                withBytes:atlas.color_data()
+                              bytesPerRow:side * 4];
+            color_version_ = atlas.color_version();
+        }
     }
 
     id<MTLDevice> device_ = nil;
@@ -779,6 +802,8 @@ private:
     uint32_t buffer_index_ = 0;
     id<MTLTexture> atlas_texture_ = nil;
     uint64_t uploaded_version_ = 0;
+    id<MTLTexture> color_texture_ = nil;
+    uint64_t color_version_ = 0;
     uint32_t atlas_width_ = 0;
     uint32_t atlas_height_ = 0;
     id<MTLRenderPipelineState> glass_pipeline_ = nil;
@@ -2624,7 +2649,8 @@ void MacPlatformWindow::run_capture(const char* path) {
     };
     settle();
     // GREENCODE_CAPTURE_INPUT: "x,y" clicks, "x,y>x,y" drags, "=text" types, "^enter" or
-    // "^cmd+enter" presses, "@file.png" draws the frame there; ';' between. "-" reads such
+    // "^cmd+enter" presses, "x,y*2" double-clicks, "?x,y" hovers, "~x,y dx,dy" scrolls,
+    // "@file.png" draws the frame there; ';' between. "-" reads such
     // steps from stdin, one a line, and keeps the app running until it closes.
     auto play = [&](const std::string& step) {
         InputEvent ev{};
@@ -2643,11 +2669,20 @@ void MacPlatformWindow::run_capture(const char* path) {
             ev.type = InputEvent::Type::KeyDown;
             ev.mods.cmd = step.rfind("^cmd+", 0) == 0;
             const std::string key = step.substr(ev.mods.cmd ? 5 : 1);
-            ev.key = key == "enter" ? KeyCode::Enter : key == "esc" ? KeyCode::Escape : KeyCode::Unknown;
+            ev.key = key == "enter" ? KeyCode::Enter : key == "esc" ? KeyCode::Escape
+                     : key == "pageup" ? KeyCode::PageUp : key == "home" ? KeyCode::Home
+                     : key.size() == 1 ? KeyCode::Char : KeyCode::Unknown;
+            if (key.size() == 1) ev.codepoint = static_cast<unsigned char>(key[0]);
+            on_event_(ev);
+        } else if (std::sscanf(step.c_str(), "?%f,%f", &ev.pos.x, &ev.pos.y) == 2) {
+            on_event_(ev);  // a MouseMove
+        } else if (std::sscanf(step.c_str(), "~%f,%f %f,%f", &ev.pos.x, &ev.pos.y, &ev.delta.x, &ev.delta.y) == 4) {
+            ev.type = InputEvent::Type::Scroll;
             on_event_(ev);
         } else if (const int n = std::sscanf(step.c_str(), "%f,%f>%f,%f", &ev.pos.x, &ev.pos.y,
                                              &to.x, &to.y); n >= 2) {
             ev.type = InputEvent::Type::MouseDown;
+            if (step.ends_with("*2")) ev.click_count = 2;
             on_event_(ev);
             if (n == 4) {
                 ev.type = InputEvent::Type::MouseMove;
@@ -3310,6 +3345,16 @@ std::unique_ptr<PlatformWindow> PlatformWindow::create(const WindowConfig& cfg) 
         auto window = std::make_unique<MacPlatformWindow>(cfg);
         if (!window->valid()) return nullptr;
         return std::unique_ptr<PlatformWindow>(window.release());
+    }
+}
+
+// The .app ships assets/fonts in Resources; dev builds read the source tree.
+std::string bundled_font_path(std::string_view file) {
+    @autoreleasepool {
+        NSString* name = [[NSString alloc] initWithBytes:file.data() length:file.size() encoding:NSUTF8StringEncoding];
+        NSString* path = [[NSBundle mainBundle] pathForResource:name ofType:nil inDirectory:@"fonts"];
+        return path ? std::string(path.fileSystemRepresentation)
+                    : std::string(GREENCODE_SOURCE_DIR "/assets/fonts/") + std::string(file);
     }
 }
 

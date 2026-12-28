@@ -1,6 +1,7 @@
 #include "internal.hpp"
 
 #include <ctime>
+#include <utility>
 
 namespace greencode::ui::chat {
 namespace {
@@ -37,9 +38,12 @@ Color group_surface(const Theme& tk) {
 // kColumnMax, kTurnGap, kContentPadTop, kUserPadX/Y and kErrorPad
 // live in internal.hpp: selection.cpp hit-testing shares them.
 constexpr float kContentPadBottom = 28.f;
-constexpr float kUserMaxWidthRatio = 0.78f;
-constexpr float kUserMaxWidthCap = 520.f;
-constexpr float kUserBubbleRadius = 10.f;
+constexpr float kUserMaxWidthRatio = 0.8f;
+constexpr float kUserBubbleRadius = 16.f;
+constexpr float kUserLineH = 21.f;
+constexpr float kUserCollapsedH = 12.f * kUserLineH;  // longer messages fold
+constexpr float kUserFadeH = 2.f * kUserLineH;
+constexpr float kUserMoreH = 4.f + kUserLineH;
 constexpr float kUserImageChipH = 24.f;
 constexpr float kActionH = 22.f;
 constexpr float kEditedHeaderH = 44.f;
@@ -194,6 +198,7 @@ uint64_t turn_content_hash(ChatCtx& ctx, const TranscriptTurn& t, size_t idx, bo
     h ^= static_cast<uint64_t>(running && last) << 9;
     h ^= static_cast<uint64_t>(waiting_on_user(ctx.state)) << 19;
     h ^= static_cast<uint64_t>(ctx.expanded_error_details.count(idx) != 0) << 14;
+    h ^= static_cast<uint64_t>(ctx.expanded_user.count(idx) != 0) << 20;
     h ^= static_cast<uint64_t>(running && last && t.text.empty()) << 11;
     h ^= static_cast<uint64_t>(is_last_error) << 12;  // recovery strip reserved
     h ^= static_cast<uint64_t>(can_recall) << 13;
@@ -253,33 +258,26 @@ void ensure_turn_layout(IRenderer& r, ChatCtx& ctx, size_t idx, float col_w,
     L.valid = true;
 
     if (t.kind == TranscriptTurn::Kind::User) {
-        L.user_plain = t.text;
-        L.user_line_h = nat_line_h(r, metrics::TEXT_CHAT, FontStyle::Ui) + 3.f;
-        float card_max = std::min(col_w * kUserMaxWidthRatio, kUserMaxWidthCap);
-        float text_w = card_max - 2.f * kUserPadX;
-        if (text_w < 60.f) text_w = 60.f;
-        wrap_text_block(r, L.user_plain, text_w, metrics::TEXT_CHAT, FontStyle::Ui, L.user_line_h, 0.f,
-                        L.user_lines);
+        const float card_max = col_w * kUserMaxWidthRatio;
+        const float text_w = std::max(60.f, card_max - 2.f * kUserPadX);
+        const std::vector<MdBlock>& blocks = parse_markdown_cached(L.text_cache, t.text, true);
+        const float text_h = layout_blocks(r, ctx, blocks, text_w, 0.f, L.geoms, true);
         // Bubble hugs its content up to the cap.
-        float max_line_w = 0.f;
-        for (const LineGeom& ln : L.user_lines) {
-            std::string_view piece(L.user_plain.data() + ln.start, ln.end - ln.start);
-            max_line_w = std::max(max_line_w, text_width(r, piece, metrics::TEXT_CHAT, FontStyle::Ui));
-        }
+        float inner = 12.f;
+        for (size_t bi = 0; bi < blocks.size(); ++bi)
+            inner = std::max(inner, block_drawn_width(r, blocks[bi], L.geoms[bi]));
         // Attached-image chip row rides at the top of the bubble.
-        float chip_w = 0.f;
         if (t.image_count > 0) {
-            chip_w = image_chip_width(r, t.image_count);
-            L.user_images_h = kUserImageChipH + (t.text.empty() ? 0.f : 6.f);
+            inner = std::max(inner, image_chip_width(r, t.image_count));
+            L.user_images_h = kUserImageChipH + (blocks.empty() ? 0.f : 6.f);
         }
-        L.user_card_w = std::min(card_max, std::max(max_line_w, chip_w) + 2.f * kUserPadX);
-        if (L.user_card_w < 40.f) L.user_card_w = 40.f;
-        float lines_h = 0.f;
-        if (!t.text.empty()) {
-            lines_h = L.user_lines.empty() ? L.user_line_h
-                                           : L.user_lines.back().y + L.user_line_h;
-        }
-        L.height = L.user_images_h + lines_h + 2.f * kUserPadY;
+        inner = std::min(inner, text_w);
+        for (BlockGeom& g : L.geoms) g.card_w = std::min(g.card_w, inner);
+        L.user_card_w = inner + 2.f * kUserPadX;
+        L.user_overflows = text_h > kUserCollapsedH + 1.f;
+        L.user_text_h = L.user_overflows && ctx.expanded_user.count(idx) == 0 ? kUserCollapsedH : text_h;
+        L.user_card_h = L.user_images_h + L.user_text_h + (L.user_overflows ? kUserMoreH : 0.f) + 2.f * kUserPadY;
+        L.height = L.user_card_h + kUserFooterH;
         return;
     }
 
@@ -297,17 +295,7 @@ void ensure_turn_layout(IRenderer& r, ChatCtx& ctx, size_t idx, float col_w,
     }
 
     const std::vector<MdBlock>& blocks = parse_markdown_cached(L.text_cache, t.text);
-    L.geoms.clear();
-    L.geoms.reserve(blocks.size());
-    for (size_t bi = 0; bi < blocks.size(); ++bi) {
-        const MdBlock& b = blocks[bi];
-        if (bi > 0 && b.kind == MdBlockKind::Heading) y += 12.f;
-        BlockGeom g = layout_block(r, b, col_w);
-        g.y = y;
-        y += g.h + block_gap_after(b.kind);
-        L.geoms.push_back(std::move(g));
-    }
-    if (!blocks.empty()) y -= block_gap_after(blocks.back().kind);  // no trailing gap
+    y = layout_blocks(r, ctx, blocks, col_w, y, L.geoms);
     if (L.worklog_live) {
         L.live_tail_y = blocks.empty() ? y : y + 14.f;
         y = L.live_tail_y + kLiveTailH;
@@ -573,6 +561,17 @@ void render_edited_files_card(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& 
     }
 }
 
+void render_turn_text(IRenderer& r, ChatCtx& ctx, size_t idx, Point origin, Rect view) {
+    const TurnLayout& L = ctx.turn_layouts[idx];
+    const std::vector<MdBlock>& blocks = L.text_cache.blocks;
+    ctx.sel_render_turn = idx;
+    for (size_t bi = 0; bi < std::min(blocks.size(), L.geoms.size()); ++bi) {
+        ctx.sel_render_block = bi;
+        render_block(r, ctx, blocks[bi], L.geoms[bi], Point{origin.x, origin.y + L.geoms[bi].y}, view);
+    }
+    ctx.sel_render_turn = ctx.sel_render_block = std::string::npos;
+}
+
 void render_turn(IRenderer& r, ChatCtx& ctx, size_t idx, Point origin, float col_w, Rect view,
                  const ErrorRecoveryTarget& recovery) {
     auto rt = ctx.state.active_runtime();
@@ -582,25 +581,8 @@ void render_turn(IRenderer& r, ChatCtx& ctx, size_t idx, Point origin, float col
     const Theme& tk = r.theme();
 
     if (t.kind == TranscriptTurn::Kind::User) {
-        Rect card{origin.x + col_w - L.user_card_w, origin.y, L.user_card_w, L.height};
-        const Rect row_hover_rc{origin.x, origin.y, col_w, L.height};
-        const bool user_hov = row_hover_rc.intersect(view).contains(ctx.mouse);
-        const float uht = r.animate_value(0x05E2C099ull ^ (idx * 131u), user_hov ? 1.f : 0.f, 20.f);
+        const Rect card{origin.x + col_w - L.user_card_w, origin.y, L.user_card_w, L.user_card_h};
         r.push_quad(card, tk.user_msg_bg, kUserBubbleRadius);
-        if (!t.text.empty() && card.x - 26.f >= origin.x) {
-            const Rect copy_btn{card.x - 26.f, card.y + (card.h - kActionH) * 0.5f, kActionH, kActionH};
-            const bool copy_hov = copy_btn.intersect(view).contains(ctx.mouse);
-            const bool is_copied = ctx.anim_t < ctx.copied_until_t && ctx.copied_hash == fnv1a(t.text);
-            if (is_copied) r.request_animation_tick();
-            const float show_a = is_copied ? 1.f : uht;
-            if (show_a > 0.01f) {
-                if (copy_hov) r.push_quad(copy_btn, tk.list_hover.mul_alpha(show_a), 6.f);
-                const Color ic = is_copied ? tk.success
-                                           : (copy_hov ? tk.foreground : tk.text_tertiary).mul_alpha(show_a);
-                r.draw_icon(is_copied ? IconId::Check : IconId::Copy, copy_btn.inset(5.f), ic);
-            }
-            ctx.add_hit_clipped(copy_btn, view, HitKind::CopyCode, 0, t.text);
-        }
         float base_y = origin.y + kUserPadY;
         if (t.image_count > 0 && L.user_images_h > 0.f) {
             // "N images" chip row at the top of the bubble.
@@ -617,22 +599,60 @@ void render_turn(IRenderer& r, ChatCtx& ctx, size_t idx, Point origin, float col
                       size, tk.text_secondary, FontStyle::UiMedium);
             base_y += L.user_images_h;
         }
-        const float nat = nat_line_h(r, metrics::TEXT_CHAT, FontStyle::Ui);
-        for (const LineGeom& ln : L.user_lines) {
-            float sy = base_y + ln.y;
-            if (sy + ln.h < view.y || sy > view.y + view.h) continue;
-            std::string_view piece(L.user_plain.data() + ln.start, ln.end - ln.start);
-            size_t hs, he;
-            if (sel_subrange(ctx, idx, SelSection::User, 0, ln.start, ln.end, hs, he)) {
-                const float x0 = card.x + kUserPadX +
-                    text_width(r, piece.substr(0, hs - ln.start), metrics::TEXT_CHAT, FontStyle::Ui);
-                const float x1 = card.x + kUserPadX +
-                    text_width(r, piece.substr(0, he - ln.start), metrics::TEXT_CHAT, FontStyle::Ui);
-                r.push_quad(Rect{x0, sy + 1.f, x1 - x0, ln.h - 2.f}, tk.accent.with_alpha(0.25f), 3.f);
+        const Point text_at{card.x + kUserPadX, base_y};
+        const Rect text_rc{card.x, base_y, card.w, L.user_text_h};
+        ctx.render_in_bubble = true;
+        if (L.user_overflows && L.user_text_h <= kUserCollapsedH) {
+            // Folded: the last lines fade out, drawn as thin strips of falling opacity.
+            constexpr int kStrips = 8;
+            constexpr float kStripH = kUserFadeH / kStrips;
+            const float solid_h = L.user_text_h - kUserFadeH;
+            r.push_clip(Rect{text_rc.x, text_rc.y, text_rc.w, solid_h});
+            render_turn_text(r, ctx, idx, text_at, view.intersect(Rect{view.x, text_rc.y, view.w, solid_h}));
+            r.pop_clip();
+            for (int i = 0; i < kStrips; ++i) {
+                const Rect strip{text_rc.x, text_rc.y + solid_h + kStripH * static_cast<float>(i), text_rc.w, kStripH};
+                if (strip.intersect(view).empty()) continue;
+                r.push_clip(strip);
+                r.push_alpha(1.f - (static_cast<float>(i) + 0.5f) / kStrips);
+                render_turn_text(r, ctx, idx, text_at, strip.intersect(view));
+                r.pop_alpha();
+                r.pop_clip();
             }
-            draw_text(r, piece, card.x + kUserPadX, sy + (ln.h - nat) * 0.5f, metrics::TEXT_CHAT,
-                      tk.foreground, FontStyle::Ui);
+        } else {
+            render_turn_text(r, ctx, idx, text_at, view);
         }
+        ctx.render_in_bubble = false;
+        if (L.user_overflows) {
+            const bool open = L.user_text_h > kUserCollapsedH;
+            const char* label = open ? tr(ctx.state, "Show less", "折りたたむ") : tr(ctx.state, "Show more", "もっと見る");
+            const Rect btn{text_at.x, text_rc.bottom() + 4.f, text_width(r, label, metrics::TEXT_CHAT), kUserLineH};
+            draw_text(r, label, btn.x, btn.y + (btn.h - nat_line_h(r, metrics::TEXT_CHAT)) * 0.5f, metrics::TEXT_CHAT,
+                      btn.intersect(view).contains(ctx.mouse) ? tk.text_secondary : tk.text_tertiary);
+            ctx.add_hit_clipped(btn, view, HitKind::ToggleUserMessage, static_cast<uint32_t>(idx));
+        }
+
+        // Time and copy under the bubble, shown while the pointer is on the message.
+        const bool is_copied = ctx.anim_t < ctx.copied_until_t && ctx.copied_hash == fnv1a(t.text);
+        if (is_copied) r.request_animation_tick();
+        const Rect msg{card.x - 60.f, card.y, card.w + 60.f, L.height};
+        const float show = r.animate_value(0x05E2C099ull ^ (idx * 131u),
+                                           is_copied || msg.intersect(view).contains(ctx.mouse) ? 1.f : 0.f, 20.f);
+        const Rect copy_btn{card.right() - kActionH, card.bottom() + 1.f, kActionH, kActionH};
+        float time_right = card.right() - 2.f;
+        if (!t.text.empty()) {
+            const bool hov = copy_btn.intersect(view).contains(ctx.mouse);
+            if (hov) r.push_quad(copy_btn, tk.list_hover.mul_alpha(show), 6.f);
+            r.draw_icon(is_copied ? IconId::Check : IconId::Copy, copy_btn.inset(5.f),
+                        (hov || is_copied ? tk.foreground : tk.text_tertiary).mul_alpha(show));
+            ctx.add_hit_clipped(copy_btn, view, HitKind::CopyCode, 0, t.text);
+            time_right = copy_btn.x - 6.f;
+        }
+        const std::string ts = format_turn_timestamp(ctx.state, t.timestamp_ms);
+        if (show > 0.01f)
+            draw_text(r, ts, time_right - text_width(r, ts, metrics::TEXT_UI_XS),
+                      copy_btn.y + (kActionH - nat_line_h(r, metrics::TEXT_UI_XS)) * 0.5f, metrics::TEXT_UI_XS,
+                      tk.text_tertiary.mul_alpha(show));
         return;
     }
 
@@ -643,15 +663,7 @@ void render_turn(IRenderer& r, ChatCtx& ctx, size_t idx, Point origin, float col
         render_subagent_cards(r, ctx, t, idx, Point{origin.x, origin.y + L.subagents_y},
                               col_w, view, L.subagents_h);
     }
-    const std::vector<MdBlock>& blocks = L.text_cache.blocks;
-    const size_t count = std::min(blocks.size(), L.geoms.size());
-    for (size_t bi = 0; bi < count; ++bi) {
-        ctx.sel_render_turn = idx;
-        ctx.sel_render_block = bi;
-        render_block(r, ctx, blocks[bi], L.geoms[bi], Point{origin.x, origin.y + L.geoms[bi].y}, view);
-    }
-    ctx.sel_render_turn = std::string::npos;
-    ctx.sel_render_block = std::string::npos;
+    render_turn_text(r, ctx, idx, origin, view);
     if (L.worklog_live)
         render_live_tail(r, ctx, t, L, Point{origin.x, origin.y + L.live_tail_y}, col_w, view);
     if (L.edited_files_y >= 0.f && !t.edited_files.empty()) {
@@ -1134,7 +1146,108 @@ void render_subagent_cards(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& t, 
     }
 }
 
+// Y of the active match inside the content, opening a folded message that hides it.
+std::optional<float> find_match_y(ChatCtx& ctx) {
+    const FindMatch* m = ctx.find.current();
+    if (!m || m->turn >= ctx.turn_layouts.size()) return std::nullopt;
+    TurnLayout& L = ctx.turn_layouts[m->turn];
+    if (m->block >= L.geoms.size()) return std::nullopt;
+    const BlockGeom& g = L.geoms[m->block];
+    const MdBlock& b = L.text_cache.blocks[m->block];
+    const BlockGeom* text = &g;
+    float y = g.y;
+    if (m->cell > 0) {
+        const size_t cols = g.cells[0].size();
+        text = &g.cells[(m->cell - 1) / cols][(m->cell - 1) % cols];
+        y += g.row_y[(m->cell - 1) / cols];
+    }
+    const std::vector<LineGeom>& lines = b.kind == MdBlockKind::CodeBlock ? g.code_lines : text->lines;
+    const LineGeom* at = nullptr;
+    for (const LineGeom& ln : lines)
+        if (ln.start <= m->start) at = &ln;
+    if (at) y += at->y;
+    if (at && code_max_scroll(g) > 0.f && ctx.renderer) {
+        const float x = text_width(*ctx.renderer, std::string_view(b.code).substr(at->start, m->start - at->start),
+                                   g.font_size, FontStyle::Mono);
+        const float shown = code_scroll_x(ctx, b.code, code_max_scroll(g));
+        if (x < shown || x > shown + g.card_w - 80.f)
+            ctx.code_scroll[fnv1a(b.code)] = std::max(0.f, x - g.card_w * 0.5f);
+    }
+    if (L.user_overflows && y > kUserCollapsedH - kUserFadeH && ctx.expanded_user.insert(m->turn).second) {
+        if (ctx.state.window) ctx.state.window->request_redraw();
+        ctx.find.jump = true;  // once more with the message laid out in full
+        return std::nullopt;
+    }
+    return ctx.turn_tops[m->turn] + (L.user_card_h > 0.f ? kUserPadY + L.user_images_h : 0.f) + y;
+}
+
+// Left-margin rail with one tick per sent message (Synara's message trail): ticks grow
+// near the pointer, the one under it shows the message, a click scrolls there.
+void render_trail(IRenderer& r, ChatCtx& ctx, Rect area, float col_x) {
+    const auto rt = ctx.state.active_runtime();
+    std::vector<size_t> users;
+    for (size_t i = 0; i < rt->turns.size(); ++i)
+        if (rt->turns[i].kind == TranscriptTurn::Kind::User) users.push_back(i);
+    const float rail_w = std::min(56.f, col_x - area.x - 16.f);
+    if (users.size() < 2 || rail_w < 48.f) return;
+    const Theme& tk = r.theme();
+    const float n = static_cast<float>(users.size());
+    const float gap = std::min(10.f, area.h * 0.8f / n);
+    const Rect rail{area.x, area.y + (area.h - gap * n) * 0.5f, rail_w, gap * n};
+    const bool inside = rail.contains(ctx.mouse);
+    // The message being read: the last one that starts above the middle of the view.
+    size_t reading = 0;
+    for (size_t k = 0; k < users.size(); ++k)
+        if (ctx.turn_tops[users[k]] <= ctx.scroll_y + area.h * 0.5f) reading = k;
+    for (size_t k = 0; k < users.size(); ++k) {
+        const Rect row{rail.x, rail.y + gap * static_cast<float>(k), rail.w, gap};
+        const float cy = row.y + gap * 0.5f;
+        const bool focused = inside && ctx.mouse.y >= row.y && ctx.mouse.y < row.bottom();
+        const float d = (ctx.mouse.y - cy) / 18.f;
+        const float w = r.animate_value(0x7A11000ull ^ (k * 131u), inside ? 6.f + 24.f * std::exp(-0.5f * d * d) : 6.f, 30.f);
+        const float a = focused ? 1.f : k == reading ? 0.9f : 0.2f;
+        r.push_quad(Rect{row.x + 14.f, cy - 1.f, w, 2.f}, tk.foreground.with_alpha(a), 1.f);
+        ctx.add_hit(row, HitKind::TrailJump, static_cast<uint32_t>(users[k]));
+        if (!focused) continue;
+        auto words = [&](size_t turn) {  // the start of a message without its Markdown marks
+            std::string out;
+            for (const BlockGeom& g : ctx.turn_layouts[turn].geoms) {
+                if (!g.plain.empty()) out += g.plain + '\n';
+                if (out.size() > 400) break;
+            }
+            return trim_copy(out);
+        };
+        constexpr float kTipW = 280.f, kTipPad = 10.f, kTipLineH = 18.f;
+        std::vector<std::pair<std::string, bool>> lines;  // text, is the reply
+        auto add = [&](const std::string& text, size_t max, bool muted) {
+            std::vector<LineGeom> wrapped;
+            wrap_text_block(r, text, kTipW - 2.f * kTipPad, metrics::TEXT_UI, muted ? FontStyle::Ui : FontStyle::UiMedium,
+                            kTipLineH, 0.f, wrapped);
+            for (size_t i = 0; i < std::min(max, wrapped.size()); ++i)
+                if (wrapped[i].end > wrapped[i].start)
+                    lines.emplace_back(text.substr(wrapped[i].start, wrapped[i].end - wrapped[i].start), muted);
+        };
+        add(words(users[k]), 2, false);
+        if (users[k] + 1 < rt->turns.size()) add(words(users[k] + 1), 3, true);
+        const float h = kTipPad * 2.f + kTipLineH * static_cast<float>(lines.size());
+        const Rect tip{rail.x + 14.f + 30.f + 8.f, clampf(cy - h * 0.5f, area.y + 8.f, area.bottom() - h - 8.f), kTipW, h};
+        r.push_popover(tip, 10.f, 10.f);
+        for (size_t i = 0; i < lines.size(); ++i)
+            draw_text(r, lines[i].first, tip.x + kTipPad, tip.y + kTipPad + kTipLineH * static_cast<float>(i), metrics::TEXT_UI,
+                      lines[i].second ? tk.text_secondary : tk.foreground,
+                      lines[i].second ? FontStyle::Ui : FontStyle::UiMedium);
+    }
+}
+
 }  // namespace
+
+void transcript_glide_to(ChatCtx& ctx, float target) {
+    ctx.glide.active = true;
+    ctx.glide.from = ctx.scroll_y;
+    ctx.glide.to = target;
+    ctx.glide.t0 = -1.f;  // starts with the next frame
+    ctx.stick_bottom = target < 0.f;
+}
 
 ErrorRecoveryTarget find_last_error_recovery(AppState& st) {
     ErrorRecoveryTarget out;
@@ -1191,10 +1304,22 @@ void render_transcript(IRenderer& r, ChatCtx& ctx, Rect area) {
     if (ctx.turn_layouts.size() > n) ctx.turn_layouts.resize(n);
 
     float total = kContentPadTop + kContentPadBottom;
+    size_t last_user = std::string::npos;
+    ctx.turn_tops.resize(n);
     for (size_t i = 0; i < n; ++i) {
+        ctx.turn_tops[i] = total - kContentPadBottom;
         total += ctx.turn_layouts[i].height;
         if (i + 1 < n) total += kTurnGap;
+        if (rt->turns[i].kind == TranscriptTurn::Kind::User) last_user = i;
     }
+    // A message sent from here slides to the top and its reply fills the space below.
+    if (last_user != std::string::npos && ctx.last_user_turn != std::string::npos &&
+        last_user > ctx.last_user_turn && ctx.stick_bottom) {
+        ctx.anchor_turn = last_user;
+        transcript_glide_to(ctx, -1.f);
+    }
+    ctx.last_user_turn = last_user;
+    if (ctx.anchor_turn != last_user) ctx.anchor_turn = std::string::npos;
     // Sent, but no reply event yet: the header and "Thinking" show at once.
     TranscriptTurn waiting;
     TurnLayout waiting_l;
@@ -1203,10 +1328,46 @@ void render_transcript(IRenderer& r, ChatCtx& ctx, Rect area) {
         waiting_l.worklog_h = measure_work_log(r, ctx, waiting, col_w, waiting_l);
         total += kTurnGap + waiting_l.worklog_h + kLiveTailH;
     }
+    if (ctx.anchor_turn != std::string::npos)
+        total = std::max(total, ctx.turn_tops[ctx.anchor_turn] - kContentPadTop + area.h);
     ctx.content_h = total;
 
+    if (ctx.find.open) {
+        find_update(ctx);
+        if (std::exchange(ctx.find.jump, false)) {
+            if (const auto y = find_match_y(ctx); y && (*y < ctx.scroll_y + 110.f /* clear of the panel */ || *y > ctx.scroll_y + area.h - 60.f))
+                transcript_glide_to(ctx, std::max(0.f, *y - area.h * 0.5f));
+        }
+    }
+
     const float max_scroll = std::max(0.f, total - area.h);
-    if (ctx.stick_bottom) ctx.scroll_y = max_scroll;
+    if (ctx.glide.active) {
+        if (ctx.glide.t0 < 0.f) ctx.glide.t0 = ctx.anim_t;
+        const float t = clampf((ctx.anim_t - ctx.glide.t0) / 0.32f, 0.f, 1.f);
+        const float to = ctx.glide.to < 0.f ? max_scroll : std::min(ctx.glide.to, max_scroll);
+        ctx.scroll_y = ctx.glide.from + (to - ctx.glide.from) * (1.f - std::pow(1.f - t, 3.f));
+        ctx.glide.active = t < 1.f;
+        if (ctx.glide.active) r.request_animation_tick();
+        else ctx.stick_bottom = to >= max_scroll - 2.f;
+    } else if (ctx.stick_bottom) {
+        ctx.scroll_y = max_scroll;
+    }
+    // Dragging a selection past an edge keeps scrolling that way.
+    const float past = ctx.mouse.y < area.y ? ctx.mouse.y - area.y : std::max(0.f, ctx.mouse.y - area.bottom());
+    if (ctx.transcript_selecting && past != 0.f) {
+        const float dt = ctx.select_scroll_t < 0.f ? 0.f : std::min(0.05f, ctx.anim_t - ctx.select_scroll_t);
+        ctx.select_scroll_t = ctx.anim_t;
+        ctx.stick_bottom = false;
+        ctx.scroll_y = clampf(ctx.scroll_y + clampf(past * 10.f, -1400.f, 1400.f) * dt, 0.f, max_scroll);
+        const Point at{ctx.mouse.x, clampf(ctx.mouse.y, area.y + 1.f, area.bottom() - 1.f)};
+        if (const auto pt = transcript_hit_test(ctx, at, &ctx.transcript_sel_focus_rect)) {
+            ctx.transcript_sel_focus = *pt;
+            ctx.transcript_has_selection = !(ctx.transcript_sel_anchor == *pt);
+        }
+        r.request_animation_tick();
+    } else {
+        ctx.select_scroll_t = -1.f;
+    }
     ctx.scroll_y = clampf(ctx.scroll_y, 0.f, max_scroll);
 
     // Viewport-culled emission: only turns intersecting the visible scroll
@@ -1243,6 +1404,8 @@ void render_transcript(IRenderer& r, ChatCtx& ctx, Rect area) {
                        fade_bg, Radii{0.f, 0.f, plate_r, plate_r}, 0.f, Color{}, 0.f, 0.f);
     }
 
+    render_trail(r, ctx, area, col_x);
+
     // Floating scroll-to-bottom pill: 36x36 circle, 12px above the outer tray.
     const bool show_scroll_pill = !ctx.stick_bottom && max_scroll > 8.f;
     ctx.scroll_pill_appear.sync(show_scroll_pill);
@@ -1273,6 +1436,7 @@ void render_transcript(IRenderer& r, ChatCtx& ctx, Rect area) {
     if (selection_menu_open) {
         render_selection_menu(r, ctx, area);
     }
+    render_find_bar(r, ctx, area);
 }
 
 }  // namespace greencode::ui::chat

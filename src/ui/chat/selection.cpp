@@ -44,13 +44,8 @@ std::optional<SelPoint> hit_turn(ChatCtx& ctx, IRenderer& r, size_t idx, const T
                                  const TranscriptTurn& t, Point origin, float col_w, Point pos,
                                  Rect* out_rect) {
     if (t.kind == TranscriptTurn::Kind::User) {
-        const float card_x = origin.x + col_w - L.user_card_w;
-        const float base_y = origin.y + kUserPadY + L.user_images_h;
-        const size_t off = hit_single_font_lines(r, L.user_lines, L.user_plain, metrics::TEXT_CHAT,
-                                                 FontStyle::Ui, pos.x - (card_x + kUserPadX),
-                                                 pos.y - base_y, card_x + kUserPadX, base_y,
-                                                 out_rect);
-        return SelPoint{idx, SelSection::User, 0, off};
+        origin = {origin.x + col_w - L.user_card_w + kUserPadX, origin.y + kUserPadY + L.user_images_h};
+        if (pos.y >= origin.y + L.user_text_h) return std::nullopt;  // folded text, the footer
     }
 
     // Assistant turn, in visual order: work log, blocks, error.
@@ -68,11 +63,12 @@ std::optional<SelPoint> hit_turn(ChatCtx& ctx, IRenderer& r, size_t idx, const T
     for (size_t bi = 0; bi < count; ++bi) {
         const BlockGeom& g = L.geoms[bi];
         const float by = origin.y + g.y;
-        if (pos.y < by || pos.y >= by + g.h) continue;
+        if (pos.y >= by + g.h) continue;  // a gap belongs to the block below it
         const MdBlock& b = blocks[bi];
         if (b.kind == MdBlockKind::CodeBlock) {
             const size_t off = hit_single_font_lines(r, g.code_lines, b.code, g.font_size,
-                                                     FontStyle::Mono, pos.x - (origin.x + g.text_x),
+                                                     FontStyle::Mono,
+                                                     pos.x - (origin.x + g.text_x) + code_scroll_x(ctx, b.code, code_max_scroll(g)),
                                                      pos.y - by, origin.x + g.text_x, by, out_rect);
             return SelPoint{idx, SelSection::Block, bi, off};
         }
@@ -157,9 +153,6 @@ std::optional<SelPoint> transcript_hit_test(ChatCtx& ctx, Point pos, Rect* focus
     auto edge = [&](size_t idx, bool start) -> std::optional<SelPoint> {
         const TurnLayout& L = ctx.turn_layouts[idx];
         const TranscriptTurn& t = rt->turns[idx];
-        if (t.kind == TranscriptTurn::Kind::User) {
-            return SelPoint{idx, SelSection::User, 0, start ? 0 : L.user_plain.size()};
-        }
         const std::vector<MdBlock>& blocks = L.text_cache.blocks;
         const size_t count = std::min(blocks.size(), L.geoms.size());
         if (start) {
@@ -196,6 +189,25 @@ std::optional<SelPoint> transcript_hit_test(ChatCtx& ctx, Point pos, Rect* focus
     }
     if (pos.y < area.y + kContentPadTop - ctx.scroll_y) return edge(0, true);
     return edge(n - 1, false);
+}
+
+void transcript_select_word(ChatCtx& ctx, Point pos, bool whole_line) {
+    const auto pt = transcript_hit_test(ctx, pos, &ctx.transcript_sel_focus_rect);
+    if (!pt) return;
+    const TurnLayout& L = ctx.turn_layouts[pt->turn];
+    const std::string& text = pt->section == SelSection::Error ? ctx.state.active_runtime()->turns[pt->turn].error
+                              : L.text_cache.blocks[pt->block].kind == MdBlockKind::CodeBlock
+                                  ? L.text_cache.blocks[pt->block].code
+                                  : L.geoms[pt->block].plain;
+    auto stop = [&](char c) { return whole_line ? c == '\n' : word_break_char(c); };
+    SelPoint a = *pt, b = *pt;
+    for (size_t p = utf8_prev(text, a.off); a.off > 0 && !stop(text[p]); p = utf8_prev(text, p)) a.off = p;
+    while (b.off < text.size() && !stop(text[b.off])) b.off = utf8_next(text, b.off);
+    ctx.transcript_sel_anchor = a;
+    ctx.transcript_sel_focus = b;
+    ctx.transcript_has_selection = !(a == b);
+    ctx.transcript_selecting = false;
+    ctx.transcript_sel_session = ctx.layout_session;
 }
 
 bool sel_subrange(const ChatCtx& ctx, size_t turn, SelSection section, size_t block,
@@ -235,25 +247,19 @@ std::string transcript_selected_text(ChatCtx& ctx) {
             std::string_view text;
         };
         std::vector<Container> containers;
-        if (t.kind == TranscriptTurn::Kind::User) {
-            containers.push_back({SelSection::User, 0, std::string_view(L.user_plain)});
-        } else {
-            const std::vector<MdBlock>& blocks = L.text_cache.blocks;
-            const size_t count = std::min(blocks.size(), L.geoms.size());
-            for (size_t bi = 0; bi < count; ++bi) {
-                const MdBlock& blk = blocks[bi];
-                if (blk.kind == MdBlockKind::Table || blk.kind == MdBlockKind::HorizontalRule) {
-                    continue;  // not selection targets; skipped when spanned
-                }
-                if (blk.kind == MdBlockKind::CodeBlock) {
-                    containers.push_back({SelSection::Block, bi, std::string_view(blk.code)});
-                } else {
-                    containers.push_back({SelSection::Block, bi, std::string_view(L.geoms[bi].plain)});
-                }
+        const std::vector<MdBlock>& blocks = L.text_cache.blocks;
+        const size_t count = std::min(blocks.size(), L.geoms.size());
+        for (size_t bi = 0; bi < count; ++bi) {
+            const MdBlock& blk = blocks[bi];
+            if (blk.kind == MdBlockKind::Table || blk.kind == MdBlockKind::HorizontalRule) {
+                continue;  // not selection targets; skipped when spanned
             }
-            if (L.error_y >= 0.f) {
-                containers.push_back({SelSection::Error, 0, std::string_view(t.error)});
-            }
+            containers.push_back({SelSection::Block, bi, blk.kind == MdBlockKind::CodeBlock
+                                                             ? std::string_view(blk.code)
+                                                             : std::string_view(L.geoms[bi].plain)});
+        }
+        if (L.error_y >= 0.f) {
+            containers.push_back({SelSection::Error, 0, std::string_view(t.error)});
         }
 
         std::string turn_text;

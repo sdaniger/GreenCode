@@ -37,6 +37,32 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             st.push_toast("Copied to clipboard");
             return true;
         }
+        case HitKind::CodeWrap: {
+            const uint64_t key = chat::fnv1a(hit.payload);
+            if (ctx.wrapped_code.erase(key) == 0) ctx.wrapped_code.insert(key);
+            for (chat::TurnLayout& L : ctx.turn_layouts) L.valid = false;
+            return true;
+        }
+        case HitKind::ToggleUserMessage:
+            if (ctx.expanded_user.erase(hit.a) == 0) ctx.expanded_user.insert(hit.a);
+            ctx.stick_bottom = false;  // the message stays where it was clicked
+            return true;
+        case HitKind::FindField:
+            ctx.find.focused = true;
+            ctx.composer.focused = false;
+            return true;
+        case HitKind::FindPrev:
+        case HitKind::FindNext:
+            ctx.find.focused = true;
+            chat::find_step(ctx, hit.kind == HitKind::FindNext ? 1 : -1);
+            return true;
+        case HitKind::FindClose:
+            chat::find_close(ctx);
+            return true;
+        case HitKind::TrailJump:
+            if (hit.a < ctx.turn_tops.size())
+                chat::transcript_glide_to(ctx, std::max(0.f, ctx.turn_tops[hit.a] - chat::kContentPadTop));
+            return true;
         case HitKind::SelMenuCopy: {
             const std::string text = chat::transcript_selected_text(ctx);
             if (!text.empty() && st.window) {
@@ -106,7 +132,7 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             return true;
         }
         case HitKind::ScrollToBottom:
-            ctx.stick_bottom = true;
+            chat::transcript_glide_to(ctx, -1.f);
             return true;
         case HitKind::HeroChip:
             ctx.composer.focused = true;
@@ -765,6 +791,7 @@ ChatView::AccessibilitySnapshot ChatView::accessibility_snapshot() const {
 void ChatView::render(IRenderer& r, Rect bounds) {
     chat::ChatCtx& ctx = impl_->ctx;
     ctx.hits.clear();
+    ctx.code_views.clear();
     ctx.anim_t = r.animation_time();
     ctx.renderer = &r;  // event handlers hit-test text through this
 
@@ -847,6 +874,11 @@ void ChatView::render(IRenderer& r, Rect bounds) {
         ctx.turn_layouts.clear();
         ctx.scroll_y = 0.f;
         ctx.stick_bottom = true;
+        ctx.glide.active = false;
+        ctx.last_user_turn = ctx.anchor_turn = std::string::npos;
+        ctx.expanded_user.clear();
+        ctx.code_scroll.clear();
+        ctx.find = {};
         ctx.expanded_outputs.clear();
         ctx.expanded_file_diffs.clear();
         ctx.file_diff_cache.clear();
@@ -915,7 +947,8 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
                 for (auto it = ctx.hits.rbegin(); it != ctx.hits.rend(); ++it) {
                     if (it->rect.contains(ev.pos)) {
                         hovered_idx = static_cast<int>(std::distance(it, ctx.hits.rend()) - 1);
-                        if (it->kind == chat::HitKind::ComposerArea) {
+                        if (it->kind == chat::HitKind::ComposerArea ||
+                            it->kind == chat::HitKind::FindField) {
                             cur = CursorStyle::IBeam;
                         } else if (it->kind == chat::HitKind::ErrorBoxHover) {
                             // Probe only: the error box body is not clickable.
@@ -989,6 +1022,7 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
             // on the floating selection menu keep the selection alive so the
             // menu's actions can read it.
             ctx.composer.drag_selecting = false;
+            ctx.find.focused = false;
             if (!ctx.sel_menu_rect.contains(ev.pos)) chat::transcript_clear_selection(ctx);
             // A click outside an open popover dismisses it and still reaches what is under it, so
             // typing never lands in a popover left open. Toggle buttons close their own.
@@ -1019,6 +1053,10 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
                 ctx.composer.marked.clear();
                 ctx.composer.ime_active = false;
                 if (ctx.state.window) ctx.state.window->discard_ime_marked_text();
+                if (ev.click_count >= 2) {
+                    chat::transcript_select_word(ctx, ev.pos, ev.click_count >= 3);
+                    return true;
+                }
                 if (ev.button == 0) {
                     if (auto pt = chat::transcript_hit_test(ctx, ev.pos,
                                                             &ctx.transcript_sel_focus_rect)) {
@@ -1065,7 +1103,16 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
                 ctx.model_picker.scroll -= ev.delta.y;
                 return true;
             }
+            if (std::abs(ev.delta.x) > std::abs(ev.delta.y)) {
+                for (const chat::CodeView& v : ctx.code_views) {
+                    if (!v.rect.contains(ev.pos)) continue;
+                    float& x = ctx.code_scroll[v.key];
+                    x = chat::clampf(x - ev.delta.x, 0.f, v.max_scroll);
+                    return true;
+                }
+            }
             if (ctx.transcript_rect.contains(ev.pos)) {
+                ctx.glide.active = false;
                 const float max_scroll = std::max(0.f, ctx.content_h - ctx.transcript_rect.h);
                 ctx.scroll_y = chat::clampf(ctx.scroll_y - ev.delta.y, 0.f, max_scroll);
                 ctx.stick_bottom = ctx.scroll_y >= max_scroll - 2.f;
@@ -1097,6 +1144,27 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
                     ctx.state.access_picker_open = false;
                     return true;
                 }
+            }
+            const bool cmd_char = ev.mods.cmd && !ev.mods.alt && ev.key == KeyCode::Char;
+            if (cmd_char && ev.codepoint == 'f' && !ctx.turn_layouts.empty()) {
+                chat::find_open(ctx);
+                return true;
+            }
+            if (ctx.find.open) {
+                if (cmd_char && ev.codepoint == 'g') {
+                    chat::find_step(ctx, ev.mods.shift ? -1 : 1);
+                    return true;
+                }
+                if (ctx.find.focused && !ctx.composer.focused && chat::find_handle_key(ctx, ev)) return true;
+            }
+            if (ev.key == KeyCode::PageUp || ev.key == KeyCode::PageDown) {
+                const float page = ctx.transcript_rect.h * 0.9f;
+                chat::transcript_glide_to(ctx, std::max(0.f, ctx.scroll_y + (ev.key == KeyCode::PageUp ? -page : page)));
+                return true;
+            }
+            if (!ctx.composer.focused && (ev.key == KeyCode::Home || ev.key == KeyCode::End)) {
+                chat::transcript_glide_to(ctx, ev.key == KeyCode::Home ? 0.f : -1.f);
+                return true;
             }
             // Ctrl+Enter: "send oldest queued message now" from anywhere in
             // the chat view, even when the composer is NOT focused (while it
@@ -1143,6 +1211,10 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
         case InputEvent::Type::ImeUnmark:
             if (ctx.state.model_picker_open) {
                 chat::model_picker_handle_text(ctx, ev);
+                return true;
+            }
+            if (ctx.find.open && ctx.find.focused && !ctx.composer.focused) {
+                chat::find_handle_text(ctx, ev);
                 return true;
             }
             // Typing while transcript text is selected starts a citation: the

@@ -3317,16 +3317,6 @@ void composer_drag_end(ChatCtx& ctx) {
     ctx.composer.drag_selecting = false;
 }
 
-namespace {
-
-bool word_break_char(char ch) {
-    const unsigned char u = static_cast<unsigned char>(ch);
-    if (u < 0x80) return std::isspace(u) || std::ispunct(u);
-    return false;  // non-ASCII (e.g. CJK) stays inside the word
-}
-
-}  // namespace
-
 void composer_select_word(ChatCtx& ctx, Point pos, bool whole_line) {
     composer_focus_click(ctx, pos);
     ComposerState& c = ctx.composer;

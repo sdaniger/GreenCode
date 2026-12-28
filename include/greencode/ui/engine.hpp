@@ -216,10 +216,9 @@ inline constexpr float TEXT_UI_XL = 18.2f;
 inline constexpr float TEXT_UI_SM = 12.f;
 inline constexpr float TEXT_UI_XS = 11.f;
 inline constexpr float TEXT_UI_2XS = 10.f;
-inline constexpr float TEXT_CHAT = 14.f;
-inline constexpr float TEXT_CHAT_CODE = 12.5f;
+inline constexpr float TEXT_CHAT = 13.f;
+inline constexpr float TEXT_CHAT_CODE = 12.f;
 inline constexpr float TEXT_CHAT_SM = 12.f;
-inline constexpr float TEXT_CHAT_DISPLAY = 24.f;
 }  // namespace metrics
 
 enum class ThemeVariant : uint8_t {
@@ -349,6 +348,7 @@ enum class FontStyle : uint8_t {
     UiBold,
     Mono,
     MonoBold,
+    UiItalic,
 };
 
 enum class IconId : uint16_t {
@@ -428,6 +428,7 @@ enum class IconId : uint16_t {
     DiffBadge,
     Undo,
     Expand,
+    TextWrap,      // soft wrap toggle on code blocks
 };
 
 enum class CursorStyle : uint8_t {

@@ -248,6 +248,7 @@ set(GREENCODE_UI_SOURCES
     src/ui/chat/model_picker.cpp
     src/ui/chat/chat_view.cpp
     src/ui/chat/selection.cpp
+    src/ui/chat/find.cpp
     src/ui/inspector/pty.cpp
     src/ui/inspector/vt100.cpp
     src/ui/inspector/terminal_view.cpp

@@ -257,6 +257,32 @@ void load_capture_scene(AppState& st, std::string_view scene) {
         }
         return;
     }
+    if (scene == "prose") {  // every kind of Markdown, and a sent message long enough to fold
+        TranscriptTurn longer = ask;
+        longer.timestamp_ms = unix_time_ms();
+        longer.text = "Compare the two formats for me:\n\n1. what `load()` does with **old files**\n2. what it costs\n\n"
+                      "```json\n{\"version\": 3, \"threads\": []}\n```\n";
+        for (int i = 1; i <= 12; ++i) longer.text += "\nline " + std::to_string(i) + " of the log I pasted";
+        TranscriptTurn answer;
+        answer.kind = TranscriptTurn::Kind::Assistant;
+        answer.timestamp_ms = unix_time_ms();
+        answer.text =
+            "# Saving threads\n\nThe store writes to a *temporary* file and swaps it in with `rename()`. See "
+            "[the manual](https://example.invalid/rename) for the **guarantees** \xF0\x9F\x8E\x89\n\n"
+            "## What changed\n### Reading\n\n- Old files load as before\n- New files carry a version\n  - checked first\n"
+            "    - refused when newer\n- [x] Tested on a full disk\n\n1. Write\n2. Sync\n3. Swap\n\n"
+            "> A crash at any point leaves the last complete file in place, and the next start finds it there.\n\n"
+            "| Format | Size | Load | Notes |\n|---|---:|---:|---|\n| JSON | 48.2 | 12.0 | readable, slow with many threads |\n"
+            "| Binary | 9.6 | 1.4 | needs a tool to read |\n\n"
+            "```cpp\n// Writes the thread list for the next launch.\nbool SessionStore::save(const Snapshot& snapshot) {\n"
+            "    const auto next = path_.string() + \".tmp\";  // stays beside the real file so that the rename never crosses a volume\n"
+            "    return write_all(next, snapshot.to_json()) && std::rename(next.c_str(), path_.c_str()) == 0;\n}\n```\n\n---\n\n"
+            "#### \xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E\n\n"
+            "\xE4\xBF\x9D\xE5\xAD\x98\xE3\x81\xAF **\xE4\xB8\x80\xE6\x99\x82\xE3\x83\x95\xE3\x82\xA1\xE3\x82\xA4\xE3\x83\xAB** "
+            "\xE3\x81\xAB\xE6\x9B\xB8\xE3\x81\x84\xE3\x81\xA6\xE3\x81\x8B\xE3\x82\x89 `rename` \xE3\x81\xA7\xE5\x85\xA5\xE3\x82\x8C\xE6\x9B\xBF\xE3\x81\x88\xE3\x81\xBE\xE3\x81\x99\xE3\x80\x82";
+        rt->turns = {ask, reply, longer, answer};
+        return;
+    }
     if (scene == "tools" || scene == "sent" || scene == "worked") {  // running, just sent, finished and opened
         rt->turns = {ask, reply, ask};
         rt->running = true;

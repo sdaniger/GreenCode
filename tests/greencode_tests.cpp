@@ -94,6 +94,7 @@
 #include "../src/ui/chat/model_picker.cpp"
 #include "../src/ui/chat/chat_view.cpp"
 #include "../src/ui/chat/selection.cpp"
+#include "../src/ui/chat/find.cpp"
 
 // Settings route is compiled into the `greencode` executable target, not into
 // any library; include it directly so the settings page render + event logic
@@ -4540,15 +4541,138 @@ TEST(markdown_tables_tasks_urls_and_identifiers) {
     ASSERT_TRUE(g.h == g.row_y.back() && g.h > 0.f);
 }
 
+TEST(markdown_margins_collapse_and_soft_wrap_keeps_every_byte) {
+    using ui::chat::parse_markdown;
+    const auto b = parse_markdown("# a\n## b\ntext\n- x\n- y\n  - z\n\n---\n");
+    ASSERT_EQ(b.size(), size_t{7});
+    ASSERT_TRUE(std::abs(ui::chat::block_gap(b[0], b[1]) - 13.f * 1.55f * 0.5f) < 0.01f);  // stacked headings
+    ASSERT_TRUE(std::abs(ui::chat::block_gap(b[1], b[2]) - 10.4f) < 0.01f);  // the larger margin wins
+    ASSERT_EQ(ui::chat::block_gap(b[3], b[4]), 4.f);
+    ASSERT_EQ(ui::chat::block_gap(b[4], b[5]), 10.4f);
+    ASSERT_EQ(ui::chat::block_gap(b[5], b[6]), 24.f);
+
+    ASSERT_EQ(parse_markdown("one\ntwo")[0].spans[0].text, std::string("one two"));
+    ASSERT_EQ(parse_markdown("one\ntwo", true)[0].spans[0].text, std::string("one\ntwo"));
+
+    MockUiRenderer r;
+    r.mono_scale = 1.1f;  // the mock wraps only scaled fonts
+    const auto code = parse_markdown("```cpp\nreturn some_function(first_argument, second_argument);\nx\n```")[0];
+    const auto flat = ui::chat::layout_block(r, code, 160.f);
+    ASSERT_EQ(flat.code_lines.size(), size_t{2});
+    ASSERT_TRUE(ui::chat::code_max_scroll(flat) > 0.f);
+    const auto wrapped = ui::chat::layout_block(r, code, 160.f, true);
+    ASSERT_TRUE(wrapped.code_lines.size() > 2 && ui::chat::code_max_scroll(wrapped) == 0.f);
+    ASSERT_EQ(wrapped.code_lines.size(), wrapped.code_syn.size());
+    size_t reached = 0;
+    for (const auto& ln : wrapped.code_lines) {
+        for (size_t i = reached; i < ln.start; ++i) ASSERT_TRUE(code.code[i] == ' ' || code.code[i] == '\n');
+        reached = ln.end;
+    }
+}
+
+TEST(thread_find_steps_through_text_code_and_tables) {
+    TestHomeGuard home("gc_thread_find");
+    ui::AppState st(Config::defaults(), std::make_shared<SessionStore>(), nullptr);
+    st.active_cwd = home.dir;
+    st.open_thread(st.create_new_thread(home.dir));
+    auto rt = st.active_runtime();
+    ui::TranscriptTurn ask, reply;
+    ask.kind = ui::TranscriptTurn::Kind::User;
+    ask.text = "Where is Load used?";
+    for (int i = 0; i < 40; ++i) ask.text += "\nmore";
+    ask.text += "\nload last";
+    reply.kind = ui::TranscriptTurn::Kind::Assistant;
+    reply.text = "In `load()`.\n\n```\nx = load(y)\n```\n\n| a | b |\n|---|---|\n| no | reload |\n";
+    rt->turns = {ask, reply};
+
+    ui::ChatView chat(st);
+    MockUiRenderer r;
+    const ui::Rect bounds{0.f, 0.f, 1000.f, 700.f};
+    chat.render(r, bounds);
+    auto key = [&](ui::KeyCode k, uint32_t cp = 0, bool cmd = false, bool shift = false) {
+        ui::InputEvent ev;
+        ev.type = ui::InputEvent::Type::KeyDown;
+        ev.key = k;
+        ev.codepoint = cp;
+        ev.mods.cmd = cmd;
+        ev.mods.shift = shift;
+        chat.handle_event(ev, bounds);
+        r.clear_frame();
+        chat.render(r, bounds);
+    };
+    key(ui::KeyCode::Char, 'f', true);
+    ui::InputEvent typed;
+    typed.type = ui::InputEvent::Type::TextInput;
+    typed.text = "LOAD";
+    chat.handle_event(typed, bounds);
+    r.clear_frame();
+    chat.render(r, bounds);
+    ASSERT_TRUE(r.has_text_containing("1 / 5"));
+    ASSERT_TRUE(r.has_text_containing("Show more"));
+    key(ui::KeyCode::Enter);  // a match inside the folded part opens the message
+    chat.render(r, bounds);
+    ASSERT_TRUE(r.has_text_containing("2 / 5"));
+    ASSERT_TRUE(r.has_text_containing("Show less"));
+    key(ui::KeyCode::Enter, 0, false, true);
+    key(ui::KeyCode::Enter, 0, false, true);  // backwards past the first one
+    ASSERT_TRUE(r.has_text_containing("5 / 5"));
+    key(ui::KeyCode::Escape);
+    ASSERT_FALSE(r.has_text_containing("5 / 5"));
+}
+
+TEST(sent_message_slides_to_the_top_and_a_drag_past_the_edge_scrolls) {
+    TestHomeGuard home("gc_sent_slide");
+    ui::AppState st(Config::defaults(), std::make_shared<SessionStore>(), nullptr);
+    st.active_cwd = home.dir;
+    st.open_thread(st.create_new_thread(home.dir));
+    auto rt = st.active_runtime();
+    ui::TranscriptTurn ask, reply;
+    ask.kind = ui::TranscriptTurn::Kind::User;
+    ask.text = "first words";
+    reply.kind = ui::TranscriptTurn::Kind::Assistant;
+    for (int i = 0; i < 60; ++i) reply.text += "paragraph\n\n";
+    rt->turns = {ask, reply};
+    ui::chat::ChatCtx ctx(st);
+    MockUiRenderer r;
+    ctx.renderer = &r;
+    ctx.layout_session = st.active_session_id;
+    const ui::Rect area{0.f, 0.f, 900.f, 500.f};
+    ui::chat::render_transcript(r, ctx, area);
+    ASSERT_FALSE(ctx.glide.active);  // opening a thread does not animate
+
+    rt->turns.push_back(ask);
+    rt->running = true;
+    ui::chat::render_transcript(r, ctx, area);
+    ASSERT_TRUE(ctx.glide.active);
+    ctx.anim_t = 1.f;
+    ui::chat::render_transcript(r, ctx, area);
+    ASSERT_FALSE(ctx.glide.active);
+    ASSERT_TRUE(ctx.stick_bottom);
+    ASSERT_TRUE(std::abs(ctx.scroll_y - (ctx.turn_tops[2] - ui::chat::kContentPadTop)) < 0.5f);
+
+    // Double-click takes the word; dragging above the view scrolls up and extends the selection.
+    const float card_right = 450.f + ui::chat::kColumnMax * 0.5f;
+    const ui::Point word{card_right - ui::chat::kUserPadX - 20.f, 40.f};
+    ui::chat::transcript_select_word(ctx, word, false);
+    ASSERT_EQ(ui::chat::transcript_selected_text(ctx), std::string("words"));
+    ctx.transcript_selecting = true;
+    ctx.mouse = {word.x, -80.f};
+    const float before = ctx.scroll_y;
+    ui::chat::render_transcript(r, ctx, area);
+    ctx.anim_t = 1.04f;
+    ui::chat::render_transcript(r, ctx, area);
+    ASSERT_TRUE(ctx.scroll_y < before && ctx.transcript_sel_focus.turn == 1);
+}
+
 TEST(selection_selpoint_ordering_and_subrange) {
     using ui::chat::SelPoint;
     using ui::chat::SelSection;
     using ui::chat::sel_subrange;
 
     // Lexicographic order matches visual order.
-    ASSERT_TRUE(SelPoint(0, SelSection::User, 0, 5) < SelPoint(1, SelSection::Block, 2, 0));
-    ASSERT_FALSE(SelPoint(1, SelSection::Block, 2, 0) < SelPoint(0, SelSection::User, 0, 5));
-    ASSERT_TRUE(SelPoint(0, SelSection::User, 0, 0) < SelPoint(0, SelSection::Block, 0, 0));
+    ASSERT_TRUE(SelPoint(0, SelSection::Block, 0, 5) < SelPoint(1, SelSection::Block, 2, 0));
+    ASSERT_FALSE(SelPoint(1, SelSection::Block, 2, 0) < SelPoint(0, SelSection::Block, 0, 5));
+    ASSERT_TRUE(SelPoint(0, SelSection::Block, 9, 9) < SelPoint(0, SelSection::Error, 0, 0));
     ASSERT_TRUE(SelPoint(0, SelSection::Block, 1, 0) < SelPoint(0, SelSection::Block, 2, 0));
 
     ui::AppState st(Config::defaults(), std::make_shared<SessionStore>(), nullptr);
@@ -4611,13 +4735,13 @@ TEST(selection_transcript_selected_text_spans_turns) {
         auto& L = ctx.turn_layouts[i];
         L.valid = true;
         L.height = 40.f;
-        L.user_plain = rt->turns[i].text;
-        L.user_lines.push_back(ui::chat::LineGeom{0.f, 18.f, 0, L.user_plain.size()});
+        L.text_cache.blocks = ui::chat::parse_markdown(rt->turns[i].text);
+        L.geoms.emplace_back().plain = rt->turns[i].text;
     }
     ctx.transcript_has_selection = true;
     ctx.transcript_sel_session = ctx.layout_session;
-    ctx.transcript_sel_anchor = SelPoint{0, SelSection::User, 0, 6};
-    ctx.transcript_sel_focus = SelPoint{1, SelSection::User, 0, 3};
+    ctx.transcript_sel_anchor = SelPoint{0, SelSection::Block, 0, 6};
+    ctx.transcript_sel_focus = SelPoint{1, SelSection::Block, 0, 3};
     ASSERT_EQ(ui::chat::transcript_selected_text(ctx), "world\n\nsec");
 
     // Reversed endpoints produce the same text.
@@ -4708,13 +4832,13 @@ TEST(selection_quote_into_composer) {
         auto& L = ctx.turn_layouts[i];
         L.valid = true;
         L.height = 40.f;
-        L.user_plain = rt->turns[i].text;
-        L.user_lines.push_back(ui::chat::LineGeom{0.f, 18.f, 0, L.user_plain.size()});
+        L.text_cache.blocks = ui::chat::parse_markdown(rt->turns[i].text);
+        L.geoms.emplace_back().plain = rt->turns[i].text;
     }
     ctx.transcript_has_selection = true;
     ctx.transcript_sel_session = ctx.layout_session;
-    ctx.transcript_sel_anchor = SelPoint{0, SelSection::User, 0, 6};
-    ctx.transcript_sel_focus = SelPoint{1, SelSection::User, 0, 3};
+    ctx.transcript_sel_anchor = SelPoint{0, SelSection::Block, 0, 6};
+    ctx.transcript_sel_focus = SelPoint{1, SelSection::Block, 0, 3};
 
     // Empty composer: the quote lands as a blockquote block with a blank
     // line after it for the comment, and the transcript selection clears.
@@ -4727,8 +4851,8 @@ TEST(selection_quote_into_composer) {
     // Existing draft text mid-line: the quote starts on its own line.
     ctx.transcript_has_selection = true;
     ctx.transcript_sel_session = ctx.layout_session;
-    ctx.transcript_sel_anchor = SelPoint{0, SelSection::User, 0, 6};
-    ctx.transcript_sel_focus = SelPoint{1, SelSection::User, 0, 3};
+    ctx.transcript_sel_anchor = SelPoint{0, SelSection::Block, 0, 6};
+    ctx.transcript_sel_focus = SelPoint{1, SelSection::Block, 0, 3};
     ctx.composer.text = "abc";
     ctx.composer.cursor = 3;
     ctx.composer.focused = false;

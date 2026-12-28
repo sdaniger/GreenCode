@@ -88,7 +88,7 @@ bool is_hr_line(std::string_view line) {
 int heading_level(std::string_view line, std::string_view& rest) {
     size_t n = 0;
     while (n < line.size() && line[n] == '#') ++n;
-    if (n == 0 || n > 4) return 0;
+    if (n == 0 || n > 6) return 0;
     if (n < line.size() && line[n] != ' ') return 0;
     rest = trim_view(line.substr(n));
     return static_cast<int>(n);
@@ -561,35 +561,24 @@ SynKind diff_line_kind(std::string_view line) {
 // Style mapping for inline spans and syntax kinds
 // ---------------------------------------------------------------------------
 
-struct SpanStyle {
-    FontStyle font = FontStyle::Ui;
-    Color color;
-    bool chip = false;      // inline code background pill
-    bool underline = false; // links
-};
+// Type scale and spacing follow Synara's .chat-markdown rules; rem values are 16px.
+constexpr float kProseLeading = 1.625f;
+constexpr float kHeadingLeading = 1.25f;
+constexpr float kListIndent = 20.f;
+constexpr float kQuoteIndent = 14.8f;  // 2px bar + 0.8rem
+constexpr float kCodePadX = 9.6f;
+constexpr float kCodePadY = 8.f;
+constexpr float kCodeHeaderH = 27.f;
+constexpr float kCodeLineH = 18.f;
+constexpr float kCodeRadius = 10.4f;
+constexpr float kCodeActionSize = 24.f;
+constexpr float kInlineCodePadX = 5.6f;
+constexpr float kCellPadX = 16.f;
+constexpr float kCellPadY = 7.2f;
 
 float heading_size(int level) {
-    switch (level) {
-        case 1: return metrics::TEXT_CHAT_DISPLAY;
-        case 2: return metrics::TEXT_UI_XL;
-        case 3: return 15.5f;
-        default: return metrics::TEXT_UI_LG;
-    }
-}
-
-FontStyle heading_font(int level) {
-    return level <= 2 ? FontStyle::UiBold : FontStyle::UiSemiBold;
-}
-
-float block_extra_leading(MdBlockKind kind) {
-    switch (kind) {
-        case MdBlockKind::Paragraph: return 7.f;
-        case MdBlockKind::BulletItem:
-        case MdBlockKind::NumberedItem: return 7.f;
-        case MdBlockKind::BlockQuote: return 3.5f;
-        case MdBlockKind::Heading: return 3.f;
-        default: return 0.f;
-    }
+    static constexpr float kEm[] = {1.75f, 1.55f, 1.35f, 1.2f, 1.1f, 1.f};
+    return metrics::TEXT_CHAT * kEm[std::clamp(level, 1, 6) - 1];
 }
 
 constexpr float kFileChipIconSize = 11.5f;
@@ -668,18 +657,21 @@ Color syn_color(const Theme& tk, SynKind k) {
 // Public formatting helpers
 // ---------------------------------------------------------------------------
 
-float block_gap_after(MdBlockKind kind) {
-    switch (kind) {
-        case MdBlockKind::Paragraph: return 11.f;
-        case MdBlockKind::Heading: return 11.f;
-        case MdBlockKind::BulletItem:
-        case MdBlockKind::NumberedItem: return 5.f;
-        case MdBlockKind::CodeBlock:
-        case MdBlockKind::Table: return 13.f;
-        case MdBlockKind::BlockQuote: return 8.f;
-        case MdBlockKind::HorizontalRule: return 16.f;
+float block_gap(const MdBlock& prev, const MdBlock& next, bool compact) {
+    const auto is_item = [](const MdBlock& b) {
+        return b.kind == MdBlockKind::BulletItem || b.kind == MdBlockKind::NumberedItem;
+    };
+    if (is_item(prev) && prev.kind == next.kind && prev.level == next.level) return 4.f;
+    const float body = compact ? 7.2f : 10.4f;
+    float above = body, below = body;
+    if (prev.kind == MdBlockKind::HorizontalRule) above = 24.f;
+    if (next.kind == MdBlockKind::HorizontalRule) below = 24.f;
+    if (prev.kind == MdBlockKind::Heading) above = heading_size(prev.level) * 0.35f;
+    if (next.kind == MdBlockKind::Heading) {
+        const bool stacked = prev.kind == MdBlockKind::Heading && next.level == prev.level + 1;
+        below = heading_size(next.level) * (stacked ? 0.5f : 1.1f);
     }
-    return 9.f;
+    return std::max(above, below);  // margins collapse
 }
 
 std::string format_duration_ms(uint64_t ms) {
@@ -809,7 +801,7 @@ std::string truncate_to_width(IRenderer& r, std::string_view s, float size, Font
 // Markdown block parser
 // ---------------------------------------------------------------------------
 
-std::vector<MdBlock> parse_markdown(std::string_view text) {
+std::vector<MdBlock> parse_markdown(std::string_view text, bool hard_breaks) {
     std::vector<MdBlock> out;
     if (text.empty()) return out;
 
@@ -826,6 +818,7 @@ std::vector<MdBlock> parse_markdown(std::string_view text) {
     }
     if (lines.empty()) lines.push_back(text);
 
+    const char soft_break = hard_breaks ? '\n' : ' ';
     bool in_fence = false;
     char fence_ch = '`';
     size_t fence_len = 3;
@@ -929,7 +922,7 @@ std::vector<MdBlock> parse_markdown(std::string_view text) {
             flush_para();
             std::string_view q = line.substr(1);
             if (!q.empty() && q[0] == ' ') q.remove_prefix(1);
-            if (!quote.empty()) quote += ' ';
+            if (!quote.empty()) quote += soft_break;
             quote.append(trim_view(q));
             continue;
         }
@@ -948,10 +941,13 @@ std::vector<MdBlock> parse_markdown(std::string_view text) {
                 auto cells = split_table_row(text_row);
                 if (row == li) cols = cells.size();
                 cells.resize(cols);
+                b.code.append(text_row) += '\n';
+                if (row == li) b.code.append(strip_cr(lines[li + 1])) += '\n';
                 std::vector<MdBlock> parsed(cols);
                 for (size_t k = 0; k < cols; ++k) {
                     parse_inline_into(cells[k], parsed[k].spans);
                     if (row != li) continue;
+                    parsed[k].table_head = true;
                     for (MdSpan& sp : parsed[k].spans)
                         if (sp.kind == MdSpanKind::Plain) sp.kind = MdSpanKind::Bold;
                 }
@@ -988,7 +984,7 @@ std::vector<MdBlock> parse_markdown(std::string_view text) {
                 std::string_view cont = trim_view(line);
                 if (!cont.empty()) {
                     if (!prev.spans.empty() && prev.spans.back().kind == MdSpanKind::Plain) {
-                        prev.spans.back().text += ' ';
+                        prev.spans.back().text += soft_break;
                         prev.spans.back().text.append(cont);
                     } else {
                         prev.spans.push_back(MdSpan{MdSpanKind::Plain, std::string(cont), {}});
@@ -998,7 +994,7 @@ std::vector<MdBlock> parse_markdown(std::string_view text) {
             }
         }
 
-        if (!para.empty()) para += ' ';
+        if (!para.empty()) para += soft_break;
         para.append(trim_view(line));
     }
 
@@ -1008,11 +1004,12 @@ std::vector<MdBlock> parse_markdown(std::string_view text) {
     return out;
 }
 
-const std::vector<MdBlock>& parse_markdown_cached(MdParseCache& cache, const std::string& text) {
+const std::vector<MdBlock>& parse_markdown_cached(MdParseCache& cache, const std::string& text,
+                                                  bool hard_breaks) {
     uint64_t h = fnv1a(text);
     if (h != cache.hash) {
         cache.hash = h;
-        cache.blocks = parse_markdown(text);
+        cache.blocks = parse_markdown(text, hard_breaks);
     }
     return cache.blocks;
 }
@@ -1021,80 +1018,90 @@ const std::vector<MdBlock>& parse_markdown_cached(MdParseCache& cache, const std
 // Block layout
 // ---------------------------------------------------------------------------
 
-BlockGeom layout_block(IRenderer& r, const MdBlock& b, float col_w) {
+namespace {
+
+FontStyle text_font(const MdBlock& b) {
+    if (b.kind == MdBlockKind::Heading) return FontStyle::UiSemiBold;
+    return b.table_head ? FontStyle::UiMedium : FontStyle::Ui;
+}
+
+// How one span is drawn. Layout, drawing and hit-testing all go through walk_line.
+struct SpanFace {
+    FontStyle font = FontStyle::Ui;
+    float size = 0.f;
+    float lead = 0.f;   // space before the span's first piece (chip padding, file icon)
+    float trail = 0.f;  // space after its last piece
+    bool file = false;
+};
+
+SpanFace span_face(const MdBlock& b, const BlockGeom& g, const MdSpan& sp) {
+    SpanFace f{text_font(b), g.font_size};
+    std::string target;
+    if (is_file_chip_span(sp, target)) {
+        f.lead = kFileChipIconAdvance;
+        f.file = true;
+    } else if (sp.kind == MdSpanKind::InlineCode) {
+        f.font = FontStyle::Mono;
+        f.size = metrics::TEXT_CHAT_CODE;
+        f.lead = f.trail = kInlineCodePadX;
+    } else if (b.kind != MdBlockKind::Heading) {
+        if (sp.kind == MdSpanKind::Bold) f.font = FontStyle::UiMedium;
+        if (sp.kind == MdSpanKind::Italic) f.font = FontStyle::UiItalic;
+    }
+    return f;
+}
+
+// Visits the span pieces on [from, to) left to right as fn(span index, piece start, piece end,
+// face, text x, text width); fn returns extra width it used. Returns the drawn width.
+template <class Fn>
+float walk_line(IRenderer& r, const MdBlock& b, const BlockGeom& g, size_t from, size_t to, Fn&& fn) {
+    float x = 0.f;
+    for (size_t si = 0; si < b.spans.size() && si < g.span_ranges.size(); ++si) {
+        const auto [ss, se] = g.span_ranges[si];
+        const size_t ps = std::max(from, ss), pe = std::min(to, se);
+        if (ps >= pe) continue;
+        const SpanFace face = span_face(b, g, b.spans[si]);
+        if (ps == ss) x += face.lead;
+        const float w = text_width(r, std::string_view(g.plain).substr(ps, pe - ps), face.size, face.font);
+        x += fn(si, ps, pe, face, x, w);
+        x += w;
+        if (pe == se) x += face.trail;
+    }
+    return x;
+}
+
+float line_width(IRenderer& r, const MdBlock& b, const BlockGeom& g, const LineGeom& ln) {
+    return walk_line(r, b, g, ln.start, ln.end,
+                     [](size_t, size_t, size_t, const SpanFace&, float, float) { return 0.f; });
+}
+
+bool is_numeric_cell(const BlockGeom& g) {
+    return g.plain.find_first_of("0123456789") != std::string::npos &&
+           g.plain.find_first_not_of("0123456789.,+-%$ ") == std::string::npos;
+}
+
+BlockGeom layout_table(IRenderer& r, const MdBlock& b, float col_w) {
     BlockGeom g;
     g.card_w = col_w;
-
-    if (b.kind == MdBlockKind::HorizontalRule) {
-        g.h = 17.f;
-        return g;
+    g.header_h = 24.f;  // room for the copy button that shows on hover
+    const size_t cols = b.rows.empty() ? 0 : b.rows[0].size();
+    // Natural column widths; when they do not fit, columns narrower than an
+    // equal share keep their width and the wide ones split what is left.
+    std::vector<float> w(cols, 0.f);
+    std::vector<bool> numeric(cols, b.rows.size() > 1);
+    float natural = 0.f;
+    for (size_t c = 0; c < cols; ++c) {
+        const float pad = c > 0 ? kCellPadX : 0.f;
+        for (size_t row = 0; row < b.rows.size(); ++row) {
+            const BlockGeom one = layout_block(r, b.rows[row][c], 1e6f);
+            for (const LineGeom& ln : one.lines) w[c] = std::max(w[c], pad + 1.f + line_width(r, b.rows[row][c], one, ln));
+            if (row > 0 && !is_numeric_cell(one)) numeric[c] = false;
+        }
+        natural += w[c];
     }
-
-    if (b.kind == MdBlockKind::CodeBlock) {
-        g.pad = 10.f;
-        g.header_h = 26.f;
-        g.font_size = metrics::TEXT_CHAT_CODE;
-        g.line_h = nat_line_h(r, g.font_size, FontStyle::Mono) + 2.5f;
-        g.text_x = g.pad + 2.f;
-
-        // Split code into lines (ranges into b.code).
-        size_t i = 0;
-        const std::string& code = b.code;
-        while (i < code.size()) {
-            size_t j = code.find('\n', i);
-            if (j == std::string::npos) j = code.size();
-            g.code_lines.push_back(LineGeom{0.f, g.line_h, i, j});
-            i = j + 1;
-        }
-        if (g.code_lines.empty()) g.code_lines.push_back(LineGeom{0.f, g.line_h, 0, 0});
-
-        // Syntax highlight all lines once (cached in the geom).
-        SynState st;
-        g.code_syn.reserve(g.code_lines.size());
-        for (const LineGeom& cl : g.code_lines) {
-            std::string_view line(code.data() + cl.start, cl.end - cl.start);
-            if (b.is_diff) {
-                std::vector<SynSpan> spans;
-                if (!line.empty()) {
-                    SynKind k = diff_line_kind(line);
-                    if (line.size() >= 3 && (line.substr(0, 3) == "+++" || line.substr(0, 3) == "---")) {
-                        spans.push_back(SynSpan{0, line.size(), SynKind::Type});
-                    } else {
-                        spans.push_back(SynSpan{0, line.size(), k});
-                    }
-                }
-                g.code_syn.push_back(std::move(spans));
-            } else {
-                g.code_syn.push_back(highlight_code_line(b.lang, line, st));
-            }
-        }
-
-        float y = g.header_h + g.pad * 0.5f;
-        for (LineGeom& cl : g.code_lines) {
-            cl.y = y;
-            y += g.line_h;
-        }
-        g.h = y + g.pad * 0.5f;
-        return g;
-    }
-
-    if (b.kind == MdBlockKind::Table) {
-        constexpr float kPad = 9.f;
-        const size_t cols = b.rows.empty() ? 0 : b.rows[0].size();
-        // Natural column widths; when they do not fit, columns narrower than an
-        // equal share keep their width and the wide ones split what is left.
-        std::vector<float> w(cols, 0.f);
-        for (const auto& row : b.rows) {
-            for (size_t c = 0; c < cols; ++c) {
-                float cell_w = 2.f * kPad + 6.f;
-                for (const MdSpan& sp : row[c].spans) {
-                    cell_w += text_width(r, sp.text, metrics::TEXT_CHAT,
-                                         sp.kind == MdSpanKind::Bold ? FontStyle::UiBold : FontStyle::Ui) +
-                              (sp.kind == MdSpanKind::InlineCode ? 8.f : 0.f);
-                }
-                w[c] = std::max(w[c], cell_w);
-            }
-        }
+    if (natural > 0.f && natural < col_w) {
+        for (float& cw : w) cw *= col_w / natural;
+    } else {
         std::vector<size_t> order(cols);
         for (size_t c = 0; c < cols; ++c) order[c] = c;
         std::sort(order.begin(), order.end(), [&](size_t a, size_t c) { return w[a] < w[c]; });
@@ -1104,21 +1111,82 @@ BlockGeom layout_block(IRenderer& r, const MdBlock& b, float col_w) {
             cw = std::min(cw, left / static_cast<float>(cols - k));
             left -= cw;
         }
-        g.col_x.push_back(0.f);
-        for (float cw : w) g.col_x.push_back(g.col_x.back() + cw);
-        g.card_w = g.col_x.back();
-        g.row_y.push_back(0.f);
-        for (const auto& row : b.rows) {
-            float h = 0.f;
-            auto& cells = g.cells.emplace_back();
-            for (size_t c = 0; c < cols; ++c) {
-                cells.push_back(layout_block(r, row[c], w[c] - 2.f * kPad));
-                h = std::max(h, cells.back().h);
-            }
-            g.row_y.push_back(g.row_y.back() + h + 10.f);
+    }
+    g.col_x.push_back(0.f);
+    for (float cw : w) g.col_x.push_back(g.col_x.back() + cw);
+    g.row_y.push_back(g.header_h);
+    for (size_t row = 0; row < b.rows.size(); ++row) {
+        float h = 0.f;
+        auto& cells = g.cells.emplace_back();
+        for (size_t c = 0; c < cols; ++c) {
+            const float inner = w[c] - (c > 0 ? kCellPadX : 0.f);
+            cells.push_back(layout_block(r, b.rows[row][c], inner));
+            BlockGeom& cell = cells.back();
+            if (numeric[c] && cell.lines.size() == 1)
+                cell.text_x = std::max(0.f, inner - line_width(r, b.rows[row][c], cell, cell.lines[0]));
+            h = std::max(h, cell.h);
         }
-        g.pad = kPad;
-        g.h = g.row_y.back();
+        g.row_y.push_back(g.row_y.back() + h + (row > 0 ? 2.f : 1.f) * kCellPadY);
+    }
+    g.h = g.row_y.back();
+    return g;
+}
+
+}  // namespace
+
+BlockGeom layout_block(IRenderer& r, const MdBlock& b, float col_w, bool soft_wrap) {
+    if (b.kind == MdBlockKind::Table) return layout_table(r, b, col_w);
+    BlockGeom g;
+    g.card_w = col_w;
+
+    if (b.kind == MdBlockKind::HorizontalRule) {
+        g.h = 1.f;
+        return g;
+    }
+
+    if (b.kind == MdBlockKind::CodeBlock) {
+        g.header_h = kCodeHeaderH;
+        g.font_size = metrics::TEXT_CHAT_CODE;
+        g.line_h = kCodeLineH;
+        g.text_x = kCodePadX;
+        g.soft_wrap = soft_wrap;
+        const float inner = std::max(40.f, col_w - 2.f * kCodePadX);
+        const std::string& code = b.code;
+        SynState st;
+        float y = g.header_h + kCodePadY;
+        auto add_line = [&](size_t s, size_t e, std::vector<SynSpan> syn) {
+            g.code_lines.push_back(LineGeom{y, g.line_h, s, e});
+            g.code_syn.push_back(std::move(syn));
+            y += g.line_h;
+        };
+        for (size_t i = 0; i < code.size();) {
+            const size_t j = std::min(code.find('\n', i), code.size());
+            const std::string_view line = std::string_view(code).substr(i, j - i);
+            std::vector<SynSpan> spans;
+            if (!b.is_diff) {
+                spans = highlight_code_line(b.lang, line, st);
+            } else if (!line.empty()) {
+                const bool file = line.rfind("+++", 0) == 0 || line.rfind("---", 0) == 0;
+                spans.push_back(SynSpan{0, line.size(), file ? SynKind::Type : diff_line_kind(line)});
+            }
+            const float w = text_width(r, line, g.font_size, FontStyle::Mono);
+            if (!soft_wrap || w <= inner) {
+                g.content_w = std::max(g.content_w, w);
+                add_line(i, j, std::move(spans));
+            } else {
+                for (const ByteSpan& part : r.wrap_text(line, inner, g.font_size, FontStyle::Mono)) {
+                    std::vector<SynSpan> cut;
+                    for (const SynSpan& sp : spans) {
+                        const size_t s = std::max(sp.start, part.start), e = std::min(sp.end, part.end);
+                        if (s < e) cut.push_back(SynSpan{s - part.start, e - part.start, sp.kind});
+                    }
+                    add_line(i + part.start, i + part.end, std::move(cut));
+                }
+            }
+            i = j + 1;
+        }
+        if (g.code_lines.empty()) add_line(0, 0, {});
+        g.h = y + kCodePadY;
         return g;
     }
 
@@ -1129,61 +1197,27 @@ BlockGeom layout_block(IRenderer& r, const MdBlock& b, float col_w) {
         g.span_ranges.emplace_back(start, g.plain.size());
     }
 
-    float size = metrics::TEXT_CHAT;
-    FontStyle style = FontStyle::Ui;
-    float indent = 0.f;
-    float gutter = 0.f;
-    switch (b.kind) {
-        case MdBlockKind::Heading:
-            size = heading_size(b.level);
-            style = heading_font(b.level);
-            break;
-        case MdBlockKind::BulletItem:
-        case MdBlockKind::NumberedItem:
-            indent = static_cast<float>(b.level) * 16.f;
-            gutter = 16.f;
-            break;
-        case MdBlockKind::BlockQuote:
-            indent = 12.f;
-            size = metrics::TEXT_CHAT;
-            break;
-        default:
-            break;
-    }
+    const FontStyle style = text_font(b);
+    const bool heading = b.kind == MdBlockKind::Heading;
+    const float size = heading ? heading_size(b.level)
+                               : b.table_head ? metrics::TEXT_CHAT_SM : metrics::TEXT_CHAT;
+    if (b.kind == MdBlockKind::BulletItem || b.kind == MdBlockKind::NumberedItem)
+        g.text_x = static_cast<float>(b.level + 1) * kListIndent;
+    if (b.kind == MdBlockKind::BlockQuote) g.text_x = kQuoteIndent;
     g.font_size = size;
-    g.line_h = nat_line_h(r, size, style) + block_extra_leading(b.kind);
-    g.text_x = indent + gutter;
+    g.line_h = size * (heading ? kHeadingLeading : kProseLeading);
 
     float text_w = col_w - g.text_x;
     if (text_w < 40.f) text_w = 40.f;
+    wrap_text_block(r, g.plain, text_w, size, style, g.line_h, 0.f, g.lines);
     // Code, bold text and file icons are wider than the body font: measure each
     // line as it will be drawn and wrap again, tighter, where it would overflow.
-    auto drawn_width = [&](size_t from, size_t to) {
-        float w = 0.f;
-        std::string target;
-        for (size_t si = 0; si < b.spans.size(); ++si) {
-            const auto [ss, se] = g.span_ranges[si];
-            const size_t a = std::max(from, ss), e = std::min(to, se);
-            if (a >= e) continue;
-            const MdSpan& sp = b.spans[si];
-            const std::string_view piece = std::string_view(g.plain).substr(a, e - a);
-            if (is_file_chip_span(sp, target)) {
-                w += text_width(r, piece, size, style) + (a == ss ? kFileChipIconAdvance : 0.f);
-            } else if (sp.kind == MdSpanKind::InlineCode) {
-                w += text_width(r, piece, metrics::TEXT_CHAT_CODE, FontStyle::Mono);
-            } else {
-                w += text_width(r, piece, size, sp.kind == MdSpanKind::Bold ? FontStyle::UiBold : style);
-            }
-        }
-        return w;
-    };
-    wrap_text_block(r, g.plain, text_w, size, style, g.line_h, 0.f, g.lines);
     const bool mixed = std::any_of(b.spans.begin(), b.spans.end(),
                                    [](const MdSpan& sp) { return sp.kind != MdSpanKind::Plain; });
     for (size_t li = 0; mixed && li < g.lines.size(); ++li) {
         for (int tries = 0; tries < 6; ++tries) {
             const LineGeom line = g.lines[li];
-            const float w = drawn_width(line.start, line.end);
+            const float w = line_width(r, b, g, line);
             if (w <= text_w) break;
             // Start from the width this line was measured at, so every try drops something.
             const float measured = text_width(r, std::string_view(g.plain).substr(line.start, line.end - line.start), size, style);
@@ -1215,284 +1249,212 @@ BlockGeom layout_block(IRenderer& r, const MdBlock& b, float col_w) {
 
 namespace {
 
-SpanStyle span_style(const Theme& tk, MdSpanKind kind) {
-    SpanStyle s;
-    switch (kind) {
-        case MdSpanKind::Plain:
-            s.color = tk.foreground;
-            break;
-        case MdSpanKind::Bold:
-            s.font = FontStyle::UiBold;
-            s.color = tk.foreground;
-            break;
-        case MdSpanKind::Italic:
-            // No italic face in FontStyle; distinguish with a muted tint.
-            s.color = Color::mix(tk.foreground, tk.text_secondary, 0.45f);
-            break;
-        case MdSpanKind::InlineCode:
-            s.font = FontStyle::Mono;
-            s.color = tk.foreground.with_alpha(0.92f);
-            s.chip = true;
-            break;
-        case MdSpanKind::Link:
-            s.color = tk.blue;
-            s.underline = true;
-            break;
+// Marks behind a run of text (selection, find matches), then the text itself.
+// `off` is the run's offset in its block; `box` is its x, width and line.
+void draw_run(IRenderer& r, const ChatCtx& ctx, std::string_view s, size_t off, Rect box, float size,
+              Color col, FontStyle f) {
+    const float ty = box.y + (box.h - nat_line_h(r, size, f)) * 0.5f;
+    auto x_at = [&](size_t at) { return box.x + text_width(r, s.substr(0, at - off), size, f); };
+    size_t hs, he;
+    if (ctx.sel_render_turn != std::string::npos && ctx.render_cell == 0 &&
+        sel_subrange(ctx, ctx.sel_render_turn, SelSection::Block, ctx.sel_render_block, off,
+                     off + s.size(), hs, he)) {
+        const float x0 = x_at(hs);
+        r.push_quad(Rect{x0, box.y + 1.f, x_at(he) - x0, box.h - 2.f}, r.theme().accent.with_alpha(0.25f), 3.f);
     }
-    return s;
+    size_t at = off;
+    for (const FindMatch& m : find_matches_in(ctx, ctx.sel_render_turn, ctx.sel_render_block, ctx.render_cell)) {
+        const size_t s0 = std::max(m.start, at), e0 = std::min(m.end, off + s.size());
+        if (s0 >= e0) continue;
+        const bool active = &m == ctx.find.current();
+        const float x0 = x_at(s0), x1 = x_at(e0);
+        draw_text(r, s.substr(at - off, s0 - at), x_at(at), ty, size, col, f);
+        r.push_quad(Rect{x0 - 1.5f, box.y + 1.5f, x1 - x0 + 3.f, box.h - 3.f},
+                    active ? Color::hex(0xf97316, 0.68f) : Color::hex(0xfbbf24, 0.55f), 5.f);
+        draw_text(r, s.substr(s0 - off, e0 - s0), x0, ty, size, Color::hex(active ? 0x0c0a09 : 0x1c1917), f);
+        at = e0;
+    }
+    draw_text(r, s.substr(at - off), at == off ? box.x : x_at(at), ty, size, col, f);
+}
+
+// A 24px borderless icon button in the corner of a code block or table.
+void corner_action(IRenderer& r, ChatCtx& ctx, Rect btn, Rect view, IconId icon, HitKind kind,
+                   const std::string& payload, bool active, float alpha = 1.f) {
+    const Theme& tk = r.theme();
+    const bool hov = btn.intersect(view).contains(ctx.mouse);
+    if (hov) r.push_quad(btn, tk.list_hover.mul_alpha(alpha), 6.f);
+    r.draw_icon(icon, btn.inset(6.f), (hov || active ? tk.foreground : tk.text_secondary).mul_alpha(alpha));
+    ctx.add_hit_clipped(btn, view, kind, 0, payload);
+}
+
+bool copied(IRenderer& r, const ChatCtx& ctx, const std::string& text) {
+    const bool is_copied = ctx.anim_t < ctx.copied_until_t && ctx.copied_hash == fnv1a(text);
+    if (is_copied) r.request_animation_tick();
+    return is_copied;
+}
+
+void draw_list_marker(IRenderer& r, const MdBlock& b, float text_x, float cy, float size) {
+    const Theme& tk = r.theme();
+    if (b.task) {
+        const Rect box{text_x - 18.f, cy - 6.f, 12.f, 12.f};
+        r.push_quad(box, *b.task ? tk.accent.with_alpha(0.25f) : Color{}, 3.f, 1.f,
+                    *b.task ? tk.accent : tk.text_tertiary);
+        if (*b.task) r.draw_icon(IconId::Check, box.inset(1.5f), tk.accent);
+    } else if (b.kind == MdBlockKind::BulletItem) {
+        const Rect dot{text_x - 12.5f, cy - 2.f, 5.f, 5.f};  // disc, circle, square by depth
+        r.push_quad(dot, b.level == 1 ? Color{} : tk.foreground, b.level > 1 ? 0.f : 2.5f,
+                    b.level == 1 ? 1.f : 0.f, tk.foreground);
+    } else {
+        const std::string num = std::to_string(b.number) + ".";
+        draw_text(r, num, text_x - 4.f - text_width(r, num, size), cy - nat_line_h(r, size) * 0.5f, size,
+                  tk.foreground);
+    }
+}
+
+// Returns the card's width.
+float draw_missing_image(IRenderer& r, ChatCtx& ctx, std::string_view label, const std::string& target,
+                         float x, float y, float line_h, Rect view) {
+    const Theme& tk = r.theme();
+    const float card_w = std::min(300.f, std::max(160.f, text_width(r, label, metrics::TEXT_UI_SM, FontStyle::Ui) + 120.f));
+    Rect card{x, y, card_w, line_h + 18.f};
+    r.push_quad(card, tk.code_block_bg, 8.f, 1.f, tk.border);
+    r.draw_icon(IconId::Image, Rect{card.x + 8.f, card.y + 8.f, 14.f, 14.f}, tk.text_tertiary);
+    draw_text(r, tr(ctx.state, "Couldn't open this image", "画像を開けませんでした"),
+              card.x + 28.f, card.y + 7.f, metrics::TEXT_UI_XS, tk.text_secondary, FontStyle::UiMedium);
+    const char* retry_lbl = tr(ctx.state, "Retry", "再試行");
+    const char* dl_lbl = tr(ctx.state, "Download", "開く");
+    const float rw = text_width(r, retry_lbl, metrics::TEXT_UI_XS, FontStyle::UiMedium) + 12.f;
+    const float dw = text_width(r, dl_lbl, metrics::TEXT_UI_XS, FontStyle::UiMedium) + 12.f;
+    Rect rbtn{card.right() - 8.f - rw - 6.f - dw, card.y + 5.f, rw, 18.f};
+    Rect dbtn{card.right() - 8.f - dw, card.y + 5.f, dw, 18.f};
+    r.push_quad(rbtn, tk.btn_secondary_bg, 5.f);
+    draw_text(r, retry_lbl, rbtn.x + 6.f, rbtn.y + 2.f, metrics::TEXT_UI_XS, tk.foreground, FontStyle::UiMedium);
+    ctx.add_hit_clipped(rbtn, view, HitKind::MissingImageRetry, 0, target);
+    r.push_quad(dbtn, tk.btn_secondary_bg, 5.f);
+    draw_text(r, dl_lbl, dbtn.x + 6.f, dbtn.y + 2.f, metrics::TEXT_UI_XS, tk.foreground, FontStyle::UiMedium);
+    ctx.add_hit_clipped(dbtn, view, HitKind::MissingImageDownload, 0, target);
+    return card_w;
 }
 
 void render_text_block(IRenderer& r, ChatCtx& ctx, const MdBlock& b, const BlockGeom& g, Point origin,
                        Rect view) {
     const Theme& tk = r.theme();
-    const float base_size = g.font_size;
-    FontStyle base_font = FontStyle::Ui;
-    Color base_color = tk.foreground;
-    if (b.kind == MdBlockKind::Heading) {
-        base_font = heading_font(b.level);
-        base_color = tk.foreground;
-    } else if (b.kind == MdBlockKind::BlockQuote) {
-        base_color = tk.text_secondary;
-    }
-    const float nat_h = nat_line_h(r, base_size, base_font);
+    const bool muted = b.kind == MdBlockKind::BlockQuote || b.table_head ||
+                       (b.kind == MdBlockKind::Heading && b.level == 6);
+    const Color base_color = muted ? tk.text_secondary : tk.foreground;
+    if (b.kind == MdBlockKind::BlockQuote) r.push_quad(Rect{origin.x, origin.y, 2.f, g.h}, tk.border);
 
-    // Block decorations.
-    if (b.kind == MdBlockKind::BlockQuote) {
-        r.push_quad(Rect{origin.x + 2.f, origin.y + 2.f, 2.5f, std::max(0.f, g.h - 4.f)},
-                    tk.border_heavy, 1.25f);
-    }
-
+    const float x0 = origin.x + g.text_x;
     for (size_t li = 0; li < g.lines.size(); ++li) {
         const LineGeom& ln = g.lines[li];
-        float sy = origin.y + ln.y;
+        const float sy = origin.y + ln.y;
         if (sy + ln.h < view.y || sy > view.y + view.h) continue;
-        float ty = sy + (ln.h - nat_h) * 0.5f;
+        if (li == 0 && (b.kind == MdBlockKind::BulletItem || b.kind == MdBlockKind::NumberedItem))
+            draw_list_marker(r, b, x0, sy + ln.h * 0.5f, g.font_size);
 
-        // Bullet / number gutter only on the first wrapped line (li == 0).
-        if (li == 0) {
-            if (b.task) {
-                const Rect box{origin.x + static_cast<float>(b.level) * 16.f, sy + (ln.h - 12.f) * 0.5f,
-                               12.f, 12.f};
-                r.push_quad(box, *b.task ? tk.accent.with_alpha(0.25f) : Color{}, 3.f, 1.f,
-                            *b.task ? tk.accent : tk.text_tertiary);
-                if (*b.task) r.draw_icon(IconId::Check, box.inset(1.5f), tk.accent);
-            } else if (b.kind == MdBlockKind::BulletItem) {
-                float bx = origin.x + static_cast<float>(b.level) * 16.f;
-                // Level 0: solid dot (• U+2022). Level 1+: hollow circle (◦ U+25E6).
-                const char* bullet = (b.level == 0) ? "\xE2\x80\xA2" : "\xE2\x97\xA6";
-                draw_text(r, bullet, bx + 3.f, ty, base_size,
-                          Color::mix(tk.foreground, tk.text_tertiary, 0.35f), base_font);
-            } else if (b.kind == MdBlockKind::NumberedItem) {
-                std::string num = std::to_string(b.number) + ".";
-                float bx = origin.x + static_cast<float>(b.level) * 16.f;
-                float nw = text_width(r, num, base_size, base_font);
-                draw_text(r, num, bx + 14.f - nw, ty, base_size, tk.text_tertiary, base_font);
-            }
-        }
+        walk_line(r, b, g, ln.start, ln.end, [&](size_t si, size_t ps, size_t pe, const SpanFace& face,
+                                                 float rel, float w) {
+            const MdSpan& sp = b.spans[si];
+            const std::string_view piece = std::string_view(g.plain).substr(ps, pe - ps);
+            const float x = x0 + rel;
+            if (sp.kind == MdSpanKind::Link && sp.url.rfind("gc-missing-img://", 0) == 0)
+                return draw_missing_image(r, ctx, piece, sp.url.substr(17), x, sy, ln.h, view) + 6.f - w;
 
-        // Walk spans intersecting this line.
-        float x = origin.x + g.text_x;
-        const size_t ls = ln.start;
-        const size_t le = ln.end;
-        for (size_t si = 0; si < b.spans.size(); ++si) {
-            size_t ss = g.span_ranges[si].first;
-            size_t se = g.span_ranges[si].second;
-            if (se <= ls || ss >= le) continue;
-            size_t ps = std::max(ss, ls);
-            size_t pe = std::min(se, le);
-            if (pe <= ps) continue;
-            std::string_view piece(g.plain.data() + ps, pe - ps);
-            SpanStyle ss_style = span_style(tk, b.spans[si].kind);
-            const std::string& url = b.spans[si].url;
-            const bool is_missing_img = b.spans[si].kind == MdSpanKind::Link &&
-                                        url.rfind("gc-missing-img://", 0) == 0;
-            std::string file_target;
-            const bool is_file_chip = !is_missing_img && is_file_chip_span(b.spans[si], file_target);
-            if (is_missing_img) {
-                const std::string target = url.substr(17);
-                const float card_w = std::min(300.f, std::max(160.f, text_width(r, piece, metrics::TEXT_UI_SM, FontStyle::Ui) + 120.f));
-                Rect card{x, sy, card_w, ln.h + 18.f};
-                r.push_quad(card, tk.code_block_bg, 8.f, 1.f, tk.border);
-                r.draw_icon(IconId::Image, Rect{card.x + 8.f, card.y + 8.f, 14.f, 14.f}, tk.text_tertiary);
-                draw_text(r, tr(ctx.state, "Couldn't open this image", "画像を開けませんでした"),
-                          card.x + 28.f, card.y + 7.f, metrics::TEXT_UI_XS, tk.text_secondary, FontStyle::UiMedium);
-                const char* retry_lbl = tr(ctx.state, "Retry", "再試行");
-                const char* dl_lbl = tr(ctx.state, "Download", "開く");
-                const float rw = text_width(r, retry_lbl, metrics::TEXT_UI_XS, FontStyle::UiMedium) + 12.f;
-                const float dw = text_width(r, dl_lbl, metrics::TEXT_UI_XS, FontStyle::UiMedium) + 12.f;
-                Rect rbtn{card.right() - 8.f - rw - 6.f - dw, card.y + 5.f, rw, 18.f};
-                Rect dbtn{card.right() - 8.f - dw, card.y + 5.f, dw, 18.f};
-                r.push_quad(rbtn, tk.btn_secondary_bg, 5.f);
-                draw_text(r, retry_lbl, rbtn.x + 6.f, rbtn.y + 2.f, metrics::TEXT_UI_XS, tk.foreground, FontStyle::UiMedium);
-                ctx.add_hit_clipped(rbtn, view, HitKind::MissingImageRetry, 0, target);
-                r.push_quad(dbtn, tk.btn_secondary_bg, 5.f);
-                draw_text(r, dl_lbl, dbtn.x + 6.f, dbtn.y + 2.f, metrics::TEXT_UI_XS, tk.foreground, FontStyle::UiMedium);
-                ctx.add_hit_clipped(dbtn, view, HitKind::MissingImageDownload, 0, target);
-                x += card_w + 6.f;
-                continue;
+            Color col = base_color;
+            const bool link = !face.file && sp.kind == MdSpanKind::Link;
+            const float lead = ps == g.span_ranges[si].first ? face.lead : 0.f;
+            if (face.file) {
+                col = tk.variant == ThemeVariant::Dark ? tk.claude_accent
+                                                       : Color::mix(tk.claude_accent, tk.accent, 0.25f);
+                if (lead > 0.f)
+                    r.draw_icon(IconId::Code,
+                                Rect{x - lead, sy + (ln.h - kFileChipIconSize) * 0.5f, kFileChipIconSize, kFileChipIconSize},
+                                Color::mix(col, tk.text_tertiary, 0.35f));
+            } else if (link) {
+                col = tk.blue;
+            } else if (sp.kind == MdSpanKind::InlineCode) {
+                col = tk.foreground;
+                const float trail = pe == g.span_ranges[si].second ? face.trail : 0.f;
+                const float h = nat_line_h(r, face.size, face.font) + 3.2f;
+                r.push_quad(Rect{x - lead, sy + (ln.h - h) * 0.5f, lead + w + trail, h},
+                            ctx.render_in_bubble ? tk.foreground.with_alpha(0.09f) : tk.user_msg_bg, 6.4f);
             }
-            FontStyle f = ss_style.font;
-            Color col = ss_style.color;
-            float piece_size = (b.spans[si].kind == MdSpanKind::InlineCode) ? metrics::TEXT_CHAT_CODE
-                                                                            : base_size;
-            if (is_file_chip) {
-                f = (b.kind == MdBlockKind::Heading) ? base_font : FontStyle::Ui;
-                piece_size = base_size;
-                col = (tk.variant == ThemeVariant::Dark)
-                          ? tk.claude_accent
-                          : Color::mix(tk.claude_accent, tk.accent, 0.25f);
-                ss_style.chip = false;
-                ss_style.underline = false;
-            } else {
-                // Headings set the base font for their text spans (matches the
-                // font used during wrap measurement in layout_block).
-                if (b.kind == MdBlockKind::Heading && b.spans[si].kind != MdSpanKind::InlineCode &&
-                    b.spans[si].kind != MdSpanKind::Bold) {
-                    f = base_font;
-                }
-                if (b.kind == MdBlockKind::BlockQuote && b.spans[si].kind == MdSpanKind::Plain) {
-                    col = base_color;
-                }
-            }
-            const float chip_start_x = x;
-            if (is_file_chip && ps == ss) {
-                r.draw_icon(IconId::Code,
-                            Rect{x, sy + (ln.h - kFileChipIconSize) * 0.5f,
-                                 kFileChipIconSize, kFileChipIconSize},
-                            Color::mix(col, tk.text_tertiary, 0.35f));
-                x += kFileChipIconAdvance;
-            }
-            float w = text_width(r, piece, piece_size, f);
-            if (ss_style.chip) {
-                // Soft borderless inline code pill (Synara style).
-                const bool dark = tk.variant == ThemeVariant::Dark;
-                float chip_h = nat_line_h(r, piece_size, f) + 3.f;
-                Rect chip_rect{x - 2.5f, sy + (ln.h - chip_h) * 0.5f, w + 5.f, chip_h};
-                r.push_quad(chip_rect, tk.foreground.with_alpha(dark ? 0.075f : 0.06f), 4.f);
-            }
-            if (ctx.sel_render_turn != std::string::npos) {
-                size_t hs, he;
-                if (sel_subrange(ctx, ctx.sel_render_turn, SelSection::Block, ctx.sel_render_block,
-                                 ps, pe, hs, he)) {
-                    const float hx0 = x + text_width(r, piece.substr(0, hs - ps), piece_size, f);
-                    const float hx1 = x + text_width(r, piece.substr(0, he - ps), piece_size, f);
-                    r.push_quad(Rect{hx0, sy + 1.f, hx1 - hx0, ln.h - 2.f},
-                                tk.accent.with_alpha(0.25f), 3.f);
-                }
-            }
-            draw_text(r, piece, x, ty + (nat_h - nat_line_h(r, piece_size, f)) * 0.5f, piece_size, col, f);
-            if (is_file_chip) {
-                const Rect chip_rc{chip_start_x, sy, (x + w) - chip_start_x, ln.h};
-                if (chip_rc.intersect(view).contains(ctx.mouse)) {
-                    float uy = ty + nat_h - 1.5f;
+            draw_run(r, ctx, piece, ps, Rect{x, sy, w, ln.h}, face.size, col, face.font);
+            if (face.file || link) {
+                const Rect hit{x - lead, sy, w + lead, ln.h};
+                if (hit.intersect(view).contains(ctx.mouse)) {
+                    const float uy = sy + (ln.h + nat_line_h(r, face.size, face.font)) * 0.5f - 1.5f;
                     r.push_line(Point{x, uy}, Point{x + w, uy}, 1.f, col.with_alpha(0.85f));
                 }
-                ctx.add_hit_clipped(chip_rc, view, HitKind::OpenLink, 0, file_target);
-            } else if (ss_style.underline) {
-                float uy = ty + nat_h - 1.5f;
-                r.push_line(Point{x, uy}, Point{x + w, uy}, 1.f, col.with_alpha(0.6f));
-                ctx.add_hit_clipped(Rect{x, sy, w, ln.h}, view, HitKind::OpenLink, 0, b.spans[si].url);
+                ctx.add_hit_clipped(hit, view, HitKind::OpenLink, 0, sp.url.empty() ? sp.text : sp.url);
             }
-            x += w;
-        }
+            return 0.f;
+        });
     }
 }
 
 void render_code_block(IRenderer& r, ChatCtx& ctx, const MdBlock& b, const BlockGeom& g, Point origin,
                        Rect view) {
     const Theme& tk = r.theme();
-    const bool dark = tk.variant == ThemeVariant::Dark;
-    Rect card{origin.x, origin.y, g.card_w, g.h};
-    r.push_quad(card, tk.code_block_bg, metrics::RADIUS_LG, 1.f, tk.border);
+    const Rect card{origin.x, origin.y, g.card_w, g.h};
+    r.push_quad(card, ctx.render_in_bubble ? tk.foreground.with_alpha(0.07f) : tk.user_msg_bg, kCodeRadius);
 
-    // Subtle full-width header band + full-width hairline seam.
-    r.push_quad_radii(Rect{origin.x + 1.f, origin.y + 1.f, g.card_w - 2.f, g.header_h - 1.f},
-                      tk.foreground.with_alpha(dark ? 0.032f : 0.025f),
-                      Radii{metrics::RADIUS_LG - 1.f, metrics::RADIUS_LG - 1.f, 0.f, 0.f});
-
-    // Header: language label (left) + Copy button (right).
-    float header_cy = origin.y + g.header_h * 0.5f;
-    std::string lang_label = b.lang.empty() ? "code" : b.lang;
+    // Header: language on the left, soft wrap and copy on the right.
+    const float header_cy = origin.y + g.header_h * 0.5f;
+    std::string lang_label = b.lang.empty() ? "text" : b.lang;
     if (b.fence_unclosed) lang_label += " \xE2\x80\xA2";  // streaming dot
-    float label_size = metrics::TEXT_UI_XS;
-    draw_text(r, lang_label, origin.x + g.pad + 2.f, header_cy - nat_line_h(r, label_size, FontStyle::Mono) * 0.5f,
-              label_size, tk.text_tertiary, FontStyle::Mono);
+    const float label_size = 11.5f;
+    draw_text(r, lang_label, origin.x + kCodePadX, header_cy - nat_line_h(r, label_size, FontStyle::Mono) * 0.5f,
+              label_size, tk.text_secondary, FontStyle::Mono);
+    const Rect copy_btn{card.right() - 6.4f - kCodeActionSize, header_cy - kCodeActionSize * 0.5f,
+                        kCodeActionSize, kCodeActionSize};
+    corner_action(r, ctx, copy_btn, view, copied(r, ctx, b.code) ? IconId::Check : IconId::Copy,
+                  HitKind::CopyCode, b.code, false);
+    corner_action(r, ctx, Rect{copy_btn.x - 2.f - kCodeActionSize, copy_btn.y, kCodeActionSize, kCodeActionSize},
+                  view, IconId::TextWrap, HitKind::CodeWrap, b.code, g.soft_wrap);
 
-    const bool is_copied = ctx.anim_t < ctx.copied_until_t && ctx.copied_hash == fnv1a(b.code);
-    if (is_copied) r.request_animation_tick();
-    const char* copy_lbl = is_copied ? tr(ctx.state, "Copied", "コピー済み")
-                                     : tr(ctx.state, "Copy", "コピー");
-    const float copy_size = metrics::TEXT_UI_XS;
-    const float copy_icon = 11.f;
-    float copy_text_w = text_width(r, copy_lbl, copy_size, FontStyle::UiMedium);
-    float copy_w = copy_icon + 5.f + copy_text_w + 12.f;
-    Rect copy_rect{origin.x + g.card_w - g.pad - copy_w, origin.y + 3.f, copy_w, g.header_h - 6.f};
-    const bool copy_hov = copy_rect.intersect(view).contains(ctx.mouse);
-    const float cht = r.animate_value(0xC0910000ull ^ fnv1a(b.code), copy_hov ? 1.f : 0.f, 22.f);
-    if (cht > 0.01f) {
-        r.push_quad(copy_rect, tk.list_hover.mul_alpha(cht), 6.f);
-    }
-    const Color copy_fg = is_copied ? tk.success : Color::mix(tk.text_tertiary, tk.foreground, cht);
-    r.draw_icon(is_copied ? IconId::Check : IconId::Copy,
-                Rect{copy_rect.x + 5.f, copy_rect.y + (copy_rect.h - copy_icon) * 0.5f, copy_icon, copy_icon},
-                copy_fg);
-    draw_text(r, copy_lbl, copy_rect.x + 5.f + copy_icon + 5.f,
-              copy_rect.y + (copy_rect.h - nat_line_h(r, copy_size, FontStyle::UiMedium)) * 0.5f, copy_size,
-              copy_fg, FontStyle::UiMedium);
-    ctx.add_hit_clipped(copy_rect, view, HitKind::CopyCode, 0, b.code);
+    const float max_scroll = code_max_scroll(g);
+    const float scroll_x = code_scroll_x(ctx, b.code, max_scroll);
+    const Rect body{card.x, origin.y + g.header_h, card.w, g.h - g.header_h};
+    if (max_scroll > 0.f) ctx.code_views.push_back({body.intersect(view), fnv1a(b.code), max_scroll});
 
-    // Full-width hairline under the header.
-    r.push_quad(Rect{origin.x, origin.y + g.header_h, g.card_w, 1.f}, tk.border);
-
-    // Code lines with culling.
-    r.push_clip(Rect{origin.x + 1.f, origin.y + g.header_h, g.card_w - 2.f, g.h - g.header_h - 1.f});
+    r.push_clip(body);
     for (size_t li = 0; li < g.code_lines.size(); ++li) {
         const LineGeom& cl = g.code_lines[li];
-        float sy = origin.y + cl.y;
+        const float sy = origin.y + cl.y;
         if (sy + cl.h < view.y || sy > view.y + view.h) continue;
-        std::string_view line(b.code.data() + cl.start, cl.end - cl.start);
+        const std::string_view line(b.code.data() + cl.start, cl.end - cl.start);
 
-        // Unified diff background strips.
-        if (b.is_diff && !line.empty()) {
+        Color plain_col = tk.foreground.with_alpha(0.92f);
+        if (b.is_diff) {
+            // A wrapped piece takes its look from the start of its source line.
+            const size_t nl = cl.start == 0 ? std::string::npos : b.code.rfind('\n', cl.start - 1);
+            const std::string_view source = std::string_view(b.code).substr(nl == std::string::npos ? 0 : nl + 1);
             Color strip;
-            if (line[0] == '+' && line.substr(0, 3) != "+++") strip = tk.diff_added_bg;
-            else if (line[0] == '-' && line.substr(0, 3) != "---") strip = tk.diff_deleted_bg;
-            if (strip.a > 0.f) {
-                r.push_quad(Rect{origin.x + 1.f, sy, g.card_w - 2.f, cl.h}, strip, 0.f);
+            if (source.rfind('+', 0) == 0) {
+                plain_col = Color::mix(tk.success, tk.foreground, 0.25f);
+                if (source.rfind("+++", 0) != 0) strip = tk.diff_added_bg;
+            } else if (source.rfind('-', 0) == 0) {
+                plain_col = Color::mix(tk.destructive, tk.foreground, 0.25f);
+                if (source.rfind("---", 0) != 0) strip = tk.diff_deleted_bg;
+            } else if (source.rfind('@', 0) == 0) {
+                plain_col = tk.purple;
             }
+            if (strip.a > 0.f) r.push_quad(Rect{card.x, sy, card.w, cl.h}, strip);
         }
 
         // Syntax spans (gaps render in the plain color).
-        float x = origin.x + g.text_x;
-        float ty = sy + (cl.h - nat_line_h(r, g.font_size, FontStyle::Mono)) * 0.5f;
+        float x = origin.x + g.text_x - scroll_x;
         size_t cursor = 0;
         auto draw_range = [&](size_t s, size_t e, Color col) {
             if (e <= s) return;
-            std::string_view piece = line.substr(s, e - s);
-            float w = text_width(r, piece, g.font_size, FontStyle::Mono);
-            if (ctx.sel_render_turn != std::string::npos) {
-                size_t hs, he;
-                if (sel_subrange(ctx, ctx.sel_render_turn, SelSection::Block, ctx.sel_render_block,
-                                 cl.start + s, cl.start + e, hs, he)) {
-                    const float hx0 = x + text_width(r, line.substr(s, hs - cl.start - s),
-                                                     g.font_size, FontStyle::Mono);
-                    const float hx1 = x + text_width(r, line.substr(s, he - cl.start - s),
-                                                     g.font_size, FontStyle::Mono);
-                    r.push_quad(Rect{hx0, sy + 1.f, hx1 - hx0, cl.h - 2.f},
-                                tk.accent.with_alpha(0.25f), 3.f);
-                }
-            }
-            draw_text(r, piece, x, ty, g.font_size, col, FontStyle::Mono);
+            const std::string_view piece = line.substr(s, e - s);
+            const float w = text_width(r, piece, g.font_size, FontStyle::Mono);
+            draw_run(r, ctx, piece, cl.start + s, Rect{x, sy, w, cl.h}, g.font_size, col, FontStyle::Mono);
             x += w;
         };
-        Color plain_col = tk.foreground.with_alpha(0.92f);
-        if (b.is_diff && !line.empty()) {
-            if (line[0] == '+') plain_col = Color::mix(tk.success, tk.foreground, 0.25f);
-            else if (line[0] == '-') plain_col = Color::mix(tk.destructive, tk.foreground, 0.25f);
-            else if (line[0] == '@') plain_col = tk.purple;
-        }
         for (const SynSpan& sp : g.code_syn[li]) {
-            if (sp.start > cursor) draw_range(cursor, sp.start, plain_col);
+            draw_range(cursor, sp.start, plain_col);
             Color col = syn_color(tk, sp.kind);
             if (b.is_diff) {
                 if (sp.kind == SynKind::String) col = Color::mix(tk.success, tk.foreground, 0.25f);
@@ -1502,9 +1464,42 @@ void render_code_block(IRenderer& r, ChatCtx& ctx, const MdBlock& b, const Block
             draw_range(sp.start, sp.end, col);
             cursor = sp.end;
         }
-        if (cursor < line.size()) draw_range(cursor, line.size(), plain_col);
+        draw_range(cursor, line.size(), plain_col);
+    }
+    if (max_scroll > 0.f && card.intersect(view).contains(ctx.mouse)) {
+        const float track = card.w - 2.f * kCodePadX;
+        const float thumb = std::max(24.f, track * card.w / (card.w + max_scroll));
+        r.push_quad(Rect{card.x + kCodePadX + (track - thumb) * scroll_x / max_scroll, card.bottom() - 6.f, thumb, 3.f},
+                    tk.foreground.with_alpha(0.22f), 1.5f);
     }
     r.pop_clip();
+}
+
+void render_table(IRenderer& r, ChatCtx& ctx, const MdBlock& b, const BlockGeom& g, Point origin, Rect view) {
+    const Theme& tk = r.theme();
+    const Rect card{origin.x, origin.y, g.card_w, g.h};
+    const bool is_copied = copied(r, ctx, b.code);
+    const float show = r.animate_value(0x7AB1E000ull ^ fnv1a(b.code),
+                                       is_copied || card.intersect(view).contains(ctx.mouse) ? 1.f : 0.f, 22.f);
+    if (show > 0.01f)
+        corner_action(r, ctx, Rect{card.right() - 24.f, card.y, 24.f, 24.f}, view,
+                      is_copied ? IconId::Check : IconId::Copy, HitKind::CopyCode, b.code, false, show);
+    for (size_t row = 0; row < g.cells.size(); ++row) {
+        const float ry = origin.y + g.row_y[row];
+        const float row_h = g.row_y[row + 1] - g.row_y[row];
+        if (row + 1 < g.cells.size())
+            r.push_quad(Rect{card.x, ry + row_h - 1.f, card.w, 1.f}, tk.foreground.with_alpha(row == 0 ? 0.20f : 0.09f));
+        for (size_t c = 0; c < g.cells[row].size(); ++c) {
+            const float pad = c > 0 ? kCellPadX : 0.f;
+            ctx.render_cell = row * g.cells[row].size() + c + 1;
+            // A long word must not run into the next column.
+            r.push_clip(Rect{origin.x + g.col_x[c] + pad - 2.f, ry, g.col_x[c + 1] - g.col_x[c] - pad + 2.f, row_h});
+            render_text_block(r, ctx, b.rows[row][c], g.cells[row][c],
+                              {origin.x + g.col_x[c] + pad, ry + (row > 0 ? kCellPadY : 0.f)}, view);
+            r.pop_clip();
+        }
+    }
+    ctx.render_cell = 0;
 }
 
 }  // namespace
@@ -1514,97 +1509,60 @@ void render_block(IRenderer& r, ChatCtx& ctx, const MdBlock& b, const BlockGeom&
     // Whole-block cull.
     if (origin.y + g.h < view.y || origin.y > view.y + view.h) return;
 
-    if (b.kind == MdBlockKind::HorizontalRule) {
-        float cy = origin.y + g.h * 0.5f;
-        r.push_line(Point{origin.x, cy}, Point{origin.x + g.card_w, cy}, 1.f, r.theme().border);
-        return;
+    switch (b.kind) {
+        case MdBlockKind::HorizontalRule:
+            r.push_quad(Rect{origin.x, origin.y, g.card_w, 1.f}, r.theme().border);
+            break;
+        case MdBlockKind::CodeBlock: render_code_block(r, ctx, b, g, origin, view); break;
+        case MdBlockKind::Table: render_table(r, ctx, b, g, origin, view); break;
+        default: render_text_block(r, ctx, b, g, origin, view); break;
     }
-    if (b.kind == MdBlockKind::CodeBlock) {
-        render_code_block(r, ctx, b, g, origin, view);
-        return;
+}
+
+float layout_blocks(IRenderer& r, const ChatCtx& ctx, const std::vector<MdBlock>& blocks, float col_w, float y,
+                    std::vector<BlockGeom>& out, bool compact) {
+    out.clear();
+    out.reserve(blocks.size());
+    for (size_t bi = 0; bi < blocks.size(); ++bi) {
+        const MdBlock& b = blocks[bi];
+        if (bi > 0) y += block_gap(blocks[bi - 1], b, compact);
+        BlockGeom& g = out.emplace_back(layout_block(
+            r, b, col_w, b.kind == MdBlockKind::CodeBlock && ctx.wrapped_code.count(fnv1a(b.code)) != 0));
+        g.y = y;
+        y += g.h;
     }
-    if (b.kind == MdBlockKind::Table) {
-        const Theme& tk = r.theme();
-        // Table cells lay out their own plain-text spaces; suppress selection
-        // highlights inside them (tables are not selection targets in v1).
-        const size_t saved_turn = ctx.sel_render_turn;
-        const size_t saved_block = ctx.sel_render_block;
-        ctx.sel_render_turn = std::string::npos;
-        const Rect card{origin.x, origin.y, g.card_w, g.h};
-        const bool dark = tk.variant == ThemeVariant::Dark;
-        if (g.row_y.size() >= 2) {
-            r.push_quad_radii(Rect{card.x, card.y, card.w, g.row_y[1] - g.row_y[0]},
-                              tk.foreground.with_alpha(dark ? 0.035f : 0.028f),
-                              Radii{metrics::RADIUS_SM, metrics::RADIUS_SM, 0.f, 0.f});
-        }
-        r.push_quad(card, Color{}, metrics::RADIUS_SM, 1.f, tk.border);
-        for (size_t row = 0; row < g.cells.size(); ++row) {
-            const float ry = origin.y + g.row_y[row];
-            if (row > 0) r.push_line({card.x, ry}, {card.right(), ry}, 1.f, tk.border);
-            for (size_t c = 0; c < g.cells[row].size(); ++c) {
-                if (c > 0) {
-                    r.push_quad(Rect{origin.x + g.col_x[c], ry, 1.f, g.row_y[row + 1] - g.row_y[row]},
-                                tk.border.with_alpha(0.45f));
-                }
-                const Rect cell{origin.x + g.col_x[c], ry, g.col_x[c + 1] - g.col_x[c],
-                                g.row_y[row + 1] - g.row_y[row]};
-                r.push_clip(cell);  // a long word must not run into the next column
-                render_text_block(r, ctx, b.rows[row][c], g.cells[row][c], {cell.x + g.pad, ry + 5.f}, view);
-                r.pop_clip();
-            }
-        }
-        ctx.sel_render_turn = saved_turn;
-        ctx.sel_render_block = saved_block;
-        return;
-    }
-    render_text_block(r, ctx, b, g, origin, view);
+    return y;
+}
+
+float block_drawn_width(IRenderer& r, const MdBlock& b, const BlockGeom& g) {
+    if (b.kind == MdBlockKind::Table || b.kind == MdBlockKind::HorizontalRule || g.soft_wrap) return g.card_w;
+    if (b.kind == MdBlockKind::CodeBlock) return std::min(g.card_w, std::max(160.f, g.content_w + 2.f * kCodePadX));
+    float w = 0.f;
+    for (const LineGeom& ln : g.lines) w = std::max(w, line_width(r, b, g, ln));
+    return g.text_x + w;
+}
+
+float code_scroll_x(const ChatCtx& ctx, const std::string& code, float max_scroll) {
+    const auto it = ctx.code_scroll.find(fnv1a(code));
+    return it == ctx.code_scroll.end() ? 0.f : clampf(it->second, 0.f, max_scroll);
+}
+
+float code_max_scroll(const BlockGeom& g) {
+    return std::max(0.f, g.content_w + 2.f * kCodePadX - g.card_w);
 }
 
 size_t text_block_hit_offset(IRenderer& r, const MdBlock& b, const BlockGeom& g, const LineGeom& ln,
                              float x_rel) {
-    const float base_size = g.font_size;
-    FontStyle base_font = FontStyle::Ui;
-    if (b.kind == MdBlockKind::Heading) base_font = heading_font(b.level);
-    float x = 0.f;
-    const size_t ls = ln.start;
-    const size_t le = ln.end;
-    for (size_t si = 0; si < b.spans.size() && si < g.span_ranges.size(); ++si) {
-        const size_t ss = g.span_ranges[si].first;
-        const size_t se = g.span_ranges[si].second;
-        if (se <= ls || ss >= le) continue;
-        const size_t ps = std::max(ss, ls);
-        const size_t pe = std::min(se, le);
-        if (pe <= ps) continue;
-        const std::string_view piece(g.plain.data() + ps, pe - ps);
-        // Mirror render_text_block's per-span font choices.
-        std::string file_target;
-        const bool is_file_chip = is_file_chip_span(b.spans[si], file_target);
-        FontStyle f = FontStyle::Ui;
-        float piece_size = base_size;
-        if (is_file_chip) {
-            f = (b.kind == MdBlockKind::Heading) ? base_font : FontStyle::Ui;
-            if (ps == ss) {
-                if (x_rel < x + kFileChipIconAdvance) return ps;
-                x += kFileChipIconAdvance;
-            }
-        } else {
-            if (b.spans[si].kind == MdSpanKind::Bold) f = FontStyle::UiBold;
-            else if (b.spans[si].kind == MdSpanKind::InlineCode) f = FontStyle::Mono;
-            if (b.kind == MdBlockKind::Heading && b.spans[si].kind != MdSpanKind::InlineCode &&
-                b.spans[si].kind != MdSpanKind::Bold) {
-                f = base_font;
-            }
-            if (b.spans[si].kind == MdSpanKind::InlineCode) {
-                piece_size = metrics::TEXT_CHAT_CODE;
-            }
+    size_t hit = std::string::npos;
+    walk_line(r, b, g, ln.start, ln.end, [&](size_t, size_t ps, size_t pe, const SpanFace& face, float x, float w) {
+        if (hit == std::string::npos && x_rel < x + w + face.trail) {
+            hit = x_rel <= x ? ps
+                             : ps + r.char_offset_at_x(std::string_view(g.plain).substr(ps, pe - ps), face.size,
+                                                       face.font, x_rel - x);
         }
-        const float w = text_width(r, piece, piece_size, f);
-        if (x_rel < x + w) {
-            return ps + r.char_offset_at_x(piece, piece_size, f, x_rel - x);
-        }
-        x += w;
-    }
-    return le;
+        return 0.f;
+    });
+    return hit == std::string::npos ? ln.end : hit;
 }
 
 }  // namespace greencode::ui::chat

@@ -23,6 +23,8 @@ inline constexpr uint32_t QUAD_KIND_DOT_GRID = 5;
 // Alpha coverage of assets/harness/<name>.svg drawn at w x h device pixels, rows top-down.
 // False when the asset is missing or the platform cannot render SVG.
 bool rasterize_harness_icon(std::string_view name, uint32_t w, uint32_t h, std::vector<uint8_t>& alpha);
+// Path of a font shipped in assets/fonts.
+std::string bundled_font_path(std::string_view file);
 
 class FontAtlas {
 public:
@@ -66,6 +68,11 @@ public:
     const uint8_t* data() const noexcept;
     uint32_t width() const noexcept;
     uint32_t height() const noexcept;
+
+    // Emoji: a square RGBA atlas, version 0 until the first one is drawn.
+    static constexpr uint32_t COLOR_SIZE = 1024;
+    const uint8_t* color_data() const noexcept;
+    uint64_t color_version() const noexcept;
 
     void release_unused_memory();
 
