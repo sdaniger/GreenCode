@@ -417,26 +417,44 @@ TranscriptTurn& active_assistant_turn(ThreadRuntime& rt) {
     return rt.turns.back();
 }
 
-// Text written before a tool call is narration, not the answer: move it into the
-// work log so only the text after the last tool shows as the reply (Synara/Codex).
-void fold_narration(TranscriptTurn& t) {
-    const size_t b = t.text.find_first_not_of(" \t\r\n");
+void push_note(TranscriptTurn& t, std::string& text, bool thinking) {
+    const size_t b = text.find_first_not_of(" \t\r\n");
     if (b != std::string::npos) {
         WorkLogEntry note;
         note.note = true;
+        note.thinking = thinking;
         note.running = false;
-        note.summary = t.text.substr(b, t.text.find_last_not_of(" \t\r\n") + 1 - b);
+        note.summary = text.substr(b, text.find_last_not_of(" \t\r\n") + 1 - b);
         t.work_logs.push_back(std::move(note));
     }
-    t.text.clear();
+    text.clear();
+}
+
+// Text written before a tool call is narration, not the answer: move it into the
+// work log so only the text after the last tool shows as the reply (Synara/Codex).
+// Reasoning goes there too, in the order it happened.
+void fold_narration(TranscriptTurn& t) {
+    push_note(t, t.thinking, true);
+    push_note(t, t.text, false);
+}
+
+void append_text(TranscriptTurn& t, std::string_view text) {
+    push_note(t, t.thinking, true);
+    t.text += text;
+}
+
+void append_thinking(TranscriptTurn& t, std::string_view text) {
+    push_note(t, t.text, false);
+    t.thinking += text;
 }
 
 // A finished turn whose last text came before a trailing tool (an ACP plan, a final todo
 // update) still answers with that text: the last narration becomes the reply.
 void settle_answer(TranscriptTurn& t) {
+    push_note(t, t.thinking, true);
     if (!t.text.empty()) return;
     for (auto e = t.work_logs.rbegin(); e != t.work_logs.rend(); ++e) {
-        if (!e->note) continue;
+        if (!e->note || e->thinking) continue;
         t.text = std::move(e->summary);
         t.work_logs.erase(std::next(e).base());
         return;
@@ -812,11 +830,11 @@ std::vector<TranscriptTurn> turns_from_messages(const std::vector<Message>& mess
         for (const auto& b : m.content) {
             switch (b.kind) {
                 case Block::Kind::Text:
-                    if (!target->text.empty()) target->text += "\n";
+                    append_text(*target, target->text.empty() ? "" : "\n");
                     target->text += b.text;
                     break;
                 case Block::Kind::Thinking:
-                    if (!target->thinking.empty()) target->thinking += "\n";
+                    append_thinking(*target, target->thinking.empty() ? "" : "\n");
                     target->thinking += b.text;
                     break;
                 case Block::Kind::ToolUse: {
@@ -857,8 +875,7 @@ std::vector<TranscriptTurn> turns_from_messages(const std::vector<Message>& mess
     turns.erase(std::remove_if(turns.begin(), turns.end(),
                                [](const TranscriptTurn& t) {
                                    return t.kind == TranscriptTurn::Kind::Assistant &&
-                                          t.text.empty() && t.thinking.empty() &&
-                                          t.work_logs.empty() && t.error.empty();
+                                          t.text.empty() && t.work_logs.empty() && t.error.empty();
                                }),
                 turns.end());
     return turns;
@@ -3403,6 +3420,14 @@ std::vector<PlanStep> plan_steps(const WorkLogEntry& e) {
     return steps;
 }
 
+uint64_t turn_started_ms(AppState& st, const std::string& session_id) {
+    std::lock_guard<std::mutex> lk(g_book_mu);
+    const auto it = g_books.find(&st);
+    if (it == g_books.end()) return 0;
+    const auto at = it->second.turn_started_ms.find(session_id);
+    return at == it->second.turn_started_ms.end() ? 0 : at->second;
+}
+
 const WorkLogEntry* latest_plan_entry(const ThreadRuntime& rt) {
     for (auto t = rt.turns.rbegin(); t != rt.turns.rend(); ++t)
         for (auto w = t->work_logs.rbegin(); w != t->work_logs.rend(); ++w)
@@ -4630,11 +4655,11 @@ bool AppState::poll_agent_events() {
         for (auto& ev : events) {
             switch (ev.kind) {
                 case Event::Kind::TextDelta: {
-                    active_assistant_turn(*rt).text += ev.text;
+                    append_text(active_assistant_turn(*rt), ev.text);
                     break;
                 }
                 case Event::Kind::ThinkingDelta: {
-                    active_assistant_turn(*rt).thinking += ev.text;
+                    append_thinking(active_assistant_turn(*rt), ev.text);
                     break;
                 }
                 case Event::Kind::PlanUpdate: {

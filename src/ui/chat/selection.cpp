@@ -20,7 +20,7 @@ size_t line_index_at(const std::vector<LineGeom>& lines, float y_rel) {
 }
 
 // Byte offset within `text` for a single-font line list (user messages,
-// thinking, error annotations, code blocks), clamped to the line extremes.
+// error annotations, code blocks), clamped to the line extremes.
 // When out_rect is set, receives the hit line's screen rect.
 size_t hit_single_font_lines(IRenderer& r, const std::vector<LineGeom>& lines,
                              const std::string& text, float size, FontStyle style,
@@ -53,19 +53,7 @@ std::optional<SelPoint> hit_turn(ChatCtx& ctx, IRenderer& r, size_t idx, const T
         return SelPoint{idx, SelSection::User, 0, off};
     }
 
-    // Assistant turn, in visual order: thinking, work log, blocks, error.
-    if (!L.thinking_lines.empty()) {
-        const float text_top = origin.y + L.thinking_y + kThinkingStripH + 4.f;
-        const float lines_h = L.thinking_lines.back().y + L.thinking_lines.back().h;
-        if (pos.y >= text_top && pos.y < text_top + lines_h) {
-            const size_t off = hit_single_font_lines(r, L.thinking_lines, L.thinking_plain,
-                                                     metrics::TEXT_CHAT_SM, FontStyle::Ui,
-                                                     pos.x - (origin.x + 20.f), pos.y - text_top,
-                                                     origin.x + 20.f, text_top, out_rect);
-            return SelPoint{idx, SelSection::Thinking, 0, off};
-        }
-        if (pos.y < text_top) return std::nullopt;  // the strip itself is a toggle button
-    }
+    // Assistant turn, in visual order: work log, blocks, error.
     if (L.worklog_h > 0.f && pos.y >= origin.y + L.worklog_y &&
         pos.y < origin.y + L.worklog_y + L.worklog_h) {
         return std::nullopt;  // interactive rows, never a selection target
@@ -175,7 +163,6 @@ std::optional<SelPoint> transcript_hit_test(ChatCtx& ctx, Point pos, Rect* focus
         const std::vector<MdBlock>& blocks = L.text_cache.blocks;
         const size_t count = std::min(blocks.size(), L.geoms.size());
         if (start) {
-            if (!L.thinking_lines.empty()) return SelPoint{idx, SelSection::Thinking, 0, 0};
             for (size_t bi = 0; bi < count; ++bi) {
                 if (blocks[bi].kind == MdBlockKind::Table ||
                     blocks[bi].kind == MdBlockKind::HorizontalRule) {
@@ -193,9 +180,6 @@ std::optional<SelPoint> transcript_hit_test(ChatCtx& ctx, Point pos, Rect* focus
             const size_t len = b.kind == MdBlockKind::CodeBlock ? b.code.size()
                                                                 : L.geoms[bi].plain.size();
             return SelPoint{idx, SelSection::Block, bi, len};
-        }
-        if (!L.thinking_lines.empty()) {
-            return SelPoint{idx, SelSection::Thinking, 0, L.thinking_plain.size()};
         }
         return std::nullopt;
     };
@@ -254,9 +238,6 @@ std::string transcript_selected_text(ChatCtx& ctx) {
         if (t.kind == TranscriptTurn::Kind::User) {
             containers.push_back({SelSection::User, 0, std::string_view(L.user_plain)});
         } else {
-            if (!L.thinking_lines.empty()) {
-                containers.push_back({SelSection::Thinking, 0, std::string_view(L.thinking_plain)});
-            }
             const std::vector<MdBlock>& blocks = L.text_cache.blocks;
             const size_t count = std::min(blocks.size(), L.geoms.size());
             for (size_t bi = 0; bi < count; ++bi) {

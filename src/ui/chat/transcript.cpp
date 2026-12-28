@@ -34,8 +34,8 @@ Color group_surface(const Theme& tk) {
     return tk.foreground.with_alpha(tk.variant == ThemeVariant::Dark ? 0.035f : 0.028f);
 }
 
-// kColumnMax, kTurnGap, kContentPadTop, kUserPadX/Y, kThinkingStripH and
-// kErrorPad live in internal.hpp: selection.cpp hit-testing shares them.
+// kColumnMax, kTurnGap, kContentPadTop, kUserPadX/Y and kErrorPad
+// live in internal.hpp: selection.cpp hit-testing shares them.
 constexpr float kContentPadBottom = 28.f;
 constexpr float kUserMaxWidthRatio = 0.78f;
 constexpr float kUserMaxWidthCap = 520.f;
@@ -186,15 +186,13 @@ float image_chip_width(IRenderer& r, uint32_t count) {
 uint64_t turn_content_hash(ChatCtx& ctx, const TranscriptTurn& t, size_t idx, bool running, bool last,
                            bool is_last_error, bool can_recall) {
     uint64_t h = fnv1a(t.text);
-    fnv1a_mix(h, t.thinking);
     fnv1a_mix(h, t.error);
     h ^= static_cast<uint64_t>(t.kind) * 0x9E3779B97F4A7C15ull;
     h ^= t.duration_ms * 0x100000001B3ull;
     h ^= static_cast<uint64_t>(t.work_logs_expanded) << 8;
     h ^= static_cast<uint64_t>(t.edited_files_expanded) << 15;
     h ^= static_cast<uint64_t>(running && last) << 9;
-    h ^= static_cast<uint64_t>(status_pane_open(ctx.state)) << 19;
-    h ^= static_cast<uint64_t>(ctx.expanded_thinking.count(idx) != 0) << 10;
+    h ^= static_cast<uint64_t>(waiting_on_user(ctx.state)) << 19;
     h ^= static_cast<uint64_t>(ctx.expanded_error_details.count(idx) != 0) << 14;
     h ^= static_cast<uint64_t>(running && last && t.text.empty()) << 11;
     h ^= static_cast<uint64_t>(is_last_error) << 12;  // recovery strip reserved
@@ -285,30 +283,11 @@ void ensure_turn_layout(IRenderer& r, ChatCtx& ctx, size_t idx, float col_w,
         return;
     }
 
-    // Assistant turn: thinking strip -> work log -> markdown blocks.
+    // Assistant turn: work log -> markdown blocks -> live tail.
     float y = 0.f;
-    if (!t.thinking.empty()) {
-        L.thinking_y = y;
-        L.thinking_h = kThinkingStripH;
-        if (ctx.expanded_thinking.count(idx) != 0) {
-            L.thinking_plain = t.thinking;
-            L.thinking_line_h = nat_line_h(r, metrics::TEXT_CHAT_SM, FontStyle::Ui) + 3.f;
-            float w = col_w - 22.f;
-            if (w < 60.f) w = 60.f;
-            wrap_text_block(r, L.thinking_plain, w, metrics::TEXT_CHAT_SM, FontStyle::Ui,
-                            L.thinking_line_h, 0.f, L.thinking_lines);
-            float lines_h = L.thinking_lines.empty()
-                                ? L.thinking_line_h
-                                : L.thinking_lines.back().y + L.thinking_line_h;
-            L.thinking_h += 4.f + lines_h + 6.f;
-        }
-        y += L.thinking_h + 8.f;
-    }
-
-    L.worklog_y = y;
     L.worklog_live = running && last;
     L.worklog_h = measure_work_log(r, ctx, t, col_w, L);
-    if (L.worklog_h > 0.f) y += L.worklog_h + 8.f;
+    y += L.worklog_h;
 
     const float sub_h = measure_subagent_cards(r, ctx, t, col_w);
     if (sub_h > 0.f) {
@@ -320,10 +299,6 @@ void ensure_turn_layout(IRenderer& r, ChatCtx& ctx, size_t idx, float col_w,
     const std::vector<MdBlock>& blocks = parse_markdown_cached(L.text_cache, t.text);
     L.geoms.clear();
     L.geoms.reserve(blocks.size());
-    if (running && last && t.thinking.empty() && t.work_logs.empty() && t.text.empty()) {
-        L.live_waiting = true;
-        y += 26.f;
-    }
     for (size_t bi = 0; bi < blocks.size(); ++bi) {
         const MdBlock& b = blocks[bi];
         if (bi > 0 && b.kind == MdBlockKind::Heading) y += 12.f;
@@ -333,23 +308,9 @@ void ensure_turn_layout(IRenderer& r, ChatCtx& ctx, size_t idx, float col_w,
         L.geoms.push_back(std::move(g));
     }
     if (!blocks.empty()) y -= block_gap_after(blocks.back().kind);  // no trailing gap
-    if (running && last && !blocks.empty() && !L.geoms.empty()) {
-        const MdBlock& last_b = blocks.back();
-        const BlockGeom& last_g = L.geoms.back();
-        if (last_b.kind == MdBlockKind::CodeBlock || last_b.kind == MdBlockKind::Table ||
-            last_b.kind == MdBlockKind::HorizontalRule) {
-            L.streaming_tip = Point{0.f, y + 8.f};
-        } else if (!last_g.lines.empty()) {
-            const LineGeom& ln = last_g.lines.back();
-            const std::string_view piece(last_g.plain.data() + ln.start, ln.end - ln.start);
-            const float end_x = last_g.text_x +
-                                text_width(r, piece, last_g.font_size,
-                                           last_b.kind == MdBlockKind::Heading ? FontStyle::UiBold
-                                                                               : FontStyle::Ui) +
-                                5.f;
-            L.streaming_tip = Point{std::min(col_w - 6.f, end_x),
-                                    last_g.y + ln.y + (ln.h - 6.5f) * 0.5f};
-        }
+    if (L.worklog_live) {
+        L.live_tail_y = blocks.empty() ? y : y + 14.f;
+        y = L.live_tail_y + kLiveTailH;
     }
     if (!L.worklog_live && !t.edited_files.empty()) {
         if (y > 0.f) y += 14.f;
@@ -391,69 +352,6 @@ void ensure_turn_layout(IRenderer& r, ChatCtx& ctx, size_t idx, float col_w,
         y = L.actions_y + kActionH;
     }
     L.height = y;
-}
-
-void render_thinking(IRenderer& r, ChatCtx& ctx, TranscriptTurn& t, size_t idx, Point origin,
-                     float col_w, Rect view, const TurnLayout& L) {
-    const Theme& tk = r.theme();
-    const bool expanded = ctx.expanded_thinking.count(idx) != 0;
-    auto rt = ctx.state.active_runtime();
-    const bool live = rt && rt->running && idx + 1 == rt->turns.size() && t.text.empty();
-    (void)col_w;
-
-    const bool strip_visible = !(origin.y + kThinkingStripH < view.y || origin.y > view.y + view.h);
-    if (strip_visible) {
-        float cy = origin.y + kThinkingStripH * 0.5f;
-        float x = origin.x + 2.f;
-        const std::string label = live ? tr(ctx.state, "Thinking", "思考中")
-                                       : tr(ctx.state, "Thought", "思考プロセス");
-        const float label_w = text_width(r, label, metrics::TEXT_CHAT_SM, FontStyle::UiMedium);
-        const Rect hit_rc{origin.x - 4.f, origin.y, (live ? 18.5f : 0.f) + label_w + 26.f, kThinkingStripH};
-        const bool hov = hit_rc.intersect(view).contains(ctx.mouse);
-        const float ht = r.animate_value(0x7414C000ull ^ (idx * 131u), hov ? 1.f : 0.f, 20.f);
-        const float ty = cy - nat_line_h(r, metrics::TEXT_CHAT_SM, FontStyle::UiMedium) * 0.5f;
-        if (live) {
-            const float icon = 12.5f;
-            r.draw_icon(IconId::Spinner, Rect{x, cy - icon * 0.5f, icon, icon},
-                        tk.text_tertiary, ctx.anim_t * 1.15f);
-            x += icon + 6.f;
-            draw_text(r, label, x, ty, metrics::TEXT_CHAT_SM, tk.text_secondary, FontStyle::UiMedium);
-        } else {
-            draw_text(r, label, x, ty, metrics::TEXT_CHAT_SM,
-                      Color::mix(tk.text_tertiary, tk.foreground, ht * 0.85f), FontStyle::UiMedium);
-        }
-        x += label_w + 5.f;
-        const float chev = 10.5f;
-        r.draw_icon(expanded ? IconId::ChevronDown : IconId::ChevronRightSm,
-                    Rect{x, cy - chev * 0.5f, chev, chev},
-                    Color::mix(tk.text_tertiary, tk.foreground, ht * 0.75f));
-        x += chev + 2.f;
-        ctx.add_hit_clipped(Rect{origin.x - 4.f, origin.y, x - origin.x + 8.f, kThinkingStripH}, view,
-                            HitKind::ToggleThinking, static_cast<uint32_t>(idx));
-    }
-
-    if (!expanded) return;
-    const float nat = nat_line_h(r, metrics::TEXT_CHAT_SM, FontStyle::Ui);
-    const float base_y = origin.y + kThinkingStripH + 4.f;
-    const float rail_h = std::max(0.f, L.thinking_h - kThinkingStripH - 12.f);
-    if (rail_h > 4.f) {
-        r.push_quad(Rect{origin.x + 6.f, base_y + 2.f, 1.5f, rail_h}, tk.border, 0.75f);
-    }
-    for (const LineGeom& ln : L.thinking_lines) {
-        float sy = base_y + ln.y;
-        if (sy + ln.h < view.y || sy > view.y + view.h) continue;
-        std::string_view piece(L.thinking_plain.data() + ln.start, ln.end - ln.start);
-        size_t hs, he;
-        if (sel_subrange(ctx, idx, SelSection::Thinking, 0, ln.start, ln.end, hs, he)) {
-            const float x0 = origin.x + 20.f +
-                text_width(r, piece.substr(0, hs - ln.start), metrics::TEXT_CHAT_SM, FontStyle::Ui);
-            const float x1 = origin.x + 20.f +
-                text_width(r, piece.substr(0, he - ln.start), metrics::TEXT_CHAT_SM, FontStyle::Ui);
-            r.push_quad(Rect{x0, sy + 1.f, x1 - x0, ln.h - 2.f}, tk.accent.with_alpha(0.25f), 3.f);
-        }
-        draw_text(r, piece, origin.x + 20.f, sy + (ln.h - nat) * 0.5f, metrics::TEXT_CHAT_SM,
-                  tk.text_tertiary, FontStyle::Ui);
-    }
 }
 
 void render_edited_files_card(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& t, size_t idx,
@@ -738,25 +636,6 @@ void render_turn(IRenderer& r, ChatCtx& ctx, size_t idx, Point origin, float col
         return;
     }
 
-    if (L.live_waiting) {
-        const float cy = origin.y + 13.f;
-        const float sp = 13.f;
-        r.draw_icon(IconId::Spinner, Rect{origin.x + 2.f, cy - sp * 0.5f, sp, sp},
-                    tk.text_tertiary, ctx.anim_t * 1.15f);
-        std::string wait_lbl = tr(ctx.state, "Working", "処理中");
-        if (t.timestamp_ms > 0) {
-            const uint64_t now_ms = unix_time_ms();
-            if (now_ms > t.timestamp_ms + 1000) {
-                wait_lbl += " for " + format_duration_ms(now_ms - t.timestamp_ms);
-            }
-        }
-        const float wy = cy - nat_line_h(r, 13.f, FontStyle::UiMedium) * 0.5f;
-        draw_text(r, wait_lbl, origin.x + 2.f + sp + 7.f, wy, 13.f, tk.text_secondary,
-                  FontStyle::UiMedium);
-    }
-    if (!t.thinking.empty() && L.thinking_h > 0.f) {
-        render_thinking(r, ctx, t, idx, Point{origin.x, origin.y + L.thinking_y}, col_w, view, L);
-    }
     if (L.worklog_h > 0.f) {
         render_work_log(r, ctx, t, L, idx, Point{origin.x, origin.y + L.worklog_y}, col_w, view);
     }
@@ -773,14 +652,8 @@ void render_turn(IRenderer& r, ChatCtx& ctx, size_t idx, Point origin, float col
     }
     ctx.sel_render_turn = std::string::npos;
     ctx.sel_render_block = std::string::npos;
-    if (L.worklog_live && !t.text.empty() && L.streaming_tip.x >= 0.f) {
-        const float d = 6.5f;
-        const float ox = origin.x + L.streaming_tip.x;
-        const float oy = origin.y + L.streaming_tip.y;
-        if (oy + d >= view.y && oy <= view.y + view.h) {
-            r.push_quad(Rect{ox, oy, d, d}, tk.text_tertiary, d * 0.5f);
-        }
-    }
+    if (L.worklog_live)
+        render_live_tail(r, ctx, t, L, Point{origin.x, origin.y + L.live_tail_y}, col_w, view);
     if (L.edited_files_y >= 0.f && !t.edited_files.empty()) {
         render_edited_files_card(r, ctx, t, idx, Point{origin.x, origin.y + L.edited_files_y},
                                  col_w, view, L.edited_files_h);
@@ -1322,6 +1195,14 @@ void render_transcript(IRenderer& r, ChatCtx& ctx, Rect area) {
         total += ctx.turn_layouts[i].height;
         if (i + 1 < n) total += kTurnGap;
     }
+    // Sent, but no reply event yet: the header and "Thinking" show at once.
+    TranscriptTurn waiting;
+    TurnLayout waiting_l;
+    waiting_l.worklog_live = rt->running && rt->turns.back().kind == TranscriptTurn::Kind::User;
+    if (waiting_l.worklog_live) {
+        waiting_l.worklog_h = measure_work_log(r, ctx, waiting, col_w, waiting_l);
+        total += kTurnGap + waiting_l.worklog_h + kLiveTailH;
+    }
     ctx.content_h = total;
 
     const float max_scroll = std::max(0.f, total - area.h);
@@ -1342,6 +1223,10 @@ void render_transcript(IRenderer& r, ChatCtx& ctx, Rect area) {
         }
         y += L.height + kTurnGap;
         if (y > view.bottom() + kTurnGap) break;
+    }
+    if (waiting_l.worklog_live && y <= view.bottom()) {
+        render_work_log(r, ctx, waiting, waiting_l, n, Point{col_x, y}, col_w, view);
+        render_live_tail(r, ctx, waiting, waiting_l, Point{col_x, y + waiting_l.worklog_h}, col_w, view);
     }
     r.pop_clip();
 

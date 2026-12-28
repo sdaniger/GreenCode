@@ -23,13 +23,6 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             t.work_logs_expanded = !t.work_logs_expanded;
             return true;
         }
-        case HitKind::ToggleThinking: {
-            if (ctx.expanded_thinking.count(hit.a) != 0)
-                ctx.expanded_thinking.erase(hit.a);
-            else
-                ctx.expanded_thinking.insert(hit.a);
-            return true;
-        }
         case HitKind::ToggleToolOutput: {
             if (ctx.expanded_outputs.count(hit.payload) != 0)
                 ctx.expanded_outputs.erase(hit.payload);
@@ -855,7 +848,6 @@ void ChatView::render(IRenderer& r, Rect bounds) {
         ctx.scroll_y = 0.f;
         ctx.stick_bottom = true;
         ctx.expanded_outputs.clear();
-        ctx.expanded_thinking.clear();
         ctx.expanded_file_diffs.clear();
         ctx.file_diff_cache.clear();
         ctx.copied_hash = 0;

@@ -677,6 +677,7 @@ const char* sf_symbol_name(IconId id) noexcept {
         case IconId::Layout:
         case IconId::Columns: return "sf:rectangle.split.2x1";
         case IconId::CircleDashed: return "sf:circle.dashed";
+        case IconId::CircleCheck: return "sf:checkmark.circle";
         case IconId::Stack: return "sf:square.stack";
         case IconId::Globe: return "sf:globe";
         case IconId::CodeReview: return "sf:text.magnifyingglass";

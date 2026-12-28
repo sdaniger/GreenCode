@@ -110,6 +110,7 @@ struct WorkLogEntry {
     uint64_t started_ms = 0;
     uint64_t finished_ms = 0;
     bool note = false;  // assistant narration between tool calls; the text is in `summary`
+    bool thinking = false;  // a note that is the model's reasoning, never the answer
     bool is_subagent = false;
     std::string subagent_role;
     std::string subagent_backend;
@@ -134,7 +135,7 @@ struct TranscriptTurn {
     };
     Kind kind = Kind::User;
     std::string text;
-    std::string thinking;
+    std::string thinking;  // still streaming; moves into work_logs once the next item starts
     std::vector<WorkLogEntry> work_logs;
     bool work_logs_expanded = false;
     uint64_t duration_ms = 0;
@@ -163,6 +164,8 @@ struct PlanStep {
 };
 // Steps recorded by a plan work-log entry; empty when the entry is not a plan.
 std::vector<PlanStep> plan_steps(const WorkLogEntry& entry);
+// Unix ms when the thread's running turn began; 0 when unknown.
+uint64_t turn_started_ms(AppState& st, const std::string& session_id);
 // Newest plan entry in the thread, or nullptr.
 const WorkLogEntry* latest_plan_entry(const ThreadRuntime& rt);
 
@@ -359,7 +362,7 @@ inline bool is_run_task(const SessionMeta& meta) {
     return meta.orchestration_run_id.has_value() && !meta.pinned;
 }
 
-// The Status pane already lists the plan, so the chat leaves it out.
+// The Status pane already lists the plan, so the composer drops its tasks chip.
 inline bool status_pane_open(const AppState& st) {
     return st.right_dock_open && st.right_tab == RightTab::Plan;
 }

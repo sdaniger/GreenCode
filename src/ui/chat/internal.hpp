@@ -260,7 +260,6 @@ void render_block(IRenderer& r, ChatCtx& ctx, const MdBlock& b, const BlockGeom&
 enum class HitKind : uint8_t {
     None,
     ToggleWorkLog,     // a = turn index
-    ToggleThinking,    // a = turn index
     ToggleToolOutput,  // payload = WorkLogEntry.id
     CopyCode,          // payload = code text
     OpenLink,          // payload = url
@@ -548,18 +547,13 @@ struct TurnLayout {
     // assistant turn
     MdParseCache text_cache;
     std::vector<BlockGeom> geoms;      // aligned with text_cache.blocks
-    float thinking_y = 0.f;
-    float thinking_h = 0.f;
-    std::string thinking_plain;
-    std::vector<LineGeom> thinking_lines;
-    float thinking_line_h = 0.f;
     float worklog_y = 0.f;
     float worklog_h = 0.f;
     float subagents_y = -1.f;   // Codex-style subagent cards; < 0 when absent
     float subagents_h = 0.f;
-    bool worklog_live = false;  // turn still running: log shown open, strip says "Working..."
-    bool live_waiting = false;  // running with empty thinking/work_logs/text: show immediate status row
-    Point streaming_tip{-1.f, -1.f};  // relative end-of-last-line position for live streaming orb
+    bool worklog_live = false;  // turn still running: log shown open under "Working for 6s"
+    size_t live_call = std::string::npos;  // work log entry the live tail line shows, if any
+    float live_tail_y = 0.f;    // "Thinking" / current call line; only while worklog_live
     struct Note {
         MdParseCache cache;
         std::vector<BlockGeom> geoms;
@@ -585,16 +579,16 @@ constexpr float kTurnGap = 26.f;
 constexpr float kContentPadTop = 20.f;
 constexpr float kUserPadX = 14.f;
 constexpr float kUserPadY = 10.f;
-constexpr float kThinkingStripH = 24.f;
+constexpr float kLiveTailH = 24.f;
 constexpr float kErrorPad = 10.f;
 
 // Sections of a turn that can hold selected text, in visual order.
-enum class SelSection : uint8_t { User = 0, Thinking = 1, Block = 2, Error = 3 };
+enum class SelSection : uint8_t { User = 0, Block = 1, Error = 2 };
 
 // A caret position in transcript content space. Lexicographic order matches
 // visual order, so a selection is a range intersection over these points.
 // Offsets are byte offsets into the section's plain text (BlockGeom::plain,
-// MdBlock::code, TurnLayout::user_plain / thinking_plain, or the turn error).
+// MdBlock::code, TurnLayout::user_plain, or the turn error).
 struct SelPoint {
     size_t turn = 0;
     SelSection section = SelSection::User;
@@ -757,7 +751,6 @@ struct ChatCtx {
 
     // Expansion state (stable keys)
     std::set<std::string> expanded_outputs;  // WorkLogEntry.id
-    std::set<size_t> expanded_thinking;      // turn index
     std::set<size_t> expanded_error_details; // turn index whose raw error is expanded
     std::set<std::string> expanded_file_diffs;           // "<turn_idx>:<path>"
     std::map<std::string, std::string> file_diff_cache;  // "<turn_idx>:<path>" -> unified diff text
@@ -804,6 +797,13 @@ struct ChatCtx {
 float measure_work_log(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& t, float col_w, TurnLayout& L);
 void render_work_log(IRenderer& r, ChatCtx& ctx, TranscriptTurn& t, const TurnLayout& L, size_t turn_idx, Point origin,
                      float col_w, Rect view);
+// Last line of a running turn: shimmering "Thinking", or the call of the moment.
+void render_live_tail(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& t, const TurnLayout& L, Point origin,
+                      float col_w, Rect view);
+inline bool waiting_on_user(AppState& st) {
+    const auto rt = st.active_runtime();
+    return rt && (rt->pending_permission || rt->pending_question);
+}
 
 // selection.cpp
 void transcript_clear_selection(ChatCtx& ctx);

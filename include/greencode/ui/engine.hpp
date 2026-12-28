@@ -404,6 +404,7 @@ enum class IconId : uint16_t {
     SplitPane,
     Layout,        // composer side-panel toggle (Synara)
     CircleDashed,  // pending plan step
+    CircleCheck,   // finished plan step
     Stack,         // grouped tool calls
     Globe,
     CodeReview,

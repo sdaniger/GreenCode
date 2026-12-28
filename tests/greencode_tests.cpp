@@ -4548,7 +4548,7 @@ TEST(selection_selpoint_ordering_and_subrange) {
     // Lexicographic order matches visual order.
     ASSERT_TRUE(SelPoint(0, SelSection::User, 0, 5) < SelPoint(1, SelSection::Block, 2, 0));
     ASSERT_FALSE(SelPoint(1, SelSection::Block, 2, 0) < SelPoint(0, SelSection::User, 0, 5));
-    ASSERT_TRUE(SelPoint(0, SelSection::Thinking, 0, 0) < SelPoint(0, SelSection::Block, 0, 0));
+    ASSERT_TRUE(SelPoint(0, SelSection::User, 0, 0) < SelPoint(0, SelSection::Block, 0, 0));
     ASSERT_TRUE(SelPoint(0, SelSection::Block, 1, 0) < SelPoint(0, SelSection::Block, 2, 0));
 
     ui::AppState st(Config::defaults(), std::make_shared<SessionStore>(), nullptr);
@@ -4935,6 +4935,49 @@ TEST(shell_sidebar_thread_menu_pin_and_archive) {
     ASSERT_TRUE(state.sessions.empty());
 }
 
+TEST(work_log_live_call_moves_to_the_tail_line) {
+    auto call = [](const char* id, const char* tool, const char* what, bool running, bool error = false) {
+        ui::WorkLogEntry e;
+        e.id = id;
+        e.tool_name = tool;
+        e.summary = what;
+        e.running = running;
+        e.is_error = error;
+        return e;
+    };
+    ui::TranscriptTurn t;
+    t.kind = ui::TranscriptTurn::Kind::Assistant;
+    ASSERT_EQ(ui::chat::find_live_call(t, false), std::string::npos);
+    t.work_logs = {call("a", "read", "a.cpp", false), call("b", "read", "a.cpp", false),
+                   call("c", "bash", "make", true), call("d", "grep", "x", false)};
+    // The running call wins over a newer finished one, and leaves its group.
+    ASSERT_EQ(ui::chat::find_live_call(t, false), size_t{2});
+    ASSERT_EQ(ui::chat::entry_sentence(t.work_logs[2], false), std::string("Running make"));
+    Config cfg;
+    ui::AppState st(cfg, std::make_shared<SessionStore>(), nullptr);
+    ui::chat::ChatCtx ctx(st);
+    auto rows = ui::chat::build_rows(t, ctx, 2);
+    ASSERT_EQ(rows.size(), size_t{1});
+    ASSERT_EQ(rows[0].logs.size(), size_t{3});
+    // The same file read twice counts once.
+    ASSERT_EQ(ui::chat::group_sentence(t, rows[0], false), std::string("Read 1 file, searched once"));
+    // Between calls the tail reads "Thinking"; a failed newest call stays shown.
+    t.work_logs[2].running = false;
+    ASSERT_EQ(ui::chat::find_live_call(t, false), std::string::npos);
+    t.work_logs[3].is_error = true;
+    ASSERT_EQ(ui::chat::find_live_call(t, false), size_t{3});
+    // Reasoning ends a run, except for Codex, where it folds in.
+    ui::WorkLogEntry thought;
+    thought.note = thought.thinking = true;
+    thought.running = false;
+    t.work_logs.push_back(thought);
+    ASSERT_EQ(ui::chat::find_live_call(t, false), std::string::npos);
+    ASSERT_EQ(ui::chat::find_live_call(t, true), size_t{3});
+    // Reply text settles the run back into the log.
+    t.text = "Done.";
+    ASSERT_EQ(ui::chat::find_live_call(t, false), std::string::npos);
+}
+
 TEST(transcript_folds_narration_into_work_log) {
     TestHomeGuard home("gc_narration");
     auto store = std::make_shared<SessionStore>(2);
@@ -4949,10 +4992,10 @@ TEST(transcript_folds_narration_into_work_log) {
     };
     const std::vector<Message> msgs = {
         msg(Role::User, {Block::make_text("go")}, 1000),
-        msg(Role::Assistant, {Block::make_text("Reading a.\n"), Block::make_tool_use("t1", "read", Json::object())}, 2000),
+        msg(Role::Assistant, {Block::make_thinking("Look first."), Block::make_text("Reading a.\n"), Block::make_tool_use("t1", "read", Json::object())}, 2000),
         msg(Role::User, {Block::make_tool_result("t1", "alpha")}, 2000),
         // An ACP turn ends with its plan after the answer: the answer must stay the reply.
-        msg(Role::Assistant, {Block::make_text("Done: alpha"), Block::make_tool_use("p", "Plan", Json::object())}, 9000),
+        msg(Role::Assistant, {Block::make_text("Done: alpha"), Block::make_thinking("Close the plan."), Block::make_tool_use("p", "Plan", Json::object())}, 9000),
     };
     for (const Message& m : msgs) ASSERT_TRUE(store->append_message(meta.id, m).ok);
 
@@ -4965,11 +5008,15 @@ TEST(transcript_folds_narration_into_work_log) {
     ASSERT_EQ(rt->turns.size(), size_t{2});
     const ui::TranscriptTurn& t = rt->turns[1];
     ASSERT_EQ(t.text, std::string("Done: alpha"));
-    ASSERT_EQ(t.work_logs.size(), size_t{3});
-    ASSERT_TRUE(t.work_logs[0].note);
-    ASSERT_EQ(t.work_logs[0].summary, std::string("Reading a."));
-    ASSERT_EQ(t.work_logs[1].output, std::string("alpha"));
-    ASSERT_EQ(t.work_logs[2].tool_name, std::string("Plan"));
+    // Reasoning keeps its place in time and never becomes the reply.
+    ASSERT_EQ(t.work_logs.size(), size_t{5});
+    ASSERT_TRUE(t.work_logs[0].thinking);
+    ASSERT_EQ(t.work_logs[0].summary, std::string("Look first."));
+    ASSERT_TRUE(t.work_logs[1].note && !t.work_logs[1].thinking);
+    ASSERT_EQ(t.work_logs[1].summary, std::string("Reading a."));
+    ASSERT_EQ(t.work_logs[2].output, std::string("alpha"));
+    ASSERT_TRUE(t.work_logs[3].thinking);
+    ASSERT_EQ(t.work_logs[4].tool_name, std::string("Plan"));
     ASSERT_EQ(t.duration_ms, uint64_t{8000});
 }
 

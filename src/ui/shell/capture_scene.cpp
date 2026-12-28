@@ -257,6 +257,43 @@ void load_capture_scene(AppState& st, std::string_view scene) {
         }
         return;
     }
+    if (scene == "tools" || scene == "sent" || scene == "worked") {  // running, just sent, finished and opened
+        rt->turns = {ask, reply, ask};
+        rt->running = true;
+        if (scene == "sent") return;
+        auto call = [](const char* id, const char* tool, const char* what, bool run = false, bool bad = false) {
+            WorkLogEntry e;
+            e.id = id;
+            e.tool_name = tool;
+            e.summary = what;
+            e.running = run;
+            e.is_error = bad;
+            if (!run) e.output = "ok";
+            e.started_ms = unix_time_ms() - 19000;
+            return e;
+        };
+        TranscriptTurn busy;
+        busy.kind = TranscriptTurn::Kind::Assistant;
+        WorkLogEntry note = call("n1", "", "I found where the file is written. Next I will reproduce the crash.");
+        note.note = true;
+        WorkLogEntry thought = call("n2", "", "The save is not atomic: a crash between open and close leaves half a file.");
+        thought.note = thought.thinking = true;
+        WorkLogEntry steps = call("p1", "Plan", "");
+        steps.output = "[x] Find the cause\n[~] Fix the save path so that an interrupted write can never replace the last complete file\n[ ] Add a test";
+        busy.work_logs = {call("t1", "read", "src/core/session.cpp"), thought, steps, note,
+                          call("t2", "grep", "save("), call("t3", "read", "src/core/session.hpp"),
+                          call("t4", "bash", "make check", false, true),
+                          call("t5", "bash", "ctest --test-dir build", true)};
+        if (scene == "worked") {
+            busy.work_logs.back().running = false;
+            busy.work_logs_expanded = true;
+            busy.duration_ms = 171000;
+            busy.text = "Saves are atomic now.";
+            rt->running = false;
+        }
+        rt->turns.push_back(busy);
+        return;
+    }
     // "working": an approval is pending while two of three helpers still run.
     TranscriptTurn live;
     live.kind = TranscriptTurn::Kind::Assistant;

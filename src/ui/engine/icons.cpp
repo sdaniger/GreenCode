@@ -229,6 +229,10 @@ void draw_icon(IRenderer& renderer, IconId id, Rect bounds, Color color, float p
                          0.5f + std::cos(a1) * 0.34f, 0.5f + std::sin(a1) * 0.34f, 0.85f);
             }
             break;
+        case IconId::CircleCheck:
+            pen.arc(0.50f, 0.50f, 0.38f, 1.f, 0.85f);
+            pen.polyline({{0.33f, 0.51f}, {0.45f, 0.63f}, {0.67f, 0.38f}}, 0.85f);
+            break;
         case IconId::Stack:
             pen.polyline({{0.50f, 0.18f}, {0.84f, 0.36f}, {0.50f, 0.54f}, {0.16f, 0.36f}, {0.50f, 0.18f}}, 0.85f);
             pen.polyline({{0.16f, 0.52f}, {0.50f, 0.70f}, {0.84f, 0.52f}}, 0.85f);
