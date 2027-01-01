@@ -18089,3 +18089,303 @@ TEST(settings_redesigned_models_catalog_quick_thresholds_and_ja) {
 
     reset_settings_ui_state();
 }
+
+TEST(fontatlas_dynamic_growth_and_idle_shrink) {
+#ifdef __APPLE__
+    ui::FontAtlas atlas;
+    ASSERT_EQ(atlas.width(), 1024u);
+    ASSERT_EQ(atlas.height(), 512u);
+    ASSERT_EQ(atlas.color_width(), 0u);
+    ASSERT_EQ(atlas.color_height(), 0u);
+    const uint64_t initial_alpha_epoch = atlas.alpha_epoch();
+    const uint64_t initial_color_epoch = atlas.color_epoch();
+
+    atlas.set_gpu_upload_enabled(true);
+    atlas.set_raster_scale(2.f);
+    std::vector<ui::GlyphCmd> out;
+
+    // Emit an emoji to lazily initialize the compact color atlas (256x256).
+    atlas.shape_and_emit("\xF0\x9F\x98\x80", ui::Point{0.f, 0.f}, 14.f,
+                         ui::Color::rgba(1.f, 1.f, 1.f, 1.f), ui::FontStyle::Ui,
+                         ui::Rect{0.f, 0.f, 100.f, 100.f}, out);
+    ASSERT_TRUE(atlas.color_width() >= 256u);
+    ASSERT_TRUE(atlas.color_height() >= 256u);
+    ASSERT_TRUE(atlas.color_epoch() > initial_color_epoch);
+
+    std::vector<ui::FontAtlas::AtlasPatch> color_patches;
+    std::vector<uint8_t> color_bytes;
+    atlas.drain_color_uploads(color_patches, color_bytes);
+    ASSERT_FALSE(color_patches.empty());
+    ASSERT_FALSE(color_bytes.empty());
+
+    // Emit enough distinct CJK glyphs to grow alpha height beyond 1024.
+    auto encode_cp = [](uint32_t cp) {
+        std::string s;
+        s += static_cast<char>(0xE0 | (cp >> 12));
+        s += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        s += static_cast<char>(0x80 | (cp & 0x3F));
+        return s;
+    };
+    for (uint32_t cp = 0x4E00; cp < 0x4E00 + 1800 && atlas.height() <= 1024u; ++cp) {
+        out.clear();
+        atlas.shape_and_emit(encode_cp(cp), ui::Point{0.f, 0.f}, 14.f,
+                             ui::Color::rgba(1.f, 1.f, 1.f, 1.f), ui::FontStyle::Ui,
+                             ui::Rect{0.f, 0.f, 100.f, 100.f}, out);
+    }
+    ASSERT_TRUE(atlas.height() > 1024u);
+
+    // Idle release resets oversized alpha atlas and drops color atlas back to 0x0.
+    atlas.release_unused_memory();
+    ASSERT_EQ(atlas.width(), 1024u);
+    ASSERT_EQ(atlas.height(), 512u);
+    ASSERT_TRUE(atlas.alpha_epoch() > initial_alpha_epoch);
+    ASSERT_EQ(atlas.color_width(), 0u);
+    ASSERT_EQ(atlas.color_height(), 0u);
+#else
+    (void)0;
+#endif
+}
+
+TEST(session_store_byte_budget_and_uncached_load) {
+    TestHomeGuard home("gc_session_byte_budget");
+    SessionStore store(8, 12 * 1024);
+
+    auto make_session = [&](const std::string& title, size_t payload_bytes) {
+        SessionMeta meta = SessionMeta::create_new("/tmp/proj", "test-model");
+        meta.title = title;
+        store.save_meta(meta);
+        store.append_message(meta.id, Message::user(std::string(payload_bytes, 'x')));
+        return meta;
+    };
+
+    const SessionMeta s1 = make_session("one", 4 * 1024);
+    const SessionMeta s2 = make_session("two", 4 * 1024);
+    const SessionMeta s3 = make_session("three", 4 * 1024);
+    const SessionMeta huge = make_session("huge-needle", 20 * 1024);
+
+    // load_full_uncached must not populate the cache.
+    auto u1 = store.load_full_uncached(s1.id);
+    ASSERT_OK(u1);
+    ASSERT_EQ(store.cached_count(), 0u);
+
+    // Caching s1, s2, s3 must stay within the 12 KiB byte budget.
+    ASSERT_OK(store.load_full(s1.id));
+    ASSERT_OK(store.load_full(s2.id));
+    ASSERT_EQ(store.cached_count(), 2u);
+    ASSERT_TRUE(store.cached_bytes() <= 12 * 1024);
+    ASSERT_OK(store.load_full(s3.id));
+    ASSERT_TRUE(store.cached_bytes() <= 12 * 1024);
+    ASSERT_TRUE(store.cached_count() <= 2u);
+
+    // Entry larger than budget is returned but not cached.
+    auto h = store.load_full(huge.id);
+    ASSERT_OK(h);
+    ASSERT_TRUE(store.cached_bytes() <= 12 * 1024);
+
+    // search_threads streams JSONL without polluting the cache.
+    store.clear_cache();
+    ASSERT_EQ(store.cached_count(), 0u);
+    auto hits = search_threads(store, "huge-needle");
+    ASSERT_OK(hits);
+    ASSERT_EQ(hits.value().size(), 1u);
+    ASSERT_EQ(store.cached_count(), 0u);
+}
+
+TEST(worklog_output_truncation_preserves_plan) {
+    TestHomeGuard home("gc_worklog_trunc");
+    auto store = std::make_shared<SessionStore>(2);
+    SessionMeta meta = SessionMeta::create_new(home.dir, "test-model");
+    ASSERT_OK(store->save_meta(meta));
+    ASSERT_OK(store->append_message(meta.id, Message::user("run tools")));
+
+    Message assistant;
+    assistant.role = Role::Assistant;
+    Block tu_bash;
+    tu_bash.kind = Block::Kind::ToolUse;
+    tu_bash.id = "call_bash";
+    tu_bash.name = "bash";
+    tu_bash.input = Json::object();
+    tu_bash.input["command"] = "cat big.txt";
+    assistant.content.push_back(std::move(tu_bash));
+
+    Block tu_plan;
+    tu_plan.kind = Block::Kind::ToolUse;
+    tu_plan.id = "call_plan";
+    tu_plan.name = "Plan";
+    tu_plan.input = Json::object();
+    assistant.content.push_back(std::move(tu_plan));
+    ASSERT_OK(store->append_message(meta.id, assistant));
+
+    std::string long_utf8;
+    for (int i = 0; i < 1200; ++i) long_utf8 += "\xE3\x81\x82";  // 3600 bytes of 'あ'
+    std::string long_plan;
+    for (int i = 0; i < 120; ++i) long_plan += "[x] step " + std::to_string(i) + " detailed work item\n";
+
+    Message tool_res;
+    tool_res.role = Role::User;
+    Block tr_bash;
+    tr_bash.kind = Block::Kind::ToolResult;
+    tr_bash.tool_use_id = "call_bash";
+    tr_bash.text = long_utf8;
+    tool_res.content.push_back(std::move(tr_bash));
+
+    Block tr_plan;
+    tr_plan.kind = Block::Kind::ToolResult;
+    tr_plan.tool_use_id = "call_plan";
+    tr_plan.text = long_plan;
+    tool_res.content.push_back(std::move(tr_plan));
+    ASSERT_OK(store->append_message(meta.id, tool_res));
+
+    Config cfg = Config::defaults();
+    ui::AppState st(cfg, store, nullptr);
+    auto rt = st.ensure_runtime(meta.id);
+    ASSERT_TRUE(rt != nullptr);
+    ASSERT_EQ(store->cached_count(), 0u);  // ensure_runtime uses uncached load
+
+    bool saw_bash = false;
+    bool saw_plan = false;
+    for (const auto& t : rt->turns) {
+        for (const auto& w : t.work_logs) {
+            if (w.tool_name == "bash") {
+                saw_bash = true;
+                ASSERT_TRUE(w.output.size() <= 2052u);
+                ASSERT_TRUE(w.output.ends_with("\n..."));
+                // Verify cut did not leave a dangling UTF-8 lead/continuation byte before "\n...".
+                const size_t body = w.output.size() - 4;
+                ASSERT_EQ(body % 3u, 0u);
+            } else if (w.tool_name == "Plan") {
+                saw_plan = true;
+                ASSERT_EQ(w.output, long_plan);
+                ASSERT_EQ(ui::plan_steps(w).size(), 120u);
+            }
+        }
+    }
+    ASSERT_TRUE(saw_bash && saw_plan);
+}
+
+TEST(vt100_lazy_alt_screen_and_trimmed_scrollback) {
+    Vt100Screen screen(80, 4);
+    screen.feed_string("main-line\r\n");
+    screen.feed_string("\x1b[?1049h");  // enter alt screen
+    screen.feed_string("alt-line");
+    ASSERT_EQ(screen.cell(0, 0).ch, U'a');
+    screen.feed_string("\x1b[?1049l");  // exit alt screen
+    ASSERT_EQ(screen.cell(0, 0).ch, U'm');
+    ASSERT_EQ(screen.cell(1, 0).ch, U'a');
+
+    // Blank and short lines trim trailing default blank cells.
+    screen.reset();
+    screen.feed_string("\r\n\r\n\r\n\r\n");
+    ASSERT_TRUE(screen.scrollback_size() >= 1u);
+    ASSERT_EQ(screen.scrollback_line(0).size(), 1u);
+    screen.feed_string("abc\r\n\r\n\r\n\r\n");
+    ASSERT_EQ(screen.scrollback_line(screen.scrollback_size() - 1).size(), 3u);
+    ASSERT_EQ(screen.scrollback_line(screen.scrollback_size() - 1)[2].ch, U'c');
+}
+
+TEST(file_preview_hash_dirty_undo_roundtrip) {
+    TestHomeGuard home("gc_file_preview_hash");
+    const fs::path p = home.dir / "sample.txt";
+    {
+        std::ofstream out(p);
+        out << "alpha\nbeta\n";
+    }
+    ui::AppState st(Config::defaults(), std::make_shared<SessionStore>(2), nullptr);
+    ui::inspector::FilePreview fp(st);
+    MockUiRenderer r;
+    const ui::Rect bounds{0.f, 0.f, 400.f, 200.f};
+    fp.open_file(p);
+    fp.render(r, bounds);
+    ASSERT_FALSE(fp.dirty());
+    ui::InputEvent md;
+    md.type = ui::InputEvent::Type::MouseDown;
+    md.pos = {100.f, 10.f};
+    (void)fp.handle_event(md, bounds);
+    ui::InputEvent mu = md;
+    mu.type = ui::InputEvent::Type::MouseUp;
+    (void)fp.handle_event(mu, bounds);
+    ui::InputEvent ti;
+    ti.type = ui::InputEvent::Type::TextInput;
+    ti.text = "Z";
+    ASSERT_TRUE(fp.handle_event(ti, bounds));
+    ASSERT_TRUE(fp.dirty());
+    ui::InputEvent undo;
+    undo.type = ui::InputEvent::Type::KeyDown;
+    undo.key = ui::KeyCode::Char;
+    undo.codepoint = 'z';
+    undo.mods.cmd = true;
+    ASSERT_TRUE(fp.handle_event(undo, bounds));
+    ASSERT_FALSE(fp.dirty());
+    ASSERT_EQ(fp.text(), "alpha\nbeta\n");
+}
+
+TEST(fontatlas_shaped_line_cache_matches_uncached) {
+#ifdef __APPLE__
+    ui::FontAtlas atlas;
+    atlas.set_raster_scale(2.f);
+    const std::string sample = "Hello, \xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E! \xF0\x9F\x98\x80 123";
+    const ui::Rect clip{0.f, 0.f, 400.f, 100.f};
+    const ui::Color white = ui::Color::rgba(1.f, 1.f, 1.f, 1.f);
+
+    std::vector<ui::GlyphCmd> first;
+    std::vector<ui::GlyphCmd> cached;
+    std::vector<ui::GlyphCmd> after_release;
+
+    atlas.shape_and_emit(sample, ui::Point{10.f, 20.f}, 14.f, white, ui::FontStyle::Ui, clip, first);
+    atlas.shape_and_emit(sample, ui::Point{10.f, 20.f}, 14.f, white, ui::FontStyle::Ui, clip, cached);
+    ASSERT_FALSE(first.empty());
+    ASSERT_EQ(first.size(), cached.size());
+    for (size_t i = 0; i < first.size(); ++i) {
+        ASSERT_TRUE(std::fabs(first[i].x - cached[i].x) < 1e-4f);
+        ASSERT_TRUE(std::fabs(first[i].y - cached[i].y) < 1e-4f);
+        ASSERT_TRUE(std::fabs(first[i].w - cached[i].w) < 1e-4f);
+        ASSERT_TRUE(std::fabs(first[i].h - cached[i].h) < 1e-4f);
+        ASSERT_TRUE(std::fabs(first[i].u0 - cached[i].u0) < 1e-6f);
+        ASSERT_TRUE(std::fabs(first[i].v0 - cached[i].v0) < 1e-6f);
+        ASSERT_TRUE(std::fabs(first[i].u1 - cached[i].u1) < 1e-6f);
+        ASSERT_TRUE(std::fabs(first[i].v1 - cached[i].v1) < 1e-6f);
+    }
+
+    // Releasing idle memory clears the shape cache and color atlas; re-shaping produces identical output.
+    atlas.release_unused_memory();
+    atlas.shape_and_emit(sample, ui::Point{10.f, 20.f}, 14.f, white, ui::FontStyle::Ui, clip, after_release);
+    ASSERT_EQ(first.size(), after_release.size());
+    for (size_t i = 0; i < first.size(); ++i) {
+        ASSERT_TRUE(std::fabs(first[i].x - after_release[i].x) < 1e-4f);
+        ASSERT_TRUE(std::fabs(first[i].y - after_release[i].y) < 1e-4f);
+        ASSERT_TRUE(std::fabs(first[i].u0 - after_release[i].u0) < 1e-6f);
+        ASSERT_TRUE(std::fabs(first[i].v0 - after_release[i].v0) < 1e-6f);
+    }
+#else
+    (void)0;
+#endif
+}
+
+TEST(arena_renderer_caret_tick_separated_from_active_animation) {
+    ui::ArenaRenderer r({800.f, 600.f}, 2.f, ui::ThemeVariant::Dark);
+
+    r.begin_frame({800.f, 600.f});
+    ASSERT_FALSE(r.has_continuous_animation());
+    ASSERT_FALSE(r.has_active_continuous_animation());
+    ASSERT_FALSE(r.has_caret_animation());
+
+    (void)ui::caret_blink(r, 0.25f);
+    ASSERT_TRUE(r.has_caret_animation());
+    ASSERT_TRUE(r.has_continuous_animation());
+    ASSERT_FALSE(r.has_active_continuous_animation());
+
+    r.begin_frame({800.f, 600.f});
+    ASSERT_FALSE(r.has_caret_animation());
+    r.push_shimmer_text("Thinking", {10.f, 10.f}, 13.f,
+                        ui::Color::hex(0x666666), ui::Color::hex(0xffffff),
+                        30.f, 24.f, ui::FontStyle::UiMedium);
+    ASSERT_TRUE(r.has_active_continuous_animation());
+    ASSERT_TRUE(r.has_continuous_animation());
+    ASSERT_FALSE(r.has_caret_animation());
+
+    r.begin_frame({800.f, 600.f});
+    r.draw_icon(ui::IconId::Spinner, {10.f, 10.f, 14.f, 14.f}, ui::Color::hex(0xffffff), 0.1f);
+    ASSERT_TRUE(r.has_active_continuous_animation());
+    ASSERT_TRUE(r.has_continuous_animation());
+    ASSERT_FALSE(r.has_caret_animation());
+}

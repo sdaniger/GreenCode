@@ -66,8 +66,6 @@ uint32_t Vt100Cell::resolved_bg(uint32_t default_bg) const noexcept {
 Vt100Screen::Vt100Screen(int cols, int rows)
     : cols_(std::max(1, cols)), rows_(std::max(1, rows)), margin_bottom_(rows_ - 1) {
     screen_.resize(static_cast<size_t>(cols_) * rows_);
-    alt_screen_buf_.resize(static_cast<size_t>(cols_) * rows_);
-    scrollback_.reserve(kMaxScrollback);
 }
 
 void Vt100Screen::resize(int cols, int rows) {
@@ -94,7 +92,12 @@ void Vt100Screen::resize(int cols, int rows) {
         }
     }
     screen_ = std::move(new_screen);
-    alt_screen_buf_.assign(static_cast<size_t>(cols) * rows, Vt100Cell{});
+    if (alt_screen_) {
+        alt_screen_buf_.assign(static_cast<size_t>(cols) * rows, Vt100Cell{});
+    } else {
+        alt_screen_buf_.clear();
+        alt_screen_buf_.shrink_to_fit();
+    }
     cols_ = cols;
     rows_ = rows;
     margin_bottom_ = rows_ - 1;
@@ -135,6 +138,8 @@ void Vt100Screen::clear() {
 void Vt100Screen::reset() {
     clear();
     scrollback_.clear();
+    alt_screen_buf_.clear();
+    alt_screen_buf_.shrink_to_fit();
     pen_ = Vt100Cell{};
     saved_pen_ = Vt100Cell{};
     title_.clear();
@@ -155,9 +160,12 @@ void Vt100Screen::reset() {
 }
 
 void Vt100Screen::push_scrollback_line() {
-    std::vector<Vt100Cell> line(screen_.begin(), screen_.begin() + cols_);
+    const Vt100Cell blank{};
+    size_t keep = static_cast<size_t>(cols_);
+    while (keep > 1 && screen_[keep - 1] == blank) --keep;
+    std::vector<Vt100Cell> line(screen_.begin(), screen_.begin() + static_cast<std::ptrdiff_t>(keep));
     if (scrollback_.size() >= kMaxScrollback) {
-        scrollback_.erase(scrollback_.begin());
+        scrollback_.pop_front();
     }
     scrollback_.push_back(std::move(line));
 }
@@ -383,16 +391,22 @@ void Vt100Screen::set_alt_screen(bool enabled) {
     margin_top_ = 0;
     margin_bottom_ = rows_ - 1;
     if (enabled) {
-        // Save main screen into alt buffer swap.
-        alt_screen_buf_ = screen_;
-        Vt100Cell blank;
-        std::fill(screen_.begin(), screen_.end(), blank);
+        // Save main screen lazily into alt buffer.
+        alt_screen_buf_ = std::move(screen_);
+        screen_.assign(static_cast<size_t>(cols_) * rows_, Vt100Cell{});
         saved_x_ = cursor_x_;
         saved_y_ = cursor_y_;
         cursor_x_ = 0;
         cursor_y_ = 0;
     } else {
-        screen_ = alt_screen_buf_;
+        const size_t expected = static_cast<size_t>(cols_) * rows_;
+        if (alt_screen_buf_.size() == expected) {
+            screen_ = std::move(alt_screen_buf_);
+        } else {
+            screen_.assign(expected, Vt100Cell{});
+        }
+        alt_screen_buf_.clear();
+        alt_screen_buf_.shrink_to_fit();
         cursor_x_ = saved_x_;
         cursor_y_ = saved_y_;
     }

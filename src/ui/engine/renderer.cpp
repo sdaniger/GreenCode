@@ -128,6 +128,7 @@ void ArenaRenderer::begin_frame(Size viewport) {
     ++frame_counter_;
     has_active_transitions_ = false;
     continuous_animation_ = false;
+    caret_animation_ = false;
     if (animation_time_ <= 0.f || prev_anim_time_ <= 0.f) {
         dt_ = 0.f;
     } else {
@@ -177,6 +178,13 @@ void ArenaRenderer::set_theme_resolved(const Theme& resolved) {
 
 void ArenaRenderer::release_unused_memory() {
     arena_.shrink_to_fit_idle();
+    if (batches_.capacity() > 128) {
+        batches_.clear();
+        batches_.shrink_to_fit();
+    }
+    std::erase_if(anim_values_, [&](const auto& kv) {
+        return kv.second.last_frame + 120 < frame_counter_;
+    });
     atlas_.release_unused_memory();
 }
 

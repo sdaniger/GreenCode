@@ -104,7 +104,8 @@ struct FilePreview::Impl {
     };
     struct Buffer {
         std::vector<std::string> lines;  // split at '\n'; joins back losslessly
-        std::string disk;                // contents as last read or written
+        uint64_t disk_hash = 0;          // FNV-1a hash of contents as last read or written
+        size_t disk_size = 0;
         DiskStamp stamp;
         bool crlf = false;  // every line ends \r\n; mixed files keep '\r' in the text
         bool loaded = false;
@@ -120,6 +121,36 @@ struct FilePreview::Impl {
         std::vector<Edit> undo;
         std::vector<Edit> redo;
     };
+
+    static uint64_t fnv1a_bytes(std::string_view s) noexcept {
+        uint64_t h = 1469598103934665603ull;
+        for (unsigned char c : s) {
+            h ^= c;
+            h *= 1099511628211ull;
+        }
+        return h;
+    }
+
+    static std::pair<uint64_t, size_t> buffer_sig(const Buffer& buf) noexcept {
+        uint64_t h = 1469598103934665603ull;
+        size_t total = 0;
+        const std::string_view sep = buf.crlf ? "\r\n" : "\n";
+        for (size_t i = 0; i < buf.lines.size(); ++i) {
+            if (i > 0) {
+                for (unsigned char c : sep) {
+                    h ^= c;
+                    h *= 1099511628211ull;
+                }
+                total += sep.size();
+            }
+            for (unsigned char c : buf.lines[i]) {
+                h ^= c;
+                h *= 1099511628211ull;
+            }
+            total += buf.lines[i].size();
+        }
+        return {h, total};
+    }
 
     AppState& state;
     std::filesystem::path cwd;
@@ -185,7 +216,7 @@ struct FilePreview::Impl {
 
     std::string serialize() const {
         std::string out;
-        out.reserve(b.disk.size() + 64);
+        out.reserve(b.disk_size + 64);
         for (size_t i = 0; i < b.lines.size(); ++i) {
             if (i > 0) out += b.crlf ? "\r\n" : "\n";
             out += b.lines[i];
@@ -259,7 +290,8 @@ struct FilePreview::Impl {
         merge_typing = false;
         goal_x = -1.f;
         reveal = true;
-        set_dirty(serialize() != b.disk);
+        const auto sig = buffer_sig(b);
+        set_dirty(sig.first != b.disk_hash || sig.second != b.disk_size);
     }
 
     Pos step(Pos p, int dir, bool by_word) const {
@@ -341,7 +373,8 @@ struct FilePreview::Impl {
         if (b.crlf)
             for (size_t i = 0; i + 1 < b.lines.size(); ++i) b.lines[i].pop_back();
         for (const auto& l : b.lines) b.max_line_len = std::max(b.max_line_len, l.size());
-        b.disk = std::move(raw);
+        b.disk_hash = fnv1a_bytes(raw);
+        b.disk_size = raw.size();
         b.readable = true;
     }
 
@@ -422,7 +455,8 @@ bool FilePreview::save(bool overwrite) {
                               impl.file_path.filename().string(), true);
         return false;
     }
-    b.disk = std::move(out);
+    b.disk_hash = Impl::fnv1a_bytes(out);
+    b.disk_size = out.size();
     b.stamp = DiskStamp::of(impl.file_path);
     b.conflict = false;
     impl.merge_typing = false;

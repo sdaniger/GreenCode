@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -191,7 +192,7 @@ private:
 
     std::vector<Vt100Cell> screen_;
     std::vector<Vt100Cell> alt_screen_buf_;
-    std::vector<std::vector<Vt100Cell>> scrollback_;
+    std::deque<std::vector<Vt100Cell>> scrollback_;
     std::string title_;
 
     ParseState state_ = ParseState::Ground;
@@ -295,6 +296,7 @@ public:
 
     void set_cwd(const std::filesystem::path& cwd);
     void refresh();
+    void release_cached_data();
     bool has_selection() const;
     void select_file(std::string_view rel_path);
     void set_split_mode(bool split);

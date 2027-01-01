@@ -11,9 +11,8 @@ void FrameArena::reset_for_frame(Size viewport) {
     sprites.clear();
     clip_stack.clear();
 
-    if (quads.capacity() == 0) quads.reserve(1024);
-    if (glyphs.capacity() == 0) glyphs.reserve(4096);
-    if (sprites.capacity() == 0) sprites.reserve(64);
+    if (quads.capacity() == 0) quads.reserve(512);
+    if (glyphs.capacity() == 0) glyphs.reserve(2048);
     if (clip_stack.capacity() == 0) clip_stack.reserve(16);
 
     clip_stack.push_back({
@@ -26,10 +25,10 @@ void FrameArena::reset_for_frame(Size viewport) {
 
 void FrameArena::shrink_to_fit_idle() {
     // Idle-only pressure relief. Per-frame resets never shrink capacity.
-    if (quads.capacity() > 8192) quads.shrink_to_fit();
-    if (glyphs.capacity() > 32768) glyphs.shrink_to_fit();
-    if (sprites.capacity() > 4096) sprites.shrink_to_fit();
-    if (clip_stack.capacity() > 64) clip_stack.shrink_to_fit();
+    if (quads.capacity() > 1024) quads.shrink_to_fit();
+    if (glyphs.capacity() > 4096) glyphs.shrink_to_fit();
+    if (sprites.capacity() > 0) sprites.shrink_to_fit();
+    if (clip_stack.capacity() > 32) clip_stack.shrink_to_fit();
 }
 
 Rect FrameArena::current_clip() const noexcept {

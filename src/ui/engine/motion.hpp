@@ -25,7 +25,7 @@ inline float caret_blink_alpha(float time_seconds, float period = 1.06f) {
 }
 
 inline float caret_blink(IRenderer& r, float time_seconds, float period = 1.06f) {
-    r.request_animation_tick();
+    r.request_caret_tick();
     return caret_blink_alpha(time_seconds, period);
 }
 

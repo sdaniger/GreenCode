@@ -696,8 +696,8 @@ int main(int argc, char* argv[]) {
         cwd = canonical;
     }
 
-    // --- Session store (LRU-bounded to 6 transcripts) ---
-    auto store = std::make_shared<SessionStore>(6);
+    // --- Session store (LRU-bounded to 2 transcripts, 4 MiB) ---
+    auto store = std::make_shared<SessionStore>(2, 4 * 1024 * 1024);
 
     // --- Platform window ---
     WindowConfig win_cfg;
@@ -815,6 +815,7 @@ int main(int argc, char* argv[]) {
     }
 
     bool status_offered = false;
+    bool was_right_dock_open = false;
 
     // --- Wire up callbacks ---
 
@@ -872,6 +873,10 @@ int main(int argc, char* argv[]) {
                 }
                 inspector.render(r, layout->inspector_rect);
             }
+            if (was_right_dock_open && !state.right_dock_open) {
+                inspector.release_unused_memory();
+            }
+            was_right_dock_open = state.right_dock_open;
 
             // Chat overlays (model picker, access picker, @file/slash popups).
             if ((state.route == RouteKind::Home ||

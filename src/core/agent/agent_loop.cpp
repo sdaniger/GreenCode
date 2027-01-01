@@ -1084,7 +1084,6 @@ AgentSession::AgentSession(Config cfg, SessionMeta meta, std::shared_ptr<Session
     meta_.mode = initial_mode;
     cfg_.mode = initial_mode;
     perms_ = std::make_shared<PermissionEngine>(initial_mode);
-    tools_ = ToolRegistry::create_default(cfg_);
 }
 
 AgentSession::~AgentSession() {

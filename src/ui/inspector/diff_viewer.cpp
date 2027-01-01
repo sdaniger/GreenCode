@@ -246,7 +246,7 @@ struct DiffViewer::Impl {
         int deletions = 0;
         bool collapsed = false;
         std::vector<DiffLine> lines;
-        std::vector<SplitRow> split_rows;
+        mutable std::vector<SplitRow> split_rows;
         float top_y = 0.f;  // content-space Y
     };
 
@@ -340,6 +340,19 @@ struct DiffViewer::Impl {
         return nullptr;
     }
 
+    void ensure_split_rows(const FileCard& card) const {
+        if (card.split_rows.empty() && !card.lines.empty()) {
+            card.split_rows = build_split_rows(card.lines);
+        }
+    }
+
+    void clear_all_split_rows() {
+        for (auto& c : cards) {
+            c.split_rows.clear();
+            c.split_rows.shrink_to_fit();
+        }
+    }
+
     void do_refresh() {
         std::set<std::string> folded;
         for (const auto& c : cards)
@@ -373,7 +386,7 @@ struct DiffViewer::Impl {
             card.additions = add;
             card.deletions = del;
             card.lines = parse_unified_diff_lines(raw_diff);
-            card.split_rows = build_split_rows(card.lines);
+            if (split_mode) card.split_rows = build_split_rows(card.lines);
             card.collapsed = folded.count(path) != 0;
             cards.push_back(std::move(card));
         };
@@ -503,7 +516,12 @@ struct DiffViewer::Impl {
                 card->lines.erase(card->lines.begin() + static_cast<ptrdiff_t>(i));
                 card->lines.insert(card->lines.begin() + static_cast<ptrdiff_t>(i),
                                    expanded.begin(), expanded.end());
-                card->split_rows = build_split_rows(card->lines);
+                if (split_mode) {
+                    card->split_rows = build_split_rows(card->lines);
+                } else {
+                    card->split_rows.clear();
+                    card->split_rows.shrink_to_fit();
+                }
                 return;
             }
         }
@@ -552,6 +570,7 @@ struct DiffViewer::Impl {
             }
         };
         if (split_drawn) {
+            ensure_split_rows(*card);
             for (size_t i = lo; i <= hi && i < card->split_rows.size(); ++i) {
                 const SplitRow& row = card->split_rows[i];
                 if (row.old_line == 0 && row.new_line == 0) continue;  // hunk, meta, gap
@@ -691,7 +710,20 @@ void DiffViewer::select_file(std::string_view rel_path) {
     }
 }
 
-void DiffViewer::set_split_mode(bool split) { impl_->split_mode = split; }
+void DiffViewer::release_cached_data() {
+    impl_->clear_selection();
+    impl_->cards.clear();
+    impl_->cards.shrink_to_fit();
+    impl_->hunk_y_positions.clear();
+    impl_->hunk_y_positions.shrink_to_fit();
+    impl_->hit_open_files.clear();
+    impl_->hit_open_files.shrink_to_fit();
+}
+
+void DiffViewer::set_split_mode(bool split) {
+    impl_->split_mode = split;
+    if (!split) impl_->clear_all_split_rows();
+}
 bool DiffViewer::split_mode() const { return impl_->split_mode; }
 
 void DiffViewer::set_scope(DiffScope scope) {
@@ -726,8 +758,14 @@ void DiffViewer::expand_gap(std::string_view rel_path, int gap_start, int gap_co
 }
 
 const std::vector<SplitRow>& DiffViewer::split_rows_for_selected() const {
-    if (const auto* c = impl_->find_card(impl_->selected_file)) return c->split_rows;
-    if (!impl_->cards.empty()) return impl_->cards[0].split_rows;
+    if (const auto* c = impl_->find_card(impl_->selected_file)) {
+        impl_->ensure_split_rows(*c);
+        return c->split_rows;
+    }
+    if (!impl_->cards.empty()) {
+        impl_->ensure_split_rows(impl_->cards[0]);
+        return impl_->cards[0].split_rows;
+    }
     return impl_->empty_split;
 }
 
@@ -983,6 +1021,7 @@ void DiffViewer::render(IRenderer& r, Rect bounds) {
 
         if (!card.collapsed) {
             if (use_split) {
+                impl.ensure_split_rows(card);
                 const float half_w = cw * 0.5f;
                 for (size_t row_i = 0; row_i < card.split_rows.size(); ++row_i) {
                     const SplitRow& sr = card.split_rows[row_i];
@@ -1239,6 +1278,7 @@ bool DiffViewer::handle_event(const InputEvent& ev, Rect bounds) {
         }
         if (impl.hit_mode_toggle.contains(ev.pos)) {
             impl.split_mode = !impl.split_mode;
+            if (!impl.split_mode) impl.clear_all_split_rows();
             return true;
         }
         if (impl.hit_wide.contains(ev.pos)) {

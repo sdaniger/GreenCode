@@ -1,11 +1,13 @@
 #include "internal.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <map>
 #include <string>
+#include <unordered_map>
 #include <utility>
 
 #ifdef __APPLE__
@@ -279,21 +281,62 @@ bool is_apple_line_break(UniChar c) {
 
 struct FontAtlas::Impl {
     static constexpr uint32_t INITIAL_WIDTH = 1024;
-    static constexpr uint32_t ATLAS_HEIGHT = 4096;
+    static constexpr uint32_t INITIAL_HEIGHT = 512;
     static constexpr uint32_t MAX_WIDTH = 4096;
+    static constexpr uint32_t MAX_HEIGHT = 4096;
+    static constexpr uint32_t INITIAL_COLOR_SIZE = 256;
+    static constexpr size_t kMeasureCacheSize = 512;
+    static constexpr size_t kMeasureCacheMaxBytes = 128;
 #ifdef __APPLE__
     static constexpr int SCRATCH_SIZE = 128;
 #endif
 
     uint32_t atlas_width = INITIAL_WIDTH;
-    uint32_t atlas_height = ATLAS_HEIGHT;
-    std::vector<uint8_t> pixels = std::vector<uint8_t>(INITIAL_WIDTH * ATLAS_HEIGHT, 0);
+    uint32_t atlas_height = INITIAL_HEIGHT;
     uint64_t atlas_version = 1;
+    uint64_t alpha_epoch = 1;
     float scale = 1.f;
-    bool expanded = false;
+    bool gpu_upload_enabled = false;
     uint32_t shelf_x = 0;
     uint32_t shelf_y = 0;
     uint32_t shelf_height = 0;
+    std::vector<FontAtlas::AtlasPatch> pending_alpha_patches;
+    std::vector<uint8_t> pending_alpha_bytes;
+
+    struct MeasureSlot {
+        uint64_t hash = 0;
+        uint32_t style = 0;
+        uint32_t size_q = 0;
+        std::string text;
+        float width = 0.f;
+        bool used = false;
+    };
+    std::array<MeasureSlot, kMeasureCacheSize> measure_cache_{};
+    std::unordered_map<uint64_t, float> line_height_cache_;
+
+    static uint64_t measure_hash(uint32_t style, uint32_t size_q, std::string_view text) noexcept {
+        uint64_t h = 1469598103934665603ull;
+        auto mix = [&](uint32_t v) {
+            h ^= v;
+            h *= 1099511628211ull;
+        };
+        mix(style);
+        mix(size_q);
+        for (unsigned char c : text) {
+            h ^= c;
+            h *= 1099511628211ull;
+        }
+        return h;
+    }
+
+    // Dynamic RGBA emoji atlas (0x0 until first color glyph).
+    uint32_t color_width = 0;
+    uint32_t color_height = 0;
+    uint64_t color_version = 0;
+    uint64_t color_epoch = 0;
+    uint32_t color_x = 0, color_y = 0, color_row = 0;
+    std::vector<FontAtlas::AtlasPatch> pending_color_patches;
+    std::vector<uint8_t> pending_color_bytes;
 
 #ifdef __APPLE__
     struct GlyphKey {
@@ -302,12 +345,52 @@ struct FontAtlas::Impl {
         uint32_t size_quarter_px = 0;
         uint32_t subpixel = 0;  // quarter device pixels to the right
 
-        bool operator<(const GlyphKey& other) const noexcept {
-            if (font_id != other.font_id) return font_id < other.font_id;
-            if (glyph != other.glyph) return glyph < other.glyph;
-            if (size_quarter_px != other.size_quarter_px) return size_quarter_px < other.size_quarter_px;
-            return subpixel < other.subpixel;
+        bool operator==(const GlyphKey& other) const noexcept {
+            return font_id == other.font_id && glyph == other.glyph &&
+                   size_quarter_px == other.size_quarter_px && subpixel == other.subpixel;
         }
+    };
+
+    struct GlyphKeyHash {
+        size_t operator()(const GlyphKey& k) const noexcept {
+            uint64_t h = 1469598103934665603ull;
+            auto mix = [&](uint64_t v) {
+                h ^= v;
+                h *= 1099511628211ull;
+            };
+            mix(k.font_id);
+            mix(k.glyph);
+            mix(k.size_quarter_px);
+            mix(k.subpixel);
+            return static_cast<size_t>(h);
+        }
+    };
+
+    static constexpr size_t kShapeCacheSets = 512;
+    static constexpr size_t kShapeCacheMaxBytes = 256;
+
+    struct ShapedGlyph {
+        uint32_t font_id = 0;
+        float run_font_size = 0.f;
+        CGGlyph glyph = 0;
+        float pos_x = 0.f;
+        float pos_y = 0.f;
+        bool full_width = false;
+    };
+
+    struct ShapedLine {
+        uint64_t hash = 0;
+        uint32_t style = 0;
+        uint32_t size_q = 0;
+        std::string text;
+        float ascent = 0.f;
+        std::vector<ShapedGlyph> glyphs;
+        bool used = false;
+    };
+
+    struct ShapeSet {
+        ShapedLine ways[2];
+        uint8_t next_victim = 0;
     };
 
     struct GlyphEntry {
@@ -321,17 +404,15 @@ struct FontAtlas::Impl {
     };
 
     CTFontDescriptorRef mono_descriptor = nullptr;
-    // Emoji keep their own colors in a second, RGBA atlas.
-    std::vector<uint8_t> color_pixels;
-    uint64_t color_version = 0;
-    uint32_t color_x = 0, color_y = 0, color_row = 0;
     CGColorSpaceRef gray_color_space = nullptr;
     CGContextRef scratch_context = nullptr;
     std::vector<uint8_t> scratch_pixels = std::vector<uint8_t>(SCRATCH_SIZE * SCRATCH_SIZE, 0);
     std::map<uint64_t, CTFontRef> font_cache;
     std::vector<CTFontRef> identified_fonts;
-    std::map<GlyphKey, GlyphEntry> glyph_cache;
+    std::unordered_map<GlyphKey, GlyphEntry, GlyphKeyHash> glyph_cache;
     std::map<std::pair<std::string, uint32_t>, GlyphEntry> icon_cache;  // w == 0: no such icon
+    std::array<ShapeSet, kShapeCacheSets> shape_cache_{};
+    ShapedLine shape_scratch_;
     std::vector<CGGlyph> glyph_buffer;
     std::vector<CGPoint> position_buffer;
     std::vector<CFIndex> string_index_buffer;
@@ -508,29 +589,73 @@ struct FontAtlas::Impl {
         return static_cast<uint32_t>(identified_fonts.size() - 1);
     }
 
-    bool expand_atlas() {
-        if (expanded || atlas_width != INITIAL_WIDTH) return false;
-        const uint32_t old_width = atlas_width;
-        const uint32_t new_width = MAX_WIDTH;
-        pixels.resize(static_cast<size_t>(new_width) * atlas_height, 0);
-        // resize() preserves the old tightly packed rows at the start. Move
-        // bottom-up so the wider destination stride cannot overwrite a source.
-        for (size_t y = atlas_height - 1; y > 0; --y) {
-            std::memmove(
-                pixels.data() + y * new_width,
-                pixels.data() + y * old_width,
-                old_width);
+    void stage_alpha_patch(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                           const uint8_t* src, size_t src_stride) {
+        if (!gpu_upload_enabled || w == 0 || h == 0) return;
+        const auto offset = static_cast<uint32_t>(pending_alpha_bytes.size());
+        const size_t nbytes = static_cast<size_t>(w) * h;
+        pending_alpha_bytes.resize(pending_alpha_bytes.size() + nbytes);
+        uint8_t* dst = pending_alpha_bytes.data() + offset;
+        for (uint32_t row = 0; row < h; ++row) {
+            std::memcpy(dst + static_cast<size_t>(row) * w,
+                        src + static_cast<size_t>(row) * src_stride, w);
         }
-        atlas_width = new_width;
-        expanded = true;
+        pending_alpha_patches.push_back({x, y, w, h, offset});
+    }
+
+    void stage_color_patch(uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t* rgba) {
+        if (!gpu_upload_enabled || w == 0 || h == 0) return;
+        const auto offset = static_cast<uint32_t>(pending_color_bytes.size());
+        const size_t nbytes = static_cast<size_t>(w) * h * 4;
+        pending_color_bytes.insert(pending_color_bytes.end(), rgba, rgba + nbytes);
+        pending_color_patches.push_back({x, y, w, h, offset});
+    }
+
+    bool expand_atlas() {
+        if (atlas_height < MAX_HEIGHT) {
+            atlas_height = std::min(MAX_HEIGHT, atlas_height * 2);
+            ++atlas_version;
+            return true;
+        }
+        if (atlas_width < MAX_WIDTH) {
+            atlas_width = std::min(MAX_WIDTH, atlas_width * 2);
+            ++atlas_version;
+            return true;
+        }
+        return false;
+    }
+
+    void reset_alpha_atlas(uint32_t new_w, uint32_t new_h) {
+        std::erase_if(glyph_cache, [](const auto& g) { return !g.second.color; });
+        icon_cache.clear();
+        pending_alpha_patches.clear();
+        pending_alpha_bytes.clear();
+        atlas_width = new_w;
+        atlas_height = new_h;
+        shelf_x = 0;
+        shelf_y = 0;
+        shelf_height = 0;
+        ++alpha_epoch;
         ++atlas_version;
-        return true;
+    }
+
+    void reset_color_atlas() {
+        std::erase_if(glyph_cache, [](const auto& g) { return g.second.color; });
+        pending_color_patches.clear();
+        pending_color_bytes.clear();
+        color_width = 0;
+        color_height = 0;
+        color_x = 0;
+        color_y = 0;
+        color_row = 0;
+        ++color_epoch;
+        ++color_version;
     }
 
     bool allocate_glyph(uint32_t w, uint32_t h, uint32_t& out_x, uint32_t& out_y) {
         const uint32_t packed_w = w + 2;
         const uint32_t packed_h = h + 2;
-        for (int attempt = 0; attempt < 3; ++attempt) {
+        for (int attempt = 0; attempt < 8; ++attempt) {
             uint32_t x = shelf_x;
             uint32_t y = shelf_y;
             uint32_t row_height = shelf_height;
@@ -547,24 +672,10 @@ struct FontAtlas::Impl {
                 shelf_height = std::max(row_height, packed_h);
                 return true;
             }
-            if (attempt == 0 && expand_atlas()) continue;
-            if (attempt <= 1) {
-                // Atlas is full and cannot grow further (or is still full after
-                // growing): reset so active glyphs re-rasterize. Must also run
-                // when attempt == 0 and expansion is exhausted — otherwise the
-                // loop breaks here and every later glyph fails forever.
-                // icon_cache holds atlas coordinates too, so it must be dropped
-                // alongside glyph_cache or icons keep sampling stale texels.
-                std::erase_if(glyph_cache, [](const auto& g) { return !g.second.color; });
-                icon_cache.clear();
-                std::fill(pixels.begin(), pixels.end(), uint8_t{0});
-                shelf_x = 0;
-                shelf_y = 0;
-                shelf_height = 0;
-                ++atlas_version;
-                continue;
-            }
-            break;
+            if (expand_atlas()) continue;
+            // Atlas is at max dimensions and still full: reset so active glyphs re-rasterize.
+            // icon_cache holds atlas coordinates too, so it is dropped inside reset_alpha_atlas().
+            reset_alpha_atlas(atlas_width, atlas_height);
         }
         return false;
     }
@@ -622,52 +733,220 @@ struct FontAtlas::Impl {
         if (!allocate_glyph(entry.w, entry.h, entry.x, entry.y)) return false;
         // The raw rows of a CGBitmapContext run top to bottom; the glyph sits in
         // the lower left corner of the scratch bitmap.
-        for (int row = 0; row < h; ++row) {
-            std::memcpy(pixels.data() + (static_cast<size_t>(entry.y) + row) * atlas_width + entry.x,
-                        scratch_pixels.data() + static_cast<size_t>(SCRATCH_SIZE - h + row) * SCRATCH_SIZE, w);
-        }
+        stage_alpha_patch(entry.x, entry.y, entry.w, entry.h,
+                          scratch_pixels.data() + static_cast<size_t>(SCRATCH_SIZE - h) * SCRATCH_SIZE,
+                          SCRATCH_SIZE);
         ++atlas_version;
         return true;
     }
 
     bool store_color(const std::vector<uint8_t>& rgba, GlyphEntry& entry) {
-        constexpr uint32_t side = FontAtlas::COLOR_SIZE;
-        if (color_x + entry.w + 1 > side) {
-            color_x = 0;
-            color_y += color_row;
-            color_row = 0;
-        }
-        if (color_pixels.empty() || color_y + entry.h + 1 > side) {
-            color_pixels.assign(static_cast<size_t>(side) * side * 4, 0);
-            std::erase_if(glyph_cache, [](const auto& g) { return g.second.color; });
+        const uint32_t packed_w = entry.w + 2;
+        const uint32_t packed_h = entry.h + 2;
+        if (color_width == 0 || color_height == 0) {
+            uint32_t init = INITIAL_COLOR_SIZE;
+            while (init < FontAtlas::MAX_COLOR_SIZE && (packed_w > init || packed_h > init)) {
+                init = std::min(FontAtlas::MAX_COLOR_SIZE, init * 2);
+            }
+            color_width = init;
+            color_height = init;
             color_x = color_y = color_row = 0;
+            ++color_epoch;
+            ++color_version;
         }
-        entry.x = color_x;
-        entry.y = color_y;
-        for (uint32_t row = 0; row < entry.h; ++row) {
-            std::memcpy(color_pixels.data() + ((static_cast<size_t>(entry.y) + row) * side + entry.x) * 4,
-                        rgba.data() + static_cast<size_t>(row) * entry.w * 4, entry.w * 4);
+        for (int attempt = 0; attempt < 5; ++attempt) {
+            uint32_t x = color_x;
+            uint32_t y = color_y;
+            uint32_t row_h = color_row;
+            if (x + packed_w > color_width) {
+                x = 0;
+                y += row_h;
+                row_h = 0;
+            }
+            if (y + packed_h <= color_height && x + packed_w <= color_width) {
+                entry.x = x + 1;
+                entry.y = y + 1;
+                color_x = x + packed_w;
+                color_y = y;
+                color_row = std::max(row_h, packed_h);
+                stage_color_patch(entry.x, entry.y, entry.w, entry.h, rgba.data());
+                ++color_version;
+                return true;
+            }
+            if (color_width < FontAtlas::MAX_COLOR_SIZE) {
+                const uint32_t next = std::min(FontAtlas::MAX_COLOR_SIZE, color_width * 2);
+                color_width = next;
+                color_height = next;
+                ++color_version;
+                continue;
+            }
+            // Already at MAX_COLOR_SIZE: reset epoch so Metal allocates a fresh clean texture.
+            const uint32_t keep = color_width;
+            reset_color_atlas();
+            color_width = keep;
+            color_height = keep;
         }
-        color_x += entry.w + 1;
-        color_row = std::max(color_row, entry.h + 1);
-        ++color_version;
-        return true;
+        return false;
     }
 
-    bool glyph_for(CTFontRef font, CGGlyph glyph, uint32_t subpixel, GlyphEntry& entry) {
+    static void rescale_alpha_uvs(std::vector<GlyphCmd>& out, uint32_t old_w, uint32_t old_h,
+                                  uint32_t new_w, uint32_t new_h) noexcept {
+        if ((old_w == new_w && old_h == new_h) || new_w == 0 || new_h == 0) return;
+        const float su = static_cast<float>(old_w) / static_cast<float>(new_w);
+        const float sv = static_cast<float>(old_h) / static_cast<float>(new_h);
+        for (GlyphCmd& cmd : out) {
+            if (cmd.u0 < 2.f) {
+                cmd.u0 *= su;
+                cmd.u1 *= su;
+                cmd.v0 *= sv;
+                cmd.v1 *= sv;
+            }
+        }
+    }
+
+    static void rescale_color_uvs(std::vector<GlyphCmd>& out, uint32_t old_w, uint32_t old_h,
+                                  uint32_t new_w, uint32_t new_h) noexcept {
+        if (old_w == 0 || old_h == 0 || (old_w == new_w && old_h == new_h) || new_w == 0 ||
+            new_h == 0) {
+            return;
+        }
+        const float su = static_cast<float>(old_w) / static_cast<float>(new_w);
+        const float sv = static_cast<float>(old_h) / static_cast<float>(new_h);
+        for (GlyphCmd& cmd : out) {
+            if (cmd.u0 >= 2.f) {
+                cmd.u0 = 2.f + (cmd.u0 - 2.f) * su;
+                cmd.u1 = 2.f + (cmd.u1 - 2.f) * su;
+                cmd.v0 *= sv;
+                cmd.v1 *= sv;
+            }
+        }
+    }
+
+    bool glyph_for_id(uint32_t font_id, float run_font_size, CGGlyph glyph, uint32_t subpixel,
+                      GlyphEntry& entry) {
         const GlyphKey key = {
-            identify_font(font),
+            font_id,
             glyph,
-            static_cast<uint32_t>(std::lround(CTFontGetSize(font) * scale * 4.f)),
+            static_cast<uint32_t>(std::lround(run_font_size * scale * 4.f)),
             subpixel,
         };
         if (auto it = glyph_cache.find(key); it != glyph_cache.end()) {
             entry = it->second;
             return true;
         }
-        if (!rasterize_glyph(font, key, entry)) return false;
+        if (font_id >= identified_fonts.size()) return false;
+        if (!rasterize_glyph(identified_fonts[font_id], key, entry)) return false;
         glyph_cache.emplace(key, entry);
         return true;
+    }
+
+    bool glyph_for(CTFontRef font, CGGlyph glyph, uint32_t subpixel, GlyphEntry& entry) {
+        return glyph_for_id(identify_font(font), static_cast<float>(CTFontGetSize(font)), glyph,
+                            subpixel, entry);
+    }
+
+    void shape_line_into(std::string_view utf8, FontStyle style, float size_px, ShapedLine& dst) {
+        dst.glyphs.clear();
+        dst.ascent = 0.f;
+        CTFontRef base_font = font_for(style, size_px);
+        CTLineRef line = base_font ? create_line(utf8, base_font) : nullptr;
+        if (!line) return;
+
+        dst.ascent = static_cast<float>(CTFontGetAscent(base_font));
+        CFArrayRef runs = CTLineGetGlyphRuns(line);
+        const CFIndex run_count = runs ? CFArrayGetCount(runs) : 0;
+        const CFIndex total = CTLineGetGlyphCount(line);
+        if (total > 0) dst.glyphs.reserve(static_cast<size_t>(total));
+
+        for (CFIndex run_index = 0; run_index < run_count; ++run_index) {
+            auto run = static_cast<CTRunRef>(CFArrayGetValueAtIndex(runs, run_index));
+            const CFIndex count = CTRunGetGlyphCount(run);
+            if (count <= 0) continue;
+            glyph_buffer.resize(static_cast<size_t>(count));
+            position_buffer.resize(static_cast<size_t>(count));
+            advance_buffer.resize(static_cast<size_t>(count));
+            const CFRange range = CFRangeMake(0, count);
+            CTRunGetGlyphs(run, range, glyph_buffer.data());
+            CTRunGetPositions(run, range, position_buffer.data());
+
+            CTFontRef run_font = base_font;
+            CFDictionaryRef attributes = CTRunGetAttributes(run);
+            if (attributes) {
+                const void* value = CFDictionaryGetValue(attributes, kCTFontAttributeName);
+                if (value) run_font = static_cast<CTFontRef>(value);
+            }
+            CTFontGetAdvancesForGlyphs(run_font, kCTFontOrientationDefault,
+                                       glyph_buffer.data(), advance_buffer.data(), count);
+            const uint32_t font_id = identify_font(run_font);
+            const float run_size = static_cast<float>(CTFontGetSize(run_font));
+            const double full_width_threshold = static_cast<double>(run_size) * 0.95;
+
+            for (CFIndex i = 0; i < count; ++i) {
+                const size_t idx = static_cast<size_t>(i);
+                dst.glyphs.push_back(ShapedGlyph{
+                    font_id,
+                    run_size,
+                    glyph_buffer[idx],
+                    static_cast<float>(position_buffer[idx].x),
+                    static_cast<float>(position_buffer[idx].y),
+                    advance_buffer[idx].width >= full_width_threshold,
+                });
+            }
+        }
+        CFRelease(line);
+    }
+
+    void emit_shaped_line(const ShapedLine& line, Point pos, Color color, Rect clip,
+                          std::vector<GlyphCmd>& out) {
+        if (line.glyphs.empty()) return;
+        // Whole device pixels, and the same baseline whatever fallback fonts a piece
+        // of the line needs: neighbors stay level and the glyphs stay sharp.
+        const float baseline = std::round(pos.y * scale + line.ascent * scale);
+        out.reserve(out.size() + line.glyphs.size());
+
+        for (const ShapedGlyph& g : line.glyphs) {
+            // Full-width glyphs sit on whole pixels, or kanji would fill the atlas four times over.
+            const float steps = g.full_width ? 1.f : 4.f;
+            const float x = std::round((pos.x + g.pos_x) * scale * steps) / steps;
+            const float left = std::floor(x);
+            GlyphEntry entry;
+            const uint32_t prev_aw = atlas_width;
+            const uint32_t prev_ah = atlas_height;
+            const uint64_t prev_a_epoch = alpha_epoch;
+            const uint32_t prev_cw = color_width;
+            const uint32_t prev_ch = color_height;
+            const uint64_t prev_c_epoch = color_epoch;
+            if (!glyph_for_id(g.font_id, g.run_font_size, g.glyph,
+                              static_cast<uint32_t>((x - left) * 4.f), entry)) {
+                continue;
+            }
+            if (alpha_epoch == prev_a_epoch) {
+                rescale_alpha_uvs(out, prev_aw, prev_ah, atlas_width, atlas_height);
+            }
+            if (color_epoch == prev_c_epoch) {
+                rescale_color_uvs(out, prev_cw, prev_ch, color_width, color_height);
+            }
+            const float aw = entry.color ? static_cast<float>(color_width)
+                                         : static_cast<float>(atlas_width);
+            const float ah = entry.color ? static_cast<float>(color_height)
+                                         : static_cast<float>(atlas_height);
+            const float page = entry.color ? 2.f : 0.f;  // the shader reads u >= 2 from the color atlas
+            GlyphCmd command{};
+            command.x = (left + entry.offset_x) / scale;
+            command.y = (baseline + std::round(-g.pos_y * scale) + entry.offset_y) / scale;
+            command.w = static_cast<float>(entry.w) / scale;
+            command.h = static_cast<float>(entry.h) / scale;
+            command.u0 = page + static_cast<float>(entry.x) / aw;
+            command.v0 = static_cast<float>(entry.y) / ah;
+            command.u1 = page + static_cast<float>(entry.x + entry.w) / aw;
+            command.v1 = static_cast<float>(entry.y + entry.h) / ah;
+            command.clip_x = clip.x;
+            command.clip_y = clip.y;
+            command.clip_w = clip.w;
+            command.clip_h = clip.h;
+            command.color = color;
+            out.push_back(command);
+        }
     }
 #endif
 };
@@ -684,28 +963,16 @@ float FontAtlas::raster_scale() const noexcept {
     return impl_->scale;
 }
 
+void FontAtlas::set_gpu_upload_enabled(bool enabled) noexcept {
+    impl_->gpu_upload_enabled = enabled;
+}
+
 uint64_t FontAtlas::version() const noexcept {
     return impl_->atlas_version;
 }
 
-const uint8_t* FontAtlas::data() const noexcept {
-    return impl_->pixels.data();
-}
-
-const uint8_t* FontAtlas::color_data() const noexcept {
-#ifdef __APPLE__
-    return impl_->color_pixels.data();
-#else
-    return nullptr;
-#endif
-}
-
-uint64_t FontAtlas::color_version() const noexcept {
-#ifdef __APPLE__
-    return impl_->color_version;
-#else
-    return 0;
-#endif
+uint64_t FontAtlas::alpha_epoch() const noexcept {
+    return impl_->alpha_epoch;
 }
 
 uint32_t FontAtlas::width() const noexcept {
@@ -716,15 +983,82 @@ uint32_t FontAtlas::height() const noexcept {
     return impl_->atlas_height;
 }
 
+void FontAtlas::drain_alpha_uploads(std::vector<AtlasPatch>& patches, std::vector<uint8_t>& bytes) {
+    patches.clear();
+    bytes.clear();
+    patches.swap(impl_->pending_alpha_patches);
+    bytes.swap(impl_->pending_alpha_bytes);
+}
+
+uint32_t FontAtlas::color_width() const noexcept {
+    return impl_->color_width;
+}
+
+uint32_t FontAtlas::color_height() const noexcept {
+    return impl_->color_height;
+}
+
+uint64_t FontAtlas::color_version() const noexcept {
+    return impl_->color_version;
+}
+
+uint64_t FontAtlas::color_epoch() const noexcept {
+    return impl_->color_epoch;
+}
+
+void FontAtlas::drain_color_uploads(std::vector<AtlasPatch>& patches, std::vector<uint8_t>& bytes) {
+    patches.clear();
+    bytes.clear();
+    patches.swap(impl_->pending_color_patches);
+    bytes.swap(impl_->pending_color_bytes);
+}
+
 void FontAtlas::release_unused_memory() {
 #ifdef __APPLE__
-    if (impl_->glyph_buffer.capacity() > 4096) impl_->glyph_buffer.shrink_to_fit();
-    if (impl_->position_buffer.capacity() > 4096) impl_->position_buffer.shrink_to_fit();
-    if (impl_->string_index_buffer.capacity() > 4096) {
+    if (impl_->glyph_buffer.capacity() > 512) impl_->glyph_buffer.shrink_to_fit();
+    if (impl_->position_buffer.capacity() > 512) impl_->position_buffer.shrink_to_fit();
+    if (impl_->string_index_buffer.capacity() > 512) {
         impl_->string_index_buffer.shrink_to_fit();
     }
-    if (impl_->advance_buffer.capacity() > 4096) impl_->advance_buffer.shrink_to_fit();
+    if (impl_->advance_buffer.capacity() > 512) impl_->advance_buffer.shrink_to_fit();
 #endif
+    for (auto& slot : impl_->measure_cache_) {
+        if (slot.used) {
+            slot.used = false;
+            slot.text = {};
+        }
+    }
+#ifdef __APPLE__
+    for (auto& set : impl_->shape_cache_) {
+        for (auto& way : set.ways) {
+            if (way.used) {
+                way.used = false;
+                way.text = {};
+                way.glyphs = {};
+            }
+        }
+        set.next_victim = 0;
+    }
+    impl_->shape_scratch_.used = false;
+    impl_->shape_scratch_.text = {};
+    impl_->shape_scratch_.glyphs = {};
+#endif
+    if (impl_->atlas_width > Impl::INITIAL_WIDTH || impl_->atlas_height > 1024) {
+        impl_->reset_alpha_atlas(Impl::INITIAL_WIDTH, Impl::INITIAL_HEIGHT);
+        impl_->pending_alpha_patches.shrink_to_fit();
+        impl_->pending_alpha_bytes.shrink_to_fit();
+    } else if (impl_->pending_alpha_bytes.empty() && impl_->pending_alpha_bytes.capacity() > 4096) {
+        impl_->pending_alpha_patches.shrink_to_fit();
+        impl_->pending_alpha_bytes.shrink_to_fit();
+    }
+    if (impl_->color_width > 0 || impl_->color_height > 0) {
+        impl_->reset_color_atlas();
+        impl_->pending_color_patches.shrink_to_fit();
+        impl_->pending_color_bytes.shrink_to_fit();
+    } else if (impl_->pending_color_bytes.empty() && impl_->pending_color_bytes.capacity() > 4096) {
+        impl_->pending_color_patches.shrink_to_fit();
+        impl_->pending_color_bytes.shrink_to_fit();
+    }
 }
 
 bool FontAtlas::emit_icon(
@@ -744,14 +1078,15 @@ bool FontAtlas::emit_icon(
         Impl::GlyphEntry entry;
         std::vector<uint8_t> alpha;
         if (rasterize_harness_icon(name, px, px, alpha)) {
+            const uint32_t prev_aw = impl_->atlas_width;
+            const uint32_t prev_ah = impl_->atlas_height;
+            const uint64_t prev_epoch = impl_->alpha_epoch;
             // A full atlas is not cached as missing: it may only be full for now.
             if (!impl_->allocate_glyph(px, px, entry.x, entry.y)) return false;
-            for (uint32_t row = 0; row < px; ++row) {
-                std::memcpy(
-                    impl_->pixels.data() + (static_cast<size_t>(entry.y) + row) * impl_->atlas_width + entry.x,
-                    alpha.data() + static_cast<size_t>(row) * px,
-                    px);
+            if (impl_->alpha_epoch == prev_epoch) {
+                Impl::rescale_alpha_uvs(out, prev_aw, prev_ah, impl_->atlas_width, impl_->atlas_height);
             }
+            impl_->stage_alpha_patch(entry.x, entry.y, px, px, alpha.data(), px);
             entry.w = entry.h = px;
             ++impl_->atlas_version;
         }
@@ -792,67 +1127,34 @@ void FontAtlas::shape_and_emit(
     std::vector<GlyphCmd>& out) {
     if (utf8.empty() || size_px <= 0.f || color.a <= 0.f || clip.empty()) return;
 #ifdef __APPLE__
-    CTFontRef base_font = impl_->font_for(style, size_px);
-    CTLineRef line = base_font ? create_line(utf8, base_font) : nullptr;
-    if (!line) return;
-
-    // Whole device pixels, and the same baseline whatever fallback fonts a piece
-    // of the line needs: neighbors stay level and the glyphs stay sharp.
-    const float scale = impl_->scale;
-    const float baseline = std::round(pos.y * scale + static_cast<float>(CTFontGetAscent(base_font)) * scale);
-    CFArrayRef runs = CTLineGetGlyphRuns(line);
-    const CFIndex run_count = runs ? CFArrayGetCount(runs) : 0;
-    out.reserve(out.size() + static_cast<size_t>(CTLineGetGlyphCount(line)));
-
-    for (CFIndex run_index = 0; run_index < run_count; ++run_index) {
-        auto run = static_cast<CTRunRef>(CFArrayGetValueAtIndex(runs, run_index));
-        const CFIndex count = CTRunGetGlyphCount(run);
-        if (count <= 0) continue;
-        impl_->glyph_buffer.resize(static_cast<size_t>(count));
-        impl_->position_buffer.resize(static_cast<size_t>(count));
-        impl_->string_index_buffer.resize(static_cast<size_t>(count));
-        const CFRange range = CFRangeMake(0, count);
-        CTRunGetGlyphs(run, range, impl_->glyph_buffer.data());
-        CTRunGetPositions(run, range, impl_->position_buffer.data());
-        CTRunGetStringIndices(run, range, impl_->string_index_buffer.data());
-
-        CTFontRef run_font = base_font;
-        CFDictionaryRef attributes = CTRunGetAttributes(run);
-        if (attributes) {
-            const void* value = CFDictionaryGetValue(attributes, kCTFontAttributeName);
-            if (value) run_font = static_cast<CTFontRef>(value);
+    if (utf8.size() <= Impl::kShapeCacheMaxBytes) {
+        const uint32_t style_u = static_cast<uint32_t>(style);
+        const uint32_t size_q = static_cast<uint32_t>(std::lround(Impl::font_size(size_px) * 4.f));
+        const uint64_t hash = Impl::measure_hash(style_u, size_q, utf8);
+        Impl::ShapeSet& set = impl_->shape_cache_[hash & (Impl::kShapeCacheSets - 1)];
+        for (int w = 0; w < 2; ++w) {
+            Impl::ShapedLine& slot = set.ways[w];
+            if (slot.used && slot.hash == hash && slot.style == style_u && slot.size_q == size_q &&
+                slot.text == utf8) {
+                set.next_victim = static_cast<uint8_t>(1 - w);
+                impl_->emit_shaped_line(slot, pos, color, clip, out);
+                return;
+            }
         }
-        for (CFIndex glyph_index = 0; glyph_index < count; ++glyph_index) {
-            const CGGlyph glyph = impl_->glyph_buffer[static_cast<size_t>(glyph_index)];
-            const CGPoint position = impl_->position_buffer[static_cast<size_t>(glyph_index)];
-            // Full-width glyphs sit on whole pixels, or kanji would fill the atlas four times over.
-            const CGFloat advance = CTFontGetAdvancesForGlyphs(run_font, kCTFontOrientationDefault, &glyph, nullptr, 1);
-            const float steps = advance >= CTFontGetSize(run_font) * 0.95 ? 1.f : 4.f;
-            const float x = std::round((pos.x + static_cast<float>(position.x)) * scale * steps) / steps;
-            const float left = std::floor(x);
-            Impl::GlyphEntry entry;
-            if (!impl_->glyph_for(run_font, glyph, static_cast<uint32_t>((x - left) * 4.f), entry)) continue;
-            const float aw = entry.color ? COLOR_SIZE : static_cast<float>(impl_->atlas_width);
-            const float ah = entry.color ? COLOR_SIZE : static_cast<float>(impl_->atlas_height);
-            const float page = entry.color ? 2.f : 0.f;  // the shader reads u >= 2 from the color atlas
-            GlyphCmd command{};
-            command.x = (left + entry.offset_x) / scale;
-            command.y = (baseline + std::round(static_cast<float>(-position.y) * scale) + entry.offset_y) / scale;
-            command.w = static_cast<float>(entry.w) / scale;
-            command.h = static_cast<float>(entry.h) / scale;
-            command.u0 = page + static_cast<float>(entry.x) / aw;
-            command.v0 = static_cast<float>(entry.y) / ah;
-            command.u1 = page + static_cast<float>(entry.x + entry.w) / aw;
-            command.v1 = static_cast<float>(entry.y + entry.h) / ah;
-            command.clip_x = clip.x;
-            command.clip_y = clip.y;
-            command.clip_w = clip.w;
-            command.clip_h = clip.h;
-            command.color = color;
-            out.push_back(command);
-        }
+        const uint8_t victim = set.next_victim;
+        set.next_victim = static_cast<uint8_t>(victim ^ 1);
+        Impl::ShapedLine& slot = set.ways[victim];
+        slot.hash = hash;
+        slot.style = style_u;
+        slot.size_q = size_q;
+        slot.text.assign(utf8.data(), utf8.size());
+        slot.used = true;
+        impl_->shape_line_into(utf8, style, size_px, slot);
+        impl_->emit_shaped_line(slot, pos, color, clip, out);
+        return;
     }
-    CFRelease(line);
+    impl_->shape_line_into(utf8, style, size_px, impl_->shape_scratch_);
+    impl_->emit_shaped_line(impl_->shape_scratch_, pos, color, clip, out);
 #else
     // Linux has no system text rasterizer in this target. Measurement and
     // wrapping remain functional; PlatformWindow::create returns nullptr.
@@ -862,42 +1164,73 @@ void FontAtlas::shape_and_emit(
 Size FontAtlas::measure_text(std::string_view utf8, float size_px, FontStyle style) {
     if (size_px <= 0.f) return {};
     if (utf8.empty()) return {0.f, line_height(size_px, style)};
+    const bool cacheable = utf8.size() <= Impl::kMeasureCacheMaxBytes;
+    const uint32_t style_u = static_cast<uint32_t>(style);
+    const uint32_t size_q = static_cast<uint32_t>(std::lround(Impl::font_size(size_px) * 4.f));
+    uint64_t hash = 0;
+    if (cacheable) {
+        hash = Impl::measure_hash(style_u, size_q, utf8);
+        const auto& slot = impl_->measure_cache_[hash & (Impl::kMeasureCacheSize - 1)];
+        if (slot.used && slot.hash == hash && slot.style == style_u && slot.size_q == size_q &&
+            slot.text == utf8) {
+            return {slot.width, line_height(size_px, style)};
+        }
+    }
+    float measured_w = 0.f;
 #ifdef __APPLE__
     CTFontRef font = impl_->font_for(style, size_px);
     CTLineRef line = font ? create_line(utf8, font) : nullptr;
-    if (!line) return fallback_measure(utf8, size_px, style);
-
-    double width = 0.0;
-    CFArrayRef runs = CTLineGetGlyphRuns(line);
-    const CFIndex run_count = runs ? CFArrayGetCount(runs) : 0;
-    for (CFIndex run_index = 0; run_index < run_count; ++run_index) {
-        auto run = static_cast<CTRunRef>(CFArrayGetValueAtIndex(runs, run_index));
-        const CFIndex count = CTRunGetGlyphCount(run);
-        if (count <= 0) continue;
-        impl_->advance_buffer.resize(static_cast<size_t>(count));
-        CTRunGetAdvances(
-            run, CFRangeMake(0, count), impl_->advance_buffer.data());
-        for (const CGSize& advance : impl_->advance_buffer) width += advance.width;
+    if (!line) {
+        measured_w = fallback_measure(utf8, size_px, style).w;
+    } else {
+        double width = 0.0;
+        CFArrayRef runs = CTLineGetGlyphRuns(line);
+        const CFIndex run_count = runs ? CFArrayGetCount(runs) : 0;
+        for (CFIndex run_index = 0; run_index < run_count; ++run_index) {
+            auto run = static_cast<CTRunRef>(CFArrayGetValueAtIndex(runs, run_index));
+            const CFIndex count = CTRunGetGlyphCount(run);
+            if (count <= 0) continue;
+            impl_->advance_buffer.resize(static_cast<size_t>(count));
+            CTRunGetAdvances(
+                run, CFRangeMake(0, count), impl_->advance_buffer.data());
+            for (const CGSize& advance : impl_->advance_buffer) width += advance.width;
+        }
+        CFRelease(line);
+        measured_w = static_cast<float>(width);
     }
-    CFRelease(line);
-    return {static_cast<float>(width), line_height(size_px, style)};
 #else
-    return fallback_measure(utf8, size_px, style);
+    measured_w = fallback_measure(utf8, size_px, style).w;
 #endif
+    if (cacheable) {
+        auto& slot = impl_->measure_cache_[hash & (Impl::kMeasureCacheSize - 1)];
+        slot.hash = hash;
+        slot.style = style_u;
+        slot.size_q = size_q;
+        slot.text.assign(utf8.data(), utf8.size());
+        slot.width = measured_w;
+        slot.used = true;
+    }
+    return {measured_w, line_height(size_px, style)};
 }
 
 float FontAtlas::line_height(float size_px, FontStyle style) {
     if (size_px <= 0.f) return 0.f;
+    const uint32_t size_q = static_cast<uint32_t>(std::lround(Impl::font_size(size_px) * 4.f));
+    const uint64_t key = (static_cast<uint64_t>(style) << 32) | size_q;
+    if (auto it = impl_->line_height_cache_.find(key); it != impl_->line_height_cache_.end()) {
+        return it->second;
+    }
+    float height = 0.f;
 #ifdef __APPLE__
     CTFontRef font = impl_->font_for(style, size_px);
     if (font) {
-        const float height = static_cast<float>(
-                                 CTFontGetAscent(font) + CTFontGetDescent(font) +
-                                 CTFontGetLeading(font));
-        if (height > 0.f) return height;
+        height = static_cast<float>(
+            CTFontGetAscent(font) + CTFontGetDescent(font) + CTFontGetLeading(font));
     }
 #endif
-    return fallback_line_height(size_px);
+    if (height <= 0.f) height = fallback_line_height(size_px);
+    impl_->line_height_cache_.emplace(key, height);
+    return height;
 }
 
 size_t FontAtlas::char_offset_at_x(

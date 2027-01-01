@@ -136,7 +136,10 @@ Result<void> save_prompt_stash(const std::vector<PromptStashEntry>& entries);
 // an LRU-bounded message hydration cache (default max 6 full transcripts in RAM).
 class SessionStore {
 public:
-    explicit SessionStore(size_t max_cached_transcripts = 6);
+    static constexpr size_t kDefaultMaxCachedBytes = 8 * 1024 * 1024;
+
+    explicit SessionStore(size_t max_cached_transcripts = 6,
+                          size_t max_cached_bytes = kDefaultMaxCachedBytes);
 
     // Serializes transcript/metadata mutations across SessionStore instances
     // and processes. The guard is reentrant on the owning thread so a caller
@@ -180,6 +183,8 @@ public:
 
     // Lazy transcript loading backed by bounded LRU cache.
     Result<SessionRecord> load_full(std::string_view id);
+    // Loads a transcript without inserting into the LRU cache on cache miss.
+    Result<SessionRecord> load_full_uncached(std::string_view id);
     Result<void> append_message(std::string_view id, const Message& msg);
     Result<void> rewrite_messages(std::string_view id, const std::vector<Message>& messages);
 
@@ -189,13 +194,23 @@ public:
     void evict_from_cache(std::string_view id);
     void clear_cache();
     size_t cached_count() const;
+    size_t cached_bytes() const;
 
 private:
-    size_t max_cached_;
-    mutable std::mutex mu_;
-    std::list<std::pair<std::string, std::vector<Message>>> lru_;
-    std::unordered_map<std::string, std::list<std::pair<std::string, std::vector<Message>>>::iterator> index_;
+    struct CacheEntry {
+        std::string id;
+        std::vector<Message> messages;
+        size_t approx_bytes = 0;
+    };
 
+    size_t max_cached_;
+    size_t max_cached_bytes_;
+    size_t cached_bytes_ = 0;
+    mutable std::mutex mu_;
+    std::list<CacheEntry> lru_;
+    std::unordered_map<std::string, std::list<CacheEntry>::iterator> index_;
+
+    Result<SessionRecord> load_full_impl(std::string_view id, bool cache_on_miss);
     void cache_put_locked(const std::string& id, std::vector<Message> msgs);
 };
 

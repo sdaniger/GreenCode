@@ -761,6 +761,29 @@ void parse_subagent_output_header(WorkLogEntry& e) {
     e.output.erase(0, body);
 }
 
+bool is_plan_tool(std::string_view tool_name) noexcept {
+    return tool_name == "Plan" || tool_name == "todo_write";
+}
+
+bool is_subagent_entry(const WorkLogEntry& e) noexcept {
+    return e.is_subagent || !e.subagent_role.empty() || !e.subagent_session_id.empty() ||
+           e.tool_name == "spawn_subagent" || e.tool_name == "spawn_subagents" ||
+           e.tool_name == "Agent" || e.tool_name == "Task";
+}
+
+// Keep enough bytes for work_log's 1600-char / 12-line preview (and 16-line subagent cards)
+// while dropping megabytes of raw tool output from UI RAM. Never touches disk JSONL.
+void truncate_worklog_output(WorkLogEntry& e) {
+    if (is_plan_tool(e.tool_name)) return;
+    const size_t limit = is_subagent_entry(e) ? 4096 : 2048;
+    if (e.output.size() <= limit) return;
+    size_t cut = limit;
+    while (cut > 0 && (static_cast<unsigned char>(e.output[cut]) & 0xC0) == 0x80) --cut;
+    e.output.resize(cut);
+    e.output += "\n...";
+    e.output.shrink_to_fit();
+}
+
 void sort_turn_file_edits(std::vector<TurnFileEdit>& list) {
     std::sort(list.begin(), list.end(),
               [](const TurnFileEdit& a, const TurnFileEdit& b) { return a.path < b.path; });
@@ -852,6 +875,7 @@ std::vector<TranscriptTurn> turns_from_messages(const std::vector<Message>& mess
                         entry.output = it->second->text;
                         entry.is_error = it->second->is_error;
                         parse_subagent_output_header(entry);
+                        truncate_worklog_output(entry);
                     }
                     if (!entry.is_error) {
                         for (auto& fe : extract_tool_edits(b.name, b.input, cwd)) {
@@ -3487,7 +3511,7 @@ std::shared_ptr<ThreadRuntime> AppState::ensure_runtime(const std::string& sessi
     // MutationGuard creates a .mutation.lock even for a failed load. Known
     // drafts have an empty in-memory transcript and must never touch it.
     if (store && !ephemeral) {
-        auto full = store->load_full(session_id);
+        auto full = store->load_full_uncached(session_id);
         if (full) rt->turns = turns_from_messages(full.value().messages, meta.cwd.empty() ? active_cwd : meta.cwd);
     }
     auto inserted = runtimes.emplace(session_id, std::move(rt));
@@ -4756,6 +4780,7 @@ bool AppState::poll_agent_events() {
                         w->is_error = ev.is_error;
                         w->subagent_status_line.clear();
                         parse_subagent_output_header(*w);
+                        truncate_worklog_output(*w);
                     } else {
                         // Tolerate a missing ToolStart (e.g. hydrated mid-turn).
                         auto& turn = active_assistant_turn(*rt);
@@ -4770,6 +4795,7 @@ bool AppState::poll_agent_events() {
                         entry.output = ev.text;
                         populate_subagent_from_input(entry, ev.input, ev.name);
                         parse_subagent_output_header(entry);
+                        truncate_worklog_output(entry);
                         turn.work_logs.push_back(std::move(entry));
                     }
                     auto pending_edits = book_take_tool_edits(this, sid, ev.id);

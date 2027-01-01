@@ -62,17 +62,32 @@ public:
     // Emits assets/harness/<name>.svg as a color-tinted mask centered in rect.
     bool emit_icon(std::string_view name, Rect rect, Color color, Rect clip, std::vector<GlyphCmd>& out);
 
-    // The Metal renderer uploads only when this version changes. Pixel
-    // coordinates in the cache are converted to UVs using the current width.
+    // Staged pixel patches drained by the Metal renderer into MTLStorageModeShared
+    // textures (no duplicate full-atlas CPU shadow copy).
+    struct AtlasPatch {
+        uint32_t x = 0;
+        uint32_t y = 0;
+        uint32_t w = 0;
+        uint32_t h = 0;
+        uint32_t byte_offset = 0;
+    };
+
+    // Disabled by default so headless tests accumulate zero pixel staging bytes.
+    void set_gpu_upload_enabled(bool enabled) noexcept;
+
     uint64_t version() const noexcept;
-    const uint8_t* data() const noexcept;
+    uint64_t alpha_epoch() const noexcept;
     uint32_t width() const noexcept;
     uint32_t height() const noexcept;
+    void drain_alpha_uploads(std::vector<AtlasPatch>& patches, std::vector<uint8_t>& bytes);
 
-    // Emoji: a square RGBA atlas, version 0 until the first one is drawn.
-    static constexpr uint32_t COLOR_SIZE = 1024;
-    const uint8_t* color_data() const noexcept;
+    // Emoji: a dynamically grown RGBA atlas, 0x0 until the first one is drawn.
+    static constexpr uint32_t MAX_COLOR_SIZE = 1024;
+    uint32_t color_width() const noexcept;
+    uint32_t color_height() const noexcept;
     uint64_t color_version() const noexcept;
+    uint64_t color_epoch() const noexcept;
+    void drain_color_uploads(std::vector<AtlasPatch>& patches, std::vector<uint8_t>& bytes);
 
     void release_unused_memory();
 
@@ -96,7 +111,7 @@ public:
     virtual bool render(
         const FrameArena& arena,
         const std::vector<DrawBatch>& batches,
-        const FontAtlas& atlas,
+        FontAtlas& atlas,
         Size viewport,
         float scale_factor) = 0;
     virtual void release_unused_memory() = 0;
@@ -181,8 +196,13 @@ public:
         float initial,
         float speed = 16.f) override;
     void request_animation_tick() override { continuous_animation_ = true; }
+    void request_caret_tick() override { caret_animation_ = true; }
     bool has_active_transitions() const noexcept { return has_active_transitions_; }
-    bool has_continuous_animation() const noexcept { return continuous_animation_; }
+    bool has_continuous_animation() const noexcept {
+        return continuous_animation_ || caret_animation_;
+    }
+    bool has_active_continuous_animation() const noexcept { return continuous_animation_; }
+    bool has_caret_animation() const noexcept { return caret_animation_; }
 
     void push_text(
         std::string_view utf8,
@@ -242,6 +262,7 @@ private:
     uint64_t frame_counter_ = 0;
     bool has_active_transitions_ = false;
     bool continuous_animation_ = false;
+    bool caret_animation_ = false;
     struct AnimEntry {
         float value = 0.f;
         uint64_t last_frame = 0;

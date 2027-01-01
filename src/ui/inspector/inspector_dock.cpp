@@ -245,8 +245,10 @@ struct InspectorDock::Impl {
 
     std::filesystem::path last_preview_path;
     bool diff_shown = false;       // Review was on screen last frame
+    bool diff_cwd_synced = false;  // defer DiffViewer git work until Diff tab opens
     uint64_t diff_revision = 0;    // files_revision the diff was read at
     bool git_shown = false;        // the same for Source control
+    bool git_cwd_synced = false;   // defer SourceControl git work until tab opens
     uint64_t git_revision = 0;
     Rect hit_save{};
     InspectorDock::MediaView media;
@@ -340,7 +342,7 @@ struct InspectorDock::Impl {
           source_control(s),
           file_preview(s) {
         source_control.set_open_diff_callback([this](const std::string& rel) {
-            diff_viewer.select_file(rel);
+            state.pending_diff_file = rel;
             state.open_right_tab(RightTab::Diff);
         });
         terminal.set_send_to_chat_callback([this](const std::string& snippet) {
@@ -358,14 +360,30 @@ struct InspectorDock::Impl {
         cwd = dir;
         terminal.set_cwd(dir);
         explorer.set_cwd(dir);
-        diff_viewer.set_cwd(dir);
-        source_control.set_cwd(dir);
         file_preview.set_cwd(dir);
+        diff_cwd_synced = false;
+        git_cwd_synced = false;
+        if (state.right_dock_open && state.right_tab == RightTab::Diff) {
+            diff_viewer.set_cwd(dir);
+            diff_cwd_synced = true;
+            diff_revision = state.files_revision;
+        }
+        if (state.right_dock_open && state.right_tab == RightTab::SourceControl) {
+            source_control.set_cwd(dir);
+            git_cwd_synced = true;
+            git_revision = state.files_revision;
+        }
     }
 
     void sync_preview_from_state() {
-        if (!state.preview_file) last_preview_path.clear();
-        if (state.preview_file && *state.preview_file != last_preview_path) {
+        if (!state.preview_file) {
+            if (!last_preview_path.empty()) {
+                if (!file_preview.dirty()) file_preview.open_file({});
+                last_preview_path.clear();
+            }
+            return;
+        }
+        if (*state.preview_file != last_preview_path) {
             last_preview_path = *state.preview_file;
             file_preview.open_file(*state.preview_file);
             state.right_tab = RightTab::Preview;
@@ -458,8 +476,17 @@ void InspectorDock::open_file_preview(const std::filesystem::path& file) {
 
 void InspectorDock::refresh() {
     impl_->explorer.refresh();
-    impl_->diff_viewer.refresh();
-    impl_->source_control.refresh();
+    if (impl_->diff_cwd_synced) impl_->diff_viewer.refresh();
+    if (impl_->git_cwd_synced) impl_->source_control.refresh();
+}
+
+void InspectorDock::release_unused_memory() {
+    impl_->diff_viewer.release_cached_data();
+    impl_->diff_shown = false;
+    if (!impl_->state.preview_file && !impl_->file_preview.dirty()) {
+        impl_->file_preview.open_file({});
+        impl_->last_preview_path.clear();
+    }
 }
 
 bool InspectorDock::editing() const {
@@ -625,7 +652,10 @@ void InspectorDock::render(IRenderer& r, Rect bounds) {
         }
     }
 
-    impl.diff_shown = impl.diff_shown && state.right_tab == RightTab::Diff;
+    if (impl.diff_shown && state.right_tab != RightTab::Diff) {
+        impl.diff_viewer.release_cached_data();
+        impl.diff_shown = false;
+    }
     impl.git_shown = impl.git_shown && state.right_tab == RightTab::SourceControl;
 
     // --- Active pane content ---
@@ -637,7 +667,12 @@ void InspectorDock::render(IRenderer& r, Rect bounds) {
             case RightTab::Diff:
                 // Re-read when shown and after each turn or save, but never
                 // under a selection the user is about to act on.
-                if (state.pending_diff_file || !impl.diff_shown ||
+                if (!impl.diff_cwd_synced) {
+                    impl.diff_viewer.set_cwd(impl.cwd);
+                    impl.diff_cwd_synced = true;
+                    impl.diff_revision = state.files_revision;
+                    impl.diff_shown = true;
+                } else if (state.pending_diff_file || !impl.diff_shown ||
                     (impl.diff_revision != state.files_revision && !impl.diff_viewer.has_selection())) {
                     impl.diff_revision = state.files_revision;
                     impl.diff_viewer.refresh();
@@ -848,7 +883,12 @@ void InspectorDock::render(IRenderer& r, Rect bounds) {
                 }
                 break;
             case RightTab::SourceControl:
-                if (!impl.git_shown || impl.git_revision != state.files_revision) {
+                if (!impl.git_cwd_synced) {
+                    impl.source_control.set_cwd(impl.cwd);
+                    impl.git_cwd_synced = true;
+                    impl.git_shown = true;
+                    impl.git_revision = state.files_revision;
+                } else if (!impl.git_shown || impl.git_revision != state.files_revision) {
                     impl.git_shown = true;
                     impl.git_revision = state.files_revision;
                     impl.source_control.refresh();

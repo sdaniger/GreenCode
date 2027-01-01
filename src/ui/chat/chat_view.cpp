@@ -848,6 +848,9 @@ void ChatView::render(IRenderer& r, Rect bounds) {
                 }
             }
         }
+        if (ctx.composer.text.empty()) {
+            ctx.drafts_by_session.erase(ctx.layout_session);
+        }
         ctx.layout_session = ctx.state.active_session_id;
         std::string next_draft;
         if (auto it = ctx.drafts_by_session.find(ctx.layout_session);
@@ -872,6 +875,13 @@ void ChatView::render(IRenderer& r, Rect bounds) {
         ctx.composer.slash_open = false;
         ctx.composer.clear_history_recall();
         ctx.turn_layouts.clear();
+        ctx.turn_layouts.shrink_to_fit();
+        ctx.turn_tops.clear();
+        ctx.turn_tops.shrink_to_fit();
+        ctx.hits.clear();
+        ctx.hits.shrink_to_fit();
+        ctx.code_views.clear();
+        ctx.code_views.shrink_to_fit();
         ctx.scroll_y = 0.f;
         ctx.stick_bottom = true;
         ctx.glide.active = false;

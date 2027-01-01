@@ -220,7 +220,6 @@ private:
     mutable SessionMeta meta_;
     std::shared_ptr<SessionStore> store_;
     std::shared_ptr<PermissionEngine> perms_;
-    std::unique_ptr<ToolRegistry> tools_;
     mutable EventQueue events_;
 
     std::atomic<bool> running_{false};

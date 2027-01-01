@@ -240,8 +240,21 @@ float measure_subagent_cards(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& t
 void render_subagent_cards(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& t, size_t idx,
                            Point origin, float col_w, Rect view, float card_h);
 
+void dehydrate_turn_layout(TurnLayout& L) {
+    L.text_cache.blocks.clear();
+    L.text_cache.blocks.shrink_to_fit();
+    L.text_cache.hash = 0;
+    L.geoms.clear();
+    L.geoms.shrink_to_fit();
+    L.notes.clear();
+    L.notes.shrink_to_fit();
+    L.error_lines.clear();
+    L.error_lines.shrink_to_fit();
+    L.dehydrated = true;
+}
+
 void ensure_turn_layout(IRenderer& r, ChatCtx& ctx, size_t idx, float col_w,
-                        bool is_last_error, bool can_recall) {
+                        bool is_last_error, bool can_recall, bool need_hydrated = true) {
     auto rt = ctx.state.active_runtime();
     if (!rt || idx >= rt->turns.size()) return;
     if (ctx.turn_layouts.size() <= idx) ctx.turn_layouts.resize(idx + 1);
@@ -250,7 +263,7 @@ void ensure_turn_layout(IRenderer& r, ChatCtx& ctx, size_t idx, float col_w,
     const bool running = rt->running;
     const bool last = (idx + 1 == rt->turns.size());
     uint64_t h = turn_content_hash(ctx, t, idx, running, last, is_last_error, can_recall);
-    if (L.valid && L.hash == h && L.width == col_w) return;
+    if (L.valid && L.hash == h && L.width == col_w && (!L.dehydrated || !need_hydrated)) return;
 
     L = TurnLayout{};
     L.hash = h;
@@ -1150,6 +1163,7 @@ void render_subagent_cards(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& t, 
 std::optional<float> find_match_y(ChatCtx& ctx) {
     const FindMatch* m = ctx.find.current();
     if (!m || m->turn >= ctx.turn_layouts.size()) return std::nullopt;
+    if (ctx.turn_layouts[m->turn].dehydrated) ensure_turn_hydrated(ctx, m->turn);
     TurnLayout& L = ctx.turn_layouts[m->turn];
     if (m->block >= L.geoms.size()) return std::nullopt;
     const BlockGeom& g = L.geoms[m->block];
@@ -1210,6 +1224,9 @@ void render_trail(IRenderer& r, ChatCtx& ctx, Rect area, float col_x) {
         ctx.add_hit(row, HitKind::TrailJump, static_cast<uint32_t>(users[k]));
         if (!focused) continue;
         auto words = [&](size_t turn) {  // the start of a message without its Markdown marks
+            if (ctx.turn_layouts[turn].dehydrated) {
+                return trim_copy(std::string_view(rt->turns[turn].text).substr(0, 400));
+            }
             std::string out;
             for (const BlockGeom& g : ctx.turn_layouts[turn].geoms) {
                 if (!g.plain.empty()) out += g.plain + '\n';
@@ -1274,6 +1291,24 @@ ErrorRecoveryTarget find_last_error_recovery(AppState& st) {
     return out;
 }
 
+void ensure_turn_hydrated(ChatCtx& ctx, size_t idx) {
+    if (!ctx.renderer || idx >= ctx.turn_layouts.size() || !ctx.turn_layouts[idx].dehydrated) {
+        return;
+    }
+    const Rect area = ctx.transcript_rect;
+    if (area.empty()) return;
+    auto rt = ctx.state.active_runtime();
+    if (!rt || idx >= rt->turns.size()) return;
+    float col_w = std::min(kColumnMax, area.w - 48.f);
+    if (col_w < 240.f) col_w = std::max(120.f, area.w - 24.f);
+    const ErrorRecoveryTarget recovery = find_last_error_recovery(ctx.state);
+    const bool recovery_can_recall = recovery.anchor_valid &&
+                                     recovery.user_turn != std::string::npos &&
+                                     recovery.user_turn < rt->turns.size();
+    ensure_turn_layout(*ctx.renderer, ctx, idx, col_w, recovery.error_turn == idx,
+                       recovery_can_recall, true);
+}
+
 void render_transcript(IRenderer& r, ChatCtx& ctx, Rect area) {
     ctx.transcript_rect = area;
     ctx.sel_menu_rect = Rect{};
@@ -1298,8 +1333,11 @@ void render_transcript(IRenderer& r, ChatCtx& ctx, Rect area) {
     const bool recovery_can_recall = recovery.anchor_valid &&
                                      recovery.user_turn != std::string::npos &&
                                      recovery.user_turn < n;
+    const bool keep_all_hydrated = ctx.find.open || ctx.transcript_has_selection ||
+                                   ctx.transcript_selecting;
     for (size_t i = 0; i < n; ++i) {
-        ensure_turn_layout(r, ctx, i, col_w, recovery.error_turn == i, recovery_can_recall);
+        ensure_turn_layout(r, ctx, i, col_w, recovery.error_turn == i, recovery_can_recall,
+                           keep_all_hydrated);
     }
     if (ctx.turn_layouts.size() > n) ctx.turn_layouts.resize(n);
 
@@ -1380,9 +1418,13 @@ void render_transcript(IRenderer& r, ChatCtx& ctx, Rect area) {
     for (size_t i = 0; i < n; ++i) {
         const TurnLayout& L = ctx.turn_layouts[i];
         if (y + L.height >= view.y && y <= view.bottom()) {
+            if (L.dehydrated) {
+                ensure_turn_layout(r, ctx, i, col_w, recovery.error_turn == i,
+                                   recovery_can_recall, true);
+            }
             render_turn(r, ctx, i, Point{col_x, y}, col_w, view, recovery);
         }
-        y += L.height + kTurnGap;
+        y += ctx.turn_layouts[i].height + kTurnGap;
         if (y > view.bottom() + kTurnGap) break;
     }
     if (waiting_l.worklog_live && y <= view.bottom()) {
@@ -1390,6 +1432,18 @@ void render_transcript(IRenderer& r, ChatCtx& ctx, Rect area) {
         render_live_tail(r, ctx, waiting, waiting_l, Point{col_x, y + waiting_l.worklog_h}, col_w, view);
     }
     r.pop_clip();
+
+    if (!keep_all_hydrated) {
+        const float keep_top = ctx.scroll_y - area.h * 2.f;
+        const float keep_bot = ctx.scroll_y + area.h * 3.f;
+        for (size_t i = 0; i < n; ++i) {
+            TurnLayout& L = ctx.turn_layouts[i];
+            if (L.valid && !L.dehydrated &&
+                (ctx.turn_tops[i] + L.height < keep_top || ctx.turn_tops[i] > keep_bot)) {
+                dehydrate_turn_layout(L);
+            }
+        }
+    }
 
     // Soft scroll edge fade (top & bottom) so scrolled transcript text tapers smoothly.
     // It follows the plate's own shape and strength, or it would show as a band on glass.

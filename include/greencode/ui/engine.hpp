@@ -585,6 +585,7 @@ public:
     // are not value transitions (e.g. a smoothly breathing text caret). The
     // platform may run these at a lower cadence than transitions.
     virtual void request_animation_tick() {}
+    virtual void request_caret_tick() { request_animation_tick(); }
 
     virtual void push_text(std::string_view utf8, Point pos, float size_px, Color color, FontStyle style = FontStyle::Ui) = 0;
     virtual void push_clipped_text(std::string_view utf8, Rect box, float size_px, Color color, FontStyle style = FontStyle::Ui, bool center_v = true) = 0;

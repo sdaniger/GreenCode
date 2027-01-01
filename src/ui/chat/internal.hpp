@@ -554,6 +554,7 @@ struct TurnLayout {
     uint64_t hash = 0;
     float width = 0.f;
     bool valid = false;
+    bool dehydrated = false;
     float height = 0.f;
 
     // user turn (its text uses text_cache and geoms below)
@@ -900,6 +901,7 @@ void find_update(ChatCtx& ctx);
 void render_find_bar(IRenderer& r, ChatCtx& ctx, Rect area);
 
 // transcript.cpp
+void ensure_turn_hydrated(ChatCtx& ctx, size_t idx);
 void render_transcript(IRenderer& r, ChatCtx& ctx, Rect area);
 // Smooth scroll; a negative target goes to the end and keeps following it.
 void transcript_glide_to(ChatCtx& ctx, float target);

@@ -559,6 +559,7 @@ public:
     void set_cwd(const std::filesystem::path& cwd);
     void open_file_preview(const std::filesystem::path& file);
     void refresh();
+    void release_unused_memory();
 
     void render(IRenderer& r, Rect bounds);
     bool handle_event(const InputEvent& ev, Rect bounds);

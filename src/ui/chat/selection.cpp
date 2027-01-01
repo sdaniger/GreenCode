@@ -151,6 +151,7 @@ std::optional<SelPoint> transcript_hit_test(ChatCtx& ctx, Point pos, Rect* focus
 
     // First/last selectable caret of a turn, for clamping outside content.
     auto edge = [&](size_t idx, bool start) -> std::optional<SelPoint> {
+        ensure_turn_hydrated(ctx, idx);
         const TurnLayout& L = ctx.turn_layouts[idx];
         const TranscriptTurn& t = rt->turns[idx];
         const std::vector<MdBlock>& blocks = L.text_cache.blocks;
@@ -182,8 +183,9 @@ std::optional<SelPoint> transcript_hit_test(ChatCtx& ctx, Point pos, Rect* focus
         const TurnLayout& L = ctx.turn_layouts[i];
         if (!L.valid) return std::nullopt;
         if (pos.y >= y && pos.y < y + L.height) {
-            return hit_turn(ctx, r, i, L, rt->turns[i], Point{col_x, y}, col_w, pos,
-                            focus_line_rect);
+            ensure_turn_hydrated(ctx, i);
+            return hit_turn(ctx, r, i, ctx.turn_layouts[i], rt->turns[i], Point{col_x, y}, col_w,
+                            pos, focus_line_rect);
         }
         y += L.height + kTurnGap;
     }
@@ -194,6 +196,7 @@ std::optional<SelPoint> transcript_hit_test(ChatCtx& ctx, Point pos, Rect* focus
 void transcript_select_word(ChatCtx& ctx, Point pos, bool whole_line) {
     const auto pt = transcript_hit_test(ctx, pos, &ctx.transcript_sel_focus_rect);
     if (!pt) return;
+    ensure_turn_hydrated(ctx, pt->turn);
     const TurnLayout& L = ctx.turn_layouts[pt->turn];
     const std::string& text = pt->section == SelSection::Error ? ctx.state.active_runtime()->turns[pt->turn].error
                               : L.text_cache.blocks[pt->block].kind == MdBlockKind::CodeBlock
@@ -240,6 +243,7 @@ std::string transcript_selected_text(ChatCtx& ctx) {
     std::string out;
     for (size_t turn = a.turn; turn <= b.turn && turn < rt->turns.size(); ++turn) {
         const TranscriptTurn& t = rt->turns[turn];
+        ensure_turn_hydrated(ctx, turn);
         const TurnLayout& L = ctx.turn_layouts[turn];
         struct Container {
             SelSection section;

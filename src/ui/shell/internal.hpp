@@ -129,7 +129,7 @@ inline constexpr float kToastMargin = 16.f;
 inline constexpr size_t kToastMaxVisible = 4;
 
 inline constexpr uint64_t kToastLifetimeMs = 4000;
-inline constexpr size_t kMaxLiveRuntimes = 6;
+inline constexpr size_t kMaxLiveRuntimes = 3;
 
 // "Needs you" approval-list refresh throttle: list_pending_approvals() reads
 // workflow-runs/*.json from disk, far too hot for the 50 ms UI tick.

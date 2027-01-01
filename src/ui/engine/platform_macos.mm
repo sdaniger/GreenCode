@@ -466,8 +466,8 @@ public:
         for (int i = 0; i < 2; ++i) {
             uniform_buffers_[i] = [device_ newBufferWithLength:sizeof(MetalUniforms)
                                                        options:MTLResourceStorageModeShared];
-            quad_capacities_[i] = 256 * 1024;
-            glyph_capacities_[i] = 512 * 1024;
+            quad_capacities_[i] = kInitialQuadBytes;
+            glyph_capacities_[i] = kInitialGlyphBytes;
             quad_buffers_[i] = [device_ newBufferWithLength:quad_capacities_[i]
                                                     options:MTLResourceStorageModeShared];
             glyph_buffers_[i] = [device_ newBufferWithLength:glyph_capacities_[i]
@@ -502,7 +502,7 @@ public:
     bool render(
         const FrameArena& arena,
         const std::vector<DrawBatch>& batches,
-        const FontAtlas& atlas,
+        FontAtlas& atlas,
         Size viewport,
         float scale_factor) override {
         return render(arena, batches, atlas, viewport, scale_factor, is_dark_);
@@ -511,7 +511,7 @@ public:
     bool render(
         const FrameArena& arena,
         const std::vector<DrawBatch>& batches,
-        const FontAtlas& atlas,
+        FontAtlas& atlas,
         Size viewport,
         float scale_factor,
         bool is_dark) {
@@ -575,6 +575,17 @@ public:
             std::memcpy(uniform_buffers_[index].contents, &uniforms, sizeof(uniforms));
             update_atlas(atlas);
 
+            bool has_glass = false;
+            for (const DrawBatch& batch : batches) {
+                if (batch.is_glass && batch.count > 0) {
+                    has_glass = true;
+                    break;
+                }
+            }
+            if (!has_glass && blur_textures_[0] != nil) {
+                for (auto& tex : blur_textures_) tex = nil;
+            }
+
             id<MTLCommandBuffer> command_buffer = [command_queue_ commandBuffer];
             if (capture_) draw_stand_in_desktop(command_buffer, target, is_dark);
             encode_scene(command_buffer, target, batches, index);
@@ -592,38 +603,80 @@ public:
         }
     }
 
-    void release_unused_memory() override {}
+    void release_unused_memory() override {
+        int acquired = 0;
+        for (int i = 0; i < 2; ++i) {
+            if (dispatch_semaphore_wait(frame_sem_, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC)) == 0) {
+                ++acquired;
+            }
+        }
+        for (auto& tex : blur_textures_) tex = nil;
+        if (!capture_) capture_texture_ = nil;
+        if (acquired == 2) {
+            for (int i = 0; i < 2; ++i) {
+                if (quad_capacities_[i] > kInitialQuadBytes) {
+                    quad_buffers_[i] = [device_ newBufferWithLength:kInitialQuadBytes
+                                                            options:MTLResourceStorageModeShared];
+                    quad_capacities_[i] = kInitialQuadBytes;
+                }
+                if (glyph_capacities_[i] > kInitialGlyphBytes) {
+                    glyph_buffers_[i] = [device_ newBufferWithLength:kInitialGlyphBytes
+                                                             options:MTLResourceStorageModeShared];
+                    glyph_capacities_[i] = kInitialGlyphBytes;
+                }
+            }
+        }
+        for (int i = 0; i < acquired; ++i) {
+            dispatch_semaphore_signal(frame_sem_);
+        }
+    }
+
+    void sync_released_atlases(const FontAtlas& atlas) {
+        if (atlas_epoch_ != atlas.alpha_epoch()) {
+            atlas_texture_ = nil;
+            atlas_width_ = 0;
+            atlas_height_ = 0;
+        }
+        if (atlas.color_width() == 0 || atlas.color_height() == 0 ||
+            color_epoch_ != atlas.color_epoch()) {
+            color_texture_ = nil;
+            color_width_ = 0;
+            color_height_ = 0;
+        }
+    }
 
     void set_capture(bool on) noexcept { capture_ = on; }
     double last_gpu_seconds() const noexcept { return last_gpu_seconds_; }
 
     bool write_capture(const char* path) {
-        if (!capture_texture_) return false;
-        const NSUInteger w = capture_texture_.width;
-        const NSUInteger h = capture_texture_.height;
-        NSBitmapImageRep* rep = [[NSBitmapImageRep alloc]
-            initWithBitmapDataPlanes:nullptr
-                          pixelsWide:static_cast<NSInteger>(w)
-                          pixelsHigh:static_cast<NSInteger>(h)
-                       bitsPerSample:8
-                     samplesPerPixel:4
-                            hasAlpha:YES
-                            isPlanar:NO
-                      colorSpaceName:NSDeviceRGBColorSpace
-                         bytesPerRow:static_cast<NSInteger>(w * 4)
-                        bitsPerPixel:32];
-        if (!rep) return false;
-        uint8_t* pixels = rep.bitmapData;
-        [capture_texture_ getBytes:pixels
-                       bytesPerRow:w * 4
-                        fromRegion:MTLRegionMake2D(0, 0, w, h)
-                       mipmapLevel:0];
-        for (size_t i = 0; i < w * h * 4; i += 4) {  // BGRA -> opaque RGBA
-            std::swap(pixels[i], pixels[i + 2]);
-            pixels[i + 3] = 255;
+        @autoreleasepool {
+            if (!capture_texture_) return false;
+            const NSUInteger w = capture_texture_.width;
+            const NSUInteger h = capture_texture_.height;
+            NSBitmapImageRep* rep = [[NSBitmapImageRep alloc]
+                initWithBitmapDataPlanes:nullptr
+                              pixelsWide:static_cast<NSInteger>(w)
+                              pixelsHigh:static_cast<NSInteger>(h)
+                           bitsPerSample:8
+                         samplesPerPixel:4
+                                hasAlpha:YES
+                                isPlanar:NO
+                          colorSpaceName:NSDeviceRGBColorSpace
+                             bytesPerRow:static_cast<NSInteger>(w * 4)
+                            bitsPerPixel:32];
+            if (!rep) return false;
+            uint8_t* pixels = rep.bitmapData;
+            [capture_texture_ getBytes:pixels
+                           bytesPerRow:w * 4
+                            fromRegion:MTLRegionMake2D(0, 0, w, h)
+                           mipmapLevel:0];
+            for (size_t i = 0; i < w * h * 4; i += 4) {  // BGRA -> opaque RGBA
+                std::swap(pixels[i], pixels[i + 2]);
+                pixels[i + 3] = 255;
+            }
+            NSData* png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+            return png && [png writeToFile:[NSString stringWithUTF8String:path] atomically:YES];
         }
-        NSData* png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-        return png && [png writeToFile:[NSString stringWithUTF8String:path] atomically:YES];
     }
 
 private:
@@ -743,48 +796,126 @@ private:
         [encoder endEncoding];
     }
 
-    void update_atlas(const FontAtlas& atlas) {
-        const bool dimensions_changed = atlas_texture_ == nil ||
-                                        atlas_width_ != atlas.width() ||
-                                        atlas_height_ != atlas.height();
-        if (dimensions_changed) {
-            MTLTextureDescriptor* descriptor =
-                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
-                                                                   width:atlas.width()
-                                                                  height:atlas.height()
+    static constexpr size_t kInitialQuadBytes = 64 * 1024;
+    static constexpr size_t kInitialGlyphBytes = 128 * 1024;
+
+    void zero_texture_region(id<MTLTexture> tex, NSUInteger x, NSUInteger y,
+                             NSUInteger w, NSUInteger h, NSUInteger bpp) {
+        if (!tex || w == 0 || h == 0) return;
+        const NSUInteger row_bytes = w * bpp;
+        constexpr size_t kChunkTarget = 64 * 1024;
+        const NSUInteger rows_per_chunk = std::max<NSUInteger>(
+            1, std::min<NSUInteger>(h, kChunkTarget / std::max<NSUInteger>(1, row_bytes)));
+        std::vector<uint8_t> zeros(row_bytes * rows_per_chunk, 0);
+        for (NSUInteger row = 0; row < h; row += rows_per_chunk) {
+            const NSUInteger count = std::min(rows_per_chunk, h - row);
+            [tex replaceRegion:MTLRegionMake2D(x, y + row, w, count)
+                   mipmapLevel:0
+                     withBytes:zeros.data()
+                   bytesPerRow:row_bytes];
+        }
+    }
+
+    void copy_texture_region(id<MTLTexture> src, id<MTLTexture> dst,
+                             NSUInteger w, NSUInteger h, NSUInteger bpp) {
+        if (!src || !dst || w == 0 || h == 0) return;
+        const NSUInteger row_bytes = w * bpp;
+        constexpr size_t kChunkTarget = 64 * 1024;
+        const NSUInteger rows_per_chunk = std::max<NSUInteger>(
+            1, std::min<NSUInteger>(h, kChunkTarget / std::max<NSUInteger>(1, row_bytes)));
+        std::vector<uint8_t> buf(row_bytes * rows_per_chunk, 0);
+        for (NSUInteger row = 0; row < h; row += rows_per_chunk) {
+            const NSUInteger count = std::min(rows_per_chunk, h - row);
+            [src getBytes:buf.data()
+              bytesPerRow:row_bytes
+               fromRegion:MTLRegionMake2D(0, row, w, count)
+              mipmapLevel:0];
+            [dst replaceRegion:MTLRegionMake2D(0, row, w, count)
+                   mipmapLevel:0
+                     withBytes:buf.data()
+                   bytesPerRow:row_bytes];
+        }
+    }
+
+    void sync_texture_and_patches(
+        id<MTLTexture> __strong& tex,
+        uint32_t& cur_w,
+        uint32_t& cur_h,
+        uint64_t& cur_epoch,
+        uint32_t target_w,
+        uint32_t target_h,
+        uint64_t target_epoch,
+        MTLPixelFormat format,
+        NSUInteger bpp,
+        const std::vector<FontAtlas::AtlasPatch>& patches,
+        const std::vector<uint8_t>& bytes) {
+        if (target_w == 0 || target_h == 0) {
+            tex = nil;
+            cur_w = 0;
+            cur_h = 0;
+            cur_epoch = target_epoch;
+            return;
+        }
+        const bool need_recreate = (tex == nil || cur_epoch != target_epoch);
+        const bool need_grow = (!need_recreate && (cur_w != target_w || cur_h != target_h));
+        if (need_recreate) {
+            MTLTextureDescriptor* desc =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                                                   width:target_w
+                                                                  height:target_h
                                                                mipmapped:NO];
-            descriptor.usage = MTLTextureUsageShaderRead;
-            descriptor.storageMode = MTLStorageModeShared;
-            atlas_texture_ = [device_ newTextureWithDescriptor:descriptor];
-            atlas_width_ = atlas.width();
-            atlas_height_ = atlas.height();
-            uploaded_version_ = 0;
-        }
-        if (atlas_texture_ && uploaded_version_ != atlas.version()) {
-            [atlas_texture_ replaceRegion:MTLRegionMake2D(0, 0, atlas.width(), atlas.height())
-                              mipmapLevel:0
-                                withBytes:atlas.data()
-                              bytesPerRow:atlas.width()];
-            uploaded_version_ = atlas.version();
-        }
-        if (color_version_ != atlas.color_version()) {
-            constexpr NSUInteger side = FontAtlas::COLOR_SIZE;
-            if (!color_texture_) {
-                MTLTextureDescriptor* d =
-                    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-                                                                       width:side
-                                                                      height:side
-                                                                   mipmapped:NO];
-                d.usage = MTLTextureUsageShaderRead;
-                d.storageMode = MTLStorageModeShared;
-                color_texture_ = [device_ newTextureWithDescriptor:d];
+            desc.usage = MTLTextureUsageShaderRead;
+            desc.storageMode = MTLStorageModeShared;
+            tex = [device_ newTextureWithDescriptor:desc];
+            zero_texture_region(tex, 0, 0, target_w, target_h, bpp);
+            cur_w = target_w;
+            cur_h = target_h;
+            cur_epoch = target_epoch;
+        } else if (need_grow) {
+            MTLTextureDescriptor* desc =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                                                   width:target_w
+                                                                  height:target_h
+                                                               mipmapped:NO];
+            desc.usage = MTLTextureUsageShaderRead;
+            desc.storageMode = MTLStorageModeShared;
+            id<MTLTexture> next = [device_ newTextureWithDescriptor:desc];
+            const uint32_t copy_w = std::min(cur_w, target_w);
+            const uint32_t copy_h = std::min(cur_h, target_h);
+            copy_texture_region(tex, next, copy_w, copy_h, bpp);
+            if (target_w > copy_w) {
+                zero_texture_region(next, copy_w, 0, target_w - copy_w, target_h, bpp);
             }
-            [color_texture_ replaceRegion:MTLRegionMake2D(0, 0, side, side)
-                              mipmapLevel:0
-                                withBytes:atlas.color_data()
-                              bytesPerRow:side * 4];
-            color_version_ = atlas.color_version();
+            if (target_h > copy_h) {
+                zero_texture_region(next, 0, copy_h, copy_w, target_h - copy_h, bpp);
+            }
+            tex = next;
+            cur_w = target_w;
+            cur_h = target_h;
         }
+        if (tex) {
+            for (const FontAtlas::AtlasPatch& p : patches) {
+                if (p.w == 0 || p.h == 0) continue;
+                [tex replaceRegion:MTLRegionMake2D(p.x, p.y, p.w, p.h)
+                       mipmapLevel:0
+                         withBytes:bytes.data() + p.byte_offset
+                       bytesPerRow:p.w * bpp];
+            }
+        }
+    }
+
+    void update_atlas(FontAtlas& atlas) {
+        atlas.drain_alpha_uploads(upload_patches_, upload_bytes_);
+        sync_texture_and_patches(
+            atlas_texture_, atlas_width_, atlas_height_, atlas_epoch_,
+            atlas.width(), atlas.height(), atlas.alpha_epoch(),
+            MTLPixelFormatR8Unorm, 1, upload_patches_, upload_bytes_);
+
+        atlas.drain_color_uploads(upload_patches_, upload_bytes_);
+        sync_texture_and_patches(
+            color_texture_, color_width_, color_height_, color_epoch_,
+            atlas.color_width(), atlas.color_height(), atlas.color_epoch(),
+            MTLPixelFormatRGBA8Unorm, 4, upload_patches_, upload_bytes_);
     }
 
     id<MTLDevice> device_ = nil;
@@ -801,11 +932,15 @@ private:
     size_t glyph_capacities_[2] = {0, 0};
     uint32_t buffer_index_ = 0;
     id<MTLTexture> atlas_texture_ = nil;
-    uint64_t uploaded_version_ = 0;
+    uint64_t atlas_epoch_ = 0;
     id<MTLTexture> color_texture_ = nil;
-    uint64_t color_version_ = 0;
+    uint64_t color_epoch_ = 0;
+    uint32_t color_width_ = 0;
+    uint32_t color_height_ = 0;
     uint32_t atlas_width_ = 0;
     uint32_t atlas_height_ = 0;
+    std::vector<FontAtlas::AtlasPatch> upload_patches_;
+    std::vector<uint8_t> upload_bytes_;
     id<MTLRenderPipelineState> glass_pipeline_ = nil;
     id<MTLRenderPipelineState> blur_pipeline_ = nil;
     id<MTLTexture> blur_textures_[3] = {nil, nil, nil};
@@ -831,7 +966,10 @@ public:
     void request_redraw() override;
     void set_animating(bool active) override;
     bool reduce_transparency() const override {
-        return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency;
+        return reduce_transparency_cached_;
+    }
+    void set_reduce_transparency_cached(bool value) noexcept {
+        reduce_transparency_cached_ = value;
     }
     void set_cursor(CursorStyle style) override;
     void set_ime_rect(Rect r) override;
@@ -877,6 +1015,7 @@ public:
     void wake_event_loop();
     void on_app_launched();
     void bring_to_front();
+    void on_window_visibility_changed(bool visible);
 
 private:
     GCWindow* window_ = nil;
@@ -910,6 +1049,10 @@ private:
     std::atomic<bool> needs_redraw_{true};
     bool valid_ = false;
     bool launched_ = false;
+    bool reduce_transparency_cached_ = false;
+    id accessibility_observer_ = nil;
+    double last_activity_time_ = 0.0;
+    bool idle_released_ = false;
     double animation_start_ = 0.0;
     Point last_mouse_position_{};
 };
@@ -939,8 +1082,11 @@ private:
     NSTrackingArea* _tracking_area;
     BOOL _animating;
     BOOL _transition_animating;
+    BOOL _continuous_animating;
     BOOL _caret_animating;
-    BOOL _caret_skip_phase;
+    BOOL _key_window;
+    BOOL _window_hidden;
+    NSTimeInterval _timer_interval;
     NSMutableArray<GCAccessibilityElement*>* _accessibility_elements;
     // Current snapshot membership is keyed by the publisher's stable identifier.
     // These dictionaries are retained across snapshots so unrelated value/focus
@@ -962,7 +1108,12 @@ private:
 @property(nonatomic, strong) NSEvent* lastMouseDownEvent;
 - (void)setAnimating:(BOOL)active;
 - (void)setTransitionAnimating:(BOOL)active;
+- (void)setContinuousAnimating:(BOOL)active;
 - (void)setCaretAnimating:(BOOL)active;
+- (void)setKeyWindow:(BOOL)key;
+- (void)setWindowHidden:(BOOL)hidden;
+- (BOOL)hasActiveAnimation;
+- (BOOL)isAnimating;
 - (void)setImeRect:(NSRect)rect;
 - (void)discardMarkedTextState;
 - (BOOL)systemIsDark;
@@ -1745,6 +1896,8 @@ KeyCode key_code_for_event(NSEvent* event) {
 
 - (void)viewDidMoveToWindow {
     [super viewDidMoveToWindow];
+    _key_window = self.window.isKeyWindow;
+    [self syncAnimationTimer];
     [self layoutTrafficLights];
     [self requestOwnerRedraw];
     [self updateAccessibilityFocusNotification];
@@ -1799,27 +1952,30 @@ KeyCode key_code_for_event(NSEvent* event) {
 }
 
 - (void)syncAnimationTimer {
-    const BOOL need_timer = _animating || _transition_animating || _caret_animating;
-    if (need_timer && !_animation_timer) {
+    const BOOL fast = !_window_hidden && (_animating || _transition_animating || _continuous_animating);
+    const BOOL slow_caret = !fast && !_window_hidden && _key_window && _caret_animating;
+    const NSTimeInterval desired = fast ? (1.0 / 60.0) : (slow_caret ? 0.53 : 0.0);
+    if (desired <= 0.0) {
+        if (_animation_timer) {
+            [_animation_timer invalidate];
+            _animation_timer = nil;
+        }
+        _timer_interval = 0.0;
+        return;
+    }
+    if (!_animation_timer || std::fabs(_timer_interval - desired) > 1e-4) {
+        if (_animation_timer) [_animation_timer invalidate];
         __weak GCMetalView* weak_self = self;
-        _animation_timer = [NSTimer timerWithTimeInterval:1.0 / 60.0
+        _animation_timer = [NSTimer timerWithTimeInterval:desired
                                                   repeats:YES
                                                     block:^(NSTimer* timer) {
             (void)timer;
             GCMetalView* strong_self = weak_self;
-            if (!strong_self) return;
-            // Caret-only animation (e.g. a breathing text cursor) runs at
-            // 30 Hz so an idle focused input does not force a 60 fps render.
-            if (!strong_self->_animating && !strong_self->_transition_animating) {
-                strong_self->_caret_skip_phase = !strong_self->_caret_skip_phase;
-                if (strong_self->_caret_skip_phase) return;
-            }
-            [strong_self requestOwnerRedraw];
+            if (strong_self) [strong_self requestOwnerRedraw];
         }];
+        _animation_timer.tolerance = desired * 0.1;
+        _timer_interval = desired;
         [[NSRunLoop mainRunLoop] addTimer:_animation_timer forMode:NSRunLoopCommonModes];
-    } else if (!need_timer && _animation_timer) {
-        [_animation_timer invalidate];
-        _animation_timer = nil;
     }
 }
 
@@ -1835,10 +1991,36 @@ KeyCode key_code_for_event(NSEvent* event) {
     [self syncAnimationTimer];
 }
 
+- (void)setContinuousAnimating:(BOOL)active {
+    if (_continuous_animating == active) return;
+    _continuous_animating = active;
+    [self syncAnimationTimer];
+}
+
 - (void)setCaretAnimating:(BOOL)active {
     if (_caret_animating == active) return;
     _caret_animating = active;
     [self syncAnimationTimer];
+}
+
+- (void)setKeyWindow:(BOOL)key {
+    if (_key_window == key) return;
+    _key_window = key;
+    [self syncAnimationTimer];
+}
+
+- (void)setWindowHidden:(BOOL)hidden {
+    if (_window_hidden == hidden) return;
+    _window_hidden = hidden;
+    [self syncAnimationTimer];
+}
+
+- (BOOL)hasActiveAnimation {
+    return _animating || _transition_animating || _continuous_animating;
+}
+
+- (BOOL)isAnimating {
+    return [self hasActiveAnimation] || (_caret_animating && _key_window);
 }
 
 - (void)setImeRect:(NSRect)rect {
@@ -2245,18 +2427,45 @@ KeyCode key_code_for_event(NSEvent* event) {
 
 - (void)windowDidBecomeKeyWindow:(NSNotification*)notification {
     GCWindow* window = static_cast<GCWindow*>(notification.object);
+    [window.metalView setKeyWindow:YES];
     [window.metalView updateAccessibilityFocusNotification];
+    greencode::ui::MacPlatformWindow* owner = [self owner];
+    if (owner) owner->request_redraw();
 }
 
 - (void)windowDidResignKeyWindow:(NSNotification*)notification {
     GCWindow* window = static_cast<GCWindow*>(notification.object);
+    [window.metalView setKeyWindow:NO];
     [window.metalView updateAccessibilityFocusNotification];
+    greencode::ui::MacPlatformWindow* owner = [self owner];
+    if (owner) owner->request_redraw();
 }
 
 - (void)windowDidChangeBackingProperties:(NSNotification*)notification {
     (void)notification;
     greencode::ui::MacPlatformWindow* owner = [self owner];
     if (owner) owner->request_redraw();
+}
+
+- (void)windowDidMiniaturize:(NSNotification*)notification {
+    (void)notification;
+    greencode::ui::MacPlatformWindow* owner = [self owner];
+    if (owner) owner->on_window_visibility_changed(false);
+}
+
+- (void)windowDidDeminiaturize:(NSNotification*)notification {
+    (void)notification;
+    greencode::ui::MacPlatformWindow* owner = [self owner];
+    if (owner) owner->on_window_visibility_changed(true);
+}
+
+- (void)windowDidChangeOcclusionState:(NSNotification*)notification {
+    NSWindow* window = static_cast<NSWindow*>(notification.object);
+    greencode::ui::MacPlatformWindow* owner = [self owner];
+    if (!owner || !window) return;
+    const BOOL visible = (window.occlusionState & NSWindowOcclusionStateVisible) != 0 &&
+                         !window.miniaturized;
+    owner->on_window_visibility_changed(visible ? true : false);
 }
 
 @end
@@ -2271,6 +2480,18 @@ KeyCode key_code_for_event(NSEvent* event) {
     (void)notification;
     greencode::ui::MacPlatformWindow* owner = [self owner];
     if (owner) owner->on_app_launched();
+}
+
+- (void)applicationDidHide:(NSNotification*)notification {
+    (void)notification;
+    greencode::ui::MacPlatformWindow* owner = [self owner];
+    if (owner) owner->on_window_visibility_changed(false);
+}
+
+- (void)applicationDidUnhide:(NSNotification*)notification {
+    (void)notification;
+    greencode::ui::MacPlatformWindow* owner = [self owner];
+    if (owner) owner->on_window_visibility_changed(true);
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication*)sender {
@@ -2418,6 +2639,19 @@ MacPlatformWindow::MacPlatformWindow(const WindowConfig& cfg) {
         Size{init_w, init_h},
         scale,
         cfg.dark ? ThemeVariant::Dark : ThemeVariant::Light);
+    renderer_->atlas().set_gpu_upload_enabled(true);
+    reduce_transparency_cached_ = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency;
+    MacPlatformWindow* weak_owner = this;
+    accessibility_observer_ = [[NSWorkspace sharedWorkspace].notificationCenter
+        addObserverForName:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification
+                    object:nil
+                     queue:NSOperationQueue.mainQueue
+                usingBlock:^(NSNotification* note) {
+                    (void)note;
+                    weak_owner->set_reduce_transparency_cached(
+                        NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency);
+                    weak_owner->request_redraw();
+                }];
     metal_renderer_ = std::make_unique<MacMetalRenderer>(device_, layer);
     valid_ = metal_renderer_->valid();
     [view_ layoutTrafficLights];
@@ -2426,6 +2660,10 @@ MacPlatformWindow::MacPlatformWindow(const WindowConfig& cfg) {
 MacPlatformWindow::~MacPlatformWindow() {
     NSCAssert([NSThread isMainThread], @"MacPlatformWindow teardown must be on the main thread");
     running_ = false;
+    if (accessibility_observer_) {
+        [[NSWorkspace sharedWorkspace].notificationCenter removeObserver:accessibility_observer_];
+        accessibility_observer_ = nil;
+    }
     if (tick_timer_) {
         [tick_timer_ invalidate];
         tick_timer_ = nil;
@@ -2486,6 +2724,8 @@ void MacPlatformWindow::on_app_launched() {
 #pragma clang diagnostic pop
     }
     [window_ makeKeyAndOrderFront:nil];
+    [view_ setKeyWindow:YES];
+    last_activity_time_ = CACurrentMediaTime();
     [window_ makeFirstResponder:view_];
     [view_ layoutTrafficLights];
 
@@ -2495,6 +2735,19 @@ void MacPlatformWindow::on_app_launched() {
     handle_event(appearance);
     needs_redraw_.store(false, std::memory_order_release);
     render_frame();
+}
+
+void MacPlatformWindow::on_window_visibility_changed(bool visible) {
+    if (!view_) return;
+    if (!visible) {
+        [view_ setWindowHidden:YES];
+        release_unused_memory();
+    } else {
+        [view_ setWindowHidden:NO];
+        last_activity_time_ = CACurrentMediaTime();
+        idle_released_ = false;
+        request_redraw();
+    }
 }
 
 void MacPlatformWindow::bring_to_front() {
@@ -2507,6 +2760,8 @@ void MacPlatformWindow::bring_to_front() {
 #pragma clang diagnostic pop
     }
     [window_ makeKeyAndOrderFront:nil];
+    [view_ setKeyWindow:YES];
+    last_activity_time_ = CACurrentMediaTime();
     [window_ makeFirstResponder:view_];
 }
 
@@ -2547,8 +2802,18 @@ void MacPlatformWindow::run(
                                          repeats:YES
                                            block:^(NSTimer* timer) {
         (void)timer;
-        if (self->running_.load(std::memory_order_acquire) && self->on_tick_) {
-            self->on_tick_();
+        @autoreleasepool {
+            if (self->running_.load(std::memory_order_acquire) && self->on_tick_) {
+                self->on_tick_();
+            }
+            if (self->running_.load(std::memory_order_acquire) &&
+                !self->idle_released_ &&
+                self->last_activity_time_ > 0.0 &&
+                !(self->view_ && [self->view_ hasActiveAnimation]) &&
+                (CACurrentMediaTime() - self->last_activity_time_ >= 5.0)) {
+                self->release_unused_memory();
+                self->idle_released_ = true;
+            }
         }
     }];
     [[NSRunLoop mainRunLoop] addTimer:tick_timer_ forMode:NSRunLoopCommonModes];
@@ -2589,21 +2854,25 @@ void MacPlatformWindow::run(
 }
 
 bool MacPlatformWindow::handle_event(const InputEvent& event) {
-    if (event.type == InputEvent::Type::AppearanceChanged) {
-        update_appearance(event.dark_appearance,
-                          renderer_ ? renderer_->theme().glass_style : GlassStyle::Frosted);
+    @autoreleasepool {
+        last_activity_time_ = CACurrentMediaTime();
+        idle_released_ = false;
+        if (event.type == InputEvent::Type::AppearanceChanged) {
+            update_appearance(event.dark_appearance,
+                              renderer_ ? renderer_->theme().glass_style : GlassStyle::Frosted);
+        }
+        if (event.type == InputEvent::Type::MouseMove ||
+            event.type == InputEvent::Type::MouseDown ||
+            event.type == InputEvent::Type::MouseUp ||
+            event.type == InputEvent::Type::Scroll) {
+            last_mouse_position_ = event.pos;
+        }
+        const bool handled = on_event_ ? on_event_(event) : false;
+        if (handled || event.type != InputEvent::Type::MouseMove) {
+            request_redraw();
+        }
+        return handled;
     }
-    if (event.type == InputEvent::Type::MouseMove ||
-        event.type == InputEvent::Type::MouseDown ||
-        event.type == InputEvent::Type::MouseUp ||
-        event.type == InputEvent::Type::Scroll) {
-        last_mouse_position_ = event.pos;
-    }
-    const bool handled = on_event_ ? on_event_(event) : false;
-    if (handled || event.type != InputEvent::Type::MouseMove) {
-        request_redraw();
-    }
-    return handled;
 }
 
 void MacPlatformWindow::update_appearance(bool dark, GlassStyle glass) {
@@ -2642,9 +2911,11 @@ void MacPlatformWindow::run_capture(const char* path) {
     metal_renderer_->set_capture(true);
     auto settle = [this] {  // let polling and entrance fades finish
         for (int i = 0; i < 30; ++i) {
-            if (on_tick_) on_tick_();
-            render_frame();
-            [NSThread sleepForTimeInterval:0.02];
+            @autoreleasepool {
+                if (on_tick_) on_tick_();
+                render_frame();
+                [NSThread sleepForTimeInterval:0.02];
+            }
         }
     };
     settle();
@@ -2653,46 +2924,48 @@ void MacPlatformWindow::run_capture(const char* path) {
     // "@file.png" draws the frame there; ';' between. "-" reads such
     // steps from stdin, one a line, and keeps the app running until it closes.
     auto play = [&](const std::string& step) {
-        InputEvent ev{};
-        Point to{};
-        if (step.rfind('@', 0) == 0) {
-            render_frame();
-            std::printf("%s %s\n", metal_renderer_->write_capture(step.c_str() + 1) ? "drew" : "FAILED", step.c_str() + 1);
-            std::fflush(stdout);
-            return;
-        }
-        if (step.rfind('=', 0) == 0) {
-            ev.type = InputEvent::Type::TextInput;
-            ev.text = step.substr(1);
-            on_event_(ev);
-        } else if (step.rfind('^', 0) == 0) {
-            ev.type = InputEvent::Type::KeyDown;
-            ev.mods.cmd = step.rfind("^cmd+", 0) == 0;
-            const std::string key = step.substr(ev.mods.cmd ? 5 : 1);
-            ev.key = key == "enter" ? KeyCode::Enter : key == "esc" ? KeyCode::Escape
-                     : key == "pageup" ? KeyCode::PageUp : key == "home" ? KeyCode::Home
-                     : key.size() == 1 ? KeyCode::Char : KeyCode::Unknown;
-            if (key.size() == 1) ev.codepoint = static_cast<unsigned char>(key[0]);
-            on_event_(ev);
-        } else if (std::sscanf(step.c_str(), "?%f,%f", &ev.pos.x, &ev.pos.y) == 2) {
-            on_event_(ev);  // a MouseMove
-        } else if (std::sscanf(step.c_str(), "~%f,%f %f,%f", &ev.pos.x, &ev.pos.y, &ev.delta.x, &ev.delta.y) == 4) {
-            ev.type = InputEvent::Type::Scroll;
-            on_event_(ev);
-        } else if (const int n = std::sscanf(step.c_str(), "%f,%f>%f,%f", &ev.pos.x, &ev.pos.y,
-                                             &to.x, &to.y); n >= 2) {
-            ev.type = InputEvent::Type::MouseDown;
-            if (step.ends_with("*2")) ev.click_count = 2;
-            on_event_(ev);
-            if (n == 4) {
-                ev.type = InputEvent::Type::MouseMove;
-                ev.pos = to;
+        @autoreleasepool {
+            InputEvent ev{};
+            Point to{};
+            if (step.rfind('@', 0) == 0) {
+                render_frame();
+                std::printf("%s %s\n", metal_renderer_->write_capture(step.c_str() + 1) ? "drew" : "FAILED", step.c_str() + 1);
+                std::fflush(stdout);
+                return;
+            }
+            if (step.rfind('=', 0) == 0) {
+                ev.type = InputEvent::Type::TextInput;
+                ev.text = step.substr(1);
+                on_event_(ev);
+            } else if (step.rfind('^', 0) == 0) {
+                ev.type = InputEvent::Type::KeyDown;
+                ev.mods.cmd = step.rfind("^cmd+", 0) == 0;
+                const std::string key = step.substr(ev.mods.cmd ? 5 : 1);
+                ev.key = key == "enter" ? KeyCode::Enter : key == "esc" ? KeyCode::Escape
+                         : key == "pageup" ? KeyCode::PageUp : key == "home" ? KeyCode::Home
+                         : key.size() == 1 ? KeyCode::Char : KeyCode::Unknown;
+                if (key.size() == 1) ev.codepoint = static_cast<unsigned char>(key[0]);
+                on_event_(ev);
+            } else if (std::sscanf(step.c_str(), "?%f,%f", &ev.pos.x, &ev.pos.y) == 2) {
+                on_event_(ev);  // a MouseMove
+            } else if (std::sscanf(step.c_str(), "~%f,%f %f,%f", &ev.pos.x, &ev.pos.y, &ev.delta.x, &ev.delta.y) == 4) {
+                ev.type = InputEvent::Type::Scroll;
+                on_event_(ev);
+            } else if (const int n = std::sscanf(step.c_str(), "%f,%f>%f,%f", &ev.pos.x, &ev.pos.y,
+                                                 &to.x, &to.y); n >= 2) {
+                ev.type = InputEvent::Type::MouseDown;
+                if (step.ends_with("*2")) ev.click_count = 2;
+                on_event_(ev);
+                if (n == 4) {
+                    ev.type = InputEvent::Type::MouseMove;
+                    ev.pos = to;
+                    on_event_(ev);
+                }
+                ev.type = InputEvent::Type::MouseUp;
                 on_event_(ev);
             }
-            ev.type = InputEvent::Type::MouseUp;
-            on_event_(ev);
+            settle();
         }
-        settle();
     };
     if (const char* script = std::getenv("GREENCODE_CAPTURE_INPUT"); script && on_event_) {
         if (std::string_view(script) == "-") {
@@ -2722,16 +2995,18 @@ void MacPlatformWindow::run_capture(const char* path) {
     std::vector<double> gpu;
     const NSSize size = view_.bounds.size;
     for (int i = 0; i < 120; ++i) {
-        InputEvent scroll{};
-        scroll.type = InputEvent::Type::Scroll;
-        scroll.pos = {static_cast<float>(size.width * 0.5), static_cast<float>(size.height * 0.4)};
-        scroll.delta = {0.f, i < 60 ? 24.f : -24.f};
-        const double start = CACurrentMediaTime();
-        if (on_event_) on_event_(scroll);
-        render_frame();
-        const double gpu_seconds = metal_renderer_->last_gpu_seconds();
-        gpu.push_back(gpu_seconds * 1000.0);
-        cpu.push_back(std::max(0.0, (CACurrentMediaTime() - start - gpu_seconds) * 1000.0));
+        @autoreleasepool {
+            InputEvent scroll{};
+            scroll.type = InputEvent::Type::Scroll;
+            scroll.pos = {static_cast<float>(size.width * 0.5), static_cast<float>(size.height * 0.4)};
+            scroll.delta = {0.f, i < 60 ? 24.f : -24.f};
+            const double start = CACurrentMediaTime();
+            if (on_event_) on_event_(scroll);
+            render_frame();
+            const double gpu_seconds = metal_renderer_->last_gpu_seconds();
+            gpu.push_back(gpu_seconds * 1000.0);
+            cpu.push_back(std::max(0.0, (CACurrentMediaTime() - start - gpu_seconds) * 1000.0));
+        }
     }
     std::sort(cpu.begin(), cpu.end());
     std::sort(gpu.begin(), gpu.end());
@@ -2749,33 +3024,41 @@ void MacPlatformWindow::handle_resize(Size size) {
 }
 
 void MacPlatformWindow::render_frame() {
-    if (!renderer_ || !metal_renderer_) return;
-    const NSSize size = view_.bounds.size;
-    const Size viewport = {static_cast<float>(size.width), static_cast<float>(size.height)};
-    if (viewport.w <= 0.f || viewport.h <= 0.f) return;
-    CAMetalLayer* layer = (CAMetalLayer*)view_.layer;
-    const float scale = std::getenv("GREENCODE_DUMP_FRAME")
-                            ? 2.f
-                            : static_cast<float>(window_.backingScaleFactor);
-    layer.contentsScale = scale;
-    const CGSize drawable_size = CGSizeMake(viewport.w * scale, viewport.h * scale);
-    if (!CGSizeEqualToSize(layer.drawableSize, drawable_size)) {
-        layer.drawableSize = drawable_size;
-    }
+    @autoreleasepool {
+        if (!renderer_ || !metal_renderer_) return;
+        const NSSize size = view_.bounds.size;
+        const Size viewport = {static_cast<float>(size.width), static_cast<float>(size.height)};
+        if (viewport.w <= 0.f || viewport.h <= 0.f) return;
+        CAMetalLayer* layer = (CAMetalLayer*)view_.layer;
+        const float scale = std::getenv("GREENCODE_DUMP_FRAME")
+                                ? 2.f
+                                : static_cast<float>(window_.backingScaleFactor);
+        layer.contentsScale = scale;
+        const CGSize drawable_size = CGSizeMake(viewport.w * scale, viewport.h * scale);
+        if (!CGSizeEqualToSize(layer.drawableSize, drawable_size)) {
+            layer.drawableSize = drawable_size;
+        }
 
-    renderer_->set_scale_factor(scale);
-    renderer_->set_animation_time(static_cast<float>(CACurrentMediaTime() - animation_start_));
-    renderer_->begin_frame(viewport);
-    if (on_render_) on_render_(*renderer_, viewport);
-    const bool has_transitions = renderer_->has_active_transitions();
-    if (view_) {
-        [view_ setTransitionAnimating:(has_transitions ? YES : NO)];
-        [view_ setCaretAnimating:(renderer_->has_continuous_animation() ? YES : NO)];
+        renderer_->set_scale_factor(scale);
+        renderer_->set_animation_time(static_cast<float>(CACurrentMediaTime() - animation_start_));
+        renderer_->begin_frame(viewport);
+        if (on_render_) on_render_(*renderer_, viewport);
+        const bool has_transitions = renderer_->has_active_transitions();
+        const bool has_active_cont = renderer_->has_active_continuous_animation();
+        if (view_) {
+            [view_ setTransitionAnimating:(has_transitions ? YES : NO)];
+            [view_ setContinuousAnimating:(has_active_cont ? YES : NO)];
+            [view_ setCaretAnimating:(renderer_->has_caret_animation() ? YES : NO)];
+        }
+        if (has_transitions || has_active_cont || (view_ && [view_ hasActiveAnimation])) {
+            last_activity_time_ = CACurrentMediaTime();
+            idle_released_ = false;
+        }
+        const bool is_dark = renderer_->theme().variant == ThemeVariant::Dark;
+        update_appearance(is_dark, renderer_->theme().glass_style);
+        metal_renderer_->render(
+            renderer_->arena(), renderer_->batches(), renderer_->atlas(), viewport, scale, is_dark);
     }
-    const bool is_dark = renderer_->theme().variant == ThemeVariant::Dark;
-    update_appearance(is_dark, renderer_->theme().glass_style);
-    metal_renderer_->render(
-        renderer_->arena(), renderer_->batches(), renderer_->atlas(), viewport, scale, is_dark);
 }
 
 void MacPlatformWindow::wake_event_loop() {
@@ -3223,6 +3506,11 @@ void MacPlatformWindow::show_screen_frame(const ScreenOverlay& overlay) {
         if (screen_host_) {
             screen_host_.hidden = YES;
         }
+        if (screen_image_view_) {
+            screen_image_view_.image = nil;
+        }
+        last_screen_seq_ = 0;
+        last_screen_image_size_ = CGSizeZero;
         return;
     }
     if (!screen_host_) {
@@ -3303,8 +3591,16 @@ void MacPlatformWindow::show_screen_frame(const ScreenOverlay& overlay) {
 
 void MacPlatformWindow::release_unused_memory() {
     if (renderer_) renderer_->release_unused_memory();
-    if (metal_renderer_) metal_renderer_->release_unused_memory();
-    malloc_zone_pressure_relief(malloc_default_zone(), 0);
+    if (metal_renderer_) {
+        metal_renderer_->release_unused_memory();
+        if (renderer_) metal_renderer_->sync_released_atlases(renderer_->atlas());
+    }
+    if (screen_host_ && screen_host_.hidden && screen_image_view_) {
+        screen_image_view_.image = nil;
+        last_screen_seq_ = 0;
+        last_screen_image_size_ = CGSizeZero;
+    }
+    malloc_zone_pressure_relief(nullptr, 0);
 }
 
 void MacPlatformWindow::quit() {

@@ -214,8 +214,8 @@ SessionMeta SessionMeta::from_json(const Json& j) {
 // SessionStore
 // ---------------------------------------------------------------------------
 
-SessionStore::SessionStore(size_t max_cached_transcripts)
-    : max_cached_(max_cached_transcripts) {}
+SessionStore::SessionStore(size_t max_cached_transcripts, size_t max_cached_bytes)
+    : max_cached_(max_cached_transcripts), max_cached_bytes_(max_cached_bytes) {}
 
 std::filesystem::path SessionStore::sessions_dir() {
     return home_dir() / "sessions";
@@ -940,28 +940,90 @@ Result<void> SessionStore::create_meta(const SessionMeta& meta) {
     return save_meta(meta);
 }
 
+namespace {
+
+size_t estimate_json_bytes(const Json& j) {
+    if (j.is_string()) return sizeof(Json) + j.as_string().capacity();
+    if (j.is_array()) {
+        size_t total = sizeof(Json) + j.as_array().capacity() * sizeof(Json);
+        for (const auto& el : j.as_array()) total += estimate_json_bytes(el);
+        return total;
+    }
+    if (j.is_object()) {
+        size_t total = sizeof(Json);
+        for (const auto& [k, v] : j.as_object()) {
+            total += sizeof(std::string) + k.capacity() + 32 + estimate_json_bytes(v);
+        }
+        return total;
+    }
+    return sizeof(Json);
+}
+
+size_t estimate_message_bytes(const Message& m) {
+    size_t total = sizeof(Message) + m.error.capacity() + m.content.capacity() * sizeof(Block);
+    for (const auto& b : m.content) {
+        total += b.text.capacity() + b.id.capacity() + b.name.capacity() +
+                 b.tool_use_id.capacity() + b.mime_type.capacity() +
+                 b.data_base64.capacity();
+        if (!b.input.is_null()) total += estimate_json_bytes(b.input);
+        if (!b.raw.is_null()) total += estimate_json_bytes(b.raw);
+        total += b.images.capacity() * sizeof(std::pair<std::string, std::string>);
+        for (const auto& [mime, data] : b.images) {
+            total += mime.capacity() + data.capacity();
+        }
+    }
+    return total;
+}
+
+size_t estimate_messages_bytes(const std::vector<Message>& msgs) {
+    size_t total = msgs.capacity() * sizeof(Message);
+    for (const auto& m : msgs) total += estimate_message_bytes(m);
+    return total;
+}
+
+}  // namespace
+
 void SessionStore::cache_put_locked(const std::string& id, std::vector<Message> msgs) {
     // Remove existing entry if present
     auto it = index_.find(id);
     if (it != index_.end()) {
+        cached_bytes_ -= std::min(cached_bytes_, it->second->approx_bytes);
         lru_.erase(it->second);
         index_.erase(it);
     }
 
-    // Evict LRU if at capacity
-    while (lru_.size() >= max_cached_ && !lru_.empty()) {
-        const auto& lru_id = lru_.back().first;
-        index_.erase(lru_id);
-        lru_.pop_back();
-        // Release memory pressure after eviction
+    const size_t entry_bytes = estimate_messages_bytes(msgs);
+    if (max_cached_ == 0 || entry_bytes > max_cached_bytes_) {
         release_unused_memory();
+        return;
     }
 
-    lru_.emplace_front(id, std::move(msgs));
+    // Evict LRU if at count or byte capacity
+    bool evicted = false;
+    while (!lru_.empty() &&
+           (lru_.size() >= max_cached_ || cached_bytes_ + entry_bytes > max_cached_bytes_)) {
+        const auto& back = lru_.back();
+        cached_bytes_ -= std::min(cached_bytes_, back.approx_bytes);
+        index_.erase(back.id);
+        lru_.pop_back();
+        evicted = true;
+    }
+    if (evicted) release_unused_memory();
+
+    lru_.push_front(CacheEntry{id, std::move(msgs), entry_bytes});
     index_[id] = lru_.begin();
+    cached_bytes_ += entry_bytes;
 }
 
 Result<SessionRecord> SessionStore::load_full(std::string_view id) {
+    return load_full_impl(id, true);
+}
+
+Result<SessionRecord> SessionStore::load_full_uncached(std::string_view id) {
+    return load_full_impl(id, false);
+}
+
+Result<SessionRecord> SessionStore::load_full_impl(std::string_view id, bool cache_on_miss) {
     std::string id_str(id);
     auto mutation = lock_mutation(id_str);
     if (!mutation.ok()) return Result<SessionRecord>::failure(mutation.error());
@@ -983,7 +1045,7 @@ Result<SessionRecord> SessionStore::load_full(std::string_view id) {
             // Move to front (most recently used)
             lru_.splice(lru_.begin(), lru_, it->second);
             it->second = lru_.begin();
-            record.messages = it->second->second;
+            record.messages = it->second->messages;
             return Result<SessionRecord>::success(std::move(record));
         }
     }
@@ -1022,8 +1084,8 @@ Result<SessionRecord> SessionStore::load_full(std::string_view id) {
         }
     }
 
-    // Cache the result
-    {
+    // Cache the result when requested
+    if (cache_on_miss) {
         std::lock_guard<std::mutex> lk(mu_);
         cache_put_locked(id_str, messages);
     }
@@ -1056,7 +1118,28 @@ Result<void> SessionStore::append_message(std::string_view id, const Message& ms
         std::lock_guard<std::mutex> lk(mu_);
         auto it = index_.find(id_str);
         if (it != index_.end()) {
-            it->second->second.push_back(msg);
+            auto& entry = *it->second;
+            const size_t delta = estimate_message_bytes(msg);
+            entry.messages.push_back(msg);
+            entry.approx_bytes += delta;
+            cached_bytes_ += delta;
+            if (entry.approx_bytes > max_cached_bytes_) {
+                cached_bytes_ -= std::min(cached_bytes_, entry.approx_bytes);
+                lru_.erase(it->second);
+                index_.erase(it);
+                release_unused_memory();
+            } else {
+                while (lru_.size() > 1 && cached_bytes_ > max_cached_bytes_) {
+                    auto back_it = std::prev(lru_.end());
+                    if (back_it->id == id_str) {
+                        if (lru_.size() < 2) break;
+                        back_it = std::prev(back_it);
+                    }
+                    cached_bytes_ -= std::min(cached_bytes_, back_it->approx_bytes);
+                    index_.erase(back_it->id);
+                    lru_.erase(back_it);
+                }
+            }
         }
     }
 
@@ -1170,6 +1253,7 @@ void SessionStore::evict_from_cache(std::string_view id) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = index_.find(std::string(id));
     if (it != index_.end()) {
+        cached_bytes_ -= std::min(cached_bytes_, it->second->approx_bytes);
         lru_.erase(it->second);
         index_.erase(it);
     }
@@ -1179,12 +1263,18 @@ void SessionStore::clear_cache() {
     std::lock_guard<std::mutex> lk(mu_);
     lru_.clear();
     index_.clear();
+    cached_bytes_ = 0;
     release_unused_memory();
 }
 
 size_t SessionStore::cached_count() const {
     std::lock_guard<std::mutex> lk(mu_);
     return lru_.size();
+}
+
+size_t SessionStore::cached_bytes() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return cached_bytes_;
 }
 
 namespace {
@@ -1267,7 +1357,27 @@ Result<std::vector<ThreadSearchHit>> search_threads(SessionStore& store, const s
         }
         if (already) continue;
         ++scanned;
-        auto full = store.load_full(m.id);
+        auto jsonl_path = jsonl_path_for(m.id);
+        std::error_code ec;
+        if (std::filesystem::exists(jsonl_path, ec)) {
+            std::ifstream file(jsonl_path);
+            if (!file) continue;
+            std::string line;
+            while (std::getline(file, line)) {
+                if (line.empty()) continue;
+                auto j = Json::parse(line);
+                if (!j || (j->is_object() && j->contains("meta"))) continue;
+                const Message msg = Message::from_json(*j);
+                const std::string text = message_text(msg);
+                if (text.empty()) continue;
+                std::string snippet = make_snippet(text, needle);
+                if (snippet.empty()) continue;
+                hits.push_back(ThreadSearchHit{m, std::move(snippet)});
+                break;
+            }
+            continue;
+        }
+        auto full = store.load_full_uncached(m.id);
         if (!full) continue;
         for (const Message& msg : full.value().messages) {
             const std::string text = message_text(msg);
