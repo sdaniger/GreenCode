@@ -45,6 +45,30 @@ constexpr float kUserCollapsedH = 12.f * kUserLineH;  // longer messages fold
 constexpr float kUserFadeH = 2.f * kUserLineH;
 constexpr float kUserMoreH = 4.f + kUserLineH;
 constexpr float kUserImageChipH = 24.f;
+constexpr float kUserThumbSize = 68.f;
+constexpr float kUserThumbGap = 6.f;
+constexpr float kUserThumbRadius = 8.f;
+
+struct UserThumbGrid {
+    int cols = 0;
+    int rows = 0;
+    float width = 0.f;
+    float height = 0.f;
+};
+
+UserThumbGrid compute_user_thumb_grid(size_t count, float max_w) {
+    if (count == 0) return {};
+    const int max_cols = std::max(
+        1, static_cast<int>((max_w + kUserThumbGap) / (kUserThumbSize + kUserThumbGap)));
+    const int cols = std::min(static_cast<int>(count), max_cols);
+    const int rows = (static_cast<int>(count) + cols - 1) / cols;
+    return {
+        cols,
+        rows,
+        static_cast<float>(cols) * kUserThumbSize + static_cast<float>(cols - 1) * kUserThumbGap,
+        static_cast<float>(rows) * kUserThumbSize + static_cast<float>(rows - 1) * kUserThumbGap,
+    };
+}
 constexpr float kActionH = 22.f;
 constexpr float kEditedHeaderH = 44.f;
 constexpr float kEditedRowH = 34.f;
@@ -191,6 +215,7 @@ uint64_t turn_content_hash(ChatCtx& ctx, const TranscriptTurn& t, size_t idx, bo
                            bool is_last_error, bool can_recall) {
     uint64_t h = fnv1a(t.text);
     fnv1a_mix(h, t.error);
+    fnv1a_mix(h, current_backend(ctx));
     h ^= static_cast<uint64_t>(t.kind) * 0x9E3779B97F4A7C15ull;
     h ^= t.duration_ms * 0x100000001B3ull;
     h ^= static_cast<uint64_t>(t.work_logs_expanded) << 8;
@@ -203,6 +228,10 @@ uint64_t turn_content_hash(ChatCtx& ctx, const TranscriptTurn& t, size_t idx, bo
     h ^= static_cast<uint64_t>(is_last_error) << 12;  // recovery strip reserved
     h ^= static_cast<uint64_t>(can_recall) << 13;
     h ^= static_cast<uint64_t>(t.image_count) * 0x9E3779B97F4A7C15ull;
+    h ^= static_cast<uint64_t>(t.images.size()) * 0xBF58476D1CE4E5B9ull;
+    for (const ImageAttachment& img : t.images) {
+        h ^= image_content_key(img.data_base64) + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+    }
     if (turn_any_running(t)) h ^= unix_time_ms() / 1000;  // live duration ticks once a second
     for (const WorkLogEntry& e : t.work_logs) {
         fnv1a_mix(h, e.id);
@@ -279,8 +308,12 @@ void ensure_turn_layout(IRenderer& r, ChatCtx& ctx, size_t idx, float col_w,
         float inner = 12.f;
         for (size_t bi = 0; bi < blocks.size(); ++bi)
             inner = std::max(inner, block_drawn_width(r, blocks[bi], L.geoms[bi]));
-        // Attached-image chip row rides at the top of the bubble.
-        if (t.image_count > 0) {
+        // Attached-image thumbnails (or legacy "N images" chip) ride at the top of the bubble.
+        if (!t.images.empty()) {
+            const UserThumbGrid grid = compute_user_thumb_grid(t.images.size(), text_w);
+            inner = std::max(inner, grid.width);
+            L.user_images_h = grid.height + (blocks.empty() ? 0.f : 8.f);
+        } else if (t.image_count > 0) {
             inner = std::max(inner, image_chip_width(r, t.image_count));
             L.user_images_h = kUserImageChipH + (blocks.empty() ? 0.f : 6.f);
         }
@@ -597,7 +630,42 @@ void render_turn(IRenderer& r, ChatCtx& ctx, size_t idx, Point origin, float col
         const Rect card{origin.x + col_w - L.user_card_w, origin.y, L.user_card_w, L.user_card_h};
         r.push_quad(card, tk.user_msg_bg, kUserBubbleRadius);
         float base_y = origin.y + kUserPadY;
-        if (t.image_count > 0 && L.user_images_h > 0.f) {
+        if (!t.images.empty() && L.user_images_h > 0.f) {
+            const float text_w = std::max(60.f, card.w - 2.f * kUserPadX);
+            const UserThumbGrid grid = compute_user_thumb_grid(t.images.size(), text_w);
+            const float gx0 = card.x + card.w - kUserPadX - grid.width;
+            for (size_t ii = 0; ii < t.images.size(); ++ii) {
+                const int col = static_cast<int>(ii) % grid.cols;
+                const int row = static_cast<int>(ii) / grid.cols;
+                const Rect thumb{
+                    gx0 + static_cast<float>(col) * (kUserThumbSize + kUserThumbGap),
+                    base_y + static_cast<float>(row) * (kUserThumbSize + kUserThumbGap),
+                    kUserThumbSize,
+                    kUserThumbSize,
+                };
+                if (!thumb.intersect(view).empty()) {
+                    const ImageAttachment& img = t.images[ii];
+                    const bool drawn = r.draw_image(
+                        image_content_key(img.data_base64), img.data_base64,
+                        thumb, kUserThumbRadius, true, 256);
+                    const bool hov = thumb.contains(ctx.mouse);
+                    if (drawn) {
+                        r.push_quad(thumb, Color{}, kUserThumbRadius, 1.f,
+                                    hov ? tk.border_focus : tk.border_light);
+                    } else {
+                        r.push_quad(thumb, Color::mix(tk.user_msg_bg, tk.foreground, 0.06f),
+                                    kUserThumbRadius, 1.f, hov ? tk.border_focus : tk.border_light);
+                        r.draw_icon(IconId::Image,
+                                    Rect{thumb.x + (thumb.w - 20.f) * 0.5f,
+                                         thumb.y + (thumb.h - 20.f) * 0.5f, 20.f, 20.f},
+                                    tk.text_secondary);
+                    }
+                    ctx.add_hit_clipped(thumb, view, HitKind::TranscriptImagePreview,
+                                        static_cast<uint32_t>(idx), {}, static_cast<uint32_t>(ii));
+                }
+            }
+            base_y += L.user_images_h;
+        } else if (t.image_count > 0 && L.user_images_h > 0.f) {
             // "N images" chip row at the top of the bubble.
             const float size = metrics::TEXT_UI_SM;
             const float chip_w = image_chip_width(r, t.image_count);
@@ -660,6 +728,16 @@ void render_turn(IRenderer& r, ChatCtx& ctx, size_t idx, Point origin, float col
                         (hov || is_copied ? tk.foreground : tk.text_tertiary).mul_alpha(show));
             ctx.add_hit_clipped(copy_btn, view, HitKind::CopyCode, 0, t.text);
             time_right = copy_btn.x - 6.f;
+        }
+        if (!rt->running && !ctx.state.is_ephemeral_draft(ctx.state.active_session_id)) {
+            const float edit_x = t.text.empty() ? card.right() - kActionH : copy_btn.x - kActionH - 2.f;
+            const Rect edit_btn{edit_x, card.bottom() + 1.f, kActionH, kActionH};
+            const bool ehov = edit_btn.intersect(view).contains(ctx.mouse);
+            if (ehov) r.push_quad(edit_btn, tk.list_hover.mul_alpha(show), 6.f);
+            r.draw_icon(IconId::NewThread, edit_btn.inset(5.f),
+                        (ehov ? tk.foreground : tk.text_tertiary).mul_alpha(show));
+            ctx.add_hit_clipped(edit_btn, view, HitKind::EditUserMessage, static_cast<uint32_t>(idx));
+            time_right = edit_btn.x - 6.f;
         }
         const std::string ts = format_turn_timestamp(ctx.state, t.timestamp_ms);
         if (show > 0.01f)
@@ -1312,6 +1390,8 @@ void ensure_turn_hydrated(ChatCtx& ctx, size_t idx) {
 void render_transcript(IRenderer& r, ChatCtx& ctx, Rect area) {
     ctx.transcript_rect = area;
     ctx.sel_menu_rect = Rect{};
+    ctx.hovered_work_rect = Rect{};
+    ctx.hovered_work_tooltip.clear();
     transcript_selection_valid(ctx);  // drop selections stale from session/turn changes
     auto rt = ctx.state.active_runtime();
     const size_t n = rt ? rt->turns.size() : 0;

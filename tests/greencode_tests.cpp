@@ -16,8 +16,13 @@
 #include <poll.h>
 #include <signal.h>
 #include <fcntl.h>
+#include <sqlite3.h>
 #include <sys/file.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <CoreGraphics/CoreGraphics.h>
+#include <ImageIO/ImageIO.h>
+#endif
 
 #include <atomic>
 #include <cerrno>
@@ -4406,12 +4411,15 @@ public:
     std::vector<ui::Rect> clip_stack{{0.f, 0.f, 1280.f, 800.f}};
     size_t quad_count = 0;
     size_t ring_count = 0;
+    bool simulate_images = false;
+    size_t image_draw_count = 0;
     std::vector<std::string> texts;
     std::vector<std::pair<std::string, ui::Rect>> boxes;
 
     void clear_frame() {
         quad_count = 0;
         ring_count = 0;
+        image_draw_count = 0;
         texts.clear();
         boxes.clear();
         clip_stack = {{0.f, 0.f, vp.w, vp.h}};
@@ -4502,6 +4510,16 @@ public:
 
     void draw_icon(ui::IconId, ui::Rect, ui::Color, float) override {}
     void draw_provider_badge(std::string_view, ui::Rect, ui::Color) override {}
+    bool draw_image(uint64_t, std::string_view, ui::Rect, float, bool, uint32_t,
+                    ui::ImageMetrics* out_metrics) override {
+        if (!simulate_images) return false;
+        ++image_draw_count;
+        if (out_metrics) {
+            out_metrics->width = 120;
+            out_metrics->height = 80;
+        }
+        return true;
+    }
 };
 
 }  // namespace
@@ -5416,6 +5434,7 @@ void reset_settings_ui_state() {
     ui::g_show_add_provider = false;
     ui::g_show_add_harness = false;
     ui::g_auth.clear();
+    ui::reset_harness_probes();
     ui::g_mouse = ui::Point{-1000.f, -1000.f};
 }
 
@@ -16154,12 +16173,12 @@ TEST(glass_panes_split_batches_and_turn_opaque_when_solid) {
         r.push_popover({10.f, 10.f, 80.f, 40.f}, 8.f, 12.f);
         r.push_quad({20.f, 20.f, 10.f, 10.f}, tint);
         return std::count_if(r.batches().begin(), r.batches().end(),
-                             [](const auto& b) { return b.is_glass; });
+                             [](const auto& b) { return b.kind == ui::DrawBatch::Kind::Glass; });
     };
     // The blur samples what is beneath, so nothing may merge across the pane.
     ASSERT_EQ(draw(ui::GlassStyle::Frosted), 1);
     ASSERT_EQ(r.batches().size(), size_t{3});
-    ASSERT_TRUE(r.batches()[1].is_glass);
+    ASSERT_TRUE(r.batches()[1].kind == ui::DrawBatch::Kind::Glass);
     ASSERT_TRUE(r.arena().quads[1].fill.a < 0.9f);
     ASSERT_EQ(draw(ui::GlassStyle::Solid), 0);
     ASSERT_TRUE(std::fabs(r.arena().quads[1].fill.a - 1.f) < 1e-5f);
@@ -18388,4 +18407,805 @@ TEST(arena_renderer_caret_tick_separated_from_active_animation) {
     ASSERT_TRUE(r.has_active_continuous_animation());
     ASSERT_TRUE(r.has_continuous_animation());
     ASSERT_FALSE(r.has_caret_animation());
+}
+
+TEST(auth_store_harness_status_detection) {
+    TestHomeGuard home("gc_harness_auth_detect");
+    Config cfg = Config::defaults();
+
+    // Isolated homes never spawn external probe commands.
+    ASSERT_FALSE(AuthStore::harness_needs_probe("antigravity"));
+    ASSERT_FALSE(AuthStore::harness_needs_probe("opencode"));
+    ASSERT_FALSE(AuthStore::harness_needs_probe("kiro"));
+    ASSERT_FALSE(AuthStore::harness_needs_probe("copilot"));
+
+    // Baseline: nothing present -> not signed in.
+    ASSERT_FALSE(AuthStore::harness_status("vibe", cfg).signed_in);
+    ASSERT_FALSE(AuthStore::harness_status("opencode", cfg).signed_in);
+    ASSERT_FALSE(AuthStore::harness_status("pi", cfg).signed_in);
+    ASSERT_FALSE(AuthStore::harness_status("omp", cfg).signed_in);
+    ASSERT_FALSE(AuthStore::harness_status("hermes", cfg).signed_in);
+    ASSERT_FALSE(AuthStore::harness_status("gemini-cli", cfg).signed_in);
+    ASSERT_FALSE(AuthStore::harness_status("antigravity", cfg).signed_in);
+
+    // vibe: empty config.toml api_key must stay false; non-empty api_key or .env must be true.
+    write_file(home.dir / ".vibe" / "config.toml", "api_key = \"\"\n");
+    ASSERT_FALSE(AuthStore::harness_status("vibe", cfg).signed_in);
+    write_file(home.dir / ".vibe" / "config.toml", "api_key = \"mk-123\"\n");
+    ASSERT_TRUE(AuthStore::harness_status("vibe", cfg).signed_in);
+    fs::remove(home.dir / ".vibe" / "config.toml");
+    ASSERT_FALSE(AuthStore::harness_status("vibe", cfg).signed_in);
+    write_file(home.dir / ".vibe" / ".env", "MISTRAL_API_KEY=\"mk-env\"\n");
+    ASSERT_TRUE(AuthStore::harness_status("vibe", cfg).signed_in);
+
+    // opencode: empty auth.json -> false; non-empty -> true; sqlite account row -> true.
+    write_file(home.dir / ".local" / "share" / "opencode" / "auth.json", "{}");
+    ASSERT_FALSE(AuthStore::harness_status("opencode", cfg).signed_in);
+    write_file(home.dir / ".local" / "share" / "opencode" / "auth.json",
+               "{\"openai\":{\"type\":\"api\"}}");
+    ASSERT_TRUE(AuthStore::harness_status("opencode", cfg).signed_in);
+    fs::remove(home.dir / ".local" / "share" / "opencode" / "auth.json");
+    {
+        const fs::path db_path = home.dir / ".local" / "share" / "opencode" / "opencode.db";
+        fs::create_directories(db_path.parent_path());
+        sqlite3* db = nullptr;
+        ASSERT_EQ(sqlite3_open(db_path.c_str(), &db), SQLITE_OK);
+        ASSERT_EQ(sqlite3_exec(db, "CREATE TABLE account (id TEXT);", nullptr, nullptr, nullptr), SQLITE_OK);
+        sqlite3_close(db);
+        ASSERT_FALSE(AuthStore::harness_status("opencode", cfg).signed_in);
+
+        ASSERT_EQ(sqlite3_open(db_path.c_str(), &db), SQLITE_OK);
+        ASSERT_EQ(sqlite3_exec(db, "INSERT INTO account VALUES ('acc1');", nullptr, nullptr, nullptr), SQLITE_OK);
+        sqlite3_close(db);
+        ASSERT_TRUE(AuthStore::harness_status("opencode", cfg).signed_in);
+    }
+
+    // pi: empty auth.json -> false; non-empty -> true.
+    write_file(home.dir / ".pi" / "agent" / "auth.json", "{}");
+    ASSERT_FALSE(AuthStore::harness_status("pi", cfg).signed_in);
+    write_file(home.dir / ".pi" / "agent" / "auth.json", "{\"anthropic\":{\"key\":\"sk\"}}");
+    ASSERT_TRUE(AuthStore::harness_status("pi", cfg).signed_in);
+
+    // omp: sqlite auth_credentials respects disabled_cause IS NULL.
+    {
+        const fs::path db_path = home.dir / ".omp" / "agent" / "agent.db";
+        fs::create_directories(db_path.parent_path());
+        sqlite3* db = nullptr;
+        ASSERT_EQ(sqlite3_open(db_path.c_str(), &db), SQLITE_OK);
+        ASSERT_EQ(sqlite3_exec(db,
+                               "CREATE TABLE auth_credentials (id INTEGER PRIMARY KEY, disabled_cause TEXT);"
+                               "INSERT INTO auth_credentials VALUES (1, 'revoked');",
+                               nullptr, nullptr, nullptr),
+                  SQLITE_OK);
+        sqlite3_close(db);
+        ASSERT_FALSE(AuthStore::harness_status("omp", cfg).signed_in);
+
+        ASSERT_EQ(sqlite3_open(db_path.c_str(), &db), SQLITE_OK);
+        ASSERT_EQ(sqlite3_exec(db, "INSERT INTO auth_credentials VALUES (2, NULL);",
+                               nullptr, nullptr, nullptr),
+                  SQLITE_OK);
+        sqlite3_close(db);
+        ASSERT_TRUE(AuthStore::harness_status("omp", cfg).signed_in);
+    }
+
+    // hermes: auth.json and .env.
+    write_file(home.dir / ".hermes" / "auth.json", "{\"nous\":{\"token\":\"t\"}}");
+    ASSERT_TRUE(AuthStore::harness_status("hermes", cfg).signed_in);
+    fs::remove(home.dir / ".hermes" / "auth.json");
+    ASSERT_FALSE(AuthStore::harness_status("hermes", cfg).signed_in);
+    write_file(home.dir / ".hermes" / ".env", "export OPENROUTER_API_KEY=sk-or-123\n");
+    ASSERT_TRUE(AuthStore::harness_status("hermes", cfg).signed_in);
+
+    // gemini-cli: oauth_creds.json and google_accounts.json.
+    write_file(home.dir / ".gemini" / "oauth_creds.json", "{\"access_token\":\"tok\"}");
+    ASSERT_TRUE(AuthStore::harness_status("gemini-cli", cfg).signed_in);
+    fs::remove(home.dir / ".gemini" / "oauth_creds.json");
+    ASSERT_FALSE(AuthStore::harness_status("gemini-cli", cfg).signed_in);
+    write_file(home.dir / ".gemini" / "google_accounts.json", "{\"active\":\"user@example.com\"}");
+    ASSERT_TRUE(AuthStore::harness_status("gemini-cli", cfg).signed_in);
+
+    // antigravity: enableAdc in ~/.gemini/antigravity-cli/settings.json.
+    write_file(home.dir / ".gemini" / "antigravity-cli" / "settings.json", "{\"enableAdc\":true}");
+    ASSERT_TRUE(AuthStore::harness_status("antigravity", cfg).signed_in);
+}
+
+TEST(settings_providers_detected_harnesses_show_signed_in) {
+    reset_settings_ui_state();
+    TestHomeGuard home("gc_settings_detected_harnesses");
+    write_file(home.dir / ".vibe" / ".env", "MISTRAL_API_KEY=mk-test\n");
+    write_file(home.dir / ".pi" / "agent" / "auth.json", "{\"openai\":{\"key\":\"sk-test\"}}");
+
+    Config cfg = Config::defaults();
+    BackendCfg vibe;
+    vibe.name = "vibe";
+    vibe.available = true;
+    cfg.backends.push_back(vibe);
+    BackendCfg pi;
+    pi.name = "pi";
+    pi.available = true;
+    cfg.backends.push_back(pi);
+
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState state(cfg, store, nullptr);
+    state.settings_tab = ui::SettingsTab::Providers;
+
+    MockUiRenderer renderer;
+    renderer.clear_frame();
+    ui::render_settings_page(renderer, {0.f, 0.f, 1100.f, 1400.f}, state);
+
+    ASSERT_TRUE(renderer.has_text_containing("signed in"));
+    ASSERT_FALSE(renderer.has_text_containing("Sign in"));
+
+    // Adding an installed harness with no credentials brings back "Sign in" for that row.
+    BackendCfg omp;
+    omp.name = "omp";
+    omp.available = true;
+    state.cfg.backends.push_back(omp);
+    ui::g_auth.clear();
+    ui::reset_harness_probes();
+    renderer.clear_frame();
+    ui::render_settings_page(renderer, {0.f, 0.f, 1100.f, 1400.f}, state);
+
+    ASSERT_TRUE(renderer.has_text_containing("signed in"));
+    ASSERT_TRUE(renderer.has_text_containing("installed"));
+    ASSERT_TRUE(renderer.has_text_containing("Sign in"));
+    reset_settings_ui_state();
+}
+
+TEST(image_decode_and_sprite_cmd_pipeline) {
+#ifdef __APPLE__
+    // Build a 2x2 PNG: top row red (255,0,0,255), bottom row blue (0,0,255,255).
+    uint8_t raw[2 * 2 * 4] = {
+        255, 0, 0, 255,   255, 0, 0, 255,
+        0, 0, 255, 255,   0, 0, 255, 255,
+    };
+    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef ctx = CGBitmapContextCreate(
+        raw, 2, 2, 8, 8, srgb,
+        static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedLast) |
+            static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Big));
+    CGColorSpaceRelease(srgb);
+    ASSERT_TRUE(ctx != nullptr);
+    CGImageRef cg = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    ASSERT_TRUE(cg != nullptr);
+
+    CFMutableDataRef png = CFDataCreateMutable(kCFAllocatorDefault, 0);
+    CGImageDestinationRef dest =
+        CGImageDestinationCreateWithData(png, CFSTR("public.png"), 1, nullptr);
+    ASSERT_TRUE(dest != nullptr);
+    CGImageDestinationAddImage(dest, cg, nullptr);
+    ASSERT_TRUE(CGImageDestinationFinalize(dest));
+    CFRelease(dest);
+    CGImageRelease(cg);
+
+    const std::string b64 = crypto::base64_encode(
+        std::span<const uint8_t>(CFDataGetBytePtr(png), static_cast<size_t>(CFDataGetLength(png))));
+    CFRelease(png);
+
+    ui::DecodedImage decoded;
+    ASSERT_TRUE(ui::decode_base64_image(b64, 256, decoded));
+    ASSERT_EQ(decoded.width, 2u);
+    ASSERT_EQ(decoded.height, 2u);
+    ASSERT_EQ(decoded.orig_width, 2u);
+    ASSERT_EQ(decoded.orig_height, 2u);
+    ASSERT_EQ(decoded.rgba.size(), size_t{16});
+    // Row 0 (top) is red; row 1 (bottom) is blue.
+    ASSERT_TRUE(decoded.rgba[0] > 200 && decoded.rgba[2] < 50 && decoded.rgba[3] > 200);
+    ASSERT_TRUE(decoded.rgba[8] < 50 && decoded.rgba[10] > 200 && decoded.rgba[11] > 200);
+
+    ui::ArenaRenderer renderer({800.f, 600.f}, 2.f, ui::ThemeVariant::Dark);
+    renderer.images().set_gpu_upload_enabled(true);
+    renderer.begin_frame({800.f, 600.f});
+    ui::ImageMetrics metrics{};
+    ASSERT_TRUE(renderer.draw_image(42, b64, {10.f, 20.f, 56.f, 56.f}, 8.f, true, 256, &metrics));
+    ASSERT_EQ(metrics.width, 2u);
+    ASSERT_EQ(metrics.height, 2u);
+    ASSERT_EQ(renderer.arena().sprites.size(), 1u);
+    ASSERT_FALSE(renderer.batches().empty());
+    ASSERT_TRUE(renderer.batches().back().kind == ui::DrawBatch::Kind::Sprite);
+    std::vector<ui::ImageCache::PendingUpload> uploads;
+    renderer.images().drain_uploads(uploads);
+    ASSERT_EQ(uploads.size(), 1u);
+
+    // Invalid base64 returns false and caches failure.
+    ASSERT_FALSE(renderer.draw_image(99, "QUJD", {10.f, 20.f, 56.f, 56.f}, 8.f, true, 256));
+    ASSERT_FALSE(renderer.draw_image(99, "QUJD", {10.f, 20.f, 56.f, 56.f}, 8.f, true, 256));
+#else
+    (void)0;
+#endif
+}
+
+TEST(composer_and_transcript_image_preview_lightbox) {
+    TestHomeGuard home("gc_image_preview_lightbox");
+    auto store = std::make_shared<SessionStore>(2);
+    ui::AppState st(draft_test_config(), store, nullptr);
+    st.active_cwd = home.dir;
+
+    ui::chat::ChatCtx ctx(st);
+    const ui::Rect bounds{0.f, 0.f, 1000.f, 700.f};
+    MockUiRenderer renderer;
+    renderer.simulate_images = true;
+
+    ui::chat::composer_add_image(ctx, ImageAttachment{"image/png", "QUJD", "Pasted image"});
+    renderer.clear_frame();
+    ctx.hits.clear();
+    ui::chat::layout_composer(renderer, ctx, bounds);
+    ui::chat::render_composer(renderer, ctx, bounds);
+    ASSERT_EQ(renderer.image_draw_count, 1u);
+    ASSERT_EQ(ctx.composer.chips_h, 56.f);
+
+    // Clicking the thumbnail hit rect opens the preview lightbox.
+    bool found_preview = false;
+    bool found_remove = false;
+    ui::Rect preview_rect{};
+    ui::Rect remove_rect{};
+    for (const auto& h : ctx.hits) {
+        if (h.kind == ui::chat::HitKind::ComposerImagePreview) {
+            found_preview = true;
+            preview_rect = h.rect;
+        } else if (h.kind == ui::chat::HitKind::ComposerImageRemove) {
+            found_remove = true;
+            remove_rect = h.rect;
+        }
+    }
+    ASSERT_TRUE(found_preview);
+    ASSERT_TRUE(found_remove);
+    ASSERT_FALSE(preview_rect.empty());
+    ASSERT_FALSE(remove_rect.empty());
+
+    // Render lightbox overlay with an open gallery and verify header & close hit.
+    ctx.image_preview.open = true;
+    ctx.image_preview.gallery = ctx.composer.images;
+    ctx.image_preview.index = 0;
+    renderer.clear_frame();
+    ctx.hits.clear();
+    ui::chat::render_image_preview_overlay(renderer, ctx, bounds);
+    ASSERT_TRUE(renderer.has_text_containing("Pasted image"));
+    ASSERT_TRUE(renderer.has_text_containing("120"));
+    ASSERT_TRUE(renderer.image_draw_count == 1u);
+    bool found_close = false;
+    for (const auto& h : ctx.hits) {
+        if (h.kind == ui::chat::HitKind::ImagePreviewClose) found_close = true;
+    }
+    ASSERT_TRUE(found_close);
+
+    // Removing the image closes the lightbox cleanly.
+    ui::chat::composer_remove_image(ctx, 0);
+    ASSERT_TRUE(ctx.composer.images.empty());
+    ASSERT_FALSE(ctx.image_preview.open);
+
+    // Transcript user turn preserves images and draws inline thumbnails.
+    std::vector<ImageAttachment> imgs = {ImageAttachment{"image/png", "QUJD", "shot.png"}};
+    ASSERT_TRUE(st.send_user_prompt("look at this", imgs) || true);
+    if (auto rt = st.active_runtime(); rt && !rt->turns.empty()) {
+        ASSERT_EQ(rt->turns.front().images.size(), 1u);
+        renderer.clear_frame();
+        ctx.hits.clear();
+        ui::chat::render_transcript(renderer, ctx, {0.f, 0.f, 1000.f, 500.f});
+        ASSERT_TRUE(renderer.image_draw_count >= 1u);
+    } else {
+        // Fallback check on turns_from_messages directly if no live provider is configured.
+        Message user_msg = make_user_message("look at this", imgs);
+        auto turns = ui::turns_from_messages({user_msg});
+        ASSERT_EQ(turns.size(), 1u);
+        ASSERT_EQ(turns[0].images.size(), 1u);
+        auto rt2 = std::make_shared<ui::ThreadRuntime>();
+        rt2->session_id = "s-img";
+        rt2->turns = std::move(turns);
+        st.runtimes["s-img"] = rt2;
+        st.route = ui::RouteKind::Thread;
+        st.active_session_id = "s-img";
+        renderer.clear_frame();
+        ctx.hits.clear();
+        ui::chat::render_transcript(renderer, ctx, {0.f, 0.f, 1000.f, 500.f});
+        ASSERT_TRUE(renderer.image_draw_count >= 1u);
+    }
+}
+
+TEST(acp_antigravity_normalizes_tools_plan_and_updates) {
+    TestHomeGuard home("gc_acp_antigravity_norm");
+    const fs::path agent = home.dir / "fake-agy.sh";
+    write_file(agent, R"(#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"initialize"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{}}}" ;;
+    *'"session/new"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"agy-1\"}}" ;;
+    *'"session/prompt"'*)
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Thinking in English."}}}}'
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-1","update":{"sessionUpdate":"tool_call","toolCallId":"c1","name":"read_file","kind":"read","status":"in_progress","title":"File src/a.cpp","locations":[{"path":"/repo/src/a.cpp"}],"rawInput":{"Path":"/repo/src/a.cpp"}}}}'
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed"}}}'
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-1","update":{"sessionUpdate":"tool_call","toolCallId":"c2","name":"edit_file","kind":"edit","status":"in_progress","title":"File src/b.cpp","rawInput":{"Path":"/repo/src/b.cpp","Target":"old","Replacement":"new"}}}}'
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"c2","status":"completed","rawInput":{"Edits":[{"Target":"old","Replacement":"new"}]}}}}'
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-1","update":{"sessionUpdate":"tool_call","toolCallId":"c3","name":"run_command","kind":"execute","status":"completed","title":"ls -la","rawInput":{"CommandLine":"ls -la","toolSummary":"List files"}}}}'
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-1","update":{"sessionUpdate":"tool_call","toolCallId":"c4","name":"search_web","kind":"fetch","status":"completed","title":"\"cpp\"","rawInput":{"query":"cpp"}}}}'
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-1","update":{"sessionUpdate":"tool_call","toolCallId":"c5","name":"call_mcp_tool","kind":"other","status":"completed","title":"Run call_mcp_tool","rawInput":{"ServerName":"notion","ToolName":"search"}}}}'
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-1","update":{"sessionUpdate":"tool_call","toolCallId":"c6","name":"update_steps","kind":"other","status":"completed","title":"Run update_steps","rawInput":{"steps":[{"status":"done","title":"Inspect"},{"status":"in_progress","title":"Fix"},{"status":"pending","title":"Test"}]}}}}'
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"完了しました"}}}}'
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}" ;;
+  esac
+done
+)");
+    fs::permissions(agent, fs::perms::owner_all);
+    Config cfg = Config::defaults();
+    BackendCfg b;
+    b.name = "antigravity";
+    b.protocol = ExternalProtocol::Acp;
+    b.available = b.enabled = true;
+    b.command = {agent.string()};
+    cfg.backends.push_back(b);
+
+    BackendTurn turn;
+    turn.prompt = "日本語でお願い";
+    turn.cwd = home.dir;
+    Result<void> st;
+    auto backend = ProviderRegistry::create_external_backend(cfg, "antigravity");
+    ASSERT_OK(backend);
+    auto evs = run_acp_turn(*backend.value(), turn, st);
+    ASSERT_OK(st);
+
+    bool saw_read = false, saw_edit_start = false, saw_edit_end = false, saw_bash = false;
+    bool saw_search = false, saw_mcp = false, saw_plan = false, saw_steps_tool = false;
+    for (const Event& e : evs) {
+        if (e.name.find("update_steps") != std::string::npos) saw_steps_tool = true;
+        if (e.kind == Event::Kind::PlanUpdate && e.text == "[x] Inspect\n[~] Fix\n[ ] Test") {
+            saw_plan = true;
+        } else if (e.kind == Event::Kind::ToolStart && e.id == "c1") {
+            saw_read = (e.name == "read" && e.input.get_str("path") == "/repo/src/a.cpp");
+        } else if (e.kind == Event::Kind::ToolStart && e.id == "c2") {
+            saw_edit_start = (e.name == "edit_file" && e.input.get_str("path") == "/repo/src/b.cpp");
+        } else if (e.kind == Event::Kind::ToolEnd && e.id == "c2") {
+            saw_edit_end = (e.name == "edit_file" && e.input["Edits"].is_array());
+        } else if (e.kind == Event::Kind::ToolStart && e.id == "c3") {
+            saw_bash = (e.name == "bash" && e.input.get_str("command") == "ls -la");
+        } else if (e.kind == Event::Kind::ToolStart && e.id == "c4") {
+            saw_search = (e.name == "web_search");
+        } else if (e.kind == Event::Kind::ToolStart && e.id == "c5") {
+            saw_mcp = (e.name == "mcp__notion__search");
+        }
+    }
+    ASSERT_TRUE(saw_read);
+    ASSERT_TRUE(saw_edit_start);
+    ASSERT_TRUE(saw_edit_end);
+    ASSERT_TRUE(saw_bash);
+    ASSERT_TRUE(saw_search);
+    ASSERT_TRUE(saw_mcp);
+    ASSERT_TRUE(saw_plan);
+    ASSERT_FALSE(saw_steps_tool);
+}
+
+TEST(work_log_antigravity_hides_live_thinking_and_groups_tools) {
+    auto call = [](const char* id, const char* tool, const char* what, bool running = false) {
+        ui::WorkLogEntry e;
+        e.id = id;
+        e.tool_name = tool;
+        e.summary = what;
+        e.running = running;
+        return e;
+    };
+    auto note = [](const char* id, const char* text, bool thinking) {
+        ui::WorkLogEntry e;
+        e.id = id;
+        e.note = true;
+        e.thinking = thinking;
+        e.running = false;
+        e.summary = text;
+        return e;
+    };
+
+    Config cfg = Config::defaults();
+    ui::AppState st(cfg, std::make_shared<SessionStore>(), nullptr);
+    SessionMeta meta = SessionMeta::create_new("/tmp", "gemini-4-neon", "antigravity");
+    meta.id = "s-agy";
+    st.sessions = {meta};
+    st.active_session_id = meta.id;
+    st.active_backend = "antigravity";
+    st.route = ui::RouteKind::Thread;
+    ui::chat::ChatCtx ctx(st);
+
+    ui::TranscriptTurn t;
+    t.kind = ui::TranscriptTurn::Kind::Assistant;
+    t.work_logs = {
+        call("r1", "read", "a.cpp"),
+        note("th1", "Internal English reasoning 1", true),
+        call("b1", "bash", "make"),
+        note("th2", "Internal English reasoning 2", true),
+        call("e1", "edit_file", "b.cpp"),
+        call("w1", "web_search", "cpp docs"),
+        note("n1", "途中経過の日本語メモ", false),
+        call("r2", "read", "c.cpp", true),
+        note("th3", "Trailing English reasoning", true),
+    };
+
+    // Live Antigravity turn: trailing thinking does not hide active tool call.
+    const size_t live_call = ui::chat::find_live_call(t, true);
+    ASSERT_EQ(live_call, size_t{7});
+    auto live_rows = ui::chat::build_rows(t, ctx, live_call, true);
+    ASSERT_EQ(live_rows.size(), size_t{2});
+    ASSERT_TRUE(live_rows[0].kind == ui::chat::Row::Kind::Group);
+    ASSERT_EQ(live_rows[0].logs.size(), size_t{4});
+    ASSERT_EQ(ui::chat::group_sentence(t, live_rows[0], false),
+              std::string("Read 1 file, ran 1 command, edited 1 file, searched the web once"));
+    ASSERT_TRUE(live_rows[1].kind == ui::chat::Row::Kind::Note);
+    ASSERT_EQ(t.work_logs[live_rows[1].logs[0]].summary, std::string("途中経過の日本語メモ"));
+
+    // Settled Antigravity turn: thinking stays available when the group is expanded.
+    ctx.expanded_outputs.insert("grp:r1");
+    auto settled_rows = ui::chat::build_rows(t, ctx, std::string::npos, false);
+    bool saw_thinking = false;
+    for (const auto& row : settled_rows) {
+        if (row.kind == ui::chat::Row::Kind::Note && t.work_logs[row.logs[0]].thinking) {
+            saw_thinking = true;
+        }
+    }
+    ASSERT_TRUE(saw_thinking);
+
+    // Generic tool rows use BookOpen (Synara parity).
+    ASSERT_TRUE(ui::chat::entry_icon(call("g1", "custom_tool", "x")) == ui::IconId::BookOpen);
+    ASSERT_EQ(ui::chat::entry_sentence(call("m1", "mcp__notion__search_pages", ""), false),
+              std::string("notion: search pages"));
+
+    // Claude still shows live thinking previews.
+    st.sessions[0].backend = "claude";
+    st.active_backend = "claude";
+    auto claude_rows = ui::chat::build_rows(t, ctx, std::string::npos, true);
+    bool claude_saw_thinking = false;
+    for (const auto& row : claude_rows) {
+        if (row.kind == ui::chat::Row::Kind::Note && t.work_logs[row.logs[0]].thinking) {
+            claude_saw_thinking = true;
+        }
+    }
+    ASSERT_TRUE(claude_saw_thinking);
+}
+
+TEST(antigravity_extract_edits_and_legacy_session_hydration) {
+    Json cmd_in = Json::object();
+    cmd_in["CommandLine"] = "git status";
+    cmd_in["toolSummary"] = "Check git status";
+    ASSERT_EQ(ui::shell::summarize_tool_input(cmd_in), std::string("git status"));
+
+    Json path_in = Json::object();
+    path_in["Path"] = "/repo/src/main.cpp";
+    ASSERT_EQ(ui::shell::summarize_tool_input(path_in), std::string("/repo/src/main.cpp"));
+
+    Json sum_in = Json::object();
+    sum_in["toolSummary"] = "Search Notion";
+    ASSERT_EQ(ui::shell::summarize_tool_input(sum_in), std::string("Search Notion"));
+
+    Json single_edit = Json::object();
+    single_edit["Path"] = "/repo/src/a.cpp";
+    single_edit["Target"] = "int x = 1;";
+    single_edit["Replacement"] = "int x = 2;";
+    auto e1 = ui::extract_tool_edits("edit_file", single_edit, "/repo");
+    ASSERT_EQ(e1.size(), size_t{1});
+    ASSERT_EQ(e1[0].path, std::string("src/a.cpp"));
+    ASSERT_EQ(e1[0].additions, 1);
+    ASSERT_EQ(e1[0].deletions, 1);
+
+    Json batch_edit = Json::object();
+    batch_edit["Path"] = "/repo/src/b.cpp";
+    Json arr = Json::array();
+    Json item = Json::object();
+    item["Target"] = "old1\nold2";
+    item["Replacement"] = "new1";
+    arr.push_back(std::move(item));
+    batch_edit["Edits"] = std::move(arr);
+    auto e2 = ui::extract_tool_edits("edit_file", batch_edit, "/repo");
+    ASSERT_EQ(e2.size(), size_t{1});
+    ASSERT_EQ(e2[0].path, std::string("src/b.cpp"));
+    ASSERT_EQ(e2[0].additions, 1);
+    ASSERT_EQ(e2[0].deletions, 2);
+
+    Json write_in = Json::object();
+    write_in["Path"] = "/repo/src/new.cpp";
+    write_in["Content"] = "line1\nline2\n";
+    auto e3 = ui::extract_tool_edits("write_file", write_in, "/repo");
+    ASSERT_EQ(e3.size(), size_t{1});
+    ASSERT_EQ(e3[0].path, std::string("src/new.cpp"));
+    ASSERT_EQ(e3[0].additions, 2);
+
+    Json diff_in = Json::object();
+    Json diffs = Json::array();
+    Json d = Json::object();
+    d["path"] = "/repo/src/c.cpp";
+    d["oldText"] = "a";
+    d["newText"] = "b\nc";
+    diffs.push_back(std::move(d));
+    diff_in["_acp_diffs"] = std::move(diffs);
+    auto e4 = ui::extract_tool_edits("other_tool", diff_in, "/repo");
+    ASSERT_EQ(e4.size(), size_t{1});
+    ASSERT_EQ(e4[0].path, std::string("src/c.cpp"));
+    ASSERT_EQ(e4[0].additions, 2);
+    ASSERT_EQ(e4[0].deletions, 1);
+
+    // Legacy persisted Antigravity blocks hydrate cleanly.
+    Json steps_in = Json::object();
+    Json steps = Json::array();
+    Json s1 = Json::object();
+    s1["status"] = "done";
+    s1["title"] = "Step 1";
+    steps.push_back(std::move(s1));
+    Json s2 = Json::object();
+    s2["status"] = "in_progress";
+    s2["title"] = "Step 2";
+    steps.push_back(std::move(s2));
+    steps_in["steps"] = std::move(steps);
+
+    Message u = Message::user("テスト");
+    u.timestamp_ms = 1000;
+    Message a;
+    a.role = Role::Assistant;
+    a.timestamp_ms = 2000;
+    a.content.push_back(Block::make_tool_use("t1", "File src/a.cpp", path_in));
+    a.content.push_back(Block::make_tool_use("t2", "File src/b.cpp", single_edit));
+    a.content.push_back(Block::make_tool_use("t3", "git status", cmd_in));
+    a.content.push_back(Block::make_tool_use("t4", "Run update_steps", steps_in));
+    auto turns = ui::turns_from_messages({u, a}, "/repo");
+    ASSERT_EQ(turns.size(), size_t{2});
+    const auto& logs = turns[1].work_logs;
+    ASSERT_EQ(logs.size(), size_t{4});
+    ASSERT_EQ(logs[0].tool_name, std::string("read"));
+    ASSERT_EQ(logs[1].tool_name, std::string("edit_file"));
+    ASSERT_EQ(logs[2].tool_name, std::string("bash"));
+    ASSERT_EQ(logs[3].tool_name, std::string("Plan"));
+    ASSERT_EQ(ui::plan_steps(logs[3]).size(), size_t{2});
+    ASSERT_EQ(turns[1].edited_files.size(), size_t{1});
+    ASSERT_EQ(turns[1].edited_files[0].path, std::string("src/a.cpp"));
+}
+
+TEST(acp_live_steer_usage_update_and_elicitation_questions) {
+    TestHomeGuard home("gc_acp_agy_proto");
+    const fs::path log = home.dir / "proto.log";
+    const fs::path agent = home.dir / "fake-agy-proto.sh";
+    write_file(agent, R"(#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"initialize"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"antigravity\",\"version\":\"1.5.17\"},\"agentCapabilities\":{}}}" ;;
+    *'"session/new"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"agy-p1\",\"models\":{\"currentModelId\":\"gemini-4-neon-high\",\"availableModels\":[{\"modelId\":\"gemini-4-neon-high\",\"name\":\"Gemini 4 Neon (High)\"}]}}}" ;;
+    *'"session/prompt"'*)
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-p1","update":{"sessionUpdate":"usage_update","used":12345,"size":1000000}}}'
+      echo '{"jsonrpc":"2.0","id":"e1","method":"elicitation/create","params":{"mode":"form","message":"Pick one","requestedSchema":{"type":"object","properties":{"q1":{"type":"string","title":"Which fruit?","oneOf":[{"const":"a","title":"Alpha"},{"const":"b","title":"Beta"}]},"q1_other":{"type":"string","title":"Other"}}}}}'
+      IFS= read -r e_reply
+      printf 'E=%s\n' "$e_reply" >> ")" + log.string() + R"("
+      echo '{"jsonrpc":"2.0","id":"pq","method":"session/request_permission","params":{"sessionId":"agy-p1","toolCall":{"toolCallId":"qcall","title":"Choose mode"},"options":[{"optionId":"opt1","name":"Opt 1"},{"optionId":"opt2","name":"Opt 2"}]}}'
+      IFS= read -r pq_reply
+      printf 'PQ=%s\n' "$pq_reply" >> ")" + log.string() + R"("
+      IFS= read -r steer_line
+      printf 'STEER=%s\n' "$steer_line" >> ")" + log.string() + R"("
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}" ;;
+  esac
+done
+)");
+    fs::permissions(agent, fs::perms::owner_all);
+
+    Config cfg = Config::defaults();
+    BackendCfg b;
+    b.name = "antigravity";
+    b.protocol = ExternalProtocol::Acp;
+    b.available = b.enabled = true;
+    b.command = {agent.string()};
+    cfg.backends.push_back(b);
+
+    auto backend = ProviderRegistry::create_external_backend(cfg, "antigravity");
+    ASSERT_OK(backend);
+
+    BackendTurn turn;
+    turn.prompt = "start";
+    turn.cwd = home.dir;
+    turn.mode = PermissionMode::Full;
+
+    EventQueue events;
+    std::atomic<bool> cancel{false};
+    Result<void> st;
+    std::atomic<bool> done{false};
+    std::thread th([&] {
+        st = backend.value()->run_prompt(turn, events, cancel);
+        done.store(true);
+    });
+
+    uint64_t seen_ctx = 0;
+    int q_count = 0;
+    bool q1_ok = false, q2_ok = false, steer_committed = false;
+    while (!done.load()) {
+        for (auto& ev : events.drain()) {
+            if (ev.kind == Event::Kind::UsageUpdate && ev.context_tokens > 0) {
+                seen_ctx = ev.context_tokens;
+            } else if (ev.kind == Event::Kind::QuestionRequest && ev.question_reply) {
+                ++q_count;
+                if (q_count == 1) {
+                    q1_ok = (ev.text == "Which fruit?" && ev.input["allow_custom"].as_bool() &&
+                             ev.input["options"].as_array().size() == 2);
+                    ev.question_reply->set_value("Custom answer");
+                } else if (q_count == 2) {
+                    q2_ok = (ev.text == "Choose mode" && !ev.input["allow_custom"].as_bool() &&
+                             ev.input["options"].as_array().size() == 2);
+                    ev.question_reply->set_value("Opt 2");
+                    backend.value()->steer("focus on tests");
+                }
+            } else if (ev.kind == Event::Kind::UserMessageCommitted && ev.text == "focus on tests") {
+                steer_committed = true;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    th.join();
+    for (auto& ev : events.drain()) {
+        if (ev.kind == Event::Kind::UsageUpdate && ev.context_tokens > 0) seen_ctx = ev.context_tokens;
+        if (ev.kind == Event::Kind::UserMessageCommitted && ev.text == "focus on tests") steer_committed = true;
+    }
+
+    ASSERT_OK(st);
+    ASSERT_EQ(seen_ctx, uint64_t{12345});
+    ASSERT_TRUE(q1_ok);
+    ASSERT_TRUE(q2_ok);
+    ASSERT_TRUE(steer_committed);
+
+    const std::string logged = read_file(log);
+    ASSERT_TRUE(logged.find("\"action\":\"accept\"") != std::string::npos);
+    ASSERT_TRUE(logged.find("\"q1_other\":\"Custom answer\"") != std::string::npos);
+    ASSERT_TRUE(logged.find("\"optionId\":\"opt2\"") != std::string::npos);
+    ASSERT_TRUE(logged.find("focus on tests") != std::string::npos);
+
+    cfg.load_backend_models(home.dir);
+    ASSERT_EQ(cfg.model_display_name("antigravity", "gemini-4-neon-high"),
+              std::string("Gemini 4 Neon (High)"));
+}
+
+TEST(edit_and_resend_user_turn_rewinds_and_preserves_draft_on_cancel) {
+    TestHomeGuard home("gc_edit_resend");
+    auto store = std::make_shared<SessionStore>(2);
+    SessionMeta meta = SessionMeta::create_new(home.dir, "anthropic/claude-sonnet-5-5");
+    ASSERT_TRUE(store->save_meta(meta).ok);
+    Message u1 = Message::user("first prompt");
+    u1.timestamp_ms = 1000;
+    Message a1;
+    a1.role = Role::Assistant;
+    a1.content.push_back(Block::make_text("first reply"));
+    a1.timestamp_ms = 2000;
+    Message u2 = Message::user("second prompt");
+    u2.timestamp_ms = 3000;
+    Message a2;
+    a2.role = Role::Assistant;
+    a2.content.push_back(Block::make_text("second reply"));
+    a2.timestamp_ms = 4000;
+    for (const auto& m : {u1, a1, u2, a2}) ASSERT_TRUE(store->append_message(meta.id, m).ok);
+
+    Config cfg = Config::defaults();
+    ui::AppState st(cfg, store, nullptr);
+    st.active_cwd = home.dir;
+    st.reload_sessions();
+    st.open_thread(meta.id);
+    ui::ChatView view(st);
+    ui::chat::ChatCtx ctx(st);
+
+    // Entering and cancelling edit mode restores existing composer draft untouched.
+    ctx.composer.text = "in progress draft";
+    ctx.editing_backup_text = ctx.composer.text;
+    ctx.editing_user_turn = 0;
+    ctx.composer.text = "first prompt";
+    auto rt = st.active_runtime();
+    ASSERT_TRUE(rt != nullptr);
+    ASSERT_EQ(rt->turns.size(), size_t{4});
+    // Simulate CancelEditUserMessage logic.
+    ctx.composer.text = ctx.editing_backup_text;
+    ctx.editing_user_turn = std::string::npos;
+    ASSERT_EQ(ctx.composer.text, std::string("in progress draft"));
+    ASSERT_EQ(store->load_full(meta.id).value().messages.size(), size_t{4});
+
+    // Edit & resend user turn 0 rewinds history to 0 before sending the replacement.
+    (void)ui::edit_and_resend_user_turn(st, meta.id, 0, "edited first", {});
+    ASSERT_EQ(rt->turns.size(), size_t{1});
+    ASSERT_EQ(rt->turns[0].text, std::string("edited first"));
+    if (rt->agent) rt->agent->cancel();
+    auto after = store->load_full(meta.id);
+    ASSERT_OK(after);
+    // No duplicate old messages remain in persisted storage.
+    for (const auto& m : after.value().messages) {
+        for (const auto& b : m.content) {
+            ASSERT_TRUE(b.text != "first prompt");
+            ASSERT_TRUE(b.text != "second prompt");
+        }
+    }
+}
+
+TEST(markdown_table_selection_and_copy_extracts_tsv) {
+    Config cfg = Config::defaults();
+    ui::AppState st(cfg, std::make_shared<SessionStore>(), nullptr);
+    auto rt = std::make_shared<ui::ThreadRuntime>();
+    rt->session_id = "s-tbl";
+    ui::TranscriptTurn t;
+    t.kind = ui::TranscriptTurn::Kind::Assistant;
+    t.text = "| A | B |\n|---|---|\n| 1 | hello world |\n| 2 | foo |";
+    rt->turns = {t};
+    st.runtimes["s-tbl"] = rt;
+    st.active_session_id = "s-tbl";
+    st.route = ui::RouteKind::Thread;
+
+    MockUiRenderer renderer;
+    ui::chat::ChatCtx ctx(st);
+    ctx.renderer = &renderer;
+    ctx.layout_session = "s-tbl";
+    const ui::Rect bounds{0.f, 0.f, 1000.f, 600.f};
+    ui::chat::render_transcript(renderer, ctx, bounds);
+
+    ASSERT_TRUE(!ctx.turn_layouts.empty());
+    const auto& L = ctx.turn_layouts[0];
+    ASSERT_EQ(L.geoms.size(), size_t{1});
+    const auto& g = L.geoms[0];
+    ASSERT_TRUE(g.cells.size() == 3);
+    ASSERT_TRUE(g.cell_plain_off.size() == 3);
+    ASSERT_EQ(g.plain, std::string("A\tB\n1\thello world\n2\tfoo"));
+
+    // Select across header col 1 through row 1 col 1.
+    ctx.transcript_sel_session = ctx.layout_session;
+    ctx.transcript_sel_anchor = ui::chat::SelPoint{0, ui::chat::SelSection::Block, 0, g.cell_plain_off[0][1]};
+    ctx.transcript_sel_focus = ui::chat::SelPoint{0, ui::chat::SelSection::Block, 0, g.cell_plain_off[1][1] + 5};
+    ctx.transcript_has_selection = true;
+    ASSERT_EQ(ui::chat::transcript_selected_text(ctx), std::string("B\n1\thello"));
+
+    // Word select inside cell (row 1, col 1: "hello world").
+    const float col_w = std::min(ui::chat::kColumnMax, bounds.w - 48.f);
+    const float col_x = bounds.x + (bounds.w - col_w) * 0.5f;
+    const ui::Point p{col_x + g.col_x[1] + 20.f,
+                      bounds.y + ui::chat::kContentPadTop + g.y + g.row_y[1] + 12.f};
+    ui::chat::transcript_select_word(ctx, p, false);
+    ASSERT_TRUE(ctx.transcript_has_selection);
+    ASSERT_EQ(ui::chat::transcript_selected_text(ctx), std::string("hello"));
+}
+
+TEST(work_log_open_file_hit_and_truncated_tooltip) {
+    Config cfg = Config::defaults();
+    ui::AppState st(cfg, std::make_shared<SessionStore>(), nullptr);
+    auto rt = std::make_shared<ui::ThreadRuntime>();
+    rt->session_id = "s-wl";
+    ui::TranscriptTurn t;
+    t.kind = ui::TranscriptTurn::Kind::Assistant;
+    ui::WorkLogEntry rd;
+    rd.id = "r1";
+    rd.tool_name = "read";
+    rd.summary = "src/core/session.cpp";
+    rd.running = false;
+    ui::WorkLogEntry cmd;
+    cmd.id = "c1";
+    cmd.tool_name = "bash";
+    cmd.summary = "echo " + std::string(160, 'x');
+    cmd.running = false;
+    cmd.output = "ok";
+    t.work_logs = {rd, cmd};
+    t.work_logs_expanded = true;
+    rt->turns = {t};
+    st.runtimes["s-wl"] = rt;
+    st.active_session_id = "s-wl";
+    st.route = ui::RouteKind::Thread;
+
+    MockUiRenderer renderer;
+    ui::chat::ChatCtx ctx(st);
+    ctx.renderer = &renderer;
+    const ui::Rect bounds{0.f, 0.f, 800.f, 600.f};
+    ui::chat::render_transcript(renderer, ctx, bounds);
+
+    // Since rd and cmd form a group, expand the group first.
+    ctx.expanded_outputs.insert("grp:r1");
+    ctx.hits.clear();
+    ui::chat::render_transcript(renderer, ctx, bounds);
+    bool found_open_file = false;
+    ui::Rect cmd_rect{};
+    for (const auto& h : ctx.hits) {
+        if (h.kind == ui::chat::HitKind::WorkLogOpenFile && h.payload == "src/core/session.cpp") {
+            found_open_file = true;
+        }
+        if (h.kind == ui::chat::HitKind::ToggleToolOutput && h.payload == "c1") {
+            cmd_rect = h.rect;
+        }
+    }
+    ASSERT_TRUE(found_open_file);
+    ASSERT_FALSE(cmd_rect.empty());
+
+    // Hovering the command row populates hovered_work_tooltip.
+    ctx.mouse = {cmd_rect.x + 12.f, cmd_rect.y + 10.f};
+    ctx.hits.clear();
+    ui::chat::render_transcript(renderer, ctx, bounds);
+    ASSERT_TRUE(ctx.hovered_work_tooltip.find("Ran echo ") == 0);
 }

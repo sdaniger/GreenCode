@@ -47,6 +47,47 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             if (ctx.expanded_user.erase(hit.a) == 0) ctx.expanded_user.insert(hit.a);
             ctx.stick_bottom = false;  // the message stays where it was clicked
             return true;
+        case HitKind::EditUserMessage:
+            if (rt && !rt->running && hit.a < rt->turns.size() &&
+                rt->turns[hit.a].kind == TranscriptTurn::Kind::User &&
+                !st.is_ephemeral_draft(st.active_session_id)) {
+                if (ctx.editing_user_turn == std::string::npos) {
+                    ctx.editing_backup_text = ctx.composer.text;
+                    ctx.editing_backup_images = ctx.composer.images;
+                }
+                ctx.editing_user_turn = hit.a;
+                ctx.composer.text = rt->turns[hit.a].text;
+                ctx.composer.images = rt->turns[hit.a].images;
+                ctx.composer.cursor = ctx.composer.text.size();
+                ctx.composer.clear_selection();
+                ctx.composer.clear_history_recall();
+                ctx.composer.focused = true;
+            }
+            return true;
+        case HitKind::CancelEditUserMessage:
+            if (ctx.editing_user_turn != std::string::npos) {
+                ctx.composer.text = std::move(ctx.editing_backup_text);
+                ctx.composer.images = std::move(ctx.editing_backup_images);
+                ctx.editing_backup_text.clear();
+                ctx.editing_backup_images.clear();
+                ctx.composer.cursor = ctx.composer.text.size();
+                ctx.composer.clear_selection();
+                ctx.editing_user_turn = std::string::npos;
+            }
+            return true;
+        case HitKind::WorkLogOpenFile: {
+            if (!hit.payload.empty()) {
+                std::filesystem::path p(hit.payload);
+                if (!p.is_absolute() && !st.active_cwd.empty()) p = st.active_cwd / p;
+                std::error_code ec;
+                if (std::filesystem::exists(p, ec) && !std::filesystem::is_directory(p, ec)) {
+                    st.open_preview_file(p);
+                } else {
+                    st.push_toast(tr(st, "File not found", "ファイルが見つかりません"), hit.payload, true);
+                }
+            }
+            return true;
+        }
         case HitKind::FindField:
             ctx.find.focused = true;
             ctx.composer.focused = false;
@@ -412,6 +453,40 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
         case HitKind::ComposerImageRemove:
             chat::composer_remove_image(ctx, hit.a);
             return true;
+        case HitKind::ComposerImagePreview:
+            if (hit.a < ctx.composer.images.size()) {
+                ctx.image_preview.open = true;
+                ctx.image_preview.gallery = ctx.composer.images;
+                ctx.image_preview.index = hit.a;
+                if (st.window) st.window->request_redraw();
+            }
+            return true;
+        case HitKind::TranscriptImagePreview:
+            if (rt && hit.a < rt->turns.size() && hit.b < rt->turns[hit.a].images.size()) {
+                ctx.image_preview.open = true;
+                ctx.image_preview.gallery = rt->turns[hit.a].images;
+                ctx.image_preview.index = hit.b;
+                if (st.window) st.window->request_redraw();
+            }
+            return true;
+        case HitKind::ImagePreviewClose:
+            ctx.image_preview = {};
+            if (st.window) st.window->request_redraw();
+            return true;
+        case HitKind::ImagePreviewPrev:
+            if (ctx.image_preview.gallery.size() > 1) {
+                const size_t n = ctx.image_preview.gallery.size();
+                ctx.image_preview.index = (ctx.image_preview.index + n - 1) % n;
+                if (st.window) st.window->request_redraw();
+            }
+            return true;
+        case HitKind::ImagePreviewNext:
+            if (ctx.image_preview.gallery.size() > 1) {
+                const size_t n = ctx.image_preview.gallery.size();
+                ctx.image_preview.index = (ctx.image_preview.index + 1) % n;
+                if (st.window) st.window->request_redraw();
+            }
+            return true;
         case HitKind::ComposerPanels:  // Synara: the button next to + toggles the Plan panel
         case HitKind::ComposerTasks:
             if (st.right_dock_open && st.right_tab == RightTab::Plan && hit.kind == HitKind::ComposerPanels) {
@@ -714,7 +789,31 @@ bool dispatch_hit(chat::ChatCtx& ctx, const chat::HitRegion& hit, const InputEve
             if (has_goal) {
                 (void)st.control_active_goal("resume");
             } else {
-                (void)st.send_user_prompt("Continue from where you left off.");
+                auto has_ja_chars = [](std::string_view s) {
+                    for (size_t i = 0; i + 2 < s.size(); ++i) {
+                        const unsigned char b0 = static_cast<unsigned char>(s[i]);
+                        if (b0 < 0xE0 || b0 > 0xEF) continue;
+                        const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+                        const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+                        if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) continue;
+                        const uint32_t cp = ((b0 & 0x0Fu) << 12) | ((b1 & 0x3Fu) << 6) | (b2 & 0x3Fu);
+                        if ((cp >= 0x3040u && cp <= 0x30FFu) || (cp >= 0x4E00u && cp <= 0x9FFFu)) {
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                bool use_ja = is_ja(st);
+                if (rt) {
+                    for (auto it = rt->turns.rbegin(); it != rt->turns.rend(); ++it) {
+                        if (it->kind == TranscriptTurn::Kind::User && !it->text.empty()) {
+                            use_ja = has_ja_chars(it->text);
+                            break;
+                        }
+                    }
+                }
+                (void)st.send_user_prompt(use_ja ? "前回の続きから進めてください。"
+                                                 : "Continue from where you left off.");
             }
             return true;
         }
@@ -899,6 +998,12 @@ void ChatView::render(IRenderer& r, Rect bounds) {
         ctx.hovered_error_turn = -1;
         ctx.hovered_error_action = -1;
         ctx.dragging_effort_slider = false;
+        ctx.image_preview = {};
+        ctx.hovered_work_rect = {};
+        ctx.hovered_work_tooltip.clear();
+        ctx.editing_user_turn = std::string::npos;
+        ctx.editing_backup_text.clear();
+        ctx.editing_backup_images.clear();
         chat::transcript_clear_selection(ctx);
     }
 
@@ -918,6 +1023,7 @@ void ChatView::render_overlays(IRenderer& r, Rect bounds) {
     if (ctx.state.model_picker_open) chat::render_model_picker(r, ctx, bounds);
     ctx.mode_menu_appear.sync(ctx.state.access_picker_open);
     if (ctx.state.access_picker_open) chat::render_mode_menu(r, ctx, bounds);
+    chat::render_image_preview_overlay(r, ctx, bounds);
 }
 
 bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
@@ -1028,6 +1134,22 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
         }
         case InputEvent::Type::MouseDown: {
             if (ev.button != 0) return false;
+            if (ctx.image_preview.open) {
+                for (auto it = ctx.hits.rbegin(); it != ctx.hits.rend(); ++it) {
+                    if (!it->rect.contains(ev.pos)) continue;
+                    if (it->kind == chat::HitKind::ImagePreviewClose ||
+                        it->kind == chat::HitKind::ImagePreviewPrev ||
+                        it->kind == chat::HitKind::ImagePreviewNext) {
+                        (void)dispatch_hit(ctx, *it, ev);
+                        return true;
+                    }
+                }
+                if (!ctx.image_preview_card_rect.contains(ev.pos)) {
+                    ctx.image_preview = {};
+                    if (ctx.state.window) ctx.state.window->request_redraw();
+                }
+                return true;
+            }
             // A new click re-evaluates any in-progress drag selection. Clicks
             // on the floating selection menu keep the selection alive so the
             // menu's actions can read it.
@@ -1100,6 +1222,7 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
             return was;
         }
         case InputEvent::Type::Scroll: {
+            if (ctx.image_preview.open) return true;
             // Convention: delta.y > 0 scrolls toward the top (macOS natural).
             if (ctx.state.model_picker_open && ctx.model_picker_rect.contains(ev.pos)) {
                 if (ctx.model_picker.tab_max_scroll > 0.f &&
@@ -1140,6 +1263,21 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
             return false;
         }
         case InputEvent::Type::KeyDown: {
+            if (ctx.image_preview.open) {
+                if (ev.key == KeyCode::Escape) {
+                    ctx.image_preview = {};
+                    if (ctx.state.window) ctx.state.window->request_redraw();
+                } else if (ev.key == KeyCode::Left && ctx.image_preview.gallery.size() > 1) {
+                    const size_t n = ctx.image_preview.gallery.size();
+                    ctx.image_preview.index = (ctx.image_preview.index + n - 1) % n;
+                    if (ctx.state.window) ctx.state.window->request_redraw();
+                } else if (ev.key == KeyCode::Right && ctx.image_preview.gallery.size() > 1) {
+                    const size_t n = ctx.image_preview.gallery.size();
+                    ctx.image_preview.index = (ctx.image_preview.index + 1) % n;
+                    if (ctx.state.window) ctx.state.window->request_redraw();
+                }
+                return true;
+            }
             // A key press ends any armed drag (the button may have been
             // released over a region that consumed the MouseUp).
             ctx.composer.drag_selecting = false;
@@ -1152,6 +1290,16 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
                 }
                 if (ctx.state.access_picker_open) {
                     ctx.state.access_picker_open = false;
+                    return true;
+                }
+                if (ctx.editing_user_turn != std::string::npos) {
+                    ctx.composer.text = std::move(ctx.editing_backup_text);
+                    ctx.composer.images = std::move(ctx.editing_backup_images);
+                    ctx.editing_backup_text.clear();
+                    ctx.editing_backup_images.clear();
+                    ctx.composer.cursor = ctx.composer.text.size();
+                    ctx.composer.clear_selection();
+                    ctx.editing_user_turn = std::string::npos;
                     return true;
                 }
             }
@@ -1219,6 +1367,7 @@ bool ChatView::handle_event(const InputEvent& ev, Rect bounds) {
         case InputEvent::Type::TextInput:
         case InputEvent::Type::ImeMarkedText:
         case InputEvent::Type::ImeUnmark:
+            if (ctx.image_preview.open) return true;
             if (ctx.state.model_picker_open) {
                 chat::model_picker_handle_text(ctx, ev);
                 return true;

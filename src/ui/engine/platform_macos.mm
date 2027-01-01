@@ -5,6 +5,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <AVKit/AVKit.h>
 #import <AppKit/AppKit.h>
+#import <ImageIO/ImageIO.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <WebKit/WebKit.h>
@@ -58,6 +59,17 @@ struct GlyphCmd {
     float4 color;
 };
 
+struct SpriteCmd {
+    float4 bounds;
+    float4 uv;
+    float4 clip;
+    float4 tint;
+    float radius;
+    uint texture_id;
+    uint pad0;
+    uint pad1;
+};
+
 struct Uniforms {
     float4 viewport_scale;
 };
@@ -88,6 +100,17 @@ struct GlyphOut {
     float2 uv;
     float4 clip;
     float4 color;
+};
+
+struct SpriteOut {
+    float4 position [[position]];
+    float2 point;
+    float2 center;
+    float2 half_size;
+    float2 uv;
+    float4 clip;
+    float4 tint;
+    float radius;
 };
 
 float2 unit_corner(uint vertex_index) {
@@ -317,6 +340,39 @@ fragment float4 glyph_fragment(
     return float4(in.color.rgb * alpha, alpha);
 }
 
+vertex SpriteOut sprite_vertex(
+    uint vertex_id [[vertex_id]],
+    uint instance_id [[instance_id]],
+    const device SpriteCmd* commands [[buffer(0)]],
+    constant Uniforms& uniforms [[buffer(1)]]) {
+    const device SpriteCmd& command = commands[instance_id];
+    const float2 corner = unit_corner(vertex_id);
+    SpriteOut out;
+    out.point = command.bounds.xy + corner * command.bounds.zw;
+    out.center = command.bounds.xy + command.bounds.zw * 0.5;
+    out.half_size = command.bounds.zw * 0.5;
+    out.uv = mix(command.uv.xy, command.uv.zw, corner);
+    out.clip = command.clip;
+    out.tint = command.tint;
+    out.radius = command.radius;
+    out.position = logical_to_clip(out.point, uniforms);
+    return out;
+}
+
+fragment float4 sprite_fragment(
+    SpriteOut in [[stage_in]],
+    texture2d<float> img [[texture(0)]],
+    sampler img_sampler [[sampler(0)]]) {
+    if (outside_clip(in.point, in.clip)) discard_fragment();
+    const float aa = max(0.0001, max(fwidth(in.point.x), fwidth(in.point.y)));
+    const float distance = rounded_box_distance(in.point - in.center, in.half_size, float4(in.radius));
+    const float mask = 1.0 - smoothstep(-aa, aa, distance);
+    if (mask <= 0.0001) discard_fragment();
+    const float4 tex = img.sample(img_sampler, in.uv);
+    const float a = in.tint.a * mask;
+    return float4(tex.rgb * in.tint.rgb * a, tex.a * a);
+}
+
 vertex float4 blur_vertex(uint vertex_id [[vertex_id]]) {
     return float4(unit_corner(vertex_id) * 2.0 - 1.0, 0.0, 1.0);
 }
@@ -451,6 +507,7 @@ public:
         }
         quad_pipeline_ = make_pipeline(device_, library, @"quad_vertex", @"quad_fragment");
         glyph_pipeline_ = make_pipeline(device_, library, @"glyph_vertex", @"glyph_fragment");
+        sprite_pipeline_ = make_pipeline(device_, library, @"sprite_vertex", @"sprite_fragment");
         glass_pipeline_ = make_pipeline(device_, library, @"quad_vertex", @"glass_fragment", true, true);
         blur_pipeline_ = make_pipeline(device_, library, @"blur_vertex", @"blur_fragment", false);
 
@@ -468,19 +525,24 @@ public:
                                                        options:MTLResourceStorageModeShared];
             quad_capacities_[i] = kInitialQuadBytes;
             glyph_capacities_[i] = kInitialGlyphBytes;
+            sprite_capacities_[i] = kInitialSpriteBytes;
             quad_buffers_[i] = [device_ newBufferWithLength:quad_capacities_[i]
                                                     options:MTLResourceStorageModeShared];
             glyph_buffers_[i] = [device_ newBufferWithLength:glyph_capacities_[i]
                                                      options:MTLResourceStorageModeShared];
+            sprite_buffers_[i] = [device_ newBufferWithLength:sprite_capacities_[i]
+                                                      options:MTLResourceStorageModeShared];
         }
     }
 
     ~MacMetalRenderer() override {
         quad_pipeline_ = nil;
         glyph_pipeline_ = nil;
+        sprite_pipeline_ = nil;
         glass_pipeline_ = nil;
         blur_pipeline_ = nil;
         for (auto& texture : blur_textures_) texture = nil;
+        image_textures_.clear();
         sampler_ = nil;
         atlas_texture_ = nil;
         color_texture_ = nil;
@@ -488,6 +550,7 @@ public:
             uniform_buffers_[i] = nil;
             quad_buffers_[i] = nil;
             glyph_buffers_[i] = nil;
+            sprite_buffers_[i] = nil;
         }
         command_queue_ = nil;
         layer_ = nil;
@@ -495,23 +558,25 @@ public:
     }
 
     bool valid() const noexcept override {
-        return quad_pipeline_ != nil && glyph_pipeline_ != nil && glass_pipeline_ != nil &&
-               blur_pipeline_ != nil && command_queue_ != nil;
+        return quad_pipeline_ != nil && glyph_pipeline_ != nil && sprite_pipeline_ != nil &&
+               glass_pipeline_ != nil && blur_pipeline_ != nil && command_queue_ != nil;
     }
 
     bool render(
         const FrameArena& arena,
         const std::vector<DrawBatch>& batches,
         FontAtlas& atlas,
+        ImageCache& images,
         Size viewport,
         float scale_factor) override {
-        return render(arena, batches, atlas, viewport, scale_factor, is_dark_);
+        return render(arena, batches, atlas, images, viewport, scale_factor, is_dark_);
     }
 
     bool render(
         const FrameArena& arena,
         const std::vector<DrawBatch>& batches,
         FontAtlas& atlas,
+        ImageCache& images,
         Size viewport,
         float scale_factor,
         bool is_dark) {
@@ -545,6 +610,7 @@ public:
             buffer_index_ = 1 - buffer_index_;
             const size_t quad_bytes = arena.quads.size() * sizeof(QuadCmd);
             const size_t glyph_bytes = arena.glyphs.size() * sizeof(GlyphCmd);
+            const size_t sprite_bytes = arena.sprites.size() * sizeof(SpriteCmd);
             if (quad_bytes > quad_capacities_[index]) {
                     size_t capacity = quad_capacities_[index];
                     while (capacity < quad_bytes) capacity *= 2;
@@ -559,11 +625,21 @@ public:
                                                                  options:MTLResourceStorageModeShared];
                     glyph_capacities_[index] = capacity;
             }
+            if (sprite_bytes > sprite_capacities_[index]) {
+                    size_t capacity = sprite_capacities_[index];
+                    while (capacity < sprite_bytes) capacity *= 2;
+                    sprite_buffers_[index] = [device_ newBufferWithLength:capacity
+                                                                  options:MTLResourceStorageModeShared];
+                    sprite_capacities_[index] = capacity;
+            }
             if (quad_bytes > 0) {
                 std::memcpy(quad_buffers_[index].contents, arena.quads.data(), quad_bytes);
             }
             if (glyph_bytes > 0) {
                 std::memcpy(glyph_buffers_[index].contents, arena.glyphs.data(), glyph_bytes);
+            }
+            if (sprite_bytes > 0) {
+                std::memcpy(sprite_buffers_[index].contents, arena.sprites.data(), sprite_bytes);
             }
 
             const MetalUniforms uniforms = {
@@ -574,10 +650,11 @@ public:
             };
             std::memcpy(uniform_buffers_[index].contents, &uniforms, sizeof(uniforms));
             update_atlas(atlas);
+            update_images(images);
 
             bool has_glass = false;
             for (const DrawBatch& batch : batches) {
-                if (batch.is_glass && batch.count > 0) {
+                if (batch.kind == DrawBatch::Kind::Glass && batch.count > 0) {
                     has_glass = true;
                     break;
                 }
@@ -623,6 +700,11 @@ public:
                     glyph_buffers_[i] = [device_ newBufferWithLength:kInitialGlyphBytes
                                                              options:MTLResourceStorageModeShared];
                     glyph_capacities_[i] = kInitialGlyphBytes;
+                }
+                if (sprite_capacities_[i] > kInitialSpriteBytes) {
+                    sprite_buffers_[i] = [device_ newBufferWithLength:kInitialSpriteBytes
+                                                              options:MTLResourceStorageModeShared];
+                    sprite_capacities_[i] = kInitialSpriteBytes;
                 }
             }
         }
@@ -693,11 +775,12 @@ private:
             [command_buffer renderCommandEncoderWithDescriptor:pass];
         pass.colorAttachments[0].loadAction = MTLLoadActionLoad;  // resumes after a blur
 
-        enum class Bound { None, Quads, Glyphs };
+        enum class Bound { None, Quads, Glyphs, Sprites };
         Bound bound = Bound::None;
+        uint32_t bound_tex = 0;
         for (const DrawBatch& batch : batches) {
             if (batch.count == 0) continue;
-            if (batch.is_glass) {
+            if (batch.kind == DrawBatch::Kind::Glass) {
                 [encoder endEncoding];
                 encode_blur(command_buffer, target);
                 encoder = [command_buffer renderCommandEncoderWithDescriptor:pass];
@@ -709,14 +792,16 @@ private:
                 [encoder setFragmentTexture:blur_textures_[0] atIndex:1];
                 [encoder setFragmentSamplerState:sampler_ atIndex:0];
                 bound = Bound::None;
-            } else if (!batch.is_glyph) {
+                bound_tex = 0;
+            } else if (batch.kind == DrawBatch::Kind::Quads) {
                 if (bound != Bound::Quads) {
                     [encoder setRenderPipelineState:quad_pipeline_];
                     [encoder setVertexBuffer:quad_buffers_[index] offset:0 atIndex:0];
                     [encoder setVertexBuffer:uniform_buffers_[index] offset:0 atIndex:1];
                     bound = Bound::Quads;
+                    bound_tex = 0;
                 }
-            } else {
+            } else if (batch.kind == DrawBatch::Kind::Glyphs) {
                 if (!atlas_texture_) continue;
                 if (bound != Bound::Glyphs) {
                     [encoder setRenderPipelineState:glyph_pipeline_];
@@ -726,6 +811,22 @@ private:
                     [encoder setFragmentTexture:color_texture_ ? color_texture_ : atlas_texture_ atIndex:1];
                     [encoder setFragmentSamplerState:sampler_ atIndex:0];
                     bound = Bound::Glyphs;
+                    bound_tex = 0;
+                }
+            } else if (batch.kind == DrawBatch::Kind::Sprite) {
+                auto it = image_textures_.find(batch.texture_id);
+                if (it == image_textures_.end() || !it->second) continue;
+                if (bound != Bound::Sprites) {
+                    [encoder setRenderPipelineState:sprite_pipeline_];
+                    [encoder setVertexBuffer:sprite_buffers_[index] offset:0 atIndex:0];
+                    [encoder setVertexBuffer:uniform_buffers_[index] offset:0 atIndex:1];
+                    [encoder setFragmentSamplerState:sampler_ atIndex:0];
+                    bound = Bound::Sprites;
+                    bound_tex = 0;
+                }
+                if (bound_tex != batch.texture_id) {
+                    [encoder setFragmentTexture:it->second atIndex:0];
+                    bound_tex = batch.texture_id;
                 }
             }
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle
@@ -798,6 +899,7 @@ private:
 
     static constexpr size_t kInitialQuadBytes = 64 * 1024;
     static constexpr size_t kInitialGlyphBytes = 128 * 1024;
+    static constexpr size_t kInitialSpriteBytes = 4 * 1024;
 
     void zero_texture_region(id<MTLTexture> tex, NSUInteger x, NSUInteger y,
                              NSUInteger w, NSUInteger h, NSUInteger bpp) {
@@ -918,19 +1020,51 @@ private:
             MTLPixelFormatRGBA8Unorm, 4, upload_patches_, upload_bytes_);
     }
 
+    void update_images(ImageCache& images) {
+        images.drain_evictions(image_evictions_);
+        for (uint32_t tid : image_evictions_) {
+            image_textures_.erase(tid);
+        }
+        images.drain_uploads(image_uploads_);
+        for (auto& u : image_uploads_) {
+            if (u.texture_id == 0 || u.width == 0 || u.height == 0 || u.rgba.empty()) continue;
+            MTLTextureDescriptor* desc =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                   width:u.width
+                                                                  height:u.height
+                                                               mipmapped:NO];
+            desc.usage = MTLTextureUsageShaderRead;
+            desc.storageMode = MTLStorageModeShared;
+            id<MTLTexture> tex = [device_ newTextureWithDescriptor:desc];
+            if (!tex) continue;
+            [tex replaceRegion:MTLRegionMake2D(0, 0, u.width, u.height)
+                   mipmapLevel:0
+                     withBytes:u.rgba.data()
+                   bytesPerRow:static_cast<NSUInteger>(u.width) * 4];
+            image_textures_[u.texture_id] = tex;
+        }
+        image_uploads_.clear();
+    }
+
     id<MTLDevice> device_ = nil;
     CAMetalLayer* layer_ = nil;
     id<MTLCommandQueue> command_queue_ = nil;
     id<MTLRenderPipelineState> quad_pipeline_ = nil;
     id<MTLRenderPipelineState> glyph_pipeline_ = nil;
+    id<MTLRenderPipelineState> sprite_pipeline_ = nil;
     id<MTLSamplerState> sampler_ = nil;
     id<MTLBuffer> uniform_buffers_[2] = {nil, nil};
     dispatch_semaphore_t frame_sem_ = nil;
     id<MTLBuffer> quad_buffers_[2] = {nil, nil};
     id<MTLBuffer> glyph_buffers_[2] = {nil, nil};
+    id<MTLBuffer> sprite_buffers_[2] = {nil, nil};
     size_t quad_capacities_[2] = {0, 0};
     size_t glyph_capacities_[2] = {0, 0};
+    size_t sprite_capacities_[2] = {0, 0};
     uint32_t buffer_index_ = 0;
+    std::unordered_map<uint32_t, id<MTLTexture>> image_textures_;
+    std::vector<ImageCache::PendingUpload> image_uploads_;
+    std::vector<uint32_t> image_evictions_;
     id<MTLTexture> atlas_texture_ = nil;
     uint64_t atlas_epoch_ = 0;
     id<MTLTexture> color_texture_ = nil;
@@ -1013,6 +1147,7 @@ public:
     void handle_resize(Size size);
     void layout_traffic_lights();
     void wake_event_loop();
+    void request_tick() override;
     void on_app_launched();
     void bring_to_front();
     void on_window_visibility_changed(bool visible);
@@ -1047,6 +1182,7 @@ private:
     std::atomic<bool> running_{false};
     std::function<bool()> may_quit_;
     std::atomic<bool> needs_redraw_{true};
+    std::atomic<bool> needs_tick_{false};
     bool valid_ = false;
     bool launched_ = false;
     bool reduce_transparency_cached_ = false;
@@ -2640,6 +2776,7 @@ MacPlatformWindow::MacPlatformWindow(const WindowConfig& cfg) {
         scale,
         cfg.dark ? ThemeVariant::Dark : ThemeVariant::Light);
     renderer_->atlas().set_gpu_upload_enabled(true);
+    renderer_->images().set_gpu_upload_enabled(true);
     reduce_transparency_cached_ = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency;
     MacPlatformWindow* weak_owner = this;
     accessibility_observer_ = [[NSWorkspace sharedWorkspace].notificationCenter
@@ -2789,6 +2926,10 @@ void MacPlatformWindow::run(
         ^(CFRunLoopObserverRef observer, CFRunLoopActivity activity) {
             (void)observer;
             (void)activity;
+            if (self->running_.load(std::memory_order_acquire) &&
+                self->needs_tick_.exchange(false, std::memory_order_acq_rel) && self->on_tick_) {
+                self->on_tick_();
+            }
             if (self->running_.load(std::memory_order_acquire) &&
                 self->needs_redraw_.exchange(false, std::memory_order_acq_rel)) {
                 self->render_frame();
@@ -3057,7 +3198,8 @@ void MacPlatformWindow::render_frame() {
         const bool is_dark = renderer_->theme().variant == ThemeVariant::Dark;
         update_appearance(is_dark, renderer_->theme().glass_style);
         metal_renderer_->render(
-            renderer_->arena(), renderer_->batches(), renderer_->atlas(), viewport, scale, is_dark);
+            renderer_->arena(), renderer_->batches(), renderer_->atlas(), renderer_->images(),
+            viewport, scale, is_dark);
     }
 }
 
@@ -3069,6 +3211,11 @@ void MacPlatformWindow::wake_event_loop() {
 void MacPlatformWindow::request_redraw() {
     needs_redraw_.store(true, std::memory_order_release);
     CFRunLoopWakeUp(CFRunLoopGetMain());
+}
+
+void MacPlatformWindow::request_tick() {
+    needs_tick_.store(true, std::memory_order_release);
+    wake_event_loop();
 }
 
 void MacPlatformWindow::set_animating(bool active) {
@@ -3651,6 +3798,85 @@ std::string bundled_font_path(std::string_view file) {
         NSString* path = [[NSBundle mainBundle] pathForResource:name ofType:nil inDirectory:@"fonts"];
         return path ? std::string(path.fileSystemRepresentation)
                     : std::string(GREENCODE_SOURCE_DIR "/assets/fonts/") + std::string(file);
+    }
+}
+
+bool decode_base64_image(std::string_view data_base64, uint32_t max_dim, DecodedImage& out) {
+    out = {};
+    auto bytes = crypto::base64_decode(data_base64);
+    if (!bytes || bytes->empty()) return false;
+
+    @autoreleasepool {
+        CFDataRef cf_data = CFDataCreateWithBytesNoCopy(
+            kCFAllocatorDefault, bytes->data(), static_cast<CFIndex>(bytes->size()),
+            kCFAllocatorNull);
+        if (!cf_data) return false;
+        CGImageSourceRef src = CGImageSourceCreateWithData(cf_data, nullptr);
+        CFRelease(cf_data);
+        if (!src) return false;
+
+        CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, nullptr);
+        if (props) {
+            int pw = 0, ph = 0, orient = 1;
+            if (CFNumberRef nw = (CFNumberRef)CFDictionaryGetValue(props, kCGImagePropertyPixelWidth)) {
+                CFNumberGetValue(nw, kCFNumberIntType, &pw);
+            }
+            if (CFNumberRef nh = (CFNumberRef)CFDictionaryGetValue(props, kCGImagePropertyPixelHeight)) {
+                CFNumberGetValue(nh, kCFNumberIntType, &ph);
+            }
+            if (CFNumberRef no = (CFNumberRef)CFDictionaryGetValue(props, kCGImagePropertyOrientation)) {
+                CFNumberGetValue(no, kCFNumberIntType, &orient);
+            }
+            if (orient >= 5 && orient <= 8) std::swap(pw, ph);
+            if (pw > 0 && ph > 0) {
+                out.orig_width = static_cast<uint32_t>(pw);
+                out.orig_height = static_cast<uint32_t>(ph);
+            }
+            CFRelease(props);
+        }
+
+        const uint32_t target_max = max_dim > 0 ? max_dim : 2048;
+        NSDictionary* opts = @{
+            (__bridge NSString*)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+            (__bridge NSString*)kCGImageSourceCreateThumbnailWithTransform: @YES,
+            (__bridge NSString*)kCGImageSourceThumbnailMaxPixelSize: @(target_max),
+            (__bridge NSString*)kCGImageSourceShouldCache: @NO,
+        };
+        CGImageRef cg = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
+        if (!cg) cg = CGImageSourceCreateImageAtIndex(src, 0, nullptr);
+        CFRelease(src);
+        if (!cg) return false;
+
+        const size_t w = CGImageGetWidth(cg);
+        const size_t h = CGImageGetHeight(cg);
+        if (w == 0 || h == 0) {
+            CGImageRelease(cg);
+            return false;
+        }
+        if (out.orig_width == 0 || out.orig_height == 0) {
+            out.orig_width = static_cast<uint32_t>(w);
+            out.orig_height = static_cast<uint32_t>(h);
+        }
+
+        out.width = static_cast<uint32_t>(w);
+        out.height = static_cast<uint32_t>(h);
+        out.rgba.assign(w * h * 4, 0);
+        CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        const CGBitmapInfo bitmap_info =
+            static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedLast) |
+            static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Big);
+        CGContextRef ctx = CGBitmapContextCreate(out.rgba.data(), w, h, 8, w * 4, srgb, bitmap_info);
+        CGColorSpaceRelease(srgb);
+        if (!ctx) {
+            CGImageRelease(cg);
+            out = {};
+            return false;
+        }
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+        CGContextDrawImage(ctx, CGRectMake(0, 0, static_cast<CGFloat>(w), static_cast<CGFloat>(h)), cg);
+        CGContextRelease(ctx);
+        CGImageRelease(cg);
+        return true;
     }
 }
 

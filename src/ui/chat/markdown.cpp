@@ -1115,13 +1115,20 @@ BlockGeom layout_table(IRenderer& r, const MdBlock& b, float col_w) {
     g.col_x.push_back(0.f);
     for (float cw : w) g.col_x.push_back(g.col_x.back() + cw);
     g.row_y.push_back(g.header_h);
+    g.cell_plain_off.clear();
+    g.plain.clear();
     for (size_t row = 0; row < b.rows.size(); ++row) {
+        if (row > 0) g.plain.push_back('\n');
         float h = 0.f;
         auto& cells = g.cells.emplace_back();
+        auto& offs = g.cell_plain_off.emplace_back();
         for (size_t c = 0; c < cols; ++c) {
+            if (c > 0) g.plain.push_back('\t');
+            offs.push_back(g.plain.size());
             const float inner = w[c] - (c > 0 ? kCellPadX : 0.f);
             cells.push_back(layout_block(r, b.rows[row][c], inner));
             BlockGeom& cell = cells.back();
+            g.plain += cell.plain;
             if (numeric[c] && cell.lines.size() == 1)
                 cell.text_x = std::max(0.f, inner - line_width(r, b.rows[row][c], cell, cell.lines[0]));
             h = std::max(h, cell.h);
@@ -1256,11 +1263,13 @@ void draw_run(IRenderer& r, const ChatCtx& ctx, std::string_view s, size_t off, 
     const float ty = box.y + (box.h - nat_line_h(r, size, f)) * 0.5f;
     auto x_at = [&](size_t at) { return box.x + text_width(r, s.substr(0, at - off), size, f); };
     size_t hs, he;
-    if (ctx.sel_render_turn != std::string::npos && ctx.render_cell == 0 &&
-        sel_subrange(ctx, ctx.sel_render_turn, SelSection::Block, ctx.sel_render_block, off,
-                     off + s.size(), hs, he)) {
-        const float x0 = x_at(hs);
-        r.push_quad(Rect{x0, box.y + 1.f, x_at(he) - x0, box.h - 2.f}, r.theme().accent.with_alpha(0.25f), 3.f);
+    const size_t sel_off = off + ctx.sel_render_offset;
+    if (ctx.sel_render_turn != std::string::npos &&
+        sel_subrange(ctx, ctx.sel_render_turn, SelSection::Block, ctx.sel_render_block, sel_off,
+                     sel_off + s.size(), hs, he)) {
+        const float x0 = x_at(hs - ctx.sel_render_offset);
+        r.push_quad(Rect{x0, box.y + 1.f, x_at(he - ctx.sel_render_offset) - x0, box.h - 2.f},
+                    r.theme().accent.with_alpha(0.25f), 3.f);
     }
     size_t at = off;
     for (const FindMatch& m : find_matches_in(ctx, ctx.sel_render_turn, ctx.sel_render_block, ctx.render_cell)) {
@@ -1492,6 +1501,9 @@ void render_table(IRenderer& r, ChatCtx& ctx, const MdBlock& b, const BlockGeom&
         for (size_t c = 0; c < g.cells[row].size(); ++c) {
             const float pad = c > 0 ? kCellPadX : 0.f;
             ctx.render_cell = row * g.cells[row].size() + c + 1;
+            ctx.sel_render_offset = (row < g.cell_plain_off.size() && c < g.cell_plain_off[row].size())
+                                        ? g.cell_plain_off[row][c]
+                                        : 0;
             // A long word must not run into the next column.
             r.push_clip(Rect{origin.x + g.col_x[c] + pad - 2.f, ry, g.col_x[c + 1] - g.col_x[c] - pad + 2.f, row_h});
             render_text_block(r, ctx, b.rows[row][c], g.cells[row][c],
@@ -1500,6 +1512,7 @@ void render_table(IRenderer& r, ChatCtx& ctx, const MdBlock& b, const BlockGeom&
         }
     }
     ctx.render_cell = 0;
+    ctx.sel_render_offset = 0;
 }
 
 }  // namespace

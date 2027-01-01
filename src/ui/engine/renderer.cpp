@@ -7,6 +7,7 @@
 
 namespace greencode::ui {
 static_assert(sizeof(QuadCmd) == 128, "QuadCmd must match Metal shader layout (128 bytes)");
+static_assert(sizeof(SpriteCmd) == 80, "SpriteCmd must match Metal shader layout (80 bytes)");
 namespace {
 
 char ascii_lower(char c) {
@@ -146,16 +147,146 @@ void ArenaRenderer::begin_frame(Size viewport) {
     }
 }
 
-void ArenaRenderer::record_batch(bool is_glyph, uint32_t start, uint32_t count) noexcept {
+void ImageCache::evict_entry(uint64_t key, Entry& entry) {
+    if (entry.failed) {
+        if (failed_entries_ > 0) --failed_entries_;
+    } else if (entry.texture_id != 0) {
+        if (live_textures_ > 0) --live_textures_;
+        if (gpu_bytes_ >= entry.bytes) gpu_bytes_ -= entry.bytes;
+        else gpu_bytes_ = 0;
+        const uint32_t tid = entry.texture_id;
+        const auto removed = std::erase_if(
+            pending_uploads_, [tid](const PendingUpload& u) { return u.texture_id == tid; });
+        if (removed == 0 && gpu_upload_enabled_) {
+            pending_evictions_.push_back(tid);
+        }
+    }
+    entries_.erase(key);
+}
+
+void ImageCache::evict_lru_for(size_t incoming_bytes, uint64_t current_frame) {
+    while (live_textures_ >= kMaxTextures || gpu_bytes_ + incoming_bytes > kMaxGpuBytes) {
+        uint64_t victim_key = 0;
+        uint64_t oldest_frame = UINT64_MAX;
+        bool found = false;
+        for (const auto& [k, e] : entries_) {
+            if (e.failed || e.texture_id == 0) continue;
+            if (e.last_frame >= current_frame) continue;  // never evict textures drawn this frame
+            if (e.last_frame < oldest_frame) {
+                oldest_frame = e.last_frame;
+                victim_key = k;
+                found = true;
+            }
+        }
+        if (!found) break;
+        auto it = entries_.find(victim_key);
+        if (it == entries_.end()) break;
+        evict_entry(it->first, it->second);
+    }
+}
+
+bool ImageCache::resolve(uint64_t cache_key,
+                         std::string_view data_base64,
+                         uint32_t max_dim,
+                         uint64_t frame,
+                         uint32_t& out_tex_id,
+                         uint32_t& out_w,
+                         uint32_t& out_h,
+                         uint32_t& out_orig_w,
+                         uint32_t& out_orig_h) {
+    if (auto it = entries_.find(cache_key); it != entries_.end()) {
+        it->second.last_frame = frame;
+        if (it->second.failed || it->second.texture_id == 0) return false;
+        out_tex_id = it->second.texture_id;
+        out_w = it->second.width;
+        out_h = it->second.height;
+        out_orig_w = it->second.orig_width;
+        out_orig_h = it->second.orig_height;
+        return true;
+    }
+
+    DecodedImage decoded;
+    if (!decode_base64_image(data_base64, max_dim, decoded) ||
+        decoded.width == 0 || decoded.height == 0 || decoded.rgba.empty()) {
+        if (failed_entries_ >= kMaxFailedEntries) {
+            for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+                if (it->second.failed && it->second.last_frame < frame) {
+                    evict_entry(it->first, it->second);
+                    break;
+                }
+            }
+        }
+        Entry fail{};
+        fail.last_frame = frame;
+        fail.failed = true;
+        entries_.emplace(cache_key, fail);
+        ++failed_entries_;
+        return false;
+    }
+
+    const size_t bytes = static_cast<size_t>(decoded.width) * decoded.height * 4;
+    evict_lru_for(bytes, frame);
+
+    const uint32_t tex_id = next_texture_id_++;
+    if (next_texture_id_ == 0) next_texture_id_ = 1;
+    Entry entry{};
+    entry.texture_id = tex_id;
+    entry.width = decoded.width;
+    entry.height = decoded.height;
+    entry.orig_width = decoded.orig_width > 0 ? decoded.orig_width : decoded.width;
+    entry.orig_height = decoded.orig_height > 0 ? decoded.orig_height : decoded.height;
+    entry.bytes = bytes;
+    entry.last_frame = frame;
+    entry.failed = false;
+    entries_.emplace(cache_key, entry);
+    ++live_textures_;
+    gpu_bytes_ += bytes;
+
+    if (gpu_upload_enabled_) {
+        pending_uploads_.push_back(PendingUpload{tex_id, decoded.width, decoded.height, std::move(decoded.rgba)});
+    }
+    out_tex_id = tex_id;
+    out_w = entry.width;
+    out_h = entry.height;
+    out_orig_w = entry.orig_width;
+    out_orig_h = entry.orig_height;
+    return true;
+}
+
+void ImageCache::drain_uploads(std::vector<PendingUpload>& out) {
+    out.clear();
+    out.swap(pending_uploads_);
+}
+
+void ImageCache::drain_evictions(std::vector<uint32_t>& out) {
+    out.clear();
+    out.swap(pending_evictions_);
+}
+
+void ImageCache::release_unused_memory(uint64_t current_frame) {
+    std::vector<uint64_t> stale;
+    for (const auto& [k, e] : entries_) {
+        if (e.last_frame + 120 < current_frame) {
+            stale.push_back(k);
+        }
+    }
+    for (uint64_t k : stale) {
+        auto it = entries_.find(k);
+        if (it != entries_.end()) evict_entry(it->first, it->second);
+    }
+}
+
+void ArenaRenderer::record_batch(DrawBatch::Kind kind, uint32_t start, uint32_t count, uint32_t texture_id) noexcept {
     if (count == 0) return;
     if (!batches_.empty()) {
         DrawBatch& last = batches_.back();
-        if (!last.is_glass && last.is_glyph == is_glyph && last.start + last.count == start) {
+        if (last.kind == kind && kind != DrawBatch::Kind::Glass &&
+            last.texture_id == texture_id && last.start + last.count == start) {
             last.count += count;
             return;
         }
     }
-    batches_.push_back({is_glyph, start, count});
+    batches_.push_back({kind, start, count, texture_id});
 }
 
 void ArenaRenderer::set_scale_factor(float scale) noexcept {
@@ -186,6 +317,7 @@ void ArenaRenderer::release_unused_memory() {
         return kv.second.last_frame + 120 < frame_counter_;
     });
     atlas_.release_unused_memory();
+    images_.release_unused_memory(frame_counter_);
 }
 
 Color ArenaRenderer::layer_color(Color c) const noexcept {
@@ -273,7 +405,7 @@ void ArenaRenderer::emit_quad_radii(
     command.kind = QUAD_KIND_ROUNDED_RECT;
     const uint32_t start = static_cast<uint32_t>(arena_.quads.size());
     arena_.quads.push_back(command);
-    record_batch(false, start, 1);
+    record_batch(DrawBatch::Kind::Quads, start, 1);
 }
 
 void ArenaRenderer::push_quad_radii(
@@ -318,7 +450,7 @@ void ArenaRenderer::push_ring(
     command.kind = QUAD_KIND_RING;
     const uint32_t start = static_cast<uint32_t>(arena_.quads.size());
     arena_.quads.push_back(command);
-    record_batch(false, start, 1);
+    record_batch(DrawBatch::Kind::Quads, start, 1);
 }
 
 void ArenaRenderer::push_line(Point a, Point b, float thickness, Color color) {
@@ -374,7 +506,7 @@ void ArenaRenderer::push_line(Point a, Point b, float thickness, Color color) {
     command.kind = QUAD_KIND_SEGMENT;
     const uint32_t start = static_cast<uint32_t>(arena_.quads.size());
     arena_.quads.push_back(command);
-    record_batch(false, start, 1);
+    record_batch(DrawBatch::Kind::Quads, start, 1);
 }
 
 void ArenaRenderer::push_surface(
@@ -413,7 +545,7 @@ void ArenaRenderer::push_surface(
     command.kind = QUAD_KIND_SURFACE;
     const uint32_t start = static_cast<uint32_t>(arena_.quads.size());
     arena_.quads.push_back(command);
-    record_batch(false, start, 1);
+    record_batch(DrawBatch::Kind::Quads, start, 1);
 }
 
 void ArenaRenderer::push_glass(
@@ -443,7 +575,7 @@ void ArenaRenderer::push_glass(
     command.kind = QUAD_KIND_SURFACE;
     const uint32_t start = static_cast<uint32_t>(arena_.quads.size());
     arena_.quads.push_back(command);
-    batches_.push_back({false, start, 1, true});
+    batches_.push_back({DrawBatch::Kind::Glass, start, 1, 0});
 }
 
 void ArenaRenderer::push_radial_glow(Rect bounds, Color center_color) {
@@ -471,7 +603,7 @@ void ArenaRenderer::push_radial_glow(Rect bounds, Color center_color) {
     command.kind = QUAD_KIND_RADIAL_GLOW;
     const uint32_t start = static_cast<uint32_t>(arena_.quads.size());
     arena_.quads.push_back(command);
-    record_batch(false, start, 1);
+    record_batch(DrawBatch::Kind::Quads, start, 1);
 }
 
 void ArenaRenderer::push_dot_grid(
@@ -503,7 +635,7 @@ void ArenaRenderer::push_dot_grid(
     command.kind = QUAD_KIND_DOT_GRID;
     const uint32_t start = static_cast<uint32_t>(arena_.quads.size());
     arena_.quads.push_back(command);
-    record_batch(false, start, 1);
+    record_batch(DrawBatch::Kind::Quads, start, 1);
 }
 
 float ArenaRenderer::animate_value(uint64_t key, float target, float speed) {
@@ -553,7 +685,7 @@ void ArenaRenderer::push_text(
     const uint32_t start = static_cast<uint32_t>(arena_.glyphs.size());
     atlas_.shape_and_emit(utf8, pos, size_px, color, style, current_clip(), arena_.glyphs);
     const uint32_t count = static_cast<uint32_t>(arena_.glyphs.size()) - start;
-    record_batch(true, start, count);
+    record_batch(DrawBatch::Kind::Glyphs, start, count);
 }
 
 void ArenaRenderer::push_shimmer_text(
@@ -578,7 +710,7 @@ void ArenaRenderer::push_shimmer_text(
         g.color = layer_color(Color::mix(base_color, peak_color, t));
     }
     const uint32_t count = static_cast<uint32_t>(end) - start;
-    record_batch(true, start, count);
+    record_batch(DrawBatch::Kind::Glyphs, start, count);
     if (count > 0) request_animation_tick();
 }
 
@@ -702,6 +834,7 @@ const char* sf_symbol_name(IconId id) noexcept {
         case IconId::Sliders: return "sf:slider.horizontal.3";
         case IconId::MessageSquare: return "sf:bubble.left";
         case IconId::Code: return "sf:chevron.left.forwardslash.chevron.right";
+        case IconId::BookOpen: return "sf:book";
         default: return nullptr;
     }
 }
@@ -713,7 +846,7 @@ void ArenaRenderer::draw_icon(IconId id, Rect bounds, Color color, float phase) 
         const uint32_t start = static_cast<uint32_t>(arena_.glyphs.size());
         if (atlas_.emit_icon(symbol, layer_rect(bounds), layer_color(color), current_clip(),
                              arena_.glyphs)) {
-            record_batch(true, start, 1);
+            record_batch(DrawBatch::Kind::Glyphs, start, 1);
             return;
         }
     }
@@ -747,7 +880,7 @@ void ArenaRenderer::draw_provider_badge(
             layer_color(tint),
             current_clip(),
             arena_.glyphs)) {
-        record_batch(true, start, 1);
+        record_batch(DrawBatch::Kind::Glyphs, start, 1);
         return;
     }
 
@@ -1001,6 +1134,78 @@ void ArenaRenderer::draw_provider_badge(
     const float lx = bounds.x + (bounds.w - ts.w) * 0.5f;
     const float ly = bounds.y + (bounds.h - line_height(font_sz, FontStyle::UiSemiBold)) * 0.5f;
     push_text(letter, {lx, ly}, font_sz, accent, FontStyle::UiSemiBold);
+}
+
+bool ArenaRenderer::draw_image(
+    uint64_t image_key,
+    std::string_view data_base64,
+    Rect bounds,
+    float radius,
+    bool cover,
+    uint32_t max_decode_px,
+    ImageMetrics* out_metrics) {
+    if (bounds.empty() || data_base64.empty()) return false;
+    const uint64_t cache_key =
+        image_key ^ (static_cast<uint64_t>(max_decode_px) * 0x9E3779B97F4A7C15ull);
+    uint32_t tex_id = 0, w = 0, h = 0, orig_w = 0, orig_h = 0;
+    if (!images_.resolve(cache_key, data_base64, max_decode_px, frame_counter_,
+                         tex_id, w, h, orig_w, orig_h)) {
+        return false;
+    }
+    if (out_metrics) {
+        out_metrics->width = orig_w;
+        out_metrics->height = orig_h;
+    }
+    if (w == 0 || h == 0) return false;
+
+    const float img_aspect = static_cast<float>(w) / static_cast<float>(h);
+    const float box_aspect = bounds.w / bounds.h;
+    Rect draw_rect = bounds;
+    float u0 = 0.f, v0 = 0.f, u1 = 1.f, v1 = 1.f;
+    if (cover) {
+        if (img_aspect > box_aspect) {
+            const float frac = box_aspect / img_aspect;
+            u0 = (1.f - frac) * 0.5f;
+            u1 = 1.f - u0;
+        } else if (box_aspect > img_aspect) {
+            const float frac = img_aspect / box_aspect;
+            v0 = (1.f - frac) * 0.5f;
+            v1 = 1.f - v0;
+        }
+    } else {
+        float dw = bounds.w;
+        float dh = bounds.h;
+        if (img_aspect > box_aspect) {
+            dh = bounds.w / img_aspect;
+        } else {
+            dw = bounds.h * img_aspect;
+        }
+        draw_rect = {bounds.x + (bounds.w - dw) * 0.5f, bounds.y + (bounds.h - dh) * 0.5f, dw, dh};
+    }
+
+    draw_rect = layer_rect(draw_rect);
+    const Rect clip = current_clip();
+    SpriteCmd cmd{};
+    cmd.x = draw_rect.x;
+    cmd.y = draw_rect.y;
+    cmd.w = draw_rect.w;
+    cmd.h = draw_rect.h;
+    cmd.u0 = u0;
+    cmd.v0 = v0;
+    cmd.u1 = u1;
+    cmd.v1 = v1;
+    cmd.clip_x = clip.x;
+    cmd.clip_y = clip.y;
+    cmd.clip_w = clip.w;
+    cmd.clip_h = clip.h;
+    cmd.tint = layer_color(Color::rgba(1.f, 1.f, 1.f, 1.f));
+    cmd.radius = std::clamp(radius, 0.f, std::min(draw_rect.w, draw_rect.h) * 0.5f);
+    cmd.texture_id = tex_id;
+
+    const uint32_t start = static_cast<uint32_t>(arena_.sprites.size());
+    arena_.sprites.push_back(cmd);
+    record_batch(DrawBatch::Kind::Sprite, start, 1, tex_id);
+    return true;
 }
 
 }  // namespace greencode::ui

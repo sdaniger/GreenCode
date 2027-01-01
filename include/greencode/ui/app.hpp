@@ -141,6 +141,7 @@ struct TranscriptTurn {
     uint64_t duration_ms = 0;
     std::string error;  // why the turn failed, shown inline under the reply
     uint32_t image_count = 0;  // user turn: attached images (display chip)
+    std::vector<ImageAttachment> images;  // user turn: inline image payloads for previews
     uint64_t timestamp_ms = 0;  // unix ms when the turn started / completed
     std::vector<TurnFileEdit> edited_files;
     bool edited_files_expanded = true;

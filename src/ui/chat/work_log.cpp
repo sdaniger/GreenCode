@@ -97,18 +97,29 @@ bool is_tool_row(const TranscriptTurn& t, const WorkLogEntry& e) {
     return !is_hidden_subagent_log(t, e) && !e.note && plan_steps(e).empty();
 }
 
-// Codex reasoning folds into the surrounding calls; elsewhere it stands alone (Synara).
-bool in_tool_run(const TranscriptTurn& t, const WorkLogEntry& e, bool codex) {
-    return is_tool_row(t, e) || (codex && e.thinking);
+// Synara (ProviderRuntimeIngestion.ts): only Claude streams reasoning previews live;
+// Antigravity, Codex, OpenCode, Cursor, etc. keep reasoning hidden while working and
+// fold it into the settled "Worked for ..." work log as muted prose.
+bool hides_live_thinking(std::string_view backend) {
+    return !backend.empty() && backend != "native" && backend != "claude";
+}
+
+bool folds_thinking_into_tools(std::string_view backend) {
+    return backend == "codex" || hides_live_thinking(backend);
+}
+
+// Codex/non-Claude reasoning folds into the surrounding calls; elsewhere it stands alone (Synara).
+bool in_tool_run(const TranscriptTurn& t, const WorkLogEntry& e, bool fold_thinking) {
+    return is_tool_row(t, e) || (fold_thinking && e.thinking);
 }
 
 // The call the live tail line wears instead of "Thinking" (Synara): the newest
 // running call of the trailing run, else its newest call when that one failed.
-size_t find_live_call(const TranscriptTurn& t, bool codex) {
+size_t find_live_call(const TranscriptTurn& t, bool fold_thinking) {
     const auto& logs = t.work_logs;
     if (!t.text.empty()) return std::string::npos;
     size_t newest = std::string::npos;
-    for (size_t k = logs.size(); k-- > 0 && in_tool_run(t, logs[k], codex);) {
+    for (size_t k = logs.size(); k-- > 0 && in_tool_run(t, logs[k], fold_thinking);) {
         if (logs[k].thinking) continue;
         if (logs[k].running) return k;
         if (newest == std::string::npos) newest = k;
@@ -119,23 +130,27 @@ size_t find_live_call(const TranscriptTurn& t, bool codex) {
 // Notes and plans stand alone; consecutive tool calls collapse into one
 // "Ran 3 commands, used 1 tool" row (Synara), expandable to the single rows.
 // `live_call` is left out: the tail line shows it.
-std::vector<Row> build_rows(const TranscriptTurn& t, const ChatCtx& ctx, size_t live_call) {
+std::vector<Row> build_rows(const TranscriptTurn& t, const ChatCtx& ctx, size_t live_call,
+                            bool live = false) {
     std::vector<Row> rows;
     const auto& logs = t.work_logs;
-    const bool codex = current_backend(ctx) == "codex";
+    const std::string backend = current_backend(ctx);
+    const bool hide_thinking = live && hides_live_thinking(backend);
+    const bool fold_thinking = folds_thinking_into_tools(backend);
     auto single = [&](size_t k, bool child) {
         rows.push_back({logs[k].note ? Row::Kind::Note : Row::Kind::Entry, {k}, {}, child});
     };
     for (size_t i = 0; i < logs.size();) {
-        if (!in_tool_run(t, logs[i], codex)) {
-            if (!is_hidden_subagent_log(t, logs[i]))
+        if (!in_tool_run(t, logs[i], fold_thinking)) {
+            if (!is_hidden_subagent_log(t, logs[i]) && !(hide_thinking && logs[i].thinking))
                 rows.push_back({logs[i].note ? Row::Kind::Note : Row::Kind::Plan, {i}, {}});
             ++i;
             continue;
         }
         Row run{Row::Kind::Group, {}, {}};  // counts the calls only, not the reasoning
         std::vector<size_t> all;
-        for (; i < logs.size() && in_tool_run(t, logs[i], codex); ++i) {
+        for (; i < logs.size() && in_tool_run(t, logs[i], fold_thinking); ++i) {
+            if (hide_thinking && logs[i].thinking) continue;
             if (!logs[i].thinking && run.key.empty()) run.key = group_key(logs[i]);
             if (i == live_call) continue;
             all.push_back(i);
@@ -149,11 +164,14 @@ std::vector<Row> build_rows(const TranscriptTurn& t, const ChatCtx& ctx, size_t 
     return rows;
 }
 
-// shortcut: ACP hides the tool kind, so commands are guessed from the title
-// ("`ls`", "Run ls"); pass the ACP kind through if this misclassifies.
 bool is_command(const WorkLogEntry& e) {
     const std::string& n = e.tool_name;
-    return n == "bash" || n.rfind("Run ", 0) == 0 || n.rfind("`", 0) == 0;
+    if (n == "bash" || n == "run_command" || n.rfind("`", 0) == 0) return true;
+    if (n.rfind("Run ", 0) == 0) {
+        return n != "Run update_steps" && n != "Run exit_plan_mode" && n != "Run call_mcp_tool" &&
+               n != "Run invoke_subagent" && n.rfind("Run mcp_", 0) != 0;
+    }
+    return false;
 }
 
 bool should_show_context_warning(const ChatCtx& ctx) {
@@ -167,17 +185,26 @@ bool should_show_context_warning(const ChatCtx& ctx) {
     return threshold > 0 && used > static_cast<uint64_t>(threshold * 0.8);
 }
 
-enum class ToolKind : uint8_t { Command, Read, Edit, Search, List, Fetch, Computer, Tool };
+enum class ToolKind : uint8_t { Command, Read, Edit, Search, WebSearch, List, Fetch, Computer, Tool };
 
 ToolKind tool_kind(const WorkLogEntry& e) {
     if (is_command(e)) return ToolKind::Command;
     const std::string& n = e.tool_name;
-    if (n == "read" || n.rfind("Read", 0) == 0) return ToolKind::Read;
-    if (n == "write" || n == "edit" || n == "multi_edit" || n.rfind("Edit", 0) == 0) return ToolKind::Edit;
-    if (n == "grep" || n == "glob" || n.rfind("Search", 0) == 0) return ToolKind::Search;
-    if (n == "ls") return ToolKind::List;
-    if (n == "web_fetch") return ToolKind::Fetch;
-    if (n == "computer" || n.rfind("computer_", 0) == 0 || n.find("greencode-computer") != std::string::npos)
+    if (n == "read" || n == "read_file" || n == "view_file" || n.rfind("Read", 0) == 0)
+        return ToolKind::Read;
+    if (n == "write" || n == "write_file" || n == "create_file" || n == "edit" ||
+        n == "edit_file" || n == "multi_edit" || n == "replace_file_content" ||
+        n == "multi_replace_file_content" || n.rfind("Edit", 0) == 0 || n.rfind("Write", 0) == 0)
+        return ToolKind::Edit;
+    if (n == "web_search" || n == "search_web") return ToolKind::WebSearch;
+    if (n == "grep" || n == "glob" || n == "grep_search" || n == "find_by_name" || n == "search" ||
+        n.rfind("Search", 0) == 0 || n.rfind("Find", 0) == 0)
+        return ToolKind::Search;
+    if (n == "ls" || n == "list_dir") return ToolKind::List;
+    if (n == "web_fetch" || n == "read_url_content") return ToolKind::Fetch;
+    if (n == "computer" || n.rfind("computer_", 0) == 0 ||
+        n.find("greencode-computer") != std::string::npos ||
+        n.find("mcp__synara__computer_") != std::string::npos)
         return ToolKind::Computer;
     return ToolKind::Tool;
 }
@@ -188,6 +215,8 @@ const char* tool_verb(ToolKind kind, bool running, bool ja) {
         case ToolKind::Read: return running ? (ja ? "読込中" : "Reading") : (ja ? "読込" : "Read");
         case ToolKind::Edit: return running ? (ja ? "編集中" : "Editing") : (ja ? "編集" : "Edited");
         case ToolKind::Search: return running ? (ja ? "検索中" : "Searching") : (ja ? "検索" : "Searched");
+        case ToolKind::WebSearch:
+            return running ? (ja ? "Web検索中" : "Searching the web") : (ja ? "Web検索" : "Searched the web");
         case ToolKind::List: return running ? (ja ? "一覧取得中" : "Listing") : (ja ? "一覧" : "Listed");
         case ToolKind::Fetch: return running ? (ja ? "取得中" : "Fetching") : (ja ? "取得" : "Fetched");
         case ToolKind::Computer: return ja ? "画面操作" : "Computer";
@@ -196,14 +225,36 @@ const char* tool_verb(ToolKind kind, bool running, bool ja) {
     return "";
 }
 
+std::string format_mcp_tool_name(std::string_view name) {
+    if (name.rfind("mcp__", 0) != 0) return {};
+    const std::string_view rest = name.substr(5);
+    const size_t sep = rest.find("__");
+    if (sep == std::string_view::npos || sep == 0 || sep + 2 >= rest.size()) return {};
+    std::string server(rest.substr(0, sep));
+    std::string tool(rest.substr(sep + 2));
+    std::replace(tool.begin(), tool.end(), '_', ' ');
+    return server + ": " + tool;
+}
+
 // One plain sentence per call: "Read calc.py", "Ran ls".
 std::string entry_sentence(const WorkLogEntry& e, bool ja) {
     const std::string& name = e.tool_name;
     const ToolKind kind = tool_kind(e);
     if (name.size() > 2 && name.front() == '`' && name.back() == '`')
         return std::string(tool_verb(kind, e.running, ja)) + " " + name.substr(1, name.size() - 2);
-    if (e.summary.empty() || name.find(e.summary) != std::string::npos) return name;
-    // Lowercase names are native tool ids; ACP titles already read as a sentence.
+    if (const std::string mcp = format_mcp_tool_name(name); !mcp.empty()) {
+        if (e.summary.empty() || mcp.find(e.summary) != std::string::npos) return mcp;
+        return mcp + " " + e.summary;
+    }
+    if (e.summary.empty() || name.find(e.summary) != std::string::npos) {
+        if (e.summary.empty()) {
+            const std::string verb = tool_verb(kind, e.running, ja);
+            if (!verb.empty() && !name.empty() && std::islower(static_cast<unsigned char>(name[0])) != 0)
+                return verb;
+        }
+        return name;
+    }
+    // Lowercase names are native/normalized tool ids; ACP titles already read as a sentence.
     const bool native = !name.empty() && std::islower(static_cast<unsigned char>(name[0])) != 0;
     const std::string verb = native ? tool_verb(kind, e.running, ja) : "";
     return (verb.empty() ? name : verb) + " " + e.summary;
@@ -219,6 +270,11 @@ std::string kind_phrase(ToolKind kind, size_t n, bool ja) {
         case ToolKind::Search:
             if (ja) return c + " 回検索";
             return n == 1 ? "searched once" : n == 2 ? "searched twice" : "searched " + c + " times";
+        case ToolKind::WebSearch:
+            if (ja) return c + " 回Web検索";
+            return n == 1 ? "searched the web once"
+                 : n == 2 ? "searched the web twice"
+                          : "searched the web " + c + " times";
         case ToolKind::Fetch: return ja ? c + " 件のページを取得" : "fetched " + c + " page" + s;
         default: return ja ? c + " 個のツールを使用" : "used " + c + " tool" + s;
     }
@@ -249,9 +305,10 @@ IconId entry_icon(const WorkLogEntry& e) {
         case ToolKind::Read: return IconId::File;
         case ToolKind::Edit: return IconId::Code;
         case ToolKind::Search: return IconId::Search;
+        case ToolKind::WebSearch:
         case ToolKind::Fetch: return IconId::Globe;
         case ToolKind::Computer: return IconId::Eye;
-        default: return IconId::Check;
+        default: return IconId::BookOpen;
     }
 }
 
@@ -306,9 +363,10 @@ float draw_branch(IRenderer& r, float x, float top, float cy, Color c) {
 
 float measure_work_log(IRenderer& r, ChatCtx& ctx, const TranscriptTurn& t, float col_w, TurnLayout& L) {
     L.notes.clear();
-    L.live_call = L.worklog_live && !waiting_on_user(ctx.state) ? find_live_call(t, current_backend(ctx) == "codex")
-                                                                  : std::string::npos;
-    const std::vector<Row> rows = build_rows(t, ctx, L.live_call);
+    L.live_call = L.worklog_live && !waiting_on_user(ctx.state)
+                      ? find_live_call(t, folds_thinking_into_tools(current_backend(ctx)))
+                      : std::string::npos;
+    const std::vector<Row> rows = build_rows(t, ctx, L.live_call, L.worklog_live);
     if (rows.empty() && !L.worklog_live) return 0.f;
     float h = kWorkHeaderH + (L.worklog_live ? kWorkHeaderGap : 0.f);
     if (L.worklog_live || t.work_logs_expanded) {
@@ -413,7 +471,7 @@ void render_work_log(IRenderer& r, ChatCtx& ctx, TranscriptTurn& t, const TurnLa
     float y = origin.y + kWorkHeaderH + (live ? kWorkHeaderGap : 0.f);
     size_t note_i = 0;
     float guide_y = 0.f;  // where the open group's guide line continues from
-    for (const Row& row : build_rows(t, ctx, L.live_call)) {
+    for (const Row& row : build_rows(t, ctx, L.live_call, live)) {
         const WorkLogEntry& e = t.work_logs[row.logs[0]];
         if (row.kind == Row::Kind::Note) {
             if (note_i >= L.notes.size()) break;  // layout predates this entry
@@ -452,10 +510,14 @@ void render_work_log(IRenderer& r, ChatCtx& ctx, TranscriptTurn& t, const TurnLa
         }
         if (y + kWorkRowH >= view.y && y <= view.bottom()) {
             const Rect row_rect{origin.x, y, col_w, kWorkRowH};
-            const bool hov = expandable && row_rect.intersect(view).contains(ctx.mouse);
+            const bool row_hov = row_rect.intersect(view).contains(ctx.mouse);
+            const ToolKind kind = group ? ToolKind::Tool : tool_kind(e);
+            const bool can_open_file = !group && (kind == ToolKind::Read || kind == ToolKind::Edit) && !e.summary.empty();
+            const bool interactive = expandable || can_open_file;
+            const bool hov = interactive && row_hov;
             const uint64_t row_key = 0x5091F000ull ^ fnv1a(key) ^ (turn_idx * 97u);
             const Color fg = Color::mix(tk.text_tertiary, tk.foreground,
-                                        expandable ? r.animate_value(row_key, hov ? 1.f : 0.f, 22.f) : 0.f);
+                                        interactive ? r.animate_value(row_key, hov ? 1.f : 0.f, 22.f) : 0.f);
             r.draw_icon(group ? group_icon(t, row) : entry_icon(e), Rect{x0 + 1.f, cy - 7.f, 14.f, 14.f}, fg);
 
             std::string failed, running;
@@ -473,10 +535,12 @@ void render_work_log(IRenderer& r, ChatCtx& ctx, TranscriptTurn& t, const TurnLa
             }
             const float ty = cy - nat * 0.5f;
             float x = x0 + 22.f;
-            const float tail_w = text_width(r, failed, sz) + text_width(r, running, sz) + 16.f;
+            const float extra_btn_w = (expandable && can_open_file) ? 22.f : 0.f;
+            const float tail_w = text_width(r, failed, sz) + text_width(r, running, sz) + 16.f + extra_btn_w;
+            const std::string full = group ? group_sentence(t, row, ja) : entry_sentence(e, ja);
             const std::string shown =
-                truncate_to_width(r, group ? group_sentence(t, row, ja) : entry_sentence(e, ja), sz,
-                                  FontStyle::Ui, std::max(30.f, origin.x + col_w - tail_w - x));
+                truncate_to_width(r, full, sz, FontStyle::Ui,
+                                  std::max(30.f, origin.x + col_w - tail_w - x));
             draw_text(r, shown, x, ty, sz, fg);
             x += text_width(r, shown, sz);
             draw_text(r, failed, x, ty, sz, tk.destructive);
@@ -486,7 +550,26 @@ void render_work_log(IRenderer& r, ChatCtx& ctx, TranscriptTurn& t, const TurnLa
             if (expandable) {
                 r.draw_icon(expanded ? IconId::ChevronDown : IconId::ChevronRightSm,
                             Rect{x + 6.f, cy - 5.f, 10.f, 10.f}, tk.text_tertiary);
+                if (can_open_file && row_hov) {
+                    const Rect open_btn{x + 20.f, cy - 9.f, 18.f, 18.f};
+                    const bool ohov = open_btn.intersect(view).contains(ctx.mouse);
+                    r.draw_icon(IconId::ExternalOpen, open_btn.inset(3.f),
+                                ohov ? tk.foreground : tk.text_tertiary);
+                    ctx.add_hit_clipped(open_btn, view, HitKind::WorkLogOpenFile, 0, e.summary);
+                }
                 ctx.add_hit_clipped(row_rect, view, HitKind::ToggleToolOutput, 0, key);
+            } else if (can_open_file) {
+                ctx.add_hit_clipped(row_rect, view, HitKind::WorkLogOpenFile, 0, e.summary);
+            }
+            if (!group && row_hov && (shown != full || kind == ToolKind::Command)) {
+                ctx.hovered_work_rect = row_rect;
+                if (full.size() > 260) {
+                    size_t cap = 257;
+                    while (cap > 0 && (static_cast<unsigned char>(full[cap]) & 0xC0) == 0x80) --cap;
+                    ctx.hovered_work_tooltip = full.substr(0, cap) + "...";
+                } else {
+                    ctx.hovered_work_tooltip = full;
+                }
             }
         }
         y += kWorkRowH;

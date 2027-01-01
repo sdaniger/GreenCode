@@ -122,6 +122,7 @@ std::string error_message(const Json& error) {
 // `models.availableModels` (selected with session/set_model, signalled by an empty config_id).
 struct SessionModels {
     std::vector<std::string> ids;
+    std::map<std::string, std::string> labels;
     std::string current;
     std::string config_id;
 };
@@ -134,16 +135,105 @@ SessionModels session_models(const Json& result) {
         out.current = opt.get_str("currentValue");
         for (const Json& o : opt["options"].as_array()) {
             if (!o.contains("options")) {
-                out.ids.push_back(o.get_str("value"));
+                const std::string v = o.get_str("value");
+                const std::string n = o.get_str("name");
+                out.ids.push_back(v);
+                if (!v.empty() && !n.empty()) out.labels[v] = n;
                 continue;
             }
-            for (const Json& g : o["options"].as_array()) out.ids.push_back(g.get_str("value"));
+            for (const Json& g : o["options"].as_array()) {
+                const std::string v = g.get_str("value");
+                const std::string n = g.get_str("name");
+                out.ids.push_back(v);
+                if (!v.empty() && !n.empty()) out.labels[v] = n;
+            }
         }
         return out;
     }
     const Json& legacy = result["models"];
     out.current = legacy.get_str("currentModelId");
-    for (const Json& m : legacy["availableModels"].as_array()) out.ids.push_back(m.get_str("modelId"));
+    for (const Json& m : legacy["availableModels"].as_array()) {
+        const std::string id = m.get_str("modelId");
+        const std::string n = m.get_str("name");
+        out.ids.push_back(id);
+        if (!id.empty() && !n.empty()) out.labels[id] = n;
+    }
+    return out;
+}
+
+bool supports_antigravity_live_steer(const Json& init_result) {
+    const Json& info = init_result["agentInfo"];
+    if (!info.is_object()) return false;
+    std::string nm = info.get_str("name");
+    std::transform(nm.begin(), nm.end(), nm.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    if (nm.find("antigravity") == std::string::npos && nm != "agy" &&
+        nm.find(" agy") == std::string::npos && nm.find("agy ") == std::string::npos) {
+        return false;
+    }
+    std::string ver = info.get_str("version");
+    if (!ver.empty() && (ver[0] == 'v' || ver[0] == 'V')) ver.erase(0, 1);
+    const size_t d1 = ver.find('.');
+    if (d1 == std::string::npos) return false;
+    const size_t d2 = ver.find('.', d1 + 1);
+    if (d2 == std::string::npos) return false;
+    auto parse_num = [](std::string_view s) -> int {
+        if (s.empty()) return -1;
+        int v = 0;
+        for (char c : s) {
+            if (c < '0' || c > '9') return -1;
+            v = v * 10 + (c - '0');
+        }
+        return v;
+    };
+    const int major = parse_num(std::string_view(ver).substr(0, d1));
+    const int minor = parse_num(std::string_view(ver).substr(d1 + 1, d2 - d1 - 1));
+    return major > 1 || (major == 1 && minor >= 5);
+}
+
+bool is_standard_permission_kind(std::string_view kind) {
+    return kind == "allow_once" || kind == "allow_always" ||
+           kind == "reject_once" || kind == "reject_always";
+}
+
+std::vector<std::pair<std::string, std::string>> extract_elicitation_options(const Json& prop) {
+    std::vector<std::pair<std::string, std::string>> out;
+    if (!prop.is_object()) return out;
+    const std::string ptype = prop.get_str("type");
+    if (ptype == "string") {
+        if (prop["oneOf"].is_array()) {
+            for (const Json& opt : prop["oneOf"].as_array()) {
+                if (!opt.is_object()) continue;
+                const std::string val = opt.get_str("const");
+                if (val.empty()) continue;
+                const std::string title = opt.get_str("title");
+                out.emplace_back(title.empty() ? val : title, val);
+            }
+        } else if (prop["enum"].is_array()) {
+            for (const Json& v : prop["enum"].as_array()) {
+                if (v.is_string() && !v.as_string().empty()) out.emplace_back(v.as_string(), v.as_string());
+            }
+        }
+    } else if (ptype == "array" && prop["items"].is_object()) {
+        const Json& items = prop["items"];
+        if (items["enum"].is_array()) {
+            for (const Json& v : items["enum"].as_array()) {
+                if (v.is_string() && !v.as_string().empty()) out.emplace_back(v.as_string(), v.as_string());
+            }
+        } else if (items["anyOf"].is_array()) {
+            for (const Json& opt : items["anyOf"].as_array()) {
+                if (!opt.is_object()) continue;
+                const std::string val = opt.get_str("const");
+                if (val.empty()) continue;
+                const std::string title = opt.get_str("title");
+                out.emplace_back(title.empty() ? val : title, val);
+            }
+        }
+    } else if (ptype == "boolean") {
+        out.emplace_back("Yes", "true");
+        out.emplace_back("No", "false");
+    }
     return out;
 }
 
@@ -246,6 +336,144 @@ std::string plan_text(const Json& entries) {
     return out;
 }
 
+std::string update_steps_plan_text(const Json& raw_input) {
+    if (!raw_input.is_object() || !raw_input["steps"].is_array()) return {};
+    std::string out;
+    for (const Json& e : raw_input["steps"].as_array()) {
+        if (!e.is_object()) continue;
+        std::string title = e.get_str("title");
+        if (title.empty()) title = e.get_str("content");
+        if (title.empty()) continue;
+        const std::string status = e.get_str("status");
+        out += (status == "done" || status == "completed") ? "[x] "
+             : (status == "in_progress")                  ? "[~] "
+                                                          : "[ ] ";
+        out += title;
+        out += "\n";
+    }
+    if (!out.empty()) out.pop_back();
+    return out;
+}
+
+void merge_acp_tool_update(Json& dst, const Json& src) {
+    if (!dst.is_object()) dst = Json::object();
+    if (!src.is_object()) return;
+    for (const char* key : {"toolCallId", "title", "kind", "name", "status"}) {
+        const std::string v = src.get_str(key);
+        if (!v.empty()) dst[key] = v;
+    }
+    if (src["locations"].is_array() && !src["locations"].as_array().empty()) {
+        dst["locations"] = src["locations"];
+    }
+    if (src["content"].is_array() && !src["content"].as_array().empty()) {
+        dst["content"] = src["content"];
+    }
+    if (src["rawOutput"].is_object() || src["rawOutput"].is_string() || src["rawOutput"].is_array()) {
+        dst["rawOutput"] = src["rawOutput"];
+    }
+    if (src["rawInput"].is_object()) {
+        if (!dst["rawInput"].is_object()) {
+            dst["rawInput"] = src["rawInput"];
+        } else {
+            for (const auto& [k, v] : src["rawInput"].as_object()) {
+                dst["rawInput"][k] = v;
+            }
+        }
+    }
+}
+
+std::string normalize_mcp_tool_name(const std::string& name, const Json& raw_input,
+                                    const std::vector<std::string>& server_names) {
+    if (name == "call_mcp_tool") {
+        const std::string server = raw_input.get_str("ServerName");
+        const std::string tool = raw_input.get_str("ToolName");
+        if (!server.empty() && !tool.empty()) return "mcp__" + server + "__" + tool;
+        return {};
+    }
+    if (name.rfind("mcp_", 0) != 0 || name.rfind("mcp__", 0) == 0) return {};
+    const std::string_view rest(name.data() + 4, name.size() - 4);
+    std::string_view best;
+    for (const std::string& cand : server_names) {
+        if (rest.size() > cand.size() + 1 && rest.rfind(cand, 0) == 0 && rest[cand.size()] == '_' &&
+            cand.size() > best.size()) {
+            best = cand;
+        }
+    }
+    if (best.empty()) return {};
+    return "mcp__" + std::string(best) + "__" + std::string(rest.substr(best.size() + 1));
+}
+
+bool is_write_like_acp_tool(const std::string& name, const Json& input) {
+    if (name == "write_file" || name == "write" || name == "create_file") return true;
+    const bool has_edit_fields = input.contains("Target") || input.contains("Edits") ||
+                                 input.contains("old_string") || input.contains("old_str") ||
+                                 input.contains("TargetContent") || input.contains("ReplacementChunks");
+    return !has_edit_fields && (input.contains("Content") || input.contains("content"));
+}
+
+void normalize_acp_tool(const Json& merged, const std::vector<std::string>& server_names,
+                        std::string& out_name, Json& out_input) {
+    out_input = merged["rawInput"].is_object() ? merged["rawInput"] : Json::object();
+    if (!out_input.contains("command")) {
+        const std::string cmd = out_input.get_str("CommandLine");
+        if (!cmd.empty()) out_input["command"] = cmd;
+    }
+    if (!out_input.contains("path")) {
+        std::string p = out_input.get_str("Path");
+        if (p.empty() && merged["locations"].is_array() && !merged["locations"].as_array().empty()) {
+            p = merged["locations"].as_array()[0].get_str("path");
+        }
+        if (!p.empty()) out_input["path"] = p;
+    }
+    Json diffs = Json::array();
+    for (const Json& c : merged["content"].as_array()) {
+        if (c.get_str("type") != "diff") continue;
+        const std::string p = c.get_str("path");
+        if (p.empty()) continue;
+        Json d = Json::object();
+        d["path"] = p;
+        if (c["oldText"].is_string()) d["oldText"] = c["oldText"];
+        if (c["newText"].is_string()) d["newText"] = c["newText"];
+        diffs.push_back(std::move(d));
+    }
+    if (!diffs.as_array().empty()) out_input["_acp_diffs"] = std::move(diffs);
+
+    const std::string kind = merged.get_str("kind");
+    const std::string name = merged.get_str("name");
+    const std::string title = merged.get_str("title");
+    const std::string mcp_name = normalize_mcp_tool_name(name, out_input, server_names);
+
+    if (!mcp_name.empty()) {
+        out_name = mcp_name;
+    } else if (kind == "execute" || name == "run_command" || out_input.contains("command")) {
+        out_name = "bash";
+        if (out_input.get_str("command").empty() && !title.empty()) out_input["command"] = title;
+    } else if (kind == "read" || name == "read_file" || name == "view_file") {
+        out_name = "read";
+    } else if (kind == "edit" || kind == "delete" || kind == "move" || name == "edit_file" ||
+               name == "write_file" || name == "replace_file_content" ||
+               name == "multi_replace_file_content") {
+        out_name = is_write_like_acp_tool(name, out_input) ? "write_file" : "edit_file";
+    } else if (name == "search_web" ||
+               (kind == "fetch" && (out_input.contains("query") || out_input.contains("Query")))) {
+        out_name = "web_search";
+    } else if (kind == "search" || name == "grep_search" || name == "find_by_name") {
+        out_name = "grep";
+    } else if (kind == "fetch" || name == "read_url_content") {
+        out_name = "web_fetch";
+    } else if (name == "invoke_subagent") {
+        out_name = "invoke_subagent";
+    } else if (!name.empty() && title == "Run " + name) {
+        out_name = name;
+    } else if (!title.empty()) {
+        out_name = title;
+    } else if (!name.empty()) {
+        out_name = name;
+    } else {
+        out_name = kind.empty() ? "tool" : kind;
+    }
+}
+
 std::string join_lines(std::vector<std::string>& parts) {
     std::string out;
     for (std::string& p : parts) {
@@ -287,9 +515,40 @@ public:
         return status;
     }
 
-    // ACP has no mid-turn input: the text goes out as the next prompt once this one ends.
+    // Uses native session/prompt injection on Antigravity >= 1.5.0; otherwise queues for next turn.
     bool can_steer() const override { return true; }
     void steer(std::string_view text) override {
+        if (supports_live_steer_.load() && in_prompt_.load()) {
+            std::string sid_copy;
+            {
+                std::lock_guard<std::mutex> lk(state_mu_);
+                sid_copy = session_id_;
+            }
+            if (!sid_copy.empty()) {
+                Json params = Json::object();
+                params["sessionId"] = sid_copy;
+                Json block = Json::object();
+                block["type"] = "text";
+                block["text"] = std::string(text);
+                Json content = Json::array();
+                content.push_back(std::move(block));
+                params["prompt"] = std::move(content);
+                const int64_t req_id = next_id_++;
+                {
+                    std::lock_guard<std::mutex> lk(resp_mu_);
+                    live_steer_ids_.insert(req_id);
+                }
+                if (send_raw(make_jsonrpc_request(req_id, "session/prompt", params))) {
+                    Event committed;
+                    committed.kind = Event::Kind::UserMessageCommitted;
+                    committed.text = std::string(text);
+                    emit(std::move(committed));
+                    return;
+                }
+                std::lock_guard<std::mutex> lk(resp_mu_);
+                live_steer_ids_.erase(req_id);
+            }
+        }
         std::lock_guard<std::mutex> lk(steer_mu_);
         steer_queue_.emplace_back(text);
     }
@@ -302,7 +561,8 @@ public:
         params["mcpServers"] = Json::array();
         auto created = request("session/new", params, 60s);
         if (!created) return {};
-        std::vector<std::string> ids = session_models(created.value()).ids;
+        SessionModels sm = session_models(created.value());
+        if (!sm.labels.empty()) save_backend_model_labels(name(), sm.labels);
         // Do not leave a probe session behind in the agent's history.
         const std::string sid = created.value().get_str("sessionId");
         if (!sid.empty() && caps_["sessionCapabilities"].contains("close")) {
@@ -311,7 +571,7 @@ public:
             (void)request("session/close", close, 5s);
         }
         shutdown();
-        return ids;
+        return sm.ids;
     }
 
 private:
@@ -323,18 +583,32 @@ private:
         bool shown = false;
     };
 
+    struct PendingQuestionReq {
+        Json id;
+        bool is_permission_choice = false;
+        std::string field_id;
+        std::string companion_id;
+        std::string field_type;
+        std::vector<std::pair<std::string, std::string>> options;  // {label, value/optionId}
+        std::future<std::string> answer;
+        Event event;  // until shown
+        bool shown = false;
+    };
+
     BackendCfg cfg_;
 
     // Process + session; touched by the turn thread only (and the destructor).
     pid_t pid_ = -1;
     int stdout_fd_ = -1;
     int stderr_fd_ = -1;
-    int64_t next_id_ = 1;
+    std::atomic<int64_t> next_id_{1};
     Json caps_;
     std::string session_id_;
     std::filesystem::path cwd_;
     bool fresh_ = false;  // session started without the thread's earlier turns
     bool opencode_asks_ = false;  // the running OpenCode was started asking for approval
+    std::atomic<bool> supports_live_steer_{false};
+    std::atomic<bool> in_prompt_{false};
     std::string model_notice_;
     std::thread reader_thread_;
     std::atomic<bool> reader_stop_{false};
@@ -347,6 +621,7 @@ private:
     std::mutex resp_mu_;
     std::condition_variable resp_cv_;
     std::map<int64_t, Json> responses_;  // guarded by resp_mu_
+    std::set<int64_t> live_steer_ids_;   // guarded by resp_mu_
     bool exited_ = false;                // guarded by resp_mu_: the agent closed its stdout
 
     std::mutex err_mu_;
@@ -357,14 +632,16 @@ private:
 
     std::mutex perm_mu_;
     std::vector<PendingPermission> permissions_;
+    std::vector<PendingQuestionReq> questions_;
 
     std::mutex state_mu_;  // shared by the reader (updates) and the turn thread
     SessionModes modes_;
     SessionModels models_;
     SessionEffort effort_;
-    std::map<std::string, std::string> tool_titles_;  // this turn's tool calls by id
-    std::map<std::string, Json> tool_calls_;  // first update of each, for permission prompts that omit fields
+    std::map<std::string, std::string> tool_titles_;  // this turn's normalized tool names by id
+    std::map<std::string, Json> tool_calls_;  // merged raw updates per toolCallId
     std::set<std::string> open_tools_;
+    std::set<std::string> skipped_plan_tools_;  // update_steps calls mapped to PlanUpdate
     std::string plan_;
     std::string helper_socket_;
     std::string sent_instructions_;
@@ -444,6 +721,12 @@ private:
         params["prompt"] = std::move(content);
         const int64_t id = next_id_++;
         if (!send_raw(make_jsonrpc_request(id, "session/prompt", params))) return died();
+
+        struct InPromptGuard {
+            std::atomic<bool>& flag;
+            explicit InPromptGuard(std::atomic<bool>& f) : flag(f) { flag.store(true); }
+            ~InPromptGuard() { flag.store(false); }
+        } prompt_guard(in_prompt_);
 
         bool cancel_sent = false;
         auto deadline = Clock::time_point::max();
@@ -560,6 +843,7 @@ private:
             effort_ = session_effort(result);
         }
         if (!models_.ids.empty()) save_backend_models(name(), models_.ids);
+        if (!models_.labels.empty()) save_backend_model_labels(name(), models_.labels);
         return Result<void>::success();
     }
 
@@ -721,6 +1005,7 @@ private:
             std::lock_guard<std::mutex> lk(resp_mu_);
             exited_ = false;
             responses_.clear();
+            live_steer_ids_.clear();
         }
         {
             std::lock_guard<std::mutex> lk(err_mu_);
@@ -737,6 +1022,8 @@ private:
         caps["fs"]["readTextFile"] = false;
         caps["fs"]["writeTextFile"] = false;
         caps["terminal"] = false;
+        caps["elicitation"] = Json::object();
+        caps["elicitation"]["form"] = Json::object();
         params["clientCapabilities"] = std::move(caps);
         Json info = Json::object();
         info["name"] = "greencode";
@@ -748,6 +1035,7 @@ private:
             return Result<void>::failure(r.err);
         }
         caps_ = r.value()["agentCapabilities"];
+        supports_live_steer_.store(supports_antigravity_live_steer(r.value()));
         return Result<void>::success();
     }
 
@@ -901,6 +1189,7 @@ private:
             const int64_t id = msg.get_int("id", -1);
             if (id < 0) return;
             std::lock_guard<std::mutex> lk(resp_mu_);
+            if (live_steer_ids_.erase(id) > 0) return;
             responses_[id] = msg;
             resp_cv_.notify_all();
             return;
@@ -909,6 +1198,8 @@ private:
         if (msg.contains("id")) {  // a request from the agent: every one gets an answer
             if (method == "session/request_permission") {
                 on_permission_request(msg);
+            } else if (method == "elicitation/create") {
+                on_elicitation_request(msg);
             } else {
                 Json error = Json::object();
                 error["code"] = -32601;
@@ -972,6 +1263,14 @@ private:
         } else if (type == "current_mode_update") {
             std::lock_guard<std::mutex> lk(state_mu_);
             modes_.current = update.get_str("currentModeId");
+        } else if (type == "usage_update") {
+            const int64_t used = update.get_int("used", 0);
+            if (used > 0) {
+                Event ev;
+                ev.kind = Event::Kind::UsageUpdate;
+                ev.context_tokens = static_cast<uint64_t>(used);
+                emit(std::move(ev));
+            }
         } else if (type == "config_option_update") {
             Json wrapped = Json::object();
             wrapped["configOptions"] = update["configOptions"];
@@ -988,37 +1287,72 @@ private:
     void on_tool(const Json& update) {
         const std::string id = update.get_str("toolCallId");
         const std::string status = update.get_str("status");
-        std::string title = update.get_str("title");
+        std::vector<std::string> mcp_servers = {"synara"};
+        std::string norm_name;
+        Json norm_input = Json::object();
+        std::string plan_txt;
+        std::string plan_id;
+        std::string output_text;
+        bool emit_plan = false;
         bool start = false;
         bool end = false;
         {
             std::lock_guard<std::mutex> lk(state_mu_);
-            auto known = tool_titles_.find(id);
-            if (known == tool_titles_.end()) {
-                if (title.empty()) title = update.get_str("kind", "tool");
-                tool_titles_[id] = title;
-                tool_calls_[id] = update;
-                open_tools_.insert(id);
-                start = true;
-            } else if (title.empty()) {
-                title = known->second;
+            if (!helper_socket_.empty()) mcp_servers.push_back("greencode");
+            Json& merged = tool_calls_[id];
+            merge_acp_tool_update(merged, update);
+            const std::string raw_name = merged.get_str("name");
+            const std::string raw_title = merged.get_str("title");
+            const bool is_steps =
+                raw_name == "update_steps" || raw_title == "Run update_steps" || skipped_plan_tools_.count(id) > 0;
+            if (is_steps) {
+                skipped_plan_tools_.insert(id);
+                open_tools_.erase(id);
+                plan_txt = update_steps_plan_text(merged["rawInput"]);
+                if (!plan_txt.empty()) {
+                    plan_ = plan_txt;
+                    if (plan_id_.empty()) plan_id_ = "acp-plan-" + std::to_string(next_id_);
+                    plan_id = plan_id_;
+                    emit_plan = true;
+                }
+            } else {
+                normalize_acp_tool(merged, mcp_servers, norm_name, norm_input);
+                if (tool_titles_.find(id) == tool_titles_.end()) {
+                    open_tools_.insert(id);
+                    start = true;
+                }
+                tool_titles_[id] = norm_name;
+                if ((status == "completed" || status == "failed") && open_tools_.erase(id) > 0) {
+                    end = true;
+                    output_text = tool_content_text(update);
+                    if (output_text.empty()) output_text = tool_content_text(merged);
+                }
             }
-            if ((status == "completed" || status == "failed") && open_tools_.erase(id) > 0) end = true;
+        }
+        if (emit_plan) {
+            Event ev;
+            ev.kind = Event::Kind::PlanUpdate;
+            ev.name = "Plan";
+            ev.id = plan_id;
+            ev.text = std::move(plan_txt);
+            emit(std::move(ev));
+            return;
         }
         if (start) {
             Event ev;
             ev.kind = Event::Kind::ToolStart;
             ev.id = id;
-            ev.name = title;
-            ev.input = update["rawInput"];
+            ev.name = norm_name;
+            ev.input = norm_input;
             emit(std::move(ev));
         }
         if (end) {
             Event ev;
             ev.kind = Event::Kind::ToolEnd;
             ev.id = id;
-            ev.name = title;
-            ev.text = tool_content_text(update);
+            ev.name = norm_name;
+            ev.input = std::move(norm_input);
+            ev.text = std::move(output_text);
             ev.is_error = status == "failed";
             emit(std::move(ev));
         }
@@ -1029,13 +1363,17 @@ private:
     void finish_turn(bool completed) {
         std::set<std::string> open;
         std::map<std::string, std::string> titles;
+        std::map<std::string, Json> calls;
+        std::vector<std::string> mcp_servers = {"synara"};
         std::string plan;
         std::string plan_id;
         {
             std::lock_guard<std::mutex> lk(state_mu_);
+            if (!helper_socket_.empty()) mcp_servers.push_back("greencode");
             open.swap(open_tools_);
             titles.swap(tool_titles_);
-            tool_calls_.clear();
+            calls.swap(tool_calls_);
+            skipped_plan_tools_.clear();
             plan.swap(plan_);
             plan_id.swap(plan_id_);
         }
@@ -1044,6 +1382,13 @@ private:
             ev.kind = Event::Kind::ToolEnd;
             ev.id = id;
             ev.name = titles[id];
+            if (auto it = calls.find(id); it != calls.end()) {
+                std::string norm_name;
+                Json norm_input;
+                normalize_acp_tool(it->second, mcp_servers, norm_name, norm_input);
+                if (!norm_name.empty()) ev.name = std::move(norm_name);
+                ev.input = std::move(norm_input);
+            }
             if (!completed) ev.text = "Interrupted";
             ev.is_error = !completed;
             emit(std::move(ev));
@@ -1063,6 +1408,80 @@ private:
         emit(std::move(end));
     }
 
+    void on_elicitation_request(const Json& msg) {
+        const Json& params = msg["params"];
+        auto decline = [&] {
+            Json res = Json::object();
+            res["action"] = "decline";
+            send_raw(make_jsonrpc_reply(msg["id"], "result", std::move(res)));
+        };
+        if (params.get_str("mode") != "form" || !params["requestedSchema"].is_object() ||
+            !params["requestedSchema"]["properties"].is_object()) {
+            return decline();
+        }
+        const Json& schema = params["requestedSchema"];
+        const Json& props = schema["properties"];
+
+        std::string field_id;
+        std::string companion_id;
+        const Json* chosen = nullptr;
+        for (const auto& [k, prop] : props.as_object()) {
+            if (!prop.is_object()) continue;
+            // Skip Antigravity's companion "<id>_other" string input.
+            if (k.size() > 6 && k.compare(k.size() - 6, 6, "_other") == 0) {
+                const std::string base = k.substr(0, k.size() - 6);
+                if (props.contains(base) && prop.get_str("type") == "string" &&
+                    prop.get_str("title") == "Other" &&
+                    extract_elicitation_options(prop).empty()) {
+                    continue;
+                }
+            }
+            field_id = k;
+            chosen = &prop;
+            break;
+        }
+        if (!chosen) return decline();
+
+        const std::string maybe_comp = field_id + "_other";
+        if (props.contains(maybe_comp) && props[maybe_comp].is_object() &&
+            props[maybe_comp].get_str("type") == "string" &&
+            props[maybe_comp].get_str("title") == "Other" &&
+            extract_elicitation_options(props[maybe_comp]).empty()) {
+            companion_id = maybe_comp;
+        }
+        auto options = extract_elicitation_options(*chosen);
+        std::string question = chosen->get_str("description");
+        if (question.empty()) question = chosen->get_str("title");
+        if (question.empty()) question = params.get_str("message");
+        if (question.empty()) question = "Choose an option.";
+
+        Event ev;
+        ev.kind = Event::Kind::QuestionRequest;
+        ev.id = field_id;
+        ev.text = question;
+        Json input = Json::object();
+        Json opts_arr = Json::array();
+        for (const auto& [lbl, _] : options) opts_arr.push_back(lbl);
+        input["options"] = std::move(opts_arr);
+        input["allow_custom"] = !companion_id.empty() || options.empty();
+        ev.input = std::move(input);
+        ev.question_reply = std::make_shared<std::promise<std::string>>();
+
+        std::lock_guard<std::mutex> lk(sink_mu_);
+        if (!sink_) return decline();
+        PendingQuestionReq req;
+        req.id = msg["id"];
+        req.is_permission_choice = false;
+        req.field_id = field_id;
+        req.companion_id = companion_id;
+        req.field_type = chosen->get_str("type", "string");
+        req.options = std::move(options);
+        req.answer = ev.question_reply->get_future();
+        req.event = std::move(ev);
+        std::lock_guard<std::mutex> plk(perm_mu_);
+        questions_.push_back(std::move(req));
+    }
+
     // Answers what the mode decides at once; otherwise asks the user and answers on the turn thread.
     void on_permission_request(const Json& msg) {
         const Json& params = msg["params"];
@@ -1074,6 +1493,51 @@ private:
                 for (const char* key : {"title", "kind", "rawInput"})
                     if (!call.contains(key)) call[key] = known->second[key];
         }
+        // Antigravity sends native choice questions via request_permission even in Full mode.
+        const auto& raw_opts = params["options"].as_array();
+        bool has_perm_kind = false;
+        for (const Json& o : raw_opts) {
+            if (is_standard_permission_kind(o.get_str("kind"))) {
+                has_perm_kind = true;
+                break;
+            }
+        }
+        if (!raw_opts.empty() && !has_perm_kind) {
+            std::vector<std::pair<std::string, std::string>> opts;
+            Json opt_labels = Json::array();
+            for (const Json& o : raw_opts) {
+                const std::string oid = o.get_str("optionId");
+                if (oid.empty()) continue;
+                std::string label = o.get_str("name");
+                if (label.empty()) label = oid;
+                opts.emplace_back(label, oid);
+                opt_labels.push_back(label);
+            }
+            if (!opts.empty()) {
+                Event ev;
+                ev.kind = Event::Kind::QuestionRequest;
+                ev.id = call.get_str("toolCallId");
+                ev.text = call.get_str("title");
+                if (ev.text.empty()) ev.text = "Choose an option.";
+                Json input = Json::object();
+                input["options"] = std::move(opt_labels);
+                input["allow_custom"] = false;
+                ev.input = std::move(input);
+                ev.question_reply = std::make_shared<std::promise<std::string>>();
+                std::lock_guard<std::mutex> lk(sink_mu_);
+                if (!sink_) return reply_permission(msg["id"], params["options"], std::nullopt);
+                PendingQuestionReq req;
+                req.id = msg["id"];
+                req.is_permission_choice = true;
+                req.options = std::move(opts);
+                req.answer = ev.question_reply->get_future();
+                req.event = std::move(ev);
+                std::lock_guard<std::mutex> plk(perm_mu_);
+                questions_.push_back(std::move(req));
+                return;
+            }
+        }
+
         const PermissionMode mode = mode_.load();
         if (mode == PermissionMode::Full || is_helper_tool(call.get_str("title")))
             return reply_permission(msg["id"], params["options"], Decision::Allow);
@@ -1117,8 +1581,71 @@ private:
         send_raw(make_jsonrpc_reply(id, "result", std::move(result)));
     }
 
+    void reply_question(const PendingQuestionReq& q, const std::string& answer) {
+        if (q.is_permission_choice) {
+            std::string chosen_id;
+            for (const auto& [lbl, oid] : q.options) {
+                if (lbl == answer || oid == answer) {
+                    chosen_id = oid;
+                    break;
+                }
+            }
+            Json outcome = Json::object();
+            if (answer.empty() || chosen_id.empty()) {
+                outcome["outcome"] = "cancelled";
+            } else {
+                outcome["outcome"] = "selected";
+                outcome["optionId"] = chosen_id;
+            }
+            Json res = Json::object();
+            res["outcome"] = std::move(outcome);
+            send_raw(make_jsonrpc_reply(q.id, "result", std::move(res)));
+            return;
+        }
+        if (answer.empty()) {
+            Json res = Json::object();
+            res["action"] = "decline";
+            send_raw(make_jsonrpc_reply(q.id, "result", std::move(res)));
+            return;
+        }
+        Json content = Json::object();
+        bool matched = false;
+        std::string matched_val;
+        for (const auto& [lbl, val] : q.options) {
+            if (lbl == answer || val == answer) {
+                matched = true;
+                matched_val = val;
+                break;
+            }
+        }
+        if (matched) {
+            if (q.field_type == "array") {
+                Json arr = Json::array();
+                arr.push_back(matched_val);
+                content[q.field_id] = std::move(arr);
+            } else if (q.field_type == "boolean") {
+                content[q.field_id] = (matched_val == "true");
+            } else {
+                content[q.field_id] = matched_val;
+            }
+        } else if (!q.companion_id.empty()) {
+            content[q.companion_id] = answer;
+        } else if (q.field_type == "array") {
+            Json arr = Json::array();
+            arr.push_back(answer);
+            content[q.field_id] = std::move(arr);
+        } else {
+            content[q.field_id] = answer;
+        }
+        Json res = Json::object();
+        res["action"] = "accept";
+        res["content"] = std::move(content);
+        send_raw(make_jsonrpc_reply(q.id, "result", std::move(res)));
+    }
+
     void service_permissions() {
         std::vector<PendingPermission> ready;
+        std::vector<PendingQuestionReq> ready_q;
         std::optional<Event> show;
         {
             std::lock_guard<std::mutex> lk(perm_mu_);
@@ -1134,6 +1661,19 @@ private:
                 ready.push_back(std::move(p));
                 permissions_.erase(permissions_.begin());
             }
+            if (!show && permissions_.empty()) {
+                while (!questions_.empty()) {
+                    PendingQuestionReq& q = questions_.front();
+                    if (!q.shown) {
+                        q.shown = true;
+                        show = std::exchange(q.event, Event{});
+                        break;
+                    }
+                    if (q.answer.wait_for(0s) != std::future_status::ready) break;
+                    ready_q.push_back(std::move(q));
+                    questions_.erase(questions_.begin());
+                }
+            }
         }
         if (show) emit(std::move(*show));
         for (PendingPermission& p : ready) {
@@ -1144,15 +1684,26 @@ private:
             }
             reply_permission(p.id, p.options, d);
         }
+        for (PendingQuestionReq& q : ready_q) {
+            std::string ans;
+            try {
+                ans = q.answer.get();
+            } catch (const std::future_error&) {
+            }
+            reply_question(q, ans);
+        }
     }
 
     void cancel_permissions() {
         std::vector<PendingPermission> open;
+        std::vector<PendingQuestionReq> open_q;
         {
             std::lock_guard<std::mutex> lk(perm_mu_);
             open.swap(permissions_);
+            open_q.swap(questions_);
         }
         for (PendingPermission& p : open) reply_permission(p.id, p.options, std::nullopt);
+        for (PendingQuestionReq& q : open_q) reply_question(q, "");
     }
 };
 

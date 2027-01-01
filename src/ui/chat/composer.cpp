@@ -47,7 +47,10 @@ constexpr float kMaxVisualLines = 7.f;
 constexpr float kBannerH = 58.f;
 constexpr float kGap = 8.f;
 constexpr size_t kAtMaxRows = 12;
-constexpr float kImageChipH = 28.f;    // attached-image chip height
+constexpr float kImageChipH = 56.f;    // attached-image thumbnail row height
+constexpr float kImageThumbSize = 56.f;
+constexpr float kImageThumbGap = 8.f;
+constexpr float kImageThumbRadius = 8.f;
 constexpr float kImageChipGap = 8.f;   // gap between text area and chips row
 constexpr size_t kMaxAttachments = 8;
 constexpr size_t kPromptHistoryLimit = 100;
@@ -1611,29 +1614,77 @@ void render_image_chips(IRenderer& r, ChatCtx& ctx) {
 
     for (size_t i = 0; i < c.images.size(); ++i) {
         const ImageAttachment& img = c.images[i];
-        std::string label = img.name.empty() ? std::string("image") : img.name;
-        label = truncate_to_width(r, label, size, FontStyle::UiMedium, 132.f);
-        const float label_w = text_width(r, label, size, FontStyle::UiMedium);
-        const float chip_w = 8.f + 13.f + 6.f + label_w + 8.f + 11.f + 7.f;
-        if (x + chip_w > max_x) {
-            // Overflow: collapse the remaining chips into a "+N" indicator.
-            const std::string more = "+" + std::to_string(c.images.size() - i);
-            const float more_w = text_width(r, more, size, FontStyle::UiMedium) + 16.f;
+        const std::string raw_name = img.name.empty() ? std::string("image") : img.name;
+        const std::string more = "+" + std::to_string(c.images.size() - i);
+        const float more_w = text_width(r, more, size, FontStyle::UiMedium) + 16.f;
+        const bool has_more = (i + 1 < c.images.size());
+        const float pill_h = 28.f;
+        const float pill_y = y + (kImageChipH - pill_h) * 0.5f;
+
+        if (x + kImageThumbSize > max_x ||
+            (has_more && x + kImageThumbSize + kImageThumbGap + more_w > max_x)) {
             if (x + more_w <= max_x) {
-                Rect chip{x, y, more_w, kImageChipH};
-                r.push_quad(chip, tk.card_bg, kImageChipH * 0.5f, 1.f, tk.border_light);
-                draw_text(r, more, x + 8.f, y + (kImageChipH - nat) * 0.5f, size,
+                Rect chip{x, pill_y, more_w, pill_h};
+                r.push_quad(chip, tk.card_bg, pill_h * 0.5f, 1.f, tk.border_light);
+                draw_text(r, more, x + 8.f, pill_y + (pill_h - nat) * 0.5f, size,
                           tk.text_secondary, FontStyle::UiMedium);
             }
             return;
         }
-        Rect chip{x, y, chip_w, kImageChipH};
-        r.push_quad(chip, tk.card_bg, kImageChipH * 0.5f, 1.f, tk.border_light);
-        r.draw_icon(IconId::Image, Rect{x + 8.f, y + (kImageChipH - 13.f) * 0.5f, 13.f, 13.f},
+
+        const uint64_t key = image_content_key(img.data_base64);
+        const Rect thumb{x, y, kImageThumbSize, kImageThumbSize};
+        ImageMetrics metrics{};
+        if (r.draw_image(key, img.data_base64, thumb, kImageThumbRadius, true, 256, &metrics)) {
+            const Rect rm{thumb.right() - 19.f, thumb.y + 3.f, 16.f, 16.f};
+            const Rect rm_hit{rm.x - 2.f, rm.y - 2.f, rm.w + 4.f, rm.h + 4.f};
+            const bool rm_hov = rm_hit.contains(ctx.mouse);
+            const bool thumb_hov = thumb.contains(ctx.mouse) && !rm_hov;
+
+            r.push_quad(thumb, Color{}, kImageThumbRadius, 1.f,
+                        thumb_hov ? tk.border_focus : tk.border_light);
+            ctx.add_hit(thumb, HitKind::ComposerImagePreview, static_cast<uint32_t>(i));
+
+            r.push_quad(rm, Color::rgba(0.08f, 0.08f, 0.10f, rm_hov ? 0.92f : 0.72f),
+                        rm.h * 0.5f, 1.f, Color::rgba(1.f, 1.f, 1.f, 0.22f));
+            r.draw_icon(IconId::Close,
+                        Rect{rm.x + 4.f, rm.y + 4.f, 8.f, 8.f},
+                        Color::rgba(1.f, 1.f, 1.f, 0.95f));
+            ctx.add_hit(rm_hit, HitKind::ComposerImageRemove, static_cast<uint32_t>(i));
+
+            if (thumb_hov) {
+                ctx.hovered_image_rect = thumb;
+                ctx.hovered_image_tooltip = raw_name;
+                if (metrics.width > 0 && metrics.height > 0) {
+                    ctx.hovered_image_tooltip +=
+                        " \u00b7 " + std::to_string(metrics.width) + "\u00d7" + std::to_string(metrics.height);
+                }
+            }
+            x += kImageThumbSize + kImageThumbGap;
+            continue;
+        }
+
+        // Fallback pill when the image cannot be decoded or the renderer lacks image support.
+        std::string label = truncate_to_width(r, raw_name, size, FontStyle::UiMedium, 132.f);
+        const float label_w = text_width(r, label, size, FontStyle::UiMedium);
+        const float chip_w = 8.f + 13.f + 6.f + label_w + 8.f + 11.f + 7.f;
+        if (x + chip_w > max_x) {
+            if (x + more_w <= max_x) {
+                Rect chip{x, pill_y, more_w, pill_h};
+                r.push_quad(chip, tk.card_bg, pill_h * 0.5f, 1.f, tk.border_light);
+                draw_text(r, more, x + 8.f, pill_y + (pill_h - nat) * 0.5f, size,
+                          tk.text_secondary, FontStyle::UiMedium);
+            }
+            return;
+        }
+        Rect chip{x, pill_y, chip_w, pill_h};
+        r.push_quad(chip, tk.card_bg, pill_h * 0.5f, 1.f, tk.border_light);
+        r.draw_icon(IconId::Image, Rect{x + 8.f, pill_y + (pill_h - 13.f) * 0.5f, 13.f, 13.f},
                     tk.text_secondary);
-        draw_text(r, label, x + 8.f + 13.f + 6.f, y + (kImageChipH - nat) * 0.5f, size,
+        draw_text(r, label, x + 8.f + 13.f + 6.f, pill_y + (pill_h - nat) * 0.5f, size,
                   tk.text_secondary, FontStyle::UiMedium);
-        Rect remove{x + chip_w - 7.f - 11.f, y + (kImageChipH - 11.f) * 0.5f, 11.f, 11.f};
+        ctx.add_hit(chip, HitKind::ComposerImagePreview, static_cast<uint32_t>(i));
+        Rect remove{x + chip_w - 7.f - 11.f, pill_y + (pill_h - 11.f) * 0.5f, 11.f, 11.f};
         r.draw_icon(IconId::Close, remove, tk.text_tertiary);
         ctx.add_hit(Rect{remove.x - 4.f, remove.y - 4.f, remove.w + 8.f, remove.h + 8.f},
                     HitKind::ComposerImageRemove, static_cast<uint32_t>(i));
@@ -1879,6 +1930,15 @@ void layout_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     if (show_goal_bar) {
         ctx.goal_bar_rect = Rect{tray_x, ctx.composer_block_top - kGap - kGoalBarH, tray_w, kGoalBarH};
         ctx.composer_block_top = ctx.goal_bar_rect.y;
+    }
+
+    // Edit-message bar docks above the goal bar / tray while editing an earlier user turn.
+    if (ctx.editing_user_turn != std::string::npos) {
+        constexpr float kEditBarH = 28.f;
+        ctx.edit_bar_rect = Rect{tray_x, ctx.composer_block_top - kGap - kEditBarH, tray_w, kEditBarH};
+        ctx.composer_block_top = ctx.edit_bar_rect.y;
+    } else {
+        ctx.edit_bar_rect = Rect{};
     }
 
     // Question card (ask_user) docks above the goal bar / tray.
@@ -2233,6 +2293,8 @@ void render_project_context(IRenderer& r, ChatCtx& ctx) {
 }
 
 void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
+    ctx.hovered_image_rect = Rect{};
+    ctx.hovered_image_tooltip.clear();
     ComposerState& c = ctx.composer;
     const Theme& tk = r.theme();
     const ChatTokens ct = ChatTokens::from(tk);
@@ -2512,6 +2574,25 @@ void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds) {
     // --- Goal bar (docked above the tray) ---
     render_goal_bar(r, ctx);
 
+    // --- Editing message bar ---
+    if (!ctx.edit_bar_rect.empty() && ctx.editing_user_turn != std::string::npos) {
+        const Rect eb = ctx.edit_bar_rect;
+        r.push_quad(eb, tk.foreground.with_alpha(0.05f), 8.f, 1.f, tk.border_light);
+        const float ecy = eb.y + eb.h * 0.5f;
+        const float esz = metrics::TEXT_UI_XS;
+        const float enat = nat_line_h(r, esz, FontStyle::UiMedium);
+        draw_text(r, tr(ctx.state, "Editing message · Enter to resend", "メッセージを編集中 · Enterで再送"),
+                  eb.x + 12.f, ecy - enat * 0.5f, esz, tk.text_secondary, FontStyle::UiMedium);
+        const char* clbl = tr(ctx.state, "Cancel (Esc)", "キャンセル (Esc)");
+        const float cw = text_width(r, clbl, esz, FontStyle::UiMedium) + 14.f;
+        const Rect cbtn{eb.right() - cw - 6.f, ecy - 10.f, cw, 20.f};
+        const bool chov = cbtn.contains(ctx.mouse);
+        if (chov) r.push_quad(cbtn, tk.list_hover, 5.f);
+        draw_text(r, clbl, cbtn.x + 7.f, ecy - enat * 0.5f, esz,
+                  chov ? tk.foreground : tk.text_tertiary, FontStyle::UiMedium);
+        ctx.add_hit(cbtn, HitKind::CancelEditUserMessage);
+    }
+
     // --- Interactive question card (ask_user, docked above the goal bar / tray) ---
     if (question_open && rt) {
         render_question_card(r, ctx, *rt->pending_question);
@@ -2618,7 +2699,111 @@ void render_composer_overlays(IRenderer& r, ChatCtx& ctx, Rect bounds) {
             const std::string tip = std::string(tr(ctx.state, "Effort: ", "推論強度: ")) +
                                     effort_label(kEffortLevels[ctx.hovered_effort_bar]);
             render_composer_tooltip(r, ctx.effort_bars_rect, bounds, tip);
+        } else if (!ctx.image_preview.open && !ctx.hovered_image_rect.empty() &&
+                   !ctx.hovered_image_tooltip.empty()) {
+            render_composer_tooltip(r, ctx.hovered_image_rect, bounds, ctx.hovered_image_tooltip);
+        } else if (!ctx.image_preview.open && !ctx.hovered_work_rect.empty() &&
+                   !ctx.hovered_work_tooltip.empty()) {
+            render_composer_tooltip(r, ctx.hovered_work_rect, bounds, ctx.hovered_work_tooltip);
         }
+    }
+}
+
+void render_image_preview_overlay(IRenderer& r, ChatCtx& ctx, Rect bounds) {
+    ctx.image_preview_card_rect = Rect{};
+    if (!ctx.image_preview.open || ctx.image_preview.gallery.empty()) return;
+    if (ctx.image_preview.index >= ctx.image_preview.gallery.size()) {
+        ctx.image_preview.index = ctx.image_preview.gallery.size() - 1;
+    }
+
+    const Theme& tk = r.theme();
+    const ImageAttachment& img = ctx.image_preview.gallery[ctx.image_preview.index];
+    const size_t total = ctx.image_preview.gallery.size();
+
+    r.push_quad(bounds, Color::rgba(0.f, 0.f, 0.f, 0.72f));
+
+    const float card_w = std::max(280.f, std::min(bounds.w - 48.f, 880.f));
+    const float card_h = std::max(220.f, std::min(bounds.h - 48.f, 680.f));
+    const Rect card{
+        bounds.x + (bounds.w - card_w) * 0.5f,
+        bounds.y + (bounds.h - card_h) * 0.5f,
+        card_w,
+        card_h,
+    };
+    ctx.image_preview_card_rect = card;
+    r.push_popover(card, 14.f, 24.f);
+
+    constexpr float kHeaderH = 40.f;
+    const Rect header{card.x, card.y, card.w, kHeaderH};
+    r.push_quad({card.x, header.bottom(), card.w, 1.f}, tk.surface_divider);
+
+    const Rect close_btn{card.right() - 34.f, card.y + (kHeaderH - 28.f) * 0.5f, 28.f, 28.f};
+    const bool close_hov = close_btn.contains(ctx.mouse);
+    if (close_hov) r.push_quad(close_btn, tk.list_hover, 7.f);
+    r.draw_icon(IconId::Close, close_btn.inset(7.f),
+                close_hov ? tk.foreground : tk.text_secondary);
+    ctx.add_hit(close_btn, HitKind::ImagePreviewClose);
+
+    const Rect stage = Rect{
+        card.x + 16.f,
+        header.bottom() + 12.f,
+        std::max(1.f, card.w - 32.f),
+        std::max(1.f, card.h - kHeaderH - 28.f),
+    };
+    ImageMetrics metrics{};
+    const bool drawn = r.draw_image(
+        image_content_key(img.data_base64), img.data_base64, stage,
+        8.f, /*cover=*/false, /*max_decode_px=*/1600, &metrics);
+    if (!drawn) {
+        const float ic = 36.f;
+        r.draw_icon(IconId::Image,
+                    {stage.x + (stage.w - ic) * 0.5f, stage.y + (stage.h - ic) * 0.5f - 10.f, ic, ic},
+                    tk.text_tertiary);
+        const std::string msg = tr(ctx.state, "Preview unavailable", "プレビューを表示できません");
+        const float mw = text_width(r, msg, metrics::TEXT_UI_SM, FontStyle::Ui);
+        draw_text(r, msg, stage.x + (stage.w - mw) * 0.5f,
+                  stage.y + (stage.h + ic) * 0.5f, metrics::TEXT_UI_SM,
+                  tk.text_tertiary, FontStyle::Ui);
+    }
+
+    const std::string title = img.name.empty() ? std::string("Pasted image") : img.name;
+    std::string meta;
+    if (metrics.width > 0 && metrics.height > 0) {
+        meta = std::to_string(metrics.width) + " \u00d7 " + std::to_string(metrics.height);
+    }
+    if (total > 1) {
+        if (!meta.empty()) meta += "  \u00b7  ";
+        meta += std::to_string(ctx.image_preview.index + 1) + " / " + std::to_string(total);
+    }
+    const float meta_w = meta.empty() ? 0.f : text_width(r, meta, metrics::TEXT_UI_XS, FontStyle::Ui);
+    const float meta_x = close_btn.x - 12.f - meta_w;
+    if (!meta.empty()) {
+        draw_text(r, meta, meta_x,
+                  header.y + (kHeaderH - nat_line_h(r, metrics::TEXT_UI_XS, FontStyle::Ui)) * 0.5f,
+                  metrics::TEXT_UI_XS, tk.text_tertiary, FontStyle::Ui);
+    }
+    const float title_max_w = std::max(40.f, (meta.empty() ? close_btn.x - 12.f : meta_x - 12.f) - (header.x + 16.f));
+    const std::string title_trunc = truncate_to_width(r, title, metrics::TEXT_UI_SM, FontStyle::UiMedium, title_max_w);
+    draw_text(r, title_trunc, header.x + 16.f,
+              header.y + (kHeaderH - nat_line_h(r, metrics::TEXT_UI_SM, FontStyle::UiMedium)) * 0.5f,
+              metrics::TEXT_UI_SM, tk.foreground, FontStyle::UiMedium);
+
+    if (total > 1) {
+        constexpr float kNavSz = 32.f;
+        const float nav_y = stage.y + (stage.h - kNavSz) * 0.5f;
+        const Rect prev_btn{card.x + 12.f, nav_y, kNavSz, kNavSz};
+        const Rect next_btn{card.right() - 12.f - kNavSz, nav_y, kNavSz, kNavSz};
+        const bool prev_hov = prev_btn.contains(ctx.mouse);
+        const bool next_hov = next_btn.contains(ctx.mouse);
+        r.push_quad(prev_btn, Color::rgba(0.08f, 0.08f, 0.10f, prev_hov ? 0.90f : 0.70f),
+                    kNavSz * 0.5f, 1.f, Color::rgba(1.f, 1.f, 1.f, 0.20f));
+        r.draw_icon(IconId::ChevronLeft, prev_btn.inset(8.f), Color::rgba(1.f, 1.f, 1.f, 0.95f));
+        ctx.add_hit(prev_btn, HitKind::ImagePreviewPrev);
+
+        r.push_quad(next_btn, Color::rgba(0.08f, 0.08f, 0.10f, next_hov ? 0.90f : 0.70f),
+                    kNavSz * 0.5f, 1.f, Color::rgba(1.f, 1.f, 1.f, 0.20f));
+        r.draw_icon(IconId::ChevronRight, next_btn.inset(8.f), Color::rgba(1.f, 1.f, 1.f, 0.95f));
+        ctx.add_hit(next_btn, HitKind::ImagePreviewNext);
     }
 }
 
@@ -2691,6 +2876,9 @@ void composer_remove_image(ChatCtx& ctx, size_t index) {
     if (index >= c.images.size()) return;
     preserve_live_draft_for_edit(ctx);
     c.images.erase(c.images.begin() + static_cast<std::ptrdiff_t>(index));
+    if (ctx.image_preview.open) {
+        ctx.image_preview = {};
+    }
 }
 
 static bool is_image_file_path(const std::filesystem::path& path) {
@@ -3062,6 +3250,34 @@ void composer_send(ChatCtx& ctx, FollowUp follow_up) {
     const RecallDraftSnapshot saved_recall = snapshot_live_draft_recall(c);
     std::string text = trim_copy(c.text);
     if (text.empty() && c.images.empty()) return;
+    if (ctx.editing_user_turn != std::string::npos) {
+        auto rt = ctx.state.active_runtime();
+        size_t user_ord = 0;
+        if (rt && ctx.editing_user_turn < rt->turns.size()) {
+            for (size_t i = 0; i < ctx.editing_user_turn; ++i) {
+                if (rt->turns[i].kind == TranscriptTurn::Kind::User) ++user_ord;
+            }
+        }
+        const bool ok = edit_and_resend_user_turn(
+            ctx.state, ctx.state.active_session_id, user_ord, text, c.images);
+        if (!ok) return;
+        ctx.editing_user_turn = std::string::npos;
+        ctx.editing_backup_text.clear();
+        ctx.editing_backup_images.clear();
+        c.images.clear();
+        c.text.clear();
+        ctx.drafts_by_session.erase(ctx.state.active_session_id);
+        c.cursor = 0;
+        c.clear_selection();
+        c.marked.clear();
+        c.ime_active = false;
+        if (ctx.state.window) ctx.state.window->discard_ime_marked_text();
+        c.clear_history_recall();
+        c.at_open = false;
+        c.slash_open = false;
+        ctx.stick_bottom = true;
+        return;
+    }
     // If an interactive ask_user prompt allowing custom text is active, route
     // submitted text straight to the waiting tool call instead of queueing a turn.
     if (auto qrt = ctx.state.active_runtime();

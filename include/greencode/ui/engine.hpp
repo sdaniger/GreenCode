@@ -170,7 +170,15 @@ struct alignas(16) SpriteCmd {
     float u0, v0, u1, v1;
     float clip_x, clip_y, clip_w, clip_h;
     Color tint;
+    float radius = 0.f;
     uint32_t texture_id = 0;
+    uint32_t pad0 = 0;
+    uint32_t pad1 = 0;
+};
+
+struct ImageMetrics {
+    uint32_t width = 0;
+    uint32_t height = 0;
 };
 
 class FrameArena {
@@ -429,6 +437,7 @@ enum class IconId : uint16_t {
     Undo,
     Expand,
     TextWrap,      // soft wrap toggle on code blocks
+    BookOpen,      // generic tool call (Synara)
 };
 
 enum class CursorStyle : uint8_t {
@@ -611,6 +620,18 @@ public:
 
     virtual void draw_icon(IconId id, Rect bounds, Color color, float phase = 0.f) = 0;
     virtual void draw_provider_badge(std::string_view provider_id, Rect bounds, Color fallback_accent) = 0;
+    // Draws a base64-encoded image decoded on demand and cached on the GPU.
+    // Returns false if the image cannot be decoded or the renderer lacks image support.
+    virtual bool draw_image(
+        uint64_t /*image_key*/,
+        std::string_view /*data_base64*/,
+        Rect /*bounds*/,
+        float /*radius*/ = 0.f,
+        bool /*cover*/ = true,
+        uint32_t /*max_decode_px*/ = 256,
+        ImageMetrics* /*out_metrics*/ = nullptr) {
+        return false;
+    }
 };
 
 struct WindowConfig {
@@ -634,6 +655,7 @@ public:
         std::function<void()> on_tick) = 0;
 
     virtual void request_redraw() = 0;
+    virtual void request_tick() { request_redraw(); }
     virtual void set_animating(bool active) = 0;
     // The system setting that asks apps to drop see-through surfaces.
     virtual bool reduce_transparency() const { return false; }

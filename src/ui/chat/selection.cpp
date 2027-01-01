@@ -72,8 +72,47 @@ std::optional<SelPoint> hit_turn(ChatCtx& ctx, IRenderer& r, size_t idx, const T
                                                      pos.y - by, origin.x + g.text_x, by, out_rect);
             return SelPoint{idx, SelSection::Block, bi, off};
         }
-        if (b.kind == MdBlockKind::Table || b.kind == MdBlockKind::HorizontalRule) {
-            return std::nullopt;  // not selection targets in v1
+        if (b.kind == MdBlockKind::HorizontalRule) {
+            return std::nullopt;
+        }
+        if (b.kind == MdBlockKind::Table) {
+            if (g.cells.empty() || g.col_x.size() < 2 || g.row_y.size() < 2) return std::nullopt;
+            const float ty = pos.y - by;
+            size_t row = 0;
+            for (size_t ri = 0; ri + 1 < g.row_y.size() && ri < g.cells.size(); ++ri) {
+                if (ty >= g.row_y[ri]) row = ri;
+            }
+            const float tx = pos.x - origin.x;
+            size_t col = 0;
+            for (size_t ci = 0; ci + 1 < g.col_x.size() && ci < g.cells[row].size(); ++ci) {
+                if (tx >= g.col_x[ci]) col = ci;
+            }
+            constexpr float kSelCellPadX = 16.f;
+            constexpr float kSelCellPadY = 7.2f;
+            const float pad_x = col > 0 ? kSelCellPadX : 0.f;
+            const float pad_y = row > 0 ? kSelCellPadY : 0.f;
+            const BlockGeom& cell = g.cells[row][col];
+            const MdBlock& cell_blk = b.rows[row][col];
+            const float cx = origin.x + g.col_x[col] + pad_x + cell.text_x;
+            const float cy = by + g.row_y[row] + pad_y;
+            const size_t base_off = (row < g.cell_plain_off.size() && col < g.cell_plain_off[row].size())
+                                        ? g.cell_plain_off[row][col]
+                                        : 0;
+            if (cell.lines.empty()) {
+                return SelPoint{idx, SelSection::Block, bi, base_off};
+            }
+            const float y_rel = pos.y - cy;
+            const size_t li = line_index_at(cell.lines, y_rel);
+            const LineGeom& ln = cell.lines[li];
+            if (out_rect) {
+                const std::string_view piece(cell.plain.data() + ln.start, ln.end - ln.start);
+                *out_rect = Rect{cx, cy + ln.y,
+                                 text_width(r, piece, cell.font_size, FontStyle::Ui), ln.h};
+            }
+            size_t off = ln.end;
+            if (y_rel < ln.y) off = ln.start;
+            else if (y_rel < ln.y + ln.h) off = text_block_hit_offset(r, cell_blk, cell, ln, pos.x - cx);
+            return SelPoint{idx, SelSection::Block, bi, base_off + off};
         }
         const float y_rel = pos.y - by;
         const size_t li = line_index_at(g.lines, y_rel);
@@ -158,10 +197,7 @@ std::optional<SelPoint> transcript_hit_test(ChatCtx& ctx, Point pos, Rect* focus
         const size_t count = std::min(blocks.size(), L.geoms.size());
         if (start) {
             for (size_t bi = 0; bi < count; ++bi) {
-                if (blocks[bi].kind == MdBlockKind::Table ||
-                    blocks[bi].kind == MdBlockKind::HorizontalRule) {
-                    continue;
-                }
+                if (blocks[bi].kind == MdBlockKind::HorizontalRule) continue;
                 return SelPoint{idx, SelSection::Block, bi, 0};
             }
             if (L.error_y >= 0.f) return SelPoint{idx, SelSection::Error, 0, 0};
@@ -170,7 +206,7 @@ std::optional<SelPoint> transcript_hit_test(ChatCtx& ctx, Point pos, Rect* focus
         if (L.error_y >= 0.f) return SelPoint{idx, SelSection::Error, 0, t.error.size()};
         for (size_t bi = count; bi-- > 0;) {
             const MdBlock& b = blocks[bi];
-            if (b.kind == MdBlockKind::Table || b.kind == MdBlockKind::HorizontalRule) continue;
+            if (b.kind == MdBlockKind::HorizontalRule) continue;
             const size_t len = b.kind == MdBlockKind::CodeBlock ? b.code.size()
                                                                 : L.geoms[bi].plain.size();
             return SelPoint{idx, SelSection::Block, bi, len};
@@ -255,9 +291,7 @@ std::string transcript_selected_text(ChatCtx& ctx) {
         const size_t count = std::min(blocks.size(), L.geoms.size());
         for (size_t bi = 0; bi < count; ++bi) {
             const MdBlock& blk = blocks[bi];
-            if (blk.kind == MdBlockKind::Table || blk.kind == MdBlockKind::HorizontalRule) {
-                continue;  // not selection targets; skipped when spanned
-            }
+            if (blk.kind == MdBlockKind::HorizontalRule) continue;
             containers.push_back({SelSection::Block, bi, blk.kind == MdBlockKind::CodeBlock
                                                              ? std::string_view(blk.code)
                                                              : std::string_view(L.geoms[bi].plain)});

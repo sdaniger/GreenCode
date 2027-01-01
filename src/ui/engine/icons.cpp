@@ -518,6 +518,13 @@ void draw_icon(IRenderer& renderer, IconId id, Rect bounds, Color color, float p
             pen.polyline({{0.80f, 0.56f}, {0.80f, 0.80f}, {0.56f, 0.80f}}, 0.90f);
             pen.line(0.20f, 0.20f, 0.80f, 0.80f, 0.90f);
             break;
+        case IconId::BookOpen:
+            pen.polyline({{0.50f, 0.26f}, {0.36f, 0.19f}, {0.14f, 0.19f},
+                          {0.14f, 0.77f}, {0.36f, 0.77f}, {0.50f, 0.84f}}, 0.90f);
+            pen.polyline({{0.50f, 0.26f}, {0.64f, 0.19f}, {0.86f, 0.19f},
+                          {0.86f, 0.77f}, {0.64f, 0.77f}, {0.50f, 0.84f}}, 0.90f);
+            pen.line(0.50f, 0.26f, 0.50f, 0.84f, 0.90f);
+            break;
     }
 }
 

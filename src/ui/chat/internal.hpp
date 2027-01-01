@@ -52,6 +52,8 @@ std::string launch_model_fanout(
 // persisted transcript back to the failed prompt and resends it through
 // the existing send path. Returns true when a new turn started.
 bool retry_failed_turn(AppState& st, const std::string& sid);
+bool edit_and_resend_user_turn(AppState& st, const std::string& sid, size_t user_turn_ordinal,
+                               const std::string& new_text, std::vector<ImageAttachment> images);
 
 // Last pointer-event modifiers (defined in shell/top_strip.cpp; canonical
 // declaration in shell/internal.hpp). The model picker's shift-click fan-out
@@ -249,6 +251,7 @@ struct BlockGeom {
     std::vector<std::vector<SynSpan>> code_syn;  // per code line
     // tables: one geometry per cell, plus column x and row y (last = total)
     std::vector<std::vector<BlockGeom>> cells;
+    std::vector<std::vector<size_t>> cell_plain_off;
     std::vector<float> col_x;
     std::vector<float> row_y;
 };
@@ -276,6 +279,9 @@ enum class HitKind : uint8_t {
     CopyCode,          // payload = code text
     CodeWrap,          // payload = code text; toggles soft wrap
     ToggleUserMessage, // a = turn index; show more / show less
+    EditUserMessage,   // a = turn index; load into composer for edit & resend
+    CancelEditUserMessage,
+    WorkLogOpenFile,   // payload = file path
     FindPrev,
     FindNext,
     FindClose,
@@ -288,7 +294,12 @@ enum class HitKind : uint8_t {
     ComposerSend,
     ComposerStop,
     ComposerAttach,
-    ComposerImageRemove,  // a = index into ComposerState::images
+    ComposerImageRemove,    // a = index into ComposerState::images
+    ComposerImagePreview,   // a = index into ComposerState::images
+    TranscriptImagePreview, // a = turn index, b = image index inside turn.images
+    ImagePreviewClose,
+    ImagePreviewPrev,
+    ImagePreviewNext,
     ComposerMic,
     PermAllow,
     PermAlways,
@@ -365,8 +376,29 @@ struct HitRegion {
     Rect rect;
     HitKind kind = HitKind::None;
     uint32_t a = 0;
+    uint32_t b = 0;
     std::string payload;
 };
+
+inline uint64_t image_content_key(std::string_view b64) {
+    uint64_t h = 14695981039346656037ull;
+    auto mix = [&](std::string_view s) {
+        for (unsigned char c : s) {
+            h ^= static_cast<uint64_t>(c);
+            h *= 1099511628211ull;
+        }
+    };
+    const uint64_t len = static_cast<uint64_t>(b64.size());
+    mix(std::string_view(reinterpret_cast<const char*>(&len), sizeof(len)));
+    if (b64.size() <= 1024) {
+        mix(b64);
+    } else {
+        mix(b64.substr(0, 384));
+        mix(b64.substr((b64.size() - 384) / 2, 384));
+        mix(b64.substr(b64.size() - 384, 384));
+    }
+    return h;
+}
 
 // ---------------------------------------------------------------------------
 // Composer state
@@ -724,16 +756,16 @@ struct ChatCtx {
 
     // Hit regions, rebuilt every frame (render + render_overlays append).
     std::vector<HitRegion> hits;
-    void add_hit(Rect rect, HitKind kind, uint32_t a = 0, std::string payload = {}) {
+    void add_hit(Rect rect, HitKind kind, uint32_t a = 0, std::string payload = {}, uint32_t b = 0) {
         if (rect.empty()) return;
-        hits.push_back(HitRegion{rect, kind, a, std::move(payload)});
+        hits.push_back(HitRegion{rect, kind, a, b, std::move(payload)});
     }
     // For content rendered inside a scrolled/clipped viewport: clamps the hit
     // rect to the visible area so scrolled-out elements cannot intercept clicks.
-    void add_hit_clipped(Rect rect, Rect clip, HitKind kind, uint32_t a = 0, std::string payload = {}) {
+    void add_hit_clipped(Rect rect, Rect clip, HitKind kind, uint32_t a = 0, std::string payload = {}, uint32_t b = 0) {
         Rect r = rect.intersect(clip);
         if (r.empty()) return;
-        hits.push_back(HitRegion{r, kind, a, std::move(payload)});
+        hits.push_back(HitRegion{r, kind, a, b, std::move(payload)});
     }
 
     // Transcript scroll & virtualization
@@ -770,6 +802,7 @@ struct ChatCtx {
     size_t sel_render_turn = std::string::npos;
     size_t sel_render_block = std::string::npos;
     size_t render_cell = 0;         // table cell being drawn, numbered as in FindMatch
+    size_t sel_render_offset = 0;   // byte offset of current table cell inside table's plain text
     bool render_in_bubble = false;  // code sits on the bubble's own tint
     // Set by ChatView::render; event handlers hit-test text through it.
     IRenderer* renderer = nullptr;
@@ -849,6 +882,22 @@ struct ChatCtx {
     AppearTransition selection_appear;
     AppearTransition question_appear;
     AppearTransition permission_appear;
+
+    struct ImagePreviewState {
+        bool open = false;
+        std::vector<ImageAttachment> gallery;
+        size_t index = 0;
+    };
+    ImagePreviewState image_preview;
+    Rect image_preview_card_rect{};
+    Rect hovered_image_rect{};
+    std::string hovered_image_tooltip;
+    Rect hovered_work_rect{};
+    std::string hovered_work_tooltip;
+    Rect edit_bar_rect{};
+    size_t editing_user_turn = std::string::npos;
+    std::string editing_backup_text;
+    std::vector<ImageAttachment> editing_backup_images;
 
     float anim_t = 0.f;  // seconds, from IRenderer::animation_time()
 };
@@ -941,6 +990,7 @@ ErrorRecoveryTarget find_last_error_recovery(AppState& st);
 void layout_composer(IRenderer& r, ChatCtx& ctx, Rect bounds);
 void render_composer(IRenderer& r, ChatCtx& ctx, Rect bounds);
 void render_composer_overlays(IRenderer& r, ChatCtx& ctx, Rect bounds);  // @ and / popups
+void render_image_preview_overlay(IRenderer& r, ChatCtx& ctx, Rect bounds);
 bool composer_handle_key(ChatCtx& ctx, const InputEvent& ev);
 bool composer_handle_text(ChatCtx& ctx, const InputEvent& ev);
 void composer_insert_text(ChatCtx& ctx, std::string_view text);

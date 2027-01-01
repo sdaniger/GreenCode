@@ -227,6 +227,8 @@ std::string nearest_effort(const std::vector<std::string>& offered, std::string_
 // Model ids each external backend advertised, cached in ~/.greencode/backend-models.json.
 std::map<std::string, std::vector<std::string>> load_backend_models();
 void save_backend_models(const std::string& backend, const std::vector<std::string>& models);
+void save_backend_model_labels(const std::string& backend,
+                               const std::map<std::string, std::string>& labels);
 
 // Slash commands advertised by external ACP backends, cached in ~/.greencode/backend-commands.json.
 struct BackendCommand {

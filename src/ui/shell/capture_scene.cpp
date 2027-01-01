@@ -320,6 +320,79 @@ void load_capture_scene(AppState& st, std::string_view scene) {
         rt->turns.push_back(busy);
         return;
     }
+    if (scene == "antigravity" || scene == "antigravity_done") {
+        // Real Antigravity shape: English thinking interleaved with normalized tools,
+        // Japanese narration, Plan card from update_steps, and Edited files card when settled.
+        SessionMeta agy = SessionMeta::create_new(st.active_cwd, "gemini-4-neon", "antigravity");
+        agy.id = "scene-agy";
+        agy.title = "Fix atomic session save";
+        agy.updated = unix_time_ms() - 60000ull;
+        agy.created = agy.updated;
+        if (auto saved = st.store->save_meta(agy); !saved.ok) throw std::runtime_error(saved.err);
+        st.reload_sessions();
+        st.open_thread("scene-agy");
+        rt = st.active_runtime();
+        if (!rt) throw std::runtime_error("capture antigravity thread did not open");
+        st.active_backend = "antigravity";
+        TranscriptTurn ja_ask;
+        ja_ask.kind = TranscriptTurn::Kind::User;
+        ja_ask.text = "保存処理が途中で壊れないように直して";
+        rt->turns = {ja_ask};
+        auto call = [](const char* id, const char* tool, const char* what, bool run = false, bool bad = false) {
+            WorkLogEntry e;
+            e.id = id;
+            e.tool_name = tool;
+            e.summary = what;
+            e.running = run;
+            e.is_error = bad;
+            if (!run) e.output = "ok";
+            e.started_ms = unix_time_ms() - 24000;
+            return e;
+        };
+        TranscriptTurn busy;
+        busy.kind = TranscriptTurn::Kind::Assistant;
+        WorkLogEntry th1 = call("th1", "", "Inspecting session storage implementation before making any edits. Direct writes risk truncation on crash.");
+        th1.note = th1.thinking = true;
+        WorkLogEntry th2 = call("th2", "", "Applying atomic write via temporary file and rename, then verifying with unit tests.");
+        th2.note = th2.thinking = true;
+        WorkLogEntry ja_note = call("n1", "", "原因を確認しました。一時ファイル経由の書き込みに直します。");
+        ja_note.note = true;
+        WorkLogEntry steps = call("p1", "Plan", "");
+        steps.output = "[x] 保存処理の調査\n[~] 一時ファイル経由に修正\n[ ] テストを追加して確認";
+        busy.work_logs = {
+            call("t1", "read", "src/core/session.cpp"),
+            th1,
+            call("t2", "bash", "git status -s"),
+            call("t3", "edit_file", "src/core/session.cpp"),
+            call("t4", "web_search", "POSIX atomic rename fsync"),
+            call("t5", "mcp__notion__search", "session notes"),
+            th2,
+            steps,
+            ja_note,
+            call("t6", "read", "tests/session_tests.cpp"),
+            call("t7", "bash", "ctest --test-dir build/debug", true),
+        };
+        if (scene == "antigravity") {
+            rt->running = true;
+        } else {
+            busy.work_logs.back().running = false;
+            busy.work_logs_expanded = true;
+            busy.duration_ms = 42000;
+            busy.text = "保存処理を安全な書き込み（一時ファイル → `rename`）に修正しました。テストも全件通過しています。";
+            TurnFileEdit f1;
+            f1.path = "src/core/session.cpp";
+            f1.additions = 8;
+            f1.deletions = 2;
+            TurnFileEdit f2;
+            f2.path = "tests/session_tests.cpp";
+            f2.additions = 14;
+            f2.deletions = 0;
+            busy.edited_files = {f1, f2};
+            rt->running = false;
+        }
+        rt->turns.push_back(busy);
+        return;
+    }
     // "working": an approval is pending while two of three helpers still run.
     TranscriptTurn live;
     live.kind = TranscriptTurn::Kind::Assistant;

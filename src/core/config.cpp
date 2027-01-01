@@ -988,6 +988,64 @@ void save_backend_models(const std::string& backend, const std::vector<std::stri
     if (ec) std::filesystem::remove(tmp, ec);
 }
 
+void save_backend_model_labels(const std::string& backend,
+                               const std::map<std::string, std::string>& labels) {
+    if (backend.empty() || labels.empty()) return;
+    const auto path = home_dir() / "backend-options.json";
+    Json root = Json::object();
+    {
+        std::ifstream in(path, std::ios::binary);
+        if (in) {
+            std::stringstream ss;
+            ss << in.rdbuf();
+            auto parsed = Json::parse(ss.str());
+            if (parsed && parsed->is_object()) root = std::move(*parsed);
+        }
+    }
+    Json model_opts = Json::array();
+    for (const auto& [id, label] : labels) {
+        if (id.empty() || label.empty()) continue;
+        Json o = Json::object();
+        o["value"] = id;
+        o["name"] = label;
+        model_opts.push_back(std::move(o));
+    }
+    if (model_opts.as_array().empty()) return;
+    Json model_group = Json::object();
+    model_group["id"] = "model";
+    model_group["category"] = "model";
+    model_group["options"] = std::move(model_opts);
+
+    Json updated = Json::array();
+    bool replaced = false;
+    if (root.contains(backend) && root[backend].is_array()) {
+        for (const Json& grp : root[backend].as_array()) {
+            if (grp.is_object() &&
+                (grp.get_str("id") == "model" || grp.get_str("category") == "model")) {
+                if (!replaced) {
+                    updated.push_back(model_group);
+                    replaced = true;
+                }
+            } else {
+                updated.push_back(grp);
+            }
+        }
+    }
+    if (!replaced) updated.push_back(std::move(model_group));
+    root[backend] = std::move(updated);
+
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    const auto tmp = path.parent_path() / ("backend-options." + std::to_string(getpid()) + ".tmp");
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) return;
+        out << root.dump();
+    }
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) std::filesystem::remove(tmp, ec);
+}
+
 namespace {
 std::filesystem::path backend_commands_path() { return home_dir() / "backend-commands.json"; }
 

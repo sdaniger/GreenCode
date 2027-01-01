@@ -96,11 +96,74 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+struct DecodedImage {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t orig_width = 0;
+    uint32_t orig_height = 0;
+    std::vector<uint8_t> rgba;  // premultiplied RGBA8, top-down
+};
+
+bool decode_base64_image(std::string_view data_base64, uint32_t max_dim, DecodedImage& out);
+
+class ImageCache {
+public:
+    struct PendingUpload {
+        uint32_t texture_id = 0;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        std::vector<uint8_t> rgba;
+    };
+
+    void set_gpu_upload_enabled(bool enabled) noexcept { gpu_upload_enabled_ = enabled; }
+    bool resolve(uint64_t cache_key,
+                 std::string_view data_base64,
+                 uint32_t max_dim,
+                 uint64_t frame,
+                 uint32_t& out_tex_id,
+                 uint32_t& out_w,
+                 uint32_t& out_h,
+                 uint32_t& out_orig_w,
+                 uint32_t& out_orig_h);
+    void drain_uploads(std::vector<PendingUpload>& out);
+    void drain_evictions(std::vector<uint32_t>& out);
+    void release_unused_memory(uint64_t current_frame);
+
+private:
+    static constexpr size_t kMaxTextures = 32;
+    static constexpr size_t kMaxGpuBytes = 32 * 1024 * 1024;
+    static constexpr size_t kMaxFailedEntries = 128;
+
+    struct Entry {
+        uint32_t texture_id = 0;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t orig_width = 0;
+        uint32_t orig_height = 0;
+        size_t bytes = 0;
+        uint64_t last_frame = 0;
+        bool failed = false;
+    };
+
+    void evict_entry(uint64_t key, Entry& entry);
+    void evict_lru_for(size_t incoming_bytes, uint64_t current_frame);
+
+    bool gpu_upload_enabled_ = false;
+    uint32_t next_texture_id_ = 1;
+    size_t live_textures_ = 0;
+    size_t gpu_bytes_ = 0;
+    size_t failed_entries_ = 0;
+    std::unordered_map<uint64_t, Entry> entries_;
+    std::vector<PendingUpload> pending_uploads_;
+    std::vector<uint32_t> pending_evictions_;
+};
+
 struct DrawBatch {
-    bool is_glyph = false;
+    enum class Kind : uint8_t { Quads, Glyphs, Glass, Sprite };
+    Kind kind = Kind::Quads;
     uint32_t start = 0;
     uint32_t count = 0;
-    bool is_glass = false;  // one quad; samples a blur of everything drawn before it
+    uint32_t texture_id = 0;
 };
 
 class MetalRenderer {
@@ -112,6 +175,7 @@ public:
         const FrameArena& arena,
         const std::vector<DrawBatch>& batches,
         FontAtlas& atlas,
+        ImageCache& images,
         Size viewport,
         float scale_factor) = 0;
     virtual void release_unused_memory() = 0;
@@ -135,6 +199,8 @@ public:
     const std::vector<DrawBatch>& batches() const noexcept { return batches_; }
     FontAtlas& atlas() noexcept { return atlas_; }
     const FontAtlas& atlas() const noexcept { return atlas_; }
+    ImageCache& images() noexcept { return images_; }
+    const ImageCache& images() const noexcept { return images_; }
 
     const Theme& theme() const noexcept override { return theme_; }
     void set_theme(ThemeVariant variant) override;
@@ -248,11 +314,20 @@ public:
         std::string_view provider_id,
         Rect bounds,
         Color fallback_accent) override;
+    bool draw_image(
+        uint64_t image_key,
+        std::string_view data_base64,
+        Rect bounds,
+        float radius = 0.f,
+        bool cover = true,
+        uint32_t max_decode_px = 256,
+        ImageMetrics* out_metrics = nullptr) override;
 
 private:
     FrameArena arena_;
     std::vector<DrawBatch> batches_;
     FontAtlas atlas_;
+    ImageCache images_;
     Theme theme_;
     Size viewport_;
     float scale_factor_ = 1.f;
@@ -283,7 +358,7 @@ private:
         float border_width,
         Color border,
         float shadow_blur) noexcept;
-    void record_batch(bool is_glyph, uint32_t start, uint32_t count) noexcept;
+    void record_batch(DrawBatch::Kind kind, uint32_t start, uint32_t count, uint32_t texture_id = 0) noexcept;
 };
 
 namespace detail {

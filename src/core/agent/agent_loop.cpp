@@ -3107,6 +3107,15 @@ void AgentSession::run_turn_worker(std::string prompt, std::vector<ImageAttachme
                             event.id, event.name, event.input.is_object() ? event.input : Json::object()));
                         break;
                     case Event::Kind::ToolEnd:
+                        if (event.input.is_object() && !event.input.as_object().empty()) {
+                            for (auto it = assistant.content.rbegin(); it != assistant.content.rend(); ++it) {
+                                if (it->kind == Block::Kind::ToolUse && it->id == event.id) {
+                                    if (!event.name.empty()) it->name = event.name;
+                                    it->input = event.input;
+                                    break;
+                                }
+                            }
+                        }
                         results.content.push_back(Block::make_tool_result(event.id, event.text, event.is_error));
                         break;
                     case Event::Kind::UsageUpdate:

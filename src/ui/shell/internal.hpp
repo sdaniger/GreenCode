@@ -318,15 +318,16 @@ inline std::string first_string_field(const Json& input,
 
 inline std::string summarize_tool_input(const Json& input) {
     if (!input.is_object()) return {};
-    std::string s = first_string_field(input, {"command", "cmd"});
+    std::string s = first_string_field(input, {"command", "CommandLine", "cmd"});
     if (!s.empty()) return one_line(std::move(s));
-    s = first_string_field(input, {"path", "file_path", "file"});
+    s = first_string_field(input, {"path", "Path", "file_path", "TargetFile", "file"});
     if (!s.empty()) return one_line(std::move(s));
-    s = first_string_field(input, {"pattern", "query", "url", "glob"});
+    s = first_string_field(input, {"pattern", "query", "Query", "url", "Url", "glob"});
     if (!s.empty()) return one_line(std::move(s));
-    s = first_string_field(input, {"prompt", "task", "text", "description", "name", "key"});
+    s = first_string_field(
+        input, {"toolSummary", "prompt", "Prompt", "task", "text", "description", "Role", "name", "key"});
     if (!s.empty()) return one_line(std::move(s));
-    return one_line(first_string_field(input, {"message", "content", "value"}));
+    return one_line(first_string_field(input, {"message", "content", "Content", "value"}));
 }
 
 // ---------------------------------------------------------------------------
@@ -823,6 +824,8 @@ bool send_oldest_queued(AppState& st);
 // resend lands in the active thread). Returns true when a new turn started.
 // ---------------------------------------------------------------------------
 bool retry_failed_turn(AppState& st, const std::string& sid);
+bool edit_and_resend_user_turn(AppState& st, const std::string& sid, size_t user_turn_ordinal,
+                               const std::string& new_text, std::vector<ImageAttachment> images);
 
 // ---------------------------------------------------------------------------
 // Model-picker fan-out launch (defined in app_state.cpp)

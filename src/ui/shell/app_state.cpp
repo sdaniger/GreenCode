@@ -397,6 +397,7 @@ void answer_pending_question(ThreadRuntime& rt, std::string answer) {
 void evict_runtime(AppState& st, const std::string& id) {
     auto it = st.runtimes.find(id);
     if (it == st.runtimes.end()) return;
+    if (it->second && it->second->agent) it->second->agent->events().set_notify_callback(nullptr);
     if (it->second && it->second->pending_question) {
         answer_pending_question(*it->second, "");
     }
@@ -568,6 +569,77 @@ std::string first_json_str(const Json& obj, std::initializer_list<const char*> k
     return {};
 }
 
+std::string format_update_steps_plan(const Json& input) {
+    if (!input.is_object() || !input["steps"].is_array()) return {};
+    std::string out;
+    for (const Json& s : input["steps"].as_array()) {
+        if (!s.is_object()) continue;
+        std::string title = s.get_str("title");
+        if (title.empty()) title = s.get_str("content");
+        if (title.empty()) continue;
+        const std::string status = s.get_str("status");
+        out += (status == "done" || status == "completed") ? "[x] "
+             : (status == "in_progress")                  ? "[~] "
+                                                          : "[ ] ";
+        out += title;
+        out += "\n";
+    }
+    if (!out.empty()) out.pop_back();
+    return out;
+}
+
+void normalize_persisted_tool_block(const std::string& raw_name, const Json& raw_input,
+                                    std::string& out_name, std::string& out_plan_output) {
+    out_name = raw_name;
+    out_plan_output.clear();
+    if ((raw_name == "Run update_steps" || raw_name == "update_steps") &&
+        raw_input.is_object() && raw_input["steps"].is_array()) {
+        out_plan_output = format_update_steps_plan(raw_input);
+        if (!out_plan_output.empty()) {
+            out_name = "Plan";
+            return;
+        }
+    }
+    if (raw_input.is_object() && raw_input.contains("CommandLine")) {
+        out_name = "bash";
+        return;
+    }
+    if (raw_name.rfind("File ", 0) == 0) {
+        if (raw_input.is_object() &&
+            (raw_input.contains("Target") || raw_input.contains("Replacement") ||
+             raw_input.contains("Edits") || raw_input.contains("old_string") ||
+             raw_input.contains("old_str"))) {
+            out_name = "edit_file";
+        } else if (raw_input.is_object() &&
+                   (raw_input.contains("Content") || raw_input.contains("content"))) {
+            out_name = "write_file";
+        } else {
+            out_name = "read";
+        }
+        return;
+    }
+    if (raw_input.is_object() && raw_input.contains("query") &&
+        !raw_name.empty() && raw_name.front() == '"') {
+        out_name = "web_search";
+        return;
+    }
+    if (raw_name.rfind("Run ", 0) == 0) {
+        const std::string stripped = raw_name.substr(4);
+        if (stripped == "call_mcp_tool" && raw_input.is_object()) {
+            const std::string srv = raw_input.get_str("ServerName");
+            const std::string tool = raw_input.get_str("ToolName");
+            if (!srv.empty() && !tool.empty()) {
+                out_name = "mcp__" + srv + "__" + tool;
+                return;
+            }
+        }
+        if (stripped == "exit_plan_mode" || stripped == "call_mcp_tool" ||
+            stripped == "invoke_subagent" || stripped.rfind("mcp_", 0) == 0) {
+            out_name = stripped;
+        }
+    }
+}
+
 std::vector<TurnFileEdit> extract_tool_edits(const std::string& tool_name, const Json& input,
                                              const std::filesystem::path& cwd) {
     std::vector<TurnFileEdit> out;
@@ -575,11 +647,11 @@ std::vector<TurnFileEdit> extract_tool_edits(const std::string& tool_name, const
     const std::string name = to_lower_ascii(tool_name);
 
     if (name == "write" || name == "write_file" || name == "create_file") {
-        const std::string raw = first_json_str(input, {"path", "file_path", "file", "TargetFile"});
+        const std::string raw = first_json_str(input, {"path", "Path", "file_path", "file", "TargetFile"});
         if (raw.empty()) return out;
         TurnFileEdit e;
         e.path = normalize_edit_path(cwd, raw);
-        const std::string content = input.get_str("content");
+        const std::string content = first_json_str(input, {"content", "Content"});
         const auto lines = split_diff_lines(content);
         e.additions = static_cast<int>(lines.size());
         e.deletions = 0;
@@ -598,30 +670,52 @@ std::vector<TurnFileEdit> extract_tool_edits(const std::string& tool_name, const
         return out;
     }
     if (name == "edit" || name == "edit_file" || name == "str_replace_editor") {
-        const std::string raw = first_json_str(input, {"path", "file_path", "file", "TargetFile"});
+        const std::string raw = first_json_str(input, {"path", "Path", "file_path", "file", "TargetFile"});
+        if (input["Edits"].is_array()) {
+            for (const auto& item : input["Edits"].as_array()) {
+                if (!item.is_object()) continue;
+                std::string p = first_json_str(item, {"path", "Path", "file_path", "file"});
+                if (p.empty()) p = raw;
+                if (p.empty()) continue;
+                if (!item["Target"].is_string() || !item["Replacement"].is_string()) continue;
+                TurnFileEdit e;
+                e.path = normalize_edit_path(cwd, p);
+                compute_string_edit_stats(item["Target"].as_string(),
+                                          item["Replacement"].as_string(),
+                                          e.additions, e.deletions, e.diff);
+                out.push_back(std::move(e));
+            }
+            if (!out.empty()) return out;
+        }
         if (raw.empty()) return out;
         const bool has_old_new = (input["old_string"].is_string() && input["new_string"].is_string()) ||
                                  (input["old_str"].is_string() && input["new_str"].is_string());
-        if (!has_old_new) return out;
-        const std::string& old_s = input["old_string"].is_string()
-                                       ? input["old_string"].as_string()
-                                       : input["old_str"].as_string();
-        const std::string& new_s = input["new_string"].is_string()
-                                       ? input["new_string"].as_string()
-                                       : input["new_str"].as_string();
-        TurnFileEdit e;
-        e.path = normalize_edit_path(cwd, raw);
-        compute_string_edit_stats(old_s, new_s, e.additions, e.deletions, e.diff);
-        out.push_back(std::move(e));
-        return out;
+        const bool has_target_repl = input["Target"].is_string() && input["Replacement"].is_string();
+        if (has_old_new || has_target_repl) {
+            const std::string& old_s = input["old_string"].is_string()
+                                           ? input["old_string"].as_string()
+                                           : input["old_str"].is_string()
+                                                 ? input["old_str"].as_string()
+                                                 : input["Target"].as_string();
+            const std::string& new_s = input["new_string"].is_string()
+                                           ? input["new_string"].as_string()
+                                           : input["new_str"].is_string()
+                                                 ? input["new_str"].as_string()
+                                                 : input["Replacement"].as_string();
+            TurnFileEdit e;
+            e.path = normalize_edit_path(cwd, raw);
+            compute_string_edit_stats(old_s, new_s, e.additions, e.deletions, e.diff);
+            out.push_back(std::move(e));
+            return out;
+        }
     }
     if (name == "multi_edit" || name == "multiedit") {
-        const std::string def_path = first_json_str(input, {"path", "file_path", "file"});
+        const std::string def_path = first_json_str(input, {"path", "Path", "file_path", "file"});
         const Json& arr = input["edits"];
         if (!arr.is_array()) return out;
         for (const auto& item : arr.as_array()) {
             if (!item.is_object()) continue;
-            std::string raw = first_json_str(item, {"path", "file_path", "file"});
+            std::string raw = first_json_str(item, {"path", "Path", "file_path", "file"});
             if (raw.empty()) raw = def_path;
             if (raw.empty()) continue;
             if (!item["old_string"].is_string() || !item["new_string"].is_string()) continue;
@@ -635,7 +729,7 @@ std::vector<TurnFileEdit> extract_tool_edits(const std::string& tool_name, const
         return out;
     }
     if (name == "replace_file_content") {
-        const std::string raw = first_json_str(input, {"TargetFile", "path", "file_path"});
+        const std::string raw = first_json_str(input, {"TargetFile", "path", "Path", "file_path"});
         if (raw.empty()) return out;
         if (!input["TargetContent"].is_string() || !input["ReplacementContent"].is_string()) return out;
         TurnFileEdit e;
@@ -647,7 +741,7 @@ std::vector<TurnFileEdit> extract_tool_edits(const std::string& tool_name, const
         return out;
     }
     if (name == "multi_replace_file_content") {
-        const std::string raw = first_json_str(input, {"TargetFile", "path", "file_path"});
+        const std::string raw = first_json_str(input, {"TargetFile", "path", "Path", "file_path"});
         if (raw.empty()) return out;
         const Json& chunks = input["ReplacementChunks"];
         if (!chunks.is_array()) return out;
@@ -662,6 +756,18 @@ std::vector<TurnFileEdit> extract_tool_edits(const std::string& tool_name, const
             out.push_back(std::move(e));
         }
         return out;
+    }
+    if (out.empty() && input["_acp_diffs"].is_array()) {
+        for (const auto& d : input["_acp_diffs"].as_array()) {
+            if (!d.is_object()) continue;
+            const std::string raw = d.get_str("path");
+            if (raw.empty()) continue;
+            TurnFileEdit e;
+            e.path = normalize_edit_path(cwd, raw);
+            compute_string_edit_stats(d.get_str("oldText"), d.get_str("newText"),
+                                      e.additions, e.deletions, e.diff);
+            out.push_back(std::move(e));
+        }
     }
     return out;
 }
@@ -694,23 +800,19 @@ void populate_subagent_from_input(WorkLogEntry& e, const Json& input, const std:
     e.is_subagent = true;
     if (!input.is_object()) return;
     if (e.subagent_role.empty()) {
-        std::string r = input.get_str("role");
-        if (r.empty()) r = input.get_str("description");
-        if (r.empty()) r = input.get_str("title");
+        std::string r = first_json_str(input, {"role", "Role", "description", "title", "TypeName"});
         e.subagent_role = std::move(r);
     }
     if (e.subagent_backend.empty()) {
-        std::string b = input.get_str("backend");
-        if (b.empty()) b = input.get_str("harness");
+        std::string b = first_json_str(input, {"backend", "harness"});
         if (b.empty()) b = "native";
         e.subagent_backend = std::move(b);
     }
     if (e.subagent_model.empty()) {
-        e.subagent_model = input.get_str("model");
+        e.subagent_model = first_json_str(input, {"model", "Model"});
     }
     if (e.summary.empty()) {
-        std::string p = input.get_str("prompt");
-        if (p.empty()) p = input.get_str("task");
+        std::string p = first_json_str(input, {"prompt", "Prompt", "task"});
         if (!p.empty()) e.summary = shell::one_line(p);
     }
 }
@@ -808,12 +910,18 @@ std::vector<TranscriptTurn> turns_from_messages(const std::vector<Message>& mess
         if (m.role == Role::User) {
             std::string text;
             uint32_t image_count = 0;
+            std::vector<ImageAttachment> turn_images;
             for (const auto& b : m.content) {
                 if (b.kind == Block::Kind::Text) {
                     if (!text.empty()) text += "\n";
                     text += b.text;
                 } else if (b.kind == Block::Kind::Image) {
                     ++image_count;
+                    ImageAttachment img;
+                    img.mime_type = b.mime_type;
+                    img.data_base64 = b.data_base64;
+                    img.name = image_count == 1 ? "image" : ("image " + std::to_string(image_count));
+                    turn_images.push_back(std::move(img));
                 }
             }
             if (text.empty() && image_count == 0) continue;  // pure tool-result message
@@ -823,6 +931,7 @@ std::vector<TranscriptTurn> turns_from_messages(const std::vector<Message>& mess
             turn.kind = TranscriptTurn::Kind::User;
             turn.text = std::move(text);
             turn.image_count = image_count;
+            turn.images = std::move(turn_images);
             turn.timestamp_ms = m.timestamp_ms;
             turns.push_back(std::move(turn));
             continue;
@@ -864,12 +973,15 @@ std::vector<TranscriptTurn> turns_from_messages(const std::vector<Message>& mess
                     fold_narration(*target);
                     WorkLogEntry entry;
                     entry.id = b.id;
-                    entry.tool_name = b.name;
+                    std::string norm_name;
+                    std::string plan_output;
+                    normalize_persisted_tool_block(b.name, b.input, norm_name, plan_output);
+                    entry.tool_name = norm_name;
                     entry.summary = shell::relative_to(shell::summarize_tool_input(b.input), cwd);
                     entry.running = false;
                     entry.started_ms = m.timestamp_ms;
                     entry.finished_ms = m.timestamp_ms;
-                    populate_subagent_from_input(entry, b.input, b.name);
+                    populate_subagent_from_input(entry, b.input, norm_name);
                     auto it = tool_results.find(b.id);
                     if (it != tool_results.end()) {
                         entry.output = it->second->text;
@@ -877,8 +989,12 @@ std::vector<TranscriptTurn> turns_from_messages(const std::vector<Message>& mess
                         parse_subagent_output_header(entry);
                         truncate_worklog_output(entry);
                     }
+                    if (!plan_output.empty()) {
+                        entry.output = std::move(plan_output);
+                        entry.is_error = false;
+                    }
                     if (!entry.is_error) {
-                        for (auto& fe : extract_tool_edits(b.name, b.input, cwd)) {
+                        for (auto& fe : extract_tool_edits(norm_name, b.input, cwd)) {
                             merge_turn_file_edit(target->edited_files, std::move(fe));
                         }
                     }
@@ -2151,6 +2267,7 @@ AppState::~AppState() {
     // threads never hang; AgentSession destructors then join the workers.
     for (auto& [id, rt] : runtimes) {
         if (!rt) continue;
+        if (rt->agent) rt->agent->events().set_notify_callback(nullptr);
         if (rt->pending_permission) answer_pending_permission(*rt, Decision::Deny);
         if (rt->pending_question) answer_pending_question(*rt, "");
         if (rt->running && rt->agent) rt->agent->cancel();
@@ -3507,6 +3624,10 @@ std::shared_ptr<ThreadRuntime> AppState::ensure_runtime(const std::string& sessi
     const SessionMeta meta = load_meta(*this, session_id);
     const bool ephemeral = is_ephemeral_draft(session_id);
     rt->agent = std::make_shared<AgentSession>(cfg, meta, store, ephemeral);
+    if (window) {
+        PlatformWindow* win = window;
+        rt->agent->events().set_notify_callback([win]() { win->request_tick(); });
+    }
     rt->agent->set_mode(meta.mode);  // the thread's own mode wins over the global one
     // MutationGuard creates a .mutation.lock even for a failed load. Known
     // drafts have an empty in-memory transcript and must never touch it.
@@ -3602,6 +3723,7 @@ bool AppState::send_user_prompt(const std::string& text, std::vector<ImageAttach
             user_turn.kind = TranscriptTurn::Kind::User;
             user_turn.text = text;
             user_turn.image_count = static_cast<uint32_t>(images.size());
+            user_turn.images = images;
             rt->turns.push_back(std::move(user_turn));
             book_note_optimistic_turn(this, sid, true);
         }
@@ -3628,6 +3750,7 @@ bool AppState::send_user_prompt(const std::string& text, std::vector<ImageAttach
         user_turn.kind = TranscriptTurn::Kind::User;
         user_turn.text = text;
         user_turn.image_count = static_cast<uint32_t>(images.size());
+        user_turn.images = images;
         user_turn.timestamp_ms = unix_time_ms();
         rt->turns.push_back(std::move(user_turn));
     }
@@ -3807,6 +3930,7 @@ bool steer_queued(AppState& st, size_t index) {
     user_turn.kind = TranscriptTurn::Kind::User;
     user_turn.text = turn.text;
     user_turn.image_count = static_cast<uint32_t>(turn.images.size());
+    user_turn.images = turn.images;
     rt->turns.push_back(std::move(user_turn));
     rt->agent->steer(std::move(turn.text), std::move(turn.images));
     for (auto& tab : st.tabs) {
@@ -4098,6 +4222,84 @@ bool retry_failed_turn(AppState& st, const std::string& sid) {
     // synchronous send failure as an error toast itself.
     const bool accepted = st.send_user_prompt(prompt);
     return accepted && rt->running;
+}
+
+bool edit_and_resend_user_turn(AppState& st, const std::string& sid, size_t user_turn_ordinal,
+                               const std::string& new_text, std::vector<ImageAttachment> images) {
+    if (sid.empty() || st.route != RouteKind::Thread || sid != st.active_session_id) {
+        st.push_toast("Cannot edit message", "Open the thread first", true);
+        return false;
+    }
+    auto rt = st.active_runtime();
+    if (!rt || !rt->agent) {
+        st.push_toast("Cannot edit message", "The thread is not loaded", true);
+        return false;
+    }
+    if (st.is_ephemeral_draft(sid) || rt->agent->is_ephemeral()) {
+        st.push_toast("Cannot edit message", "An unsaved draft has no persisted turn", true);
+        return false;
+    }
+    if (rt->running || rt->agent->is_running()) {
+        st.push_toast("Turn in progress", "Wait for the current turn to finish before editing", true);
+        return false;
+    }
+    if (!rt->agent->queued_turns().empty() || !rt->agent->pending_steers().empty()) {
+        st.push_toast("Queued turns pending",
+                      "Editing rewinds later messages; clear waiting turns first", true);
+        return false;
+    }
+    if (!st.store) {
+        st.push_toast("Edit failed", "No session store available", true);
+        return false;
+    }
+    auto full = st.store->load_full(sid);
+    if (!full) {
+        st.push_toast("Edit failed", full.err, true);
+        return false;
+    }
+    const std::vector<Message>& messages = full.value().messages;
+    size_t seen = 0;
+    size_t target_idx = std::string::npos;
+    for (size_t i = 0; i < messages.size(); ++i) {
+        const Message& m = messages[i];
+        if (m.role != Role::User) continue;
+        bool has_text = false;
+        bool has_image = false;
+        for (const Block& b : m.content) {
+            if (b.kind == Block::Kind::Text && !b.text.empty()) has_text = true;
+            else if (b.kind == Block::Kind::Image) has_image = true;
+        }
+        if (!has_text && !has_image) continue;  // pure tool-result message
+        if (seen == user_turn_ordinal) {
+            target_idx = i;
+            break;
+        }
+        ++seen;
+    }
+    if (target_idx == std::string::npos) {
+        st.push_toast("Cannot edit message", "Message not found in saved history", true);
+        return false;
+    }
+    if (!is_retry_anchor_valid(messages[target_idx])) {
+        st.push_toast("Edit unavailable",
+                      "Cannot rewind to a synthetic compaction summary message", true);
+        return false;
+    }
+    auto rewound = rt->agent->rewind_to(target_idx);
+    if (!rewound) {
+        st.push_toast("Edit failed", rewound.err, true);
+        return false;
+    }
+    auto truncated = st.store->load_full(sid);
+    if (truncated) {
+        const SessionMeta* meta = find_session(st, sid);
+        rt->turns = turns_from_messages(truncated.value().messages,
+                                        meta && !meta->cwd.empty() ? meta->cwd : st.active_cwd);
+    } else {
+        rt->turns.clear();
+    }
+    const bool accepted = st.send_user_prompt(new_text, std::move(images));
+    return accepted;
 }
 
 void AppState::cancel_active_turn() {
@@ -4773,7 +4975,16 @@ bool AppState::poll_agent_events() {
                     break;
                 }
                 case Event::Kind::ToolEnd: {
+                    const SessionMeta* meta = find_session(*this, sid);
+                    const std::filesystem::path edit_cwd =
+                        meta && !meta->cwd.empty() ? meta->cwd : active_cwd;
+                    std::string edit_tool_name = ev.name;
                     if (WorkLogEntry* w = find_running_log(*rt, ev.id)) {
+                        if (!ev.name.empty()) w->tool_name = ev.name;
+                        edit_tool_name = w->tool_name;
+                        if (w->summary.empty() && ev.input.is_object()) {
+                            w->summary = shell::relative_to(shell::summarize_tool_input(ev.input), edit_cwd);
+                        }
                         w->running = false;
                         w->finished_ms = now;
                         w->output = ev.text;
@@ -4788,6 +4999,9 @@ bool AppState::poll_agent_events() {
                         WorkLogEntry entry;
                         entry.id = ev.id;
                         entry.tool_name = ev.name;
+                        if (ev.input.is_object()) {
+                            entry.summary = shell::relative_to(shell::summarize_tool_input(ev.input), edit_cwd);
+                        }
                         entry.running = false;
                         entry.is_error = ev.is_error;
                         entry.started_ms = now;
@@ -4799,6 +5013,9 @@ bool AppState::poll_agent_events() {
                         turn.work_logs.push_back(std::move(entry));
                     }
                     auto pending_edits = book_take_tool_edits(this, sid, ev.id);
+                    if (pending_edits.empty() && !ev.is_error && ev.input.is_object()) {
+                        pending_edits = extract_tool_edits(edit_tool_name, ev.input, edit_cwd);
+                    }
                     if (!ev.is_error && !pending_edits.empty() && !rt->turns.empty() &&
                         rt->turns.back().kind == TranscriptTurn::Kind::Assistant) {
                         auto& turn_edits = rt->turns.back().edited_files;

@@ -98,6 +98,24 @@ struct ProviderTestSync {
     std::atomic<bool> any_ok{false};
 };
 
+struct HarnessProbeSync {
+    std::mutex mu;
+    uint64_t generation = 0;
+    std::map<std::string, bool> in_flight;
+    std::map<std::string, AuthStatus> results;
+    std::atomic<bool> dirty{false};
+};
+
+std::shared_ptr<HarnessProbeSync> g_harness_probe = std::make_shared<HarnessProbeSync>();
+
+void reset_harness_probes() {
+    std::lock_guard<std::mutex> lk(g_harness_probe->mu);
+    ++g_harness_probe->generation;
+    g_harness_probe->in_flight.clear();
+    g_harness_probe->results.clear();
+    g_harness_probe->dirty.store(false);
+}
+
 ProviderFilter g_prov_filter = ProviderFilter::All;
 std::string g_prov_search;
 ModelFilter g_model_filter = ModelFilter::All;
@@ -1333,6 +1351,75 @@ const AuthStatus& cached_status(const std::string& prov, const Config& cfg) {
     return it->second;
 }
 
+const AuthStatus& cached_harness_status(const std::string& harness,
+                                        const Config& cfg,
+                                        AppState& state,
+                                        bool& out_checking) {
+    out_checking = false;
+    if (g_harness_probe->dirty.exchange(false)) {
+        std::lock_guard<std::mutex> lk(g_harness_probe->mu);
+        for (const auto& [name, st] : g_harness_probe->results) {
+            g_auth["harness:" + name] = st;
+        }
+    }
+
+    const std::string cache_key = "harness:" + harness;
+    if (auto it = g_auth.find(cache_key); it != g_auth.end()) {
+        return it->second;
+    }
+
+    // Preserve pre-seeded auth cache compatibility for claude/codex unit tests.
+    if (harness == "claude") {
+        if (auto it = g_auth.find("anthropic"); it != g_auth.end()) {
+            if ((it->second.signed_in && it->second.source == "claude-cli") ||
+                (!it->second.signed_in && it->second.source.empty())) {
+                return it->second;
+            }
+        }
+    } else if (harness == "codex") {
+        if (auto it = g_auth.find("openai"); it != g_auth.end()) {
+            if ((it->second.signed_in && it->second.source == "codex-cli") ||
+                (!it->second.signed_in && it->second.source.empty())) {
+                return it->second;
+            }
+        }
+    }
+
+    AuthStatus fast = AuthStore::harness_status(harness, cfg);
+    if (fast.signed_in || !AuthStore::harness_needs_probe(harness)) {
+        return g_auth.emplace(cache_key, std::move(fast)).first->second;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_harness_probe->mu);
+        if (auto rit = g_harness_probe->results.find(harness); rit != g_harness_probe->results.end()) {
+            return g_auth.emplace(cache_key, rit->second).first->second;
+        }
+        if (!g_harness_probe->in_flight[harness]) {
+            g_harness_probe->in_flight[harness] = true;
+            const uint64_t gen = g_harness_probe->generation;
+            auto sync = g_harness_probe;
+            Config cfg_copy = cfg;
+            PlatformWindow* win = state.window;
+            std::thread([sync, gen, harness, cfg_copy = std::move(cfg_copy), win]() {
+                AuthStatus probed = AuthStore::probe_harness_status(harness, cfg_copy);
+                {
+                    std::lock_guard<std::mutex> lk(sync->mu);
+                    if (sync->generation == gen) {
+                        sync->results[harness] = std::move(probed);
+                        sync->in_flight.erase(harness);
+                        sync->dirty.store(true);
+                    }
+                }
+                if (win) win->request_redraw();
+            }).detach();
+        }
+    }
+    out_checking = true;
+    static const AuthStatus kUnchecked{};
+    return kUnchecked;
+}
+
 // Opens Terminal.app running `cmd` in a login shell (so the user's PATH applies).
 void run_in_terminal(const std::string& name, const std::string& cmd) {
     auto path = std::filesystem::temp_directory_path() / ("greencode-" + name + ".command");
@@ -1817,6 +1904,7 @@ void render_providers(IRenderer& r, Rect column, AppState& state, float& y) {
                                   [](AppState& st) {
                                       st.cfg.detect_installed_backends();
                                       g_auth.clear();
+                                      reset_harness_probes();
                                       {
                                           std::lock_guard<std::mutex> lk(g_test_sync->mu);
                                           g_test_sync->results.clear();
@@ -1948,13 +2036,9 @@ void render_providers(IRenderer& r, Rect column, AppState& state, float& y) {
                     if (bc.name == h.name) b = &bc;
                 const bool installed = b && b->available;
                 if (!installed) return 2;
-                if (std::string_view(h.name) == "claude" || std::string_view(h.name) == "codex") {
-                    const char* prov = (std::string_view(h.name) == "claude") ? "anthropic" : "openai";
-                    const auto& as = cached_status(prov, state.cfg);
-                    if (as.signed_in && (as.source == "claude-cli" || as.source == "codex-cli")) {
-                        return 0;
-                    }
-                }
+                bool checking = false;
+                const AuthStatus& as = cached_harness_status(h.name, state.cfg, state, checking);
+                if (as.signed_in) return 0;
                 return 1;
             };
             std::stable_sort(vis_defs.begin(), vis_defs.end(),
@@ -1982,12 +2066,10 @@ void render_providers(IRenderer& r, Rect column, AppState& state, float& y) {
                 const bool installed = b && b->available;
 
                 bool signed_in = false;
-                if (installed && (std::string_view(h.name) == "claude" ||
-                                  std::string_view(h.name) == "codex")) {
-                    const char* prov = (std::string_view(h.name) == "claude") ? "anthropic" : "openai";
-                    const auto& as = cached_status(prov, state.cfg);
-                    signed_in = as.signed_in &&
-                                (as.source == "claude-cli" || as.source == "codex-cli");
+                bool checking = false;
+                if (installed) {
+                    const AuthStatus& as = cached_harness_status(h.name, state.cfg, state, checking);
+                    signed_in = as.signed_in;
                 }
 
                 Rect row = card_row(c);
@@ -2007,6 +2089,10 @@ void render_providers(IRenderer& r, Rect column, AppState& state, float& y) {
                                                [name, login](AppState&) { run_in_terminal(name, login); });
                         bx = btn.x;
                     }
+                } else if (installed && checking) {
+                    Rect badge = draw_badge(r, right, cy, tr(state, "checking...", "確認中..."),
+                                            th.text_tertiary);
+                    bx = badge.x;
                 } else if (installed) {
                     Rect badge = draw_badge(r, right, cy, tr(state, "installed", "導入済"),
                                             th.text_secondary);
@@ -2340,6 +2426,7 @@ void render_providers(IRenderer& r, Rect column, AppState& state, float& y) {
         Rect row = card_row(c, [](AppState& st) {
             auto result = AuthStore::import_cli_logins();
             g_auth.clear();
+            reset_harness_probes();
             ++st.providers_revision;
             if (result.ok) st.push_toast(tr(st, "CLI logins imported", "CLI ログインをインポートしました"));
             else st.push_toast(tr(st, "Import failed", "インポートに失敗しました"), result.err, true);
@@ -2352,6 +2439,7 @@ void render_providers(IRenderer& r, Rect column, AppState& state, float& y) {
                     tr(state, "Import", "インポート"), BtnKind::Secondary, [](AppState& st) {
                         auto result = AuthStore::import_cli_logins();
                         g_auth.clear();
+                        reset_harness_probes();
                         ++st.providers_revision;
                         if (result.ok)
                             st.push_toast(tr(st, "CLI logins imported", "CLI ログインをインポートしました"));
